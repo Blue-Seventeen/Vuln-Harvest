@@ -1,6 +1,6 @@
-# Vuln-Harvest-Kernel 设计规格
+# Vuln-Harvest 设计规格
 
-- 项目名：Vuln-Harvest-Kernel ｜ 可执行文件 / CLI 简称：`vhk`
+- 项目名：Vuln-Harvest ｜ 可执行文件 / CLI 简称：`vhk`
 - 日期：2026-11-16
 - 状态：草案（待评审）
 - 一句话：把市面上的安全工具拆出核心能力、编排成一条统一管线，用一个视图管理资产/请求/漏洞，并把同一套能力通过 MCP 交给 AI 使用；本体小、离线可用、知识可持续累积。
@@ -233,10 +233,11 @@ upstream   (tool, repo, adapted_version, output_schema, checked_at, status)
 
 ## 12. 命名
 
-- 项目名：**Vuln-Harvest-Kernel**（连字符分段，统一写法）
-- 可执行文件 / CLI 简称：`vhk`
-- Go module：`github.com/Blue-Seventeen/vuln-harvest-kernel`（Go 惯例用小写）
+- 项目名：**Vuln-Harvest**（连字符分段，统一写法）
+- 可执行文件 / CLI 简称：`vhk`（= Vuln-Harvest Kernel，Kernel 为内部架构术语）
+- Go module：`github.com/Blue-Seventeen/vuln-harvest`（Go 惯例用小写）
 - 历史文档里的 `VlunHarvest` / `VulnHarvest` 属于旧称，不再使用
+- 已知重名：`011`（ARTEX 导入版）的远端仓库当前叫 `VulnHarvest`。本项目建远端时再处理（把 011 改名 `artex-ref` 或归档），不在 v0.1 范围内
 
 ### "Kernel" 在这里指什么（防止名实不符）
 
@@ -250,7 +251,7 @@ upstream   (tool, repo, adapted_version, output_schema, checked_at, status)
 
 准入判据：**没有它就散架、而且只允许存在一份实现**的东西才进 Kernel；能替换、能增删、能有多份的，一律在外面。
 
-所以本项目名字里的 "Kernel" 指**载体骨架**，不是"很强的东西"。三者合计应能在一周内读完。
+所以 "Kernel" 在本项目里指**载体骨架**，不是"很强的东西"；它只出现在 CLI 简称（`vhk`）与内部术语里，不占产品名。三者合计应能在一周内读完。
 
 ### 保留的历史资产
 
