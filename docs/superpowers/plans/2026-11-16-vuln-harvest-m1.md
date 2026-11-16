@@ -1147,7 +1147,10 @@ func RunOne(db *sql.DB, reg *analyzer.Registry, requestID int64, analyzerName st
 	if err != nil {
 		return nil, err
 	}
-	results := safeAnalyze(a, rec)
+	results, err := safeAnalyze(a, rec)
+	if err != nil {
+		return nil, err
+	}
 	for _, r := range results {
 		ts := time.Now().UTC().Format(time.RFC3339)
 		if _, err := db.Exec(
@@ -1161,20 +1164,15 @@ func RunOne(db *sql.DB, reg *analyzer.Registry, requestID int64, analyzerName st
 	return results, nil
 }
 
-// safeAnalyze 隔离单个分析器的 panic，避免拖垮进程。
-func safeAnalyze(a analyzer.Analyzer, rec httpreq.Record) (out []analyzer.Result) {
+// safeAnalyze 隔离单个分析器的 panic：恢复后作为**显式错误**返回，
+// 不伪装成一条 finding——把基础设施故障写成结论，会让整份报告不可信。
+func safeAnalyze(a analyzer.Analyzer, rec httpreq.Record) (out []analyzer.Result, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			out = []analyzer.Result{{
-				Analyzer:   a.Name(),
-				Title:      "分析器内部错误",
-				Severity:   "Info",
-				Confidence: 0,
-				Detail:     fmt.Sprintf("panic: %v", r),
-			}}
+			err = fmt.Errorf("analyzer %q panicked: %v", a.Name(), r)
 		}
 	}()
-	return a.Analyze(rec)
+	return a.Analyze(rec), nil
 }
 
 func loadRecord(db *sql.DB, id int64) (httpreq.Record, int64, error) {
