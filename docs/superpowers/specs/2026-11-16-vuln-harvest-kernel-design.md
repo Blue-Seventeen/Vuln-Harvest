@@ -1,5 +1,6 @@
-# VulnHarvest 设计规格
+# Vuln-Harvest-Kernel 设计规格
 
+- 项目名：Vuln-Harvest-Kernel ｜ 可执行文件 / CLI 简称：`vhk`
 - 日期：2026-11-16
 - 状态：草案（待评审）
 - 一句话：把市面上的安全工具拆出核心能力、编排成一条统一管线，用一个视图管理资产/请求/漏洞，并把同一套能力通过 MCP 交给 AI 使用；本体小、离线可用、知识可持续累积。
@@ -232,6 +233,26 @@ upstream   (tool, repo, adapted_version, output_schema, checked_at, status)
 
 ## 12. 命名
 
-- 产品名：**VulnHarvest**（统一拼写，历史文档里的 `VlunHarvest` 属于笔误）
-- 三个旧构想（ReconView / VulnHarvest 模块 / Fuzz Armory）不再作为模块名，只作为功能来源与知识素材保留
-- 旧文档中确定保留的资产：POC/EXP 的 `None/Auto/Report/A&R` 四级分级、字典值权重与关联体系
+- 项目名：**Vuln-Harvest-Kernel**（连字符分段，统一写法）
+- 可执行文件 / CLI 简称：`vhk`
+- Go module：`github.com/Blue-Seventeen/vuln-harvest-kernel`（Go 惯例用小写）
+- 历史文档里的 `VlunHarvest` / `VulnHarvest` 属于旧称，不再使用
+
+### "Kernel" 在这里指什么（防止名实不符）
+
+本项目**不做能力内核**（扫描引擎、模板引擎、协议栈），但确实有一个**很小的内核**，只有三件：
+
+| Kernel 之内 | Kernel 之外 |
+|---|---|
+| 请求管线：归一化 + 分发 | 所有分析器、所有适配器 |
+| 能力注册表：界面与 MCP 共用同一份 | 所有视图、所有报告格式 |
+| 数据层：SQLite + 知识库的读写与版本 | 知识内容本身（指纹/规则/字典/模板） |
+
+准入判据：**没有它就散架、而且只允许存在一份实现**的东西才进 Kernel；能替换、能增删、能有多份的，一律在外面。
+
+所以本项目名字里的 "Kernel" 指**载体骨架**，不是"很强的东西"。三者合计应能在一周内读完。
+
+### 保留的历史资产
+
+- 三个旧构想（ReconView / VulnHarvest 模块 / Fuzz Armory）不再作为模块名，只作为功能来源与知识素材
+- 确定保留：POC/EXP 的 `None/Auto/Report/A&R` 四级分级、字典值权重与关联（admin:123456）体系
