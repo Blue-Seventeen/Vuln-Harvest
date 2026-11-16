@@ -12,6 +12,15 @@ type namedAnalyzer struct{ name string }
 func (n namedAnalyzer) Name() string                  { return n.name }
 func (namedAnalyzer) Analyze(httpreq.Record) []Result { return nil }
 
+// labeledAnalyzer 名字与 id 分开，用来区分"同名但不同实例"，验证后注册者真的赢了。
+type labeledAnalyzer struct {
+	name string
+	id   int
+}
+
+func (a labeledAnalyzer) Name() string                  { return a.name }
+func (labeledAnalyzer) Analyze(httpreq.Record) []Result { return nil }
+
 // TestRegistryGetUnknownReturnsFalse 是计划里的第三条测试。
 func TestRegistryGetUnknownReturnsFalse(t *testing.T) {
 	reg := NewRegistry(NewSecretAnalyzer())
@@ -71,5 +80,37 @@ func TestNewRegistryEmpty(t *testing.T) {
 	}
 	if _, ok := reg.Get("anything"); ok {
 		t.Fatal("empty registry claims to have an analyzer")
+	}
+}
+
+// TestRegistryDuplicateNameLaterWinsFirstPosition 钉住 NewRegistry 的同名分支：
+// 后注册者覆盖前者（Get 拿到的是第二个），但 order 里只记一次、且位置留在首次注册处
+// （All() 不会出现两个同名项，也不会把它挪到末尾）。这条文档写在 NewRegistry 的注释里，
+// 没有测试就是一句无人验证的承诺。
+func TestRegistryDuplicateNameLaterWinsFirstPosition(t *testing.T) {
+	first := labeledAnalyzer{name: "dup", id: 1}
+	second := labeledAnalyzer{name: "dup", id: 2}
+	reg := NewRegistry(labeledAnalyzer{"before", 0}, first, labeledAnalyzer{"after", 3}, second)
+
+	all := reg.All()
+	if len(all) != 3 {
+		t.Fatalf("All() has %d entries, want 3 (before, dup, after): a duplicate name must occupy one slot", len(all))
+	}
+	for i, want := range []string{"before", "dup", "after"} {
+		if got := all[i].Name(); got != want {
+			t.Fatalf("All()[%d] = %q, want %q (a duplicate name keeps its first position)", i, got, want)
+		}
+	}
+
+	got, ok := reg.Get("dup")
+	if !ok {
+		t.Fatal("Get(dup) = not found")
+	}
+	la, ok := got.(labeledAnalyzer)
+	if !ok {
+		t.Fatalf("Get(dup) returned %#v, want the registered labeledAnalyzer", got)
+	}
+	if la.id != 2 {
+		t.Fatalf("Get(dup).id = %d, want 2: the later registration must win", la.id)
 	}
 }

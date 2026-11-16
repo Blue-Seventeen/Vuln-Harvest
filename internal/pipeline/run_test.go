@@ -123,6 +123,30 @@ func (mislabelledAnalyzer) Analyze(httpreq.Record) []analyzer.Result {
 	return []analyzer.Result{{Analyzer: "secret", Title: "冒名结论", Severity: "High", Confidence: 50, Detail: "d"}}
 }
 
+// halfLiarAnalyzer 第一条结论合法、第二条冒名：用来钉住"整份结果集先校验、再落库"，
+// 即第二条坏结果不许让第一条被写进库（哪怕随后回滚）。
+type halfLiarAnalyzer struct{}
+
+func (halfLiarAnalyzer) Name() string { return "half" }
+func (halfLiarAnalyzer) Analyze(httpreq.Record) []analyzer.Result {
+	return []analyzer.Result{
+		{Analyzer: "half", Title: "合法结论", Severity: "Low", Confidence: 20, Detail: "d1"},
+		{Analyzer: "someone-else", Title: "冒名结论", Severity: "High", Confidence: 80, Detail: "d2"},
+	}
+}
+
+// duplicateTitleAnalyzer 返回两条同标题的结论：它们的 (analyzer, title) 相同，
+// 落库只会剩一行，而 RunOne 会返回两条——必须显式报错，不许静默合并。
+type duplicateTitleAnalyzer struct{}
+
+func (duplicateTitleAnalyzer) Name() string { return "duptitle" }
+func (duplicateTitleAnalyzer) Analyze(httpreq.Record) []analyzer.Result {
+	return []analyzer.Result{
+		{Analyzer: "duptitle", Title: "重复标题", Severity: "Low", Confidence: 10, Detail: "d1"},
+		{Analyzer: "duptitle", Title: "重复标题", Severity: "High", Confidence: 90, Detail: "d2"},
+	}
+}
+
 // scriptedAnalyzer 的结论由测试在两次运行之间改写，用来证明重跑会刷新
 // confidence/detail/updated_at，同时不动 verdict。
 type scriptedAnalyzer struct {
@@ -196,8 +220,11 @@ func TestRunOneIsolatesPanicWithoutWritingFinding(t *testing.T) {
 //     → 仍然只有一行，verdict 保持 confirmed，而 confidence/detail/updated_at 被刷新，
 //     id/created_at 不动。
 //
-// 时间戳是秒级（与 store 同一格式），所以先把 updated_at 回拨到 2020 再跑第三轮：
-// 只有这样，"updated_at 真的被刷新"与"原样没动"才是两个可判定的断言。
+// 时间戳是秒级（与 store 同一格式），而三次运行都发生在同一个测试的几十毫秒内，
+// 所以 created_at/updated_at 都会被回拨到 2019/2020 再跑第三轮：只有这样，
+// "updated_at 真的被刷新"与"created_at/verdict 原样没动"才是可判定的断言。
+// 不回拨 created_at 的话，`created_at = excluded.created_at` 这种改写会因为
+// 两次写入落在同一秒而看起来"没变"——断言形同虚设。
 func TestRunOneIsIdempotentAndKeepsHumanVerdict(t *testing.T) {
 	db := openTestDB(t)
 	_, requestID := seedRequest(t, db, cleanRecord())
@@ -219,9 +246,13 @@ func TestRunOneIsIdempotentAndKeepsHumanVerdict(t *testing.T) {
 		t.Fatalf("%d finding rows after running the same analyzer twice, want 1 (the upsert target is (request_id, analyzer, title))", n)
 	}
 
-	const backdated = "2020-01-01T00:00:00Z"
-	if _, err := db.Exec(`UPDATE finding SET verdict='confirmed', updated_at=? WHERE id=?`, backdated, first.ID); err != nil {
-		t.Fatalf("set verdict: %v", err)
+	const (
+		backdatedCreatedAt = "2019-01-01T00:00:00Z"
+		backdatedUpdatedAt = "2020-01-01T00:00:00Z"
+	)
+	if _, err := db.Exec(`UPDATE finding SET verdict='confirmed', created_at=?, updated_at=? WHERE id=?`,
+		backdatedCreatedAt, backdatedUpdatedAt, first.ID); err != nil {
+		t.Fatalf("set verdict and backdate: %v", err)
 	}
 
 	sa.confidence = 90
@@ -240,13 +271,13 @@ func TestRunOneIsIdempotentAndKeepsHumanVerdict(t *testing.T) {
 	if third.Verdict != "confirmed" {
 		t.Fatalf("verdict = %q after a re-run, want \"confirmed\": a re-run must not reset a human/AI verdict", third.Verdict)
 	}
-	if third.CreatedAt != first.CreatedAt {
-		t.Fatalf("created_at changed on re-run: %q -> %q", first.CreatedAt, third.CreatedAt)
+	if third.CreatedAt != backdatedCreatedAt {
+		t.Fatalf("created_at = %q after a re-run, want the backdated %q: created_at is when the finding first appeared and must never be rewritten", third.CreatedAt, backdatedCreatedAt)
 	}
 	if third.Confidence != 90 || third.Detail != "第二轮" {
 		t.Fatalf("re-run did not refresh the analyzer output: confidence=%d detail=%q, want 90 / \"第二轮\"", third.Confidence, third.Detail)
 	}
-	if third.UpdatedAt <= backdated {
+	if third.UpdatedAt <= backdatedUpdatedAt {
 		t.Fatalf("updated_at = %q did not move; a re-run must refresh it", third.UpdatedAt)
 	}
 }
@@ -428,5 +459,51 @@ func TestFindingDedupIndexExistsAndRejectsDuplicates(t *testing.T) {
 	}
 	if n := countFindings(t, db, requestID); n != 1 {
 		t.Fatalf("%d finding rows after the rejected duplicate, want 1", n)
+	}
+}
+
+// TestRunOneRejectsDuplicateTitlesWithinOneRun 钉住"一次运行内的重复结论"（修复项 2）。
+// 两条同 (analyzer, title) 的结论写下去只会剩一行（upsert 把它们叠在一起），而 RunOne
+// 会返回两条——调用方看到的数与库里的数对不上，且第二条在数据里彻底消失。静默合并就是
+// 悄悄丢数据，所以必须显式报错，并点名重复的标题。
+func TestRunOneRejectsDuplicateTitlesWithinOneRun(t *testing.T) {
+	db := openTestDB(t)
+	_, requestID := seedRequest(t, db, cleanRecord())
+
+	got, err := RunOne(db, analyzer.NewRegistry(duplicateTitleAnalyzer{}), requestID, "duptitle")
+	if err == nil {
+		t.Fatalf("RunOne accepted two results sharing one (analyzer, title) and returned %d of them from a table that can only hold one row", len(got))
+	}
+	if !strings.Contains(err.Error(), "duplicate title") || !strings.Contains(err.Error(), "重复标题") {
+		t.Fatalf("error %q must say the title is duplicated and name it", err)
+	}
+	if got != nil {
+		t.Fatalf("RunOne returned results %+v alongside the validation error", got)
+	}
+	if n := countFindings(t, db, requestID); n != 0 {
+		t.Fatalf("%d finding rows written for a rejected result set, want 0 (validation runs before any write)", n)
+	}
+}
+
+// TestRunOneValidatesWholeResultSetBeforeWriting 钉住"先校验、后落库"（修复项 3）：
+// 第一条结论合法、第二条冒名时，第一条也不许被写进库。校验必须在 db.Begin 之前跑完整份
+// 结果集，而不是在写入循环里遇到坏结果才停下——后者靠 defer 回滚兜住正确性，
+// 但"校验发生在变更之后"这件事在代码里是看得见的，也不该依赖回滚来保证没有副作用。
+func TestRunOneValidatesWholeResultSetBeforeWriting(t *testing.T) {
+	db := openTestDB(t)
+	_, requestID := seedRequest(t, db, cleanRecord())
+
+	got, err := RunOne(db, analyzer.NewRegistry(halfLiarAnalyzer{}), requestID, "half")
+	if err == nil {
+		t.Fatalf("RunOne accepted a result set whose second result is mislabelled (results %+v)", got)
+	}
+	if !strings.Contains(err.Error(), "someone-else") {
+		t.Fatalf("error %q does not name the foreign stamp", err)
+	}
+	if n := countFindings(t, db, requestID); n != 0 {
+		t.Fatalf("%d finding rows written although the result set was rejected; the first (valid) result must not be stored", n)
+	}
+	if n := countFindingsByTitle(t, db, "合法结论"); n != 0 {
+		t.Fatalf("%d rows titled 合法结论: a rejected result set must write nothing at all", n)
 	}
 }

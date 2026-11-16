@@ -54,6 +54,9 @@ const upsertFindingSQL = `INSERT INTO finding(run_id, request_id, analyzer, titl
 //   - 幂等：重复点"分析"按钮只更新同一行；重跑不动 verdict（见 upsertFindingSQL）。
 //   - 确定性：结论按分析器返回顺序写入（id 单调），报告才能干净地 diff。
 //
+// 顺序是"先校验、后落库"：整份结果集先过 validateResults（归属、重复标题），通过了才 Begin。
+// 于是坏结果连事务都不会开——不必靠回滚去抵消已经发出的写入，读者也不用从回滚推断"没有副作用"。
+//
 // 多条结论写在一个事务里：分析器返回 3 条时不会因为第 3 条失败而留下 2 条已提交的碎片。
 func RunOne(db *sql.DB, reg *analyzer.Registry, requestID int64, analyzerName string) ([]analyzer.Result, error) {
 	a, ok := reg.Get(analyzerName)
@@ -71,6 +74,9 @@ func RunOne(db *sql.DB, reg *analyzer.Registry, requestID int64, analyzerName st
 	if len(results) == 0 {
 		return results, nil
 	}
+	if err := validateResults(analyzerName, results); err != nil {
+		return nil, err
+	}
 
 	tx, err := db.Begin()
 	if err != nil {
@@ -83,11 +89,6 @@ func RunOne(db *sql.DB, reg *analyzer.Registry, requestID int64, analyzerName st
 	// 报告里"这一轮分析"才是一个可辨认的批次。格式与 store 的 now() 一致（UTC RFC3339 秒级）。
 	ts := time.Now().UTC().Format(time.RFC3339)
 	for _, r := range results {
-		if r.Analyzer != analyzerName {
-			// 分析器把自己的名字写错成空串或别的值，会让 finding.analyzer 与执行者不一致，
-			// 于是去重键被悄悄劈成两半、报告里的归属也是错的。显式失败，不静默纠正。
-			return nil, fmt.Errorf("analyzer %q returned a result stamped with analyzer %q", analyzerName, r.Analyzer)
-		}
 		if _, err := tx.Exec(upsertFindingSQL,
 			runID, requestID, r.Analyzer, r.Title, verdictSuspected,
 			r.Confidence, r.Severity, r.Detail, ts, ts,
@@ -99,6 +100,32 @@ func RunOne(db *sql.DB, reg *analyzer.Registry, requestID int64, analyzerName st
 		return nil, fmt.Errorf("commit findings for request %d: %w", requestID, err)
 	}
 	return results, nil
+}
+
+// validateResults 在动一行数据之前检查分析器的整份结果集。
+//
+// 两条检查，都在这里而不是写在写入循环里——写入循环里的检查意味着"先开事务、先写一条、
+// 再发现第 2 条是坏的"，正确性靠回滚兜住，但读者看到的是"校验发生在变更之后"。
+//
+//   - 归属：结果的 Analyzer 必须等于执行它的分析器名。写错成空串或别人的名字会让
+//     finding.analyzer 与执行者不一致，而它是 (request_id, analyzer, title) 去重键的一半、
+//     也是报告里的归属，于是去重键被悄悄劈成两半。显式失败，不静默纠正。
+//   - 重复标题：同一个分析器的结果里 (analyzer, title) 必须唯一，因为它就是去重键。
+//     两条同标题的结论写下去只会剩一行（upsert 把它们叠在一起），而 RunOne 却返回两条，
+//     调用方看到的数和库里的数对不上。静默合并 = 悄悄丢数据，所以显式报错，
+//     由分析器作者给出可区分的标题。
+func validateResults(analyzerName string, results []analyzer.Result) error {
+	seen := make(map[string]struct{}, len(results))
+	for _, r := range results {
+		if r.Analyzer != analyzerName {
+			return fmt.Errorf("analyzer %q returned a result stamped with analyzer %q", analyzerName, r.Analyzer)
+		}
+		if _, dup := seen[r.Title]; dup {
+			return fmt.Errorf("analyzer %q produced duplicate title %q", analyzerName, r.Title)
+		}
+		seen[r.Title] = struct{}{}
+	}
+	return nil
 }
 
 // safeAnalyze 隔离单个分析器的 panic：把它变成显式错误，而不是一条伪造的结论。
