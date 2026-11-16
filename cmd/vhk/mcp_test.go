@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -153,16 +155,25 @@ func TestRunMCPRefusesAnEmptyDatabaseFile(t *testing.T) {
 }
 
 // TestRunMCPRefusesAForeignDatabase 文件在、表不是我们的（别人的 sqlite 库、手工放的空库）
-// 也必须在客户端连上之前被拒：否则它们会连上一个"健康"却每条查询都报 no such table 的服务，
-// 而那是最难诊断的一种失败。
+// 必须在客户端连上之前被拒，而且**一个字节都不能改**。
+//
+// 判据是文件指纹与"没有留下 -wal/-shm"：如果探测走的是 OpenExisting（DSN 带
+// _journal_mode=WAL），这个回滚日志模式的库会被永久改成 WAL，并且在拒绝之前多出两个文件。
+// 拒绝一个库的同时又改了它，是最不该做的事。
 func TestRunMCPRefusesAForeignDatabase(t *testing.T) {
 	dir := t.TempDir()
 	stubDataDir(t, dir)
 	dbPath := filepath.Join(dir, "vh.db")
 
+	// 造一个"别人的库"，并且让它停在回滚日志模式：用裸 DSN，与我们自己的 DSN 无关。
 	foreign, err := store.Open(dbPath)
 	if err != nil {
 		t.Fatalf("open: %v", err)
+	}
+	var mode string
+	if err := foreign.QueryRow(`PRAGMA journal_mode=DELETE`).Scan(&mode); err != nil {
+		foreign.Close()
+		t.Fatalf("switch to rollback journal: %v", err)
 	}
 	if _, err := foreign.Exec(`CREATE TABLE theirs(x)`); err != nil {
 		foreign.Close()
@@ -170,6 +181,10 @@ func TestRunMCPRefusesAForeignDatabase(t *testing.T) {
 	}
 	if err := foreign.Close(); err != nil {
 		t.Fatalf("close: %v", err)
+	}
+	before := fingerprint(t, dbPath)
+	if strings.EqualFold(mode, "wal") {
+		t.Fatalf("the fixture is not in rollback-journal mode (journal_mode=%q)", mode)
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -181,6 +196,14 @@ func TestRunMCPRefusesAForeignDatabase(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "vhk serve") {
 		t.Errorf("the refusal must name the remedy, got %q", stderr.String())
+	}
+	if after := fingerprint(t, dbPath); after != before {
+		t.Fatalf("vhk mcp rewrote the database it refused: %s -> %s", before, after)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(dbPath + suffix); !os.IsNotExist(err) {
+			t.Fatalf("%s exists after the refusal (stat error: %v)", dbPath+suffix, err)
+		}
 	}
 
 	// 拒绝归拒绝，不能顺手把我们的 schema 建在这个库上。
@@ -196,4 +219,14 @@ func TestRunMCPRefusesAForeignDatabase(t *testing.T) {
 	if n != 0 {
 		t.Fatal("vhk mcp migrated a database it refused to serve")
 	}
+}
+
+// fingerprint 是"这个文件没被改过"的判据：尺寸 + 内容哈希。
+func fingerprint(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return fmt.Sprintf("%d bytes sha256=%x", len(b), sha256.Sum256(b))
 }

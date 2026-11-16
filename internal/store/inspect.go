@@ -94,7 +94,7 @@ var inspectTables = []string{"request", "finding", "finding_event", "run", "meta
 //   - 行数在打开之后数（那是唯一的读法）。于是报告里"文件多大"与"有多少行"来自同一次
 //     短窗口内的两次观察——它们属于同一个瞬间，不会出现"文件是清空前的、行是清空后的"。
 //
-// 连接用 openForInspect：不带任何连接级 PRAGMA，所以核对不会把老库的日志模式改掉。
+// 连接用 openWithoutPragmas：不带任何连接级 PRAGMA，所以核对不会把老库的日志模式改掉。
 //
 // 出错时返回一份已经填好的报告加错误：调用方可以把已经拿到的行数打出来，
 // 不必因为"残留列不出来"就丢掉"行数是多少"这个已经获得的证据。
@@ -115,7 +115,7 @@ func Inspect(dbPath, dataDir string) (InspectReport, error) {
 		return InspectReport{}, fmt.Errorf("inspect: %w", err)
 	}
 
-	db, err := openForInspect(dbPath)
+	db, err := openWithoutPragmas(dbPath)
 	if err != nil {
 		return InspectReport{}, err
 	}
@@ -143,24 +143,20 @@ func Inspect(dbPath, dataDir string) (InspectReport, error) {
 	return rep, nil
 }
 
-// openForInspect 为核对开一条**只读意图**的连接：不带任何连接级 PRAGMA。
+// openWithoutPragmas 开一条**无连接级 PRAGMA** 的裸路径连接，给清空后的独立核对（Inspect）用。
 //
 // 为什么不用 Open：Open 会给每条连接下发 _journal_mode=WAL，而**设置 WAL 是对文件的持久变更**。
-// 拿它去核对一个回滚日志模式的老库，就会顺手把那个库改成 WAL——核对动作的契约是"没有副作用"，
-// 所以这里用裸 DSN。单连接的理由与 Open 相同：多条池化连接各自持有快照，
-// 交错读会数出互相矛盾的数。代价是没有 busy_timeout：库被占用时立刻报错，
-// 而不是等 5 秒——对"核对没做成"这件事，早说比晚说好。
-func openForInspect(dbPath string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		return nil, fmt.Errorf("inspect: open %s: %w", dbPath, err)
-	}
-	db.SetMaxOpenConns(1)
-	if err := db.Ping(); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("inspect: open %s: %w", dbPath, err)
-	}
-	return db, nil
+// 拿它去核对一个回滚日志模式的老库，就会顺手把那个库改成 WAL——核对动作的契约是"没有副作用"。
+// 调用方已经先 stat 过文件（Inspect 自己拒绝不存在的库），所以这里用裸路径不会创建文件。
+//
+// 启动时的 schema 探测（RequireSchemaAt）走的是另一种 DSN：它比这里更早，不能假设文件存在，
+// 所以用 file: URI + mode=rw（不创建）且同样不下发 PRAGMA。
+//
+// 单连接的理由与 Open 相同：多条池化连接各自持有快照，交错读会数出互相矛盾的数。
+// 代价是没有 busy_timeout：库被占用时立刻报错，而不是等 5 秒——对"这件事没做成"，
+// 早说比晚说好。
+func openWithoutPragmas(dbPath string) (*sql.DB, error) {
+	return open(dbPath, dbPath)
 }
 
 // rawLeftovers 列出 <data>/raw 下的直接条目。它不递归、不删除、不动任何东西。

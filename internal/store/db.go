@@ -5,6 +5,8 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"net/url"
+	"path/filepath"
 	"strings"
 
 	_ "modernc.org/sqlite"
@@ -71,7 +73,24 @@ func Open(dbPath string) (*sql.DB, error) {
 // 状态决定。注意 mode=rw 仍然可写，所以连接级 PRAGMA（含 journal_mode=WAL）照常生效；
 // 只有 mode=ro 才会让这些 PRAGMA 在非 WAL 的库上把打开变成 SQLITE_READONLY。
 func OpenExisting(dbPath string) (*sql.DB, error) {
-	return open(dbPath, "file:"+dbPath+"?mode=rw&"+pragmaParams)
+	return open(dbPath, openExistingDSN(dbPath))
+}
+
+// openExistingDSN 构造"库必须已存在"的 DSN：file:<转义后的路径>?mode=rw + PRAGMA 串。
+func openExistingDSN(dbPath string) string {
+	return fileURI(dbPath, "mode=rw&"+pragmaParams)
+}
+
+// fileURI 把数据库路径编成 SQLite 的 `file:` URI。
+//
+// 路径必须**百分号转义**再拼进去：带 `file:` 前缀时 SQLite 会把它当 URI 解析，于是 `#`
+// 会被当成 fragment 起点（`C:\work\build #3\data\vh.db` 在 Windows 上完全合法）、`%HH`
+// 会被解码。未转义时那个路径会**截断成别的一个文件**，而 query 里的 mode=rw 也跟着失效——
+// 于是"只打开已存在的库"恰好做成了它要防止的事：在别处新建一个空库。
+// `Open` 的裸路径 DSN 不受影响，因为 SQLite 只在名字以 `file:` 开头时才按 URI 解析。
+func fileURI(dbPath, query string) string {
+	escaped := (&url.URL{Path: filepath.ToSlash(dbPath)}).EscapedPath()
+	return "file:" + escaped + "?" + query
 }
 
 // open 是两条打开路径的公共部分：sql.Open + 单连接 + Ping 逼出真实连接。
@@ -92,12 +111,27 @@ func open(dbPath, dataSource string) (*sql.DB, error) {
 	return db, nil
 }
 
-// RequireSchema 确认这个库确实是本产品迁移过的库，否则给出照做就行的说明。
+// RequireSchemaAt 在一条**既不创建文件、也不下发 PRAGMA** 的连接上探测 schema 版本，
+// 用来回答"这个库是不是我们的"。
 //
-// 它挡住的是"文件在、表不在"的一类库（0 字节文件、手工放进去的空库、别人的 sqlite 库）。
-// 这类库没有任何表，所以任何查询都会报 "no such table"；如果不在启动阶段拒掉，客户端会
-// 连上一个看起来完全健康、却对每一条查询都出错的 MCP 服务——那是最难诊断的一种失败。
-func RequireSchema(db *sql.DB) error {
+// DSN 是 `file:<路径>?mode=rw`：mode=rw 保证缺失的文件不会被建出来（裸路径 DSN 会建），
+// 而不下发 _journal_mode=WAL 保证我们不会把一个**要拒绝**的库改成 WAL——切 WAL 是对文件头的
+// 持久变更（inspect.go 因为同样的理由不用 Open）。探测发生在"是否接受这个库"之前，
+// 所以它一个字节都不能改，否则就成了"拒绝一个库的同时又改了它"。
+//
+// 实测（pinned 驱动）：mode=rw 且无 PRAGMA 的连接读回滚日志库与 WAL 库都不新建 -wal/-shm、
+// 也不改文件头；而 mode=ro 的 URI 反而会在 WAL 库上留下 -shm/-wal，所以刻意不用它。
+func RequireSchemaAt(dbPath string) error {
+	db, err := open(dbPath, fileURI(dbPath, "mode=rw"))
+	if err != nil {
+		return fmt.Errorf("%w (run `vhk serve` once if this file is not ours)", err)
+	}
+	defer db.Close()
+	return requireSchema(db)
+}
+
+// requireSchema 是 RequireSchemaAt 的探测本体，单独拆出来是为了让"读什么"与"怎么打开"分开。
+func requireSchema(db *sql.DB) error {
 	var version string
 	err := db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -105,6 +139,10 @@ func RequireSchema(db *sql.DB) error {
 			"run `vhk serve` once to create it")
 	}
 	if err != nil {
+		if strings.Contains(err.Error(), "no such table") {
+			return errors.New("this database has no schema of ours (there is no meta table): " +
+				"run `vhk serve` once to create it")
+		}
 		return fmt.Errorf("probe the database schema (run `vhk serve` once if this file is not ours): %w", err)
 	}
 	if version != schemaVersion {

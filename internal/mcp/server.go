@@ -40,15 +40,17 @@ const Version = "0.1.0-m1"
 
 // protocolVersion 是 initialize 回报的 MCP 协议版本。
 //
-// 本包实现的是它的一个子集：initialize、tools/list、tools/call 与"什么都不用回"的通知。
-// 没有 ping、没有 resources/prompts——对一个没实现的请求回一个编造的 result，比回
-// -32601 更糟：客户端会以为自己握手成功了一个能力。
+// 本包实现的是它的一个子集：initialize、ping、tools/list、tools/call，以及"什么都不用回"
+// 的通知。没有 resources/*、prompts/* 这类能力——对一个没实现的请求回一个编造的 result，
+// 比回 -32601 更糟：客户端会以为自己握手成功了一个能力。
 const protocolVersion = "2024-11-05"
 
 // maxLineBytes 是一行输入的上限（16 MiB，够放下任何一段报文或一份报告帧）。
 //
 // Scanner 超限后会永久停止（返回 ErrTooLong）。这既是内存护栏，也是"这个会话结束了"的
 // 判据：读不全的一行会把后面所有帧的分界搞乱，与其猜，不如带着错误退出让客户端看见。
+// Serve 在退出前仍然写一帧 -32700：客户端可能正等在某条响应上，"没有任何回应"表现为
+// "服务端卡住了"，而一句明确的拒绝至少能让它知道该重连。
 const maxLineBytes = 16 << 20
 
 // JSON-RPC 2.0 错误码。只列本包真的会发出的四个。
@@ -267,7 +269,7 @@ func toolsCall(req request, deps Deps) *response {
 	if p.Name == "" {
 		return errorResponse(req.ID, codeInvalidParams, "tools/call is missing the tool name")
 	}
-	t, ok := findTool(p.Name)
+	t, ok := toolLookup(p.Name)
 	if !ok {
 		return errorResponse(req.ID, codeInvalidParams,
 			fmt.Sprintf("unknown tool %q (this server has: %s)", p.Name, strings.Join(toolNames(), ", ")))

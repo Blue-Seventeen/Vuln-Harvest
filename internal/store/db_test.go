@@ -1,7 +1,9 @@
 package store
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -211,6 +213,60 @@ func TestForeignKeysAreEnforced(t *testing.T) {
 	}
 }
 
+// TestOpenExistingEscapesThePath `file:` 前缀让 SQLite 把整个 DSN 当 URI 解析，所以路径里的
+// `#`（fragment 起点）与 `%HH` 必须被转义：未转义时 `C:\work\build #3\data\vh.db` 会在 `#`
+// 处截断，打开的**是另一个文件**，而且 mode=rw 跟着失效——恰好做成了这个函数要防止的事。
+func TestOpenExistingEscapesThePath(t *testing.T) {
+	// 空格与 `#` 都是 Windows 上合法的目录名字符。
+	dir := filepath.Join(t.TempDir(), "build #3", "data")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	dbPath := filepath.Join(dir, "vh.db")
+
+	// 建库走 Open 的裸路径 DSN：不带 file: 前缀，SQLite 不按 URI 解析，所以它是对的。
+	created, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := Migrate(created); err != nil {
+		created.Close()
+		t.Fatalf("migrate: %v", err)
+	}
+	if err := created.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	again, err := OpenExisting(dbPath)
+	if err != nil {
+		t.Fatalf("OpenExisting on %q: %v", dbPath, err)
+	}
+	t.Cleanup(func() { again.Close() })
+
+	// 唯一的判据：这条连接到底开着哪个文件。截断过的路径会在这里露馅。
+	var seq int
+	var name, resolved string
+	if err := again.QueryRow(`PRAGMA database_list`).Scan(&seq, &name, &resolved); err != nil {
+		t.Fatalf("PRAGMA database_list: %v", err)
+	}
+	if want, err := filepath.Abs(dbPath); err == nil && resolved != want {
+		if resolved != dbPath {
+			t.Fatalf("OpenExisting opened %q, want %q", resolved, want)
+		}
+	}
+	assertSchema(t, again)
+
+	// 同一目录下一个不存在的路径仍然必须被拒绝，而不是被创建。
+	missing := filepath.Join(dir, "nope.db")
+	if db, err := OpenExisting(missing); err == nil {
+		db.Close()
+		t.Fatal("OpenExisting created a missing database under a path with '#' and a space")
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatalf("OpenExisting created %q (stat error: %v)", missing, err)
+	}
+}
+
 // TestOpenExistingDoesNotCreateTheFile 是"库必须已经存在"的结构性版本：
 // 不是调用方先 stat 再决定，而是驱动**不能**创建它（SQLite 的 mode=rw）。
 // 一个只有表没有数据的空库会被当成健康的服务，然后对任何查询都答"没有"。
@@ -255,38 +311,139 @@ func TestOpenExistingKeepsTheConnectionPragmas(t *testing.T) {
 	assertSchema(t, again)
 }
 
-// TestRequireSchema 挡住"文件在、表不在"的库：0 字节文件、手工放的空库、别人的 sqlite 库。
+// TestRequireSchemaAt 挡住"文件在、表不在"的库：空文件、手工放的空库、别人的 sqlite 库。
 // 它给出的必须是能照做的一句话，因为调用方（vhk mcp）会把这句原样打给操作者。
-func TestRequireSchema(t *testing.T) {
-	// 反例一：文件存在但一张表都没有（store.Open 会建文件、不会建表）。
+func TestRequireSchemaAt(t *testing.T) {
+	// 反例一：文件存在但一张表都没有。
 	emptyPath := filepath.Join(t.TempDir(), "empty.db")
 	emptyDB, err := Open(emptyPath)
 	if err != nil {
 		t.Fatalf("open empty: %v", err)
 	}
-	t.Cleanup(func() { emptyDB.Close() })
-	if err := RequireSchema(emptyDB); err == nil {
-		t.Fatal("RequireSchema accepted a database with no schema")
+	if err := emptyDB.Close(); err != nil {
+		t.Fatalf("close empty: %v", err)
+	}
+	if err := RequireSchemaAt(emptyPath); err == nil {
+		t.Fatal("RequireSchemaAt accepted a database with no schema")
 	} else if !strings.Contains(err.Error(), "vhk serve") {
 		t.Errorf("the refusal must name the remedy, got %q", err)
 	}
 
 	// 反例二：有表，但不是我们的（别人的 sqlite 库）。
 	foreignPath := filepath.Join(t.TempDir(), "foreign.db")
-	foreignDB, err := Open(foreignPath)
+	foreignDB, err := openWithoutPragmas(foreignPath)
 	if err != nil {
 		t.Fatalf("open foreign: %v", err)
 	}
-	t.Cleanup(func() { foreignDB.Close() })
 	if _, err := foreignDB.Exec(`CREATE TABLE theirs(x)`); err != nil {
+		foreignDB.Close()
 		t.Fatalf("create foreign table: %v", err)
 	}
-	if err := RequireSchema(foreignDB); err == nil {
-		t.Fatal("RequireSchema accepted a database that is not ours")
+	if err := foreignDB.Close(); err != nil {
+		t.Fatalf("close foreign: %v", err)
+	}
+	if err := RequireSchemaAt(foreignPath); err == nil {
+		t.Fatal("RequireSchemaAt accepted a database that is not ours")
+	} else if !strings.Contains(err.Error(), "vhk serve") {
+		t.Errorf("the foreign-database refusal must name the remedy, got %q", err)
+	}
+
+	// 反例三：文件不存在。拒绝，而且**不创建**它。
+	missingPath := filepath.Join(t.TempDir(), "nope.db")
+	if err := RequireSchemaAt(missingPath); err == nil {
+		t.Fatal("RequireSchemaAt accepted a missing database")
+	}
+	if _, err := os.Stat(missingPath); !os.IsNotExist(err) {
+		t.Fatalf("RequireSchemaAt created %s (stat error: %v)", missingPath, err)
 	}
 
 	// 正例：迁移过的库。
-	if err := RequireSchema(openTestDB(t)); err != nil {
-		t.Fatalf("RequireSchema rejected a migrated database: %v", err)
+	migratedPath := filepath.Join(t.TempDir(), "vh.db")
+	migrated, err := Open(migratedPath)
+	if err != nil {
+		t.Fatalf("open migrated: %v", err)
+	}
+	if err := Migrate(migrated); err != nil {
+		migrated.Close()
+		t.Fatalf("migrate: %v", err)
+	}
+	if err := migrated.Close(); err != nil {
+		t.Fatalf("close migrated: %v", err)
+	}
+	if err := RequireSchemaAt(migratedPath); err != nil {
+		t.Fatalf("RequireSchemaAt rejected a migrated database: %v", err)
+	}
+}
+
+// TestRequireSchemaAtLeavesTheDatabaseAlone 探测一个我们要**拒绝**的库时，一个字节都不能改。
+//
+// 这就是"不管用 OpenExisting 探"的理由：那条 DSN 会下发 _journal_mode=WAL，而切 WAL 是对
+// 文件头的持久变更。判据是文件指纹（尺寸 + SHA-256）与"没有留下 -wal/-shm"，
+// 而不是"读回来的日志模式还是 delete"——后者只能证明某一条连接看到了什么。
+func TestRequireSchemaAtLeavesTheDatabaseAlone(t *testing.T) {
+	// 回滚日志模式的"别人的库"：最容易被顺手改成 WAL 的那一种。
+	foreignPath := filepath.Join(t.TempDir(), "theirs.db")
+	foreignDB, err := openWithoutPragmas(foreignPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := foreignDB.Exec(`CREATE TABLE theirs(x)`); err != nil {
+		foreignDB.Close()
+		t.Fatalf("create table: %v", err)
+	}
+	if err := foreignDB.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	before := fileFingerprint(t, foreignPath)
+
+	if err := RequireSchemaAt(foreignPath); err == nil {
+		t.Fatal("the probe accepted a database that is not ours")
+	}
+	if after := fileFingerprint(t, foreignPath); after != before {
+		t.Fatalf("RequireSchemaAt modified the database it refused: %s -> %s", before, after)
+	}
+	assertNoSidecars(t, foreignPath)
+
+	// 同一个判据用在**我们自己**的库上：探测通过，同样不留痕迹。
+	ownPath := filepath.Join(t.TempDir(), "vh.db")
+	own, err := Open(ownPath)
+	if err != nil {
+		t.Fatalf("open own: %v", err)
+	}
+	if err := Migrate(own); err != nil {
+		own.Close()
+		t.Fatalf("migrate: %v", err)
+	}
+	if err := own.Close(); err != nil {
+		t.Fatalf("close own: %v", err)
+	}
+	beforeOwn := fileFingerprint(t, ownPath)
+	if err := RequireSchemaAt(ownPath); err != nil {
+		t.Fatalf("RequireSchemaAt rejected our own database: %v", err)
+	}
+	if after := fileFingerprint(t, ownPath); after != beforeOwn {
+		t.Fatalf("RequireSchemaAt modified a database it accepted: %s -> %s", beforeOwn, after)
+	}
+	assertNoSidecars(t, ownPath)
+}
+
+// fileFingerprint 是"这个文件没被改过"的判据：尺寸 + 内容哈希。
+func fileFingerprint(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return fmt.Sprintf("%d bytes sha256=%x", len(b), sha256.Sum256(b))
+}
+
+// assertNoSidecars 断言探测没有留下 -wal/-shm：一个"只读意图"的连接不该创建文件。
+func assertNoSidecars(t *testing.T, dbPath string) {
+	t.Helper()
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(dbPath + suffix); !os.IsNotExist(err) {
+			t.Errorf("%s exists after the probe (stat error: %v); a read-only-intent probe must not create files",
+				dbPath+suffix, err)
+		}
 	}
 }

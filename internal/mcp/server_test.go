@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"go/parser"
@@ -441,6 +442,43 @@ func TestBlankLinesAreIgnored(t *testing.T) {
 	}
 }
 
+// TestToolPanicAtTheWireKeepsTheSessionAlive 把 panic 真的走一遍 toolsCall。
+//
+// 直接测 safeRun 只能证明"那个函数自己被包住了"；把 server.go 里的 safeRun 换回 t.Run
+// 之后仍然 40 个用例全绿——那说明承诺没有被任何东西守住。这条用例发两个请求给同一个会话：
+// 第一个让工具 panic，第二个是 initialize。第二帧存在，才证明循环还活着。
+func TestToolPanicAtTheWireKeepsTheSessionAlive(t *testing.T) {
+	previous := toolLookup
+	toolLookup = func(name string) (tool, bool) {
+		if name == "test.boom" {
+			return tool{Name: "test.boom", Run: func(*sql.DB, json.RawMessage) (string, error) {
+				panic("kaboom at the wire")
+			}}, true
+		}
+		return findTool(name)
+	}
+	t.Cleanup(func() { toolLookup = previous })
+
+	db := newDB(t)
+	_, lines := session(t, Deps{DB: db}, strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"test.boom"}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}`,
+	}, "\n")+"\n")
+	if len(lines) != 2 {
+		t.Fatalf("a panicking tool must not end the session: want 2 frames, got %d", len(lines))
+	}
+	res := toolResult(t, decodeFrame(t, lines[0]))
+	if !res.IsError {
+		t.Fatalf("a panicking tool must answer with isError, got %+v", res)
+	}
+	if !strings.Contains(res.Content[0].Text, "kaboom at the wire") {
+		t.Errorf("the isError text must carry the panic, got %q", res.Content[0].Text)
+	}
+	if f := decodeFrame(t, lines[1]); f.Error != nil {
+		t.Errorf("the session must keep serving after a panic, but the next request failed: %+v", f.Error)
+	}
+}
+
 // TestPackageCannotWriteToStdoutOrOpenPorts 是两条结构性要求的机械守卫。
 //
 // "stdout 只有协议帧"与"绝不绑网络端口"最可靠的守法，是让本包**拿不到**那些东西：
@@ -482,21 +520,55 @@ func TestPackageCannotWriteToStdoutOrOpenPorts(t *testing.T) {
 
 // stdoutWritingCalls 找出源码里所有"往 stdout 写"的调用形态。
 //
-// 两种形态都要拦：`fmt.Println` 系列（包内已有 fmt），以及语言内建的 `print`/`println`
-// （不需要任何 import）。匹配要到词边界：`fmt.Fprintf` 里含有 "printf(" 这个子串，
-// 所以内建那一项必须要求前面不是标识符字符，否则每个 Fprintf 都会被误报。
+// 两种形态都要拦：`fmt.Print*`/`fmt.Fprint*`（包内已有 fmt；Fprint 只有在参数是 os.Stdout
+// 时才是 stdout，但这个包不该有"直接写某个 writer"的调用——协议输出只走 Serve 的 enc），
+// 以及语言内建的 `print`/`println`（不需要任何 import）。匹配要到词边界：`fmt.Fprintf` 里
+// 含有 "printf(" 这个子串，所以内建那一项必须要求前面不是标识符字符，否则它会被误报。
 func stdoutWritingCalls(src []byte) []string {
 	var hits []string
 	for _, re := range []*regexp.Regexp{
-		regexp.MustCompile(`fmt\.Println?\(`),
-		regexp.MustCompile(`fmt\.Printf\(`),
-		regexp.MustCompile(`(?:^|[^\w.])print(?:ln)?\(`),
+		regexp.MustCompile(`fmt\.Print(?:f|ln)?\(`),
+		regexp.MustCompile(`fmt\.Fprint(?:f|ln)?\(`),
+		regexp.MustCompile(`(?:^|[^\w.])print(?:ln)?\s*\(`),
 	} {
 		for _, m := range re.FindAll(src, -1) {
 			hits = append(hits, strings.TrimSpace(string(m)))
 		}
 	}
 	return hits
+}
+
+// TestStdoutWritingCallDetectorMatchesItsShapes 是探测器的下限：这些写法一条都不能漏。
+// 少了这条，`stdoutWritingCalls` 可以因为正则写错而永远返回空——守卫看起来"通过"，
+// 实际上什么都没守。
+func TestStdoutWritingCallDetectorMatchesItsShapes(t *testing.T) {
+	shapes := map[string]string{
+		`fmt.Println(`:  `fmt.Println("x")`,
+		`fmt.Print(`:    `fmt.Print("x")`,
+		`fmt.Printf(`:   `fmt.Printf("%d", 1)`,
+		`fmt.Fprintln(`: `fmt.Fprintln(w, "x")`,
+		`fmt.Fprintf(`:  `fmt.Fprintf(w, "x")`,
+		`print(`:        `print("x")`,
+		`println(`:      `println("x")`,
+		`print (`:       `print ("x")`,
+		`println (`:     `println ("x")`,
+	}
+	for label, line := range shapes {
+		if got := stdoutWritingCalls([]byte(line)); len(got) == 0 {
+			t.Errorf("the detector does not match %s (source: %q)", label, line)
+		}
+	}
+	// 反面：普通调用与格式化函数不能被误报，否则这条守卫会因为噪声被关掉。
+	for _, line := range []string{
+		`fmt.Errorf("x %d", 1)`,
+		`fmt.Sprintf("x")`,
+		`strings.Join(names, ", ")`,
+		`enc.Encode(resp)`,
+	} {
+		if got := stdoutWritingCalls([]byte(line)); len(got) != 0 {
+			t.Errorf("the detector wrongly flags %q as a stdout write (%v)", line, got)
+		}
+	}
 }
 
 // productionSources 读出本包所有非测试源文件，并用"扫到了东西"的下限保证守卫不会空转。

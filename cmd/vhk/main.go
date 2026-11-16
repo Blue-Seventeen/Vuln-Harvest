@@ -231,12 +231,14 @@ func isLoopbackAddr(addr string) bool {
 // → 接线。协议、分帧、三个工具全在 internal/mcp 里，所以 CLI 层没有可以独立于协议出错的
 // 分支；这里也**没有**任何一行写到 stdout 的东西——stdout 是客户端的协议流。
 //
-// 三道启动闸门，都发生在客户端连上之前：
+// 三道启动闸门，都发生在客户端连上之前，而且**都不会改动一个我们要拒绝的库**：
 //   - 文件不存在：直接拒绝（store.OpenExisting 用 SQLite 的 mode=rw，驱动**不能**创建它，
 //     所以这不是"先 stat 再 Open"的竞争判断，而是驱动自己的保证）；
-//   - 文件是 0 字节：在**打开之前**就拒绝。打开一个 0 字节文件会让驱动把它写成 4096 字节的
-//     "空库"——拒绝一个库的同时又改了它，是最不该做的事；
-//   - 文件在、表不在（别人的 sqlite 库、手工放进去的空库）：store.RequireSchema 拒绝。
+//   - 文件是 0 字节：在**打开之前**就按尺寸拒绝。打开一个 0 字节文件会让驱动把它写成
+//     4096 字节的"空库"——拒绝一个库的同时又改了它，是最不该做的事；
+//   - 文件在、表不在（别人的 sqlite 库、手工放进去的空库）：store.RequireSchemaAt 用一条
+//     **无 PRAGMA** 的只读意图连接探测 meta.schema_version。这一步刻意不用 OpenExisting：
+//     那条 DSN 会切 WAL，而切 WAL 是对文件头的持久变更。
 //
 // 少了后两道，`vhk mcp` 会起在一个"有表没数据"或"连表都没有"的服务上，对任何查询都答
 // "没有"或"No such table"。空库是最坏的一种错误信息：它看不出自己被骗了。
@@ -264,16 +266,19 @@ func runMCP(stdin io.Reader, stdout, stderr io.Writer) int {
 			dbPath)
 		return 1
 	}
+	// schema 探测必须在**打开之前**，而且必须走一条无 PRAGMA 的连接：OpenExisting 的 DSN 会
+	// 下发 _journal_mode=WAL，那是文件头上的持久变更。一个我们要拒绝的库，一个字节都不该改
+	// （inspect.go 出于同样的理由不用 Open）。探测通过之后才真正打开来服务。
+	if err := store.RequireSchemaAt(dbPath); err != nil {
+		fmt.Fprintf(stderr, "mcp: %s: %v\n", dbPath, err)
+		return 1
+	}
 	db, err := store.OpenExisting(dbPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "mcp: %v\n", err)
 		return 1
 	}
 	defer db.Close()
-	if err := store.RequireSchema(db); err != nil {
-		fmt.Fprintf(stderr, "mcp: %s: %v\n", dbPath, err)
-		return 1
-	}
 
 	// 这三行是诊断，全部走 stderr。它们的存在本身就是本命令的说明：stdout 上只有帧。
 	fmt.Fprintf(stderr, "data dir: %s\n", dataDir)

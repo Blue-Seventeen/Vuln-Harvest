@@ -47,14 +47,6 @@ func severityWeight(severity string) int {
 	return rankUnknown
 }
 
-// SeverityRank 是 severityWeight 的导出形态，给**别的读侧**用（M1 里是 MCP 的
-// query.findings）。
-//
-// 导出而不是让调用方自己抄一份权重表：抄一份就等于埋一个分叉点，两边的顺序会各自漂移，
-// 而"AI 看到的第一条结论"与"报告表格的第一条结论"不一致这件事，在两边都看不出异常。
-// 一处定义、一处维护——这是本包对严重度排序的立场，导出只是让这个立场能被别的包遵守。
-func SeverityRank(severity string) int { return severityWeight(severity) }
-
 // severityText 是表格里显示的严重度。库里空着就写 Unknown：一个空格子读起来像"报告忘了"，
 // 而 severity 列虽然 NOT NULL、却没有枚举校验，所以"空"这件事只有写法能表达。
 func severityText(severity string) string {
@@ -64,11 +56,6 @@ func severityText(severity string) string {
 	}
 	return severity
 }
-
-// SeverityText 是 severityText 的导出形态，理由与 SeverityRank 相同：别的读侧（MCP 的
-// query.findings）必须用同一个显示口径，否则库里 severity 为空的行会在一处显示 Unknown、
-// 在另一处显示一个空格子，而两边都不报错。
-func SeverityText(severity string) string { return severityText(severity) }
 
 // mdCell 把任意字符串变成表格里安全的一格。
 //

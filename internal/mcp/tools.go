@@ -135,6 +135,13 @@ func findTool(name string) (tool, bool) {
 	return tool{}, false
 }
 
+// toolLookup 是 tools/call 解析工具名的入口。
+//
+// 留成变量只有一个理由：让用例能把一个**会 panic 的工具**真的走过 toolsCall → safeRun
+// 这条链路。"panic 不会掐断会话"这个承诺，只有让服务在 panic 之后还继续回答问题才算证明了；
+// 直接测 safeRun 只能证明那个函数自己被包住了。用例用完即还原（这些用例不能并行跑）。
+var toolLookup = findTool
+
 // toolNames 给"未知工具"的错误消息用：一个只说"不认识"的错误，会让模型把同一个名字再试一遍。
 func toolNames() []string {
 	names := make([]string, 0, len(tools))
