@@ -489,9 +489,14 @@ type Record struct {
 	RespBody    []byte
 }
 
-// HostKey 产出聚合关联键：小写、去尾点、去默认端口。
+// HostKey 产出聚合关联键：小写、去尾点、去默认端口；IPv6 保留方括号。
+// IPv6 必须带方括号，否则「主机 ::1 + 端口 8080」与「主机 ::1:8080 无端口」
+// 会撞成同一个键——而 ::1:8080 本身是合法的 IPv6 字面量。
 func HostKey(u *url.URL) string {
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if strings.Contains(host, ":") { // IPv6 字面量：url.Hostname() 已剥掉方括号，这里补回
+		host = "[" + host + "]"
+	}
 	port := u.Port()
 	if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
 		port = ""
