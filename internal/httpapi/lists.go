@@ -10,6 +10,7 @@ import (
 	"net/http"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/analyzer"
+	"github.com/Blue-Seventeen/vuln-harvest/internal/report"
 )
 
 // handleIndex 把内嵌首页写到 "/" 上；其余未匹配路径 404。
@@ -117,6 +118,39 @@ func resultViews(results []analyzer.Result) []map[string]any {
 		})
 	}
 	return out
+}
+
+// handleReportMarkdown 把本进程的 session run 导出成 Markdown（GET /api/report.md）。
+//
+// 导出的 run 就是 UI 上那一个（sessionRun），所以正文与 /api/requests、/api/findings 看到的
+// 是同一批数据；没有第二个"报告用的 run"可以走偏。第一次取报告会顺带把 session run 建出来
+// （与首次导入同样的行为），于是"还没导入就先点导出"得到的是 200 加一份说清"没有"的报告，
+// 而不是一个 404。
+//
+// 报告构建本身在 internal/report：这一层只管 HTTP（状态码、Content-Type、错误形状），
+// 转义与排序都在那边，两边不互相知道对方的细节。
+func (s *Server) handleReportMarkdown(w http.ResponseWriter, r *http.Request) {
+	if !allow(w, r) {
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "GET only")
+		return
+	}
+	runID, err := s.sessionRun("")
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	md, err := report.ExportMarkdown(s.db, runID)
+	if err != nil {
+		// 原样上报而不是给一篇空报告：一次真实的读库失败不能伪装成"这个批次没有结论"。
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// charset 明确写出来：报告是 UTF-8 中文，交给浏览器猜编码会得到乱码文件。
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	_, _ = w.Write([]byte(md)) // 响应已开始写，失败无处可报，显式丢弃
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

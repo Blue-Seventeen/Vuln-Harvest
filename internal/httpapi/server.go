@@ -57,6 +57,8 @@ func New(db *sql.DB, reg *analyzer.Registry) *Server {
 	mux.HandleFunc("/api/requests", s.handleRequests)
 	mux.HandleFunc("/api/findings", s.handleFindings)
 	mux.HandleFunc("/api/analyzers", s.handleAnalyzers)
+	// 报告是只读导出，所以它跟其他读端点一样挂在守卫之内（外层 allowed(mux) 已经覆盖）。
+	mux.HandleFunc("/api/report.md", s.handleReportMarkdown)
 	mux.Handle("/static/", http.FileServer(http.FS(staticFS)))
 	mux.HandleFunc("/", s.handleIndex)
 	// 边界在**外层**：mux 自己合成的重定向/错误响应（301、307、400、404）也要过 guard，

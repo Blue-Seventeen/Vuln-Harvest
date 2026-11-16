@@ -308,3 +308,70 @@ func TestImportAppliesResponseEvidence(t *testing.T) {
 		t.Fatalf("request without response evidence: status = %d, resp_body IS NULL = %d; want 0 and 1", status, isNull)
 	}
 }
+
+// 报告的入口：v0.1 的验收标准是"能导出一份 Markdown 报告"，所以必须有一个 URL 拿得到它。
+// 这里同时钉住导出的是**本进程的 session run**：导入的那条请求与分析出的结论都在正文里，
+// 而不是一篇空报告。
+func TestReportMarkdownEndpointExportsSessionRun(t *testing.T) {
+	srv, _ := newTestServer(t)
+	imp := mustImport(t, srv, map[string]any{
+		"raw":         "GET /leak HTTP/1.1\r\nHost: example.com\r\n\r\n",
+		"resp_status": 200,
+		"resp_body":   "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n",
+	})
+	if rec := postJSON(t, srv, "/api/analyze", map[string]any{
+		"request_id": imp.RequestID,
+		"analyzer":   "secret",
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("analyze code = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	got := getPath(t, srv, "/api/report.md")
+	if got.Code != http.StatusOK {
+		t.Fatalf("report code = %d, body = %s", got.Code, got.Body.String())
+	}
+	if ct := got.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/markdown") {
+		t.Fatalf("Content-Type = %q, want text/markdown; charset=utf-8", ct)
+	}
+	body := got.Body.String()
+	for _, want := range []string{"# 渗透测试报告", "## 资产概览", "## 发现清单", "example.com", "私钥块"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("report body missing %q:\n%s", want, body)
+		}
+	}
+}
+
+// 什么都没导入就去点"导出"，也必须拿到 200 和一篇把"没有"说清楚的报告：
+// 这是用户拿到链接后最先走到的路径，不能是 404/500。
+func TestReportMarkdownOnFreshServerIsAnEmptyReport(t *testing.T) {
+	srv, _ := newTestServer(t)
+	got := getPath(t, srv, "/api/report.md")
+	if got.Code != http.StatusOK {
+		t.Fatalf("code = %d, body = %s", got.Code, got.Body.String())
+	}
+	for _, want := range []string{"## 资产概览", "本批次未采集到请求。", "本批次未产出发现。"} {
+		if !strings.Contains(got.Body.String(), want) {
+			t.Fatalf("empty report missing %q:\n%s", want, got.Body.String())
+		}
+	}
+}
+
+// 报告是只读导出：非 GET 一律 405，而不是让它落进"看起来成功了"的分支。
+func TestReportMarkdownRejectsNonGet(t *testing.T) {
+	srv, _ := newTestServer(t)
+	if rec := postJSON(t, srv, "/api/report.md", map[string]any{}); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("code = %d, want 405; body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+// 首页必须有一个能点开报告的链接：没有入口的生成器不算交付。
+func TestIndexPageLinksToTheReport(t *testing.T) {
+	srv, _ := newTestServer(t)
+	body := getPath(t, srv, "/").Body.String()
+	if !strings.Contains(body, `href="/api/report.md"`) {
+		t.Fatalf("index page has no link to /api/report.md:\n%s", body)
+	}
+	if !strings.Contains(body, "导出 Markdown 报告") {
+		t.Fatalf("index page link has no user-visible label:\n%s", body)
+	}
+}

@@ -96,9 +96,10 @@ func TestImportRejectsForeignHost(t *testing.T) {
 }
 
 // 读请求也要过 Host 校验：/api/findings 里的证据正是 rebinding 想读的东西。
+// 报告端点同理——它一次吐出本批次的全部证据（含命中的凭据位置），被跨站读到就等于泄漏。
 func TestReadsRejectForeignHost(t *testing.T) {
 	srv, _ := newTestServer(t)
-	for _, path := range []string{"/api/requests", "/api/findings", "/api/analyzers", "/", "/static/index.html"} {
+	for _, path := range []string{"/api/requests", "/api/findings", "/api/analyzers", "/api/report.md", "/", "/static/index.html"} {
 		rec := send(t, srv, http.MethodGet, path, "evil.example", "", "")
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("GET %s with Host evil.example -> %d, want 403; body = %s", path, rec.Code, rec.Body.String())
