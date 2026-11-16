@@ -3,21 +3,26 @@
 // 它不感知协议：Run 的输入是"已经解开的 arguments 字节"，输出是"要放进 text 内容块的正文"，
 // 所以工具层可以被直接调用与测试（见 tools_test.go），也让 server.go 只剩信封与分发。
 //
-// 三个工具全是只读查询，规格（spec §9 的意图级命名）在 M1 只落地这三个：
-// query.assets、query.findings、report.export。它们之所以读得出的东西与界面一致，
-// 在于用的是同一份定义：资产的分组与报告资产表相同，发现的顺序与报告用同一个
-// report.SeverityRank，报告的字节直接来自 report.ExportMarkdown。
+// 两个结构性约束：
+//
+//  1. 本包**没有任何查询语句**。读入口只有 internal/report 的 loader（LoadHosts、
+//     LoadFindings、ExportMarkdown），所以"AI 看到的行"与"报告渲染的行"是同一份行，
+//     不可能因为两段 SQL 各自演化而分叉（TestPackageHoldsNoSQL 守着这条）。
+//  2. 三个工具全是只读。M1 只落地 spec §9 里的这三个意图：query.assets、query.findings、
+//     report.export。ingest/analyze 类工具是写操作，要先有 scope.check 这道硬闸门（M2）。
 package mcp
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"reflect"
 	"strings"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/report"
+	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
 )
 
 // 工具名。点点分节是 spec §9 的写法，不是 Go 的命名习惯——它是协议，客户端的内置提示词
@@ -36,6 +41,13 @@ var runIDParam = map[string]any{
 		"(the highest run id in the database).",
 }
 
+// severityParam 的"空值"规则必须写出来：客户端看不到实现，只能读这几句话。
+var severityParam = map[string]any{
+	"type": "string",
+	"description": "Optional severity to keep: Critical, High, Medium, Low, Info or Unknown " +
+		"(case-insensitive). Omit it, or pass an empty string, to get every finding of the run.",
+}
+
 // tool 是一个工具的定义与执行体。
 //
 // 定义与执行放在同一张表里，是因为 tools/list 与 tools/call 必须看同一份东西：分成两张表
@@ -51,14 +63,15 @@ type tool struct {
 
 // tools 就是全部工具，顺序即 tools/list 的顺序。
 //
-// 每段 Description 都要说清两件模型看不见就不能自己判断的事（有用例钉着）：
-// 省略 run_id 会读到哪一批，以及这个工具不会改任何东西。
+// 每段 Description 都要说清三件模型看不见就不能自己判断的事（有用例钉着）：
+// 省略 run_id 会读到哪一批、这个工具不会改任何东西、以及（对 query.findings）空的 severity
+// 是什么意思。
 var tools = []tool{
 	{
 		Name: toolQueryAssets,
 		Description: "List the assets of one run: one entry per host_key with the number of requests " +
-			"recorded under it, ordered by host_key. The grouping and the counts come from the same query as " +
-			"the asset table of the Markdown report, so the numbers match what a human sees in the report. " +
+			"recorded under it, ordered by host_key. The rows come from the same load as the asset table " +
+			"of the Markdown report, so the numbers match what a human sees in the report. " +
 			"Read-only: this tool never writes to the database. " +
 			"When run_id is omitted the tool reads the most recent run (the highest run id); " +
 			"when the database holds no runs at all the call fails and says what to do first.",
@@ -68,19 +81,16 @@ var tools = []tool{
 	{
 		Name: toolQueryFindings,
 		Description: "List the findings of one run, ordered by severity (Critical, High, Medium, Low, Info, " +
-			"Unknown) and then by id - the same order the Markdown report's finding table uses. An optional " +
-			"severity narrows the list to one level; matching ignores case and surrounding spaces, and a " +
-			"severity that is empty in the database is shown and matched as \"Unknown\". " +
+			"Unknown) and then by id - the same order and the same rows the Markdown report's finding table " +
+			"uses, so the tool never hides something the report shows. An optional severity narrows the list " +
+			"to one level; matching ignores case and surrounding spaces, and a severity that is empty in the " +
+			"database is shown and matched as \"Unknown\". An empty or blank severity means no filter at all. " +
 			"Read-only: this tool never writes to the database. " +
 			"When run_id is omitted the tool reads the most recent run (the highest run id); " +
 			"when the database holds no runs at all the call fails and says what to do first.",
 		InputSchema: objectSchema(map[string]any{
-			"run_id": runIDParam,
-			"severity": map[string]any{
-				"type": "string",
-				"description": "Optional severity to keep: Critical, High, Medium, Low, Info or Unknown " +
-					"(case-insensitive). Omit it to get every finding of the run.",
-			},
+			"run_id":   runIDParam,
+			"severity": severityParam,
 		}),
 		Run: runQueryFindings,
 	},
@@ -134,45 +144,84 @@ func toolNames() []string {
 	return names
 }
 
-// assetView 是 query.assets 的一行。字段名即 JSON 键（不是 Go 的命名习惯）。
-type assetView struct {
-	HostKey  string `json:"host_key"`
-	Requests int64  `json:"requests"`
-}
-
-// findingView 是 query.findings 的一行。
+// decodeArgs 严格解开 arguments，并把人写错的参数变成一句能照做的话。
 //
-// 带上 host_key 与 path，是因为一条结论必须能指回它出自哪条请求：没有位置的结论，
-// 模型无法让人复核，人也无法在界面上找到它。
-type findingView struct {
-	ID       int64  `json:"id"`
-	Severity string `json:"severity"`
-	Title    string `json:"title"`
-	Verdict  string `json:"verdict"`
-	Analyzer string `json:"analyzer"`
-	HostKey  string `json:"host_key"`
-	Path     string `json:"path"`
-	Detail   string `json:"detail"`
-}
-
-// decodeArgs 把 arguments 解开。args 为空（调用方没给 arguments）按空对象处理：
-// 三个工具的参数全部可选，所以"没有参数"是合法调用，不是 -32602。
-func decodeArgs(args json.RawMessage, dst any) error {
+// 三个决定：
+//   - args 为空（调用方没给 arguments）按空对象处理：三个工具的参数全部可选；
+//   - 未知键**报错**而不是忽略。一个把 run_id 拼成 runs_id 的客户端，如果键被静默丢掉，
+//     工具会照默认范围回答，于是"查第 11 批"变成一个自信的错答案——比报错糟得多，
+//     因为没有人会去复查一个看起来正常的回答；
+//   - 类型错误说人话（`argument "run_id" must be an integer, got string`），不漏
+//     Go 的结构体名与 json 包的措辞：这些字会进模型的眼睛，而且它们既没说清哪个字段、
+//     也没说清应该是什么。
+func decodeArgs(args json.RawMessage, dst any, accepted ...string) error {
 	if len(args) == 0 {
 		return nil
 	}
-	if err := json.Unmarshal(args, dst); err != nil {
-		return fmt.Errorf("invalid arguments: %v", err)
+	dec := json.NewDecoder(bytes.NewReader(args))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		if name, ok := unknownField(err); ok {
+			return fmt.Errorf("unknown argument %q; this tool accepts: %s", name, strings.Join(accepted, ", "))
+		}
+		if field, reason, ok := fieldTypeMismatch(err); ok {
+			return fmt.Errorf("argument %q %s", field, reason)
+		}
+		return errors.New("the arguments must be an object matching this tool's inputSchema")
 	}
 	return nil
 }
 
+// unknownField 认出 encoding/json 的"未知字段"错误，并取出字段名。
+//
+// json 包没有为这一种错误导出类型，只有一句固定措辞；与其依赖"只要解码失败就当未知字段"，
+// 不如把这句措辞验一遍，配上 HasPrefix 与引号剥除，认不出就退回通用消息。
+func unknownField(err error) (string, bool) {
+	const prefix = `json: unknown field `
+	msg := err.Error()
+	if !strings.HasPrefix(msg, prefix) {
+		return "", false
+	}
+	name := strings.TrimPrefix(msg, prefix)
+	return strings.Trim(name, `"`), true
+}
+
+// fieldTypeMismatch 把 json 的类型错误折成"哪个字段 + 应该是什么"。
+func fieldTypeMismatch(err error) (field, reason string, ok bool) {
+	var typeErr *json.UnmarshalTypeError
+	if !errors.As(err, &typeErr) || typeErr.Field == "" {
+		return "", "", false
+	}
+	return typeErr.Field, fmt.Sprintf("must be %s, got %s", jsonTypeArticle(typeErr.Type), typeErr.Value), true
+}
+
+// jsonTypeArticle 描述一个 Go 类型在 JSON 里对应的东西。只覆盖本包 schema 用到的
+// （integer、string），其余给一句不猜的兜底。
+func jsonTypeArticle(t reflect.Type) string {
+	if t == nil {
+		return "of the right type"
+	}
+	switch t.Kind() {
+	case reflect.String:
+		return "a string"
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return "an integer"
+	case reflect.Float32, reflect.Float64:
+		return "a number"
+	case reflect.Bool:
+		return "a boolean"
+	case reflect.Slice, reflect.Array:
+		return "an array"
+	case reflect.Struct, reflect.Map:
+		return "an object"
+	default:
+		return "of the right type"
+	}
+}
+
 // marshalText 把结果编成工具正文。缩进是刻意的：读它的是模型和在终端里看日志的人，
 // 一份能一眼看清结构的东西比省几个字节有用。
-//
-// 空集合必须编成 `[]`，不能是 null——调用方（本文件里的两个查询）因此一律用
-// make(..., 0, n) 而不是 var。null 在模型眼里更像"没有这个字段"，而 [] 才是
-// "有，且为零"，两者的后续行为完全不同。
 func marshalText(v any) (string, error) {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
@@ -181,40 +230,37 @@ func marshalText(v any) (string, error) {
 	return string(b), nil
 }
 
+// safeRun 执行一个工具，把 panic 变成显式错误。
+//
+// 一个崩在工具里的进程会直接掐断会话：客户端看到一个 EOF，而原因（哪个工具、什么 panic）
+// 一个字都没传出去，还会以为是传输层出了问题。recover 之后模型至少能看见"这个工具挂了"，
+// 并且可以接着问别的问题——这与 pipeline 里"分析器 panic 不拖垮进程"是同一条纪律。
+func safeRun(t tool, db *sql.DB, args json.RawMessage) (text string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			text = ""
+			err = fmt.Errorf("the tool panicked: %v", r)
+		}
+	}()
+	return t.Run(db, args)
+}
+
 func runQueryAssets(db *sql.DB, args json.RawMessage) (string, error) {
 	var a struct {
 		RunID *int64 `json:"run_id"`
 	}
-	if err := decodeArgs(args, &a); err != nil {
+	if err := decodeArgs(args, &a, "run_id"); err != nil {
 		return "", err
 	}
 	runID, err := resolveRun(db, a.RunID)
 	if err != nil {
 		return "", err
 	}
-	// 与 report 的资产表同一句分组：MCP 的全部意义就是"AI 看到的与人看到的是同一批数字"。
-	// 两处写成两句 SQL 是已知的重复，用例 TestQueryAssetsAgreesWithTheReportAssetTable
-	// 把两个渲染结果逐行对照，就是为了让这句 SQL 漂移时立刻红。
-	rows, err := db.Query(
-		`SELECT host_key, COUNT(*) FROM request WHERE run_id=? GROUP BY host_key ORDER BY host_key`, runID)
+	hosts, err := report.LoadHosts(db, runID)
 	if err != nil {
-		return "", fmt.Errorf("query the assets of run %d: %w", runID, err)
+		return "", err
 	}
-	defer rows.Close()
-
-	// 预分配 len 0：空集合必须编成 []，不能是 null（见 marshalText 的说明）。
-	assets := make([]assetView, 0, 16)
-	for rows.Next() {
-		var av assetView
-		if err := rows.Scan(&av.HostKey, &av.Requests); err != nil {
-			return "", fmt.Errorf("scan an asset of run %d: %w", runID, err)
-		}
-		assets = append(assets, av)
-	}
-	if err := rows.Err(); err != nil {
-		return "", fmt.Errorf("iterate the assets of run %d: %w", runID, err)
-	}
-	return marshalText(assets)
+	return marshalText(hosts)
 }
 
 func runQueryFindings(db *sql.DB, args json.RawMessage) (string, error) {
@@ -222,61 +268,34 @@ func runQueryFindings(db *sql.DB, args json.RawMessage) (string, error) {
 		RunID    *int64  `json:"run_id"`
 		Severity *string `json:"severity"`
 	}
-	if err := decodeArgs(args, &a); err != nil {
+	if err := decodeArgs(args, &a, "run_id", "severity"); err != nil {
 		return "", err
 	}
 	runID, err := resolveRun(db, a.RunID)
 	if err != nil {
 		return "", err
 	}
-	severity := ""
+	// 空的（或只有空白的）severity 等价于没给：一个可选的过滤器收到空值，就是"不过滤"。
+	// 反过来把它当成"匹配不到任何严重度"是一次静默的谎——返回的 "[]" 与"这一批确实没有
+	// 发现"字面上完全一样。
+	filter := ""
 	if a.Severity != nil {
-		severity = strings.TrimSpace(*a.Severity)
+		filter = strings.TrimSpace(*a.Severity)
 	}
 
-	rows, err := db.Query(
-		`SELECT f.id, f.severity, f.title, f.verdict, f.analyzer, f.detail, r.host_key, r.path
-		 FROM finding f JOIN request r ON r.id = f.request_id
-		 WHERE f.run_id = ?`, runID)
+	findings, err := report.LoadFindings(db, runID)
 	if err != nil {
-		return "", fmt.Errorf("query the findings of run %d: %w", runID, err)
+		return "", err
 	}
-	defer rows.Close()
-
-	findings := make([]findingView, 0, 16)
-	for rows.Next() {
-		var (
-			f                    findingView
-			severityInDB         string
-			title, verdict       string
-			analyzer, detail     string
-			hostKey, requestPath string
-		)
-		if err := rows.Scan(&f.ID, &severityInDB, &title, &verdict, &analyzer, &detail, &hostKey, &requestPath); err != nil {
-			return "", fmt.Errorf("scan a finding of run %d: %w", runID, err)
+	if filter != "" {
+		kept := findings[:0]
+		for _, f := range findings {
+			if strings.EqualFold(f.Severity, filter) {
+				kept = append(kept, f)
+			}
 		}
-		// 显示口径与报告表格一致：库里空着的 severity 就是 Unknown（调用方过滤时也用这个值）。
-		f.Severity = report.SeverityText(severityInDB)
-		if a.Severity != nil && !strings.EqualFold(f.Severity, severity) {
-			continue
-		}
-		f.Title, f.Verdict, f.Analyzer, f.Detail = title, verdict, analyzer, detail
-		f.HostKey, f.Path = hostKey, requestPath
-		findings = append(findings, f)
+		findings = kept
 	}
-	if err := rows.Err(); err != nil {
-		return "", fmt.Errorf("iterate the findings of run %d: %w", runID, err)
-	}
-
-	// 排序在 Go 里做而不是 SQL：严重度的权重是一张表（report.SeverityRank），把它翻成
-	// CASE 表达式就等于抄第二份。比较器是全序（id 唯一），所以结果与插入顺序无关。
-	sort.Slice(findings, func(i, j int) bool {
-		wi, wj := report.SeverityRank(findings[i].Severity), report.SeverityRank(findings[j].Severity)
-		if wi != wj {
-			return wi > wj // 严重度降序
-		}
-		return findings[i].ID < findings[j].ID // 同档按 id 升序
-	})
 	return marshalText(findings)
 }
 
@@ -284,7 +303,7 @@ func runReportExport(db *sql.DB, args json.RawMessage) (string, error) {
 	var a struct {
 		RunID *int64 `json:"run_id"`
 	}
-	if err := decodeArgs(args, &a); err != nil {
+	if err := decodeArgs(args, &a, "run_id"); err != nil {
 		return "", err
 	}
 	runID, err := resolveRun(db, a.RunID)
@@ -303,50 +322,35 @@ func runReportExport(db *sql.DB, args json.RawMessage) (string, error) {
 // resolveRun 把"可选的 run_id"折成具体的一个批次。
 //
 // 这是 MCP 与 HTTP 界面最大的不同：HTTP 服务的 session run 是进程内缓存，而 `vhk mcp` 是
-// 另一个进程，可能与 serve 同时跑。所以默认范围必须显式、可预期（最近一批 = MAX(id)），
-// 而且"库是空的"必须是一个带补救办法的错误，不能是空结果——空结果会被模型读成
-// "这个库里确实什么都没有"，而真相是"还没有人导入过"，它永远等不到数据也永远不会问。
+// 另一个进程，可能与 serve 同时跑。所以默认范围必须显式、可预期（最近一批），而且
+// "库是空的"必须是一个带补救办法的错误，不能是空结果——空结果会被模型读成"这个库里确实
+// 什么都没有"，而真相是"还没有人导入过"，它永远等不到数据也永远不会问。
 //
-// 已知的时间窗：显式 run_id 先查存在、再由工具自己查数据，两条语句之间如果恰好有人 purge
+// 已知的时间窗：显式 run_id 先查存在、再由 loader 查数据，两条语句之间如果恰好有人 purge
 // 掉这个批次，工具会返回空集合而不是"不存在"。M1 接受这个窗口（与 T8 报告的撕裂读同类，
-// 这里后果更轻：没有编造数据，只是空），彻底关掉它需要一次读事务，留到 M2 与报告的读事务
-// 一起做。
+// 这里后果更轻：没有编造数据，只是空），彻底关掉它需要一次读事务，留到 M2。
 func resolveRun(db *sql.DB, want *int64) (int64, error) {
 	if want != nil {
 		if *want <= 0 {
 			return 0, fmt.Errorf("run_id must be a positive run id, got %d", *want)
 		}
-		var one int
-		err := db.QueryRow(`SELECT 1 FROM run WHERE id=?`, *want).Scan(&one)
-		if errors.Is(err, sql.ErrNoRows) {
+		exists, err := store.RunExists(db, *want)
+		if err != nil {
+			return 0, err
+		}
+		if !exists {
 			return 0, fmt.Errorf("run %d does not exist in this database; "+
 				"call again without run_id to read the most recent run", *want)
 		}
-		if err != nil {
-			return 0, describeStoreError(err)
-		}
 		return *want, nil
 	}
-
-	var id int64
-	if err := db.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM run`).Scan(&id); err != nil {
-		return 0, describeStoreError(err)
+	id, err := store.LatestRunID(db)
+	if err != nil {
+		return 0, err
 	}
 	if id == 0 {
 		return 0, errors.New("this database holds no runs yet, so there is nothing to read: " +
 			"import a request first (start `vhk serve` and paste one into the UI), then call this tool again")
 	}
 	return id, nil
-}
-
-// describeStoreError 给"库看起来没初始化"的驱动错误补上一句能照做的话。
-//
-// 直接把 "no such table: run" 交给模型没有意义：那句话既没说清发生了什么，也没给出动作。
-// 这种库来自"文件在、表不在"（例如手工放进去的空文件），补救办法就一条：跑一次 vhk serve。
-func describeStoreError(err error) error {
-	if strings.Contains(err.Error(), "no such table") {
-		return fmt.Errorf("read the harvest database: %w "+
-			"(the file exists but is not initialised: run `vhk serve` once to create its schema)", err)
-	}
-	return fmt.Errorf("read the harvest database: %w", err)
 }

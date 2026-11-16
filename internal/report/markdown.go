@@ -150,25 +150,30 @@ type runRow struct {
 	status    string
 }
 
-// hostRow 是资产概览的一行：一个 host_key 与它在本 run 下的请求数。
-type hostRow struct {
-	host     string
-	requests int64
+// HostRow 是资产概览的一行：一个 host_key 与它在本 run 下的请求数。
+//
+// 字段导出、并带 json 标签：这是本包对"一个 run 的资产"的读模型，两个读侧
+// （Markdown 报告与 MCP 的 query.assets）直接用它，谁也不维护自己的镜像结构——镜像结构
+// 就是"两段 SQL 各自演化"的入口。
+type HostRow struct {
+	HostKey  string `json:"host_key"`
+	Requests int64  `json:"requests"`
 }
 
-// findingRow 是发现清单的一行。
+// FindingRow 是发现清单的一行，也是 MCP 的 query.findings 返回的形状。
 //
-// host/path 来自这条结论挂着的 request：报告必须说明"结论出自哪条请求"，否则读者无法复核。
-// 两者也是目标能影响的文本，输出时同样过 mdCell。
-type findingRow struct {
-	id       int64
-	severity string
-	title    string
-	verdict  string
-	analyzer string
-	detail   string
-	host     string
-	path     string
+// Severity 存的是**显示形态**（首尾空白已去掉、空值折成 Unknown），所以两个读侧的严重度
+// 排序与显示不可能各说一套。HostKey/Path 指回这条结论挂着的请求：读者必须能复核结论出自
+// 哪条报文，否则"可回溯"只是口号。
+type FindingRow struct {
+	ID       int64  `json:"id"`
+	Severity string `json:"severity"`
+	Title    string `json:"title"`
+	Verdict  string `json:"verdict"`
+	Analyzer string `json:"analyzer"`
+	HostKey  string `json:"host_key"`
+	Path     string `json:"path"`
+	Detail   string `json:"detail"`
 }
 
 // ExportMarkdown 生成 run 维度的 Markdown 报告。
@@ -180,11 +185,11 @@ func ExportMarkdown(db *sql.DB, runID int64) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	hosts, err := loadHosts(db, runID)
+	hosts, err := LoadHosts(db, runID)
 	if err != nil {
 		return "", err
 	}
-	findings, err := loadFindings(db, runID)
+	findings, err := LoadFindings(db, runID)
 	if err != nil {
 		return "", err
 	}
@@ -202,19 +207,26 @@ func loadRun(db *sql.DB, runID int64) (runRow, error) {
 	return r, nil
 }
 
-// loadHosts 按 host_key 分组统计请求数。排序写在 SQL 里：分组的输出顺序本来就不保证，
-// 而资产表的行序必须是确定的（报告要能 diff），BINARY collation 的字节序就是 Go 的字节序。
-func loadHosts(db *sql.DB, runID int64) ([]hostRow, error) {
+// LoadHosts 按 host_key 分组统计请求数。
+//
+// 导出它是因为报告不是唯一的读者：MCP 的 query.assets 必须看到同一批数字。两个读侧共用
+// 这一句分组，而不是各自抄一遍——抄一遍之后，给报告加一个过滤条件（例如只统计带响应的
+// 请求）就会让"AI 看到的资产"与"人看到的资产"从此不同，而这在两边都看不出异常。
+//
+// 排序写在 SQL 里：分组的输出顺序本来就不保证，而资产表的行序必须是确定的（报告要能 diff），
+// BINARY collation 的字节序就是 Go 的字节序。
+func LoadHosts(db *sql.DB, runID int64) ([]HostRow, error) {
 	rows, err := db.Query(
 		`SELECT host_key, COUNT(*) FROM request WHERE run_id=? GROUP BY host_key ORDER BY host_key`, runID)
 	if err != nil {
 		return nil, fmt.Errorf("query hosts of run %d: %w", runID, err)
 	}
 	defer rows.Close()
-	out := make([]hostRow, 0, 16)
+	// 预分配 len 0：空集合必须编成 []，不能是 null（"有，且为零"与"没有这个字段"是两件事）。
+	out := make([]HostRow, 0, 16)
 	for rows.Next() {
-		var h hostRow
-		if err := rows.Scan(&h.host, &h.requests); err != nil {
+		var h HostRow
+		if err := rows.Scan(&h.HostKey, &h.Requests); err != nil {
 			return nil, fmt.Errorf("scan host: %w", err)
 		}
 		out = append(out, h)
@@ -225,11 +237,15 @@ func loadHosts(db *sql.DB, runID int64) ([]hostRow, error) {
 	return out, nil
 }
 
-// loadFindings 读本 run 的结论并按 (严重度降序, id 升序) 排序。
+// LoadFindings 读本 run 的结论并按 (严重度降序, id 升序) 排序。
+//
+// 与 LoadHosts 同理：报告与 MCP 的 query.findings 读的是同一份行、同一份排序、同一份显示
+// 口径（见 FindingRow.Severity）。给报告加一个"只列未判定结论"的过滤，就等于让 AI 看到
+// 人看不到的结论——共用这一处读入路径之后，这种事不可能悄悄发生。
 //
 // 比较器是**全序**（id 唯一），不依赖 sort.Slice 的稳定性，也不需要 SQL 参与排序：
 // 严重度是文本，排序规则在 Go 这一层的 severityRank 里，一处定义、一处维护。
-func loadFindings(db *sql.DB, runID int64) ([]findingRow, error) {
+func LoadFindings(db *sql.DB, runID int64) ([]FindingRow, error) {
 	rows, err := db.Query(
 		`SELECT f.id, f.severity, f.title, f.verdict, f.analyzer, f.detail, r.host_key, r.path
 		 FROM finding f JOIN request r ON r.id = f.request_id
@@ -239,29 +255,31 @@ func loadFindings(db *sql.DB, runID int64) ([]findingRow, error) {
 		return nil, fmt.Errorf("query findings of run %d: %w", runID, err)
 	}
 	defer rows.Close()
-	out := make([]findingRow, 0, 16)
+	out := make([]FindingRow, 0, 16)
 	for rows.Next() {
-		var f findingRow
-		if err := rows.Scan(&f.id, &f.severity, &f.title, &f.verdict, &f.analyzer, &f.detail, &f.host, &f.path); err != nil {
+		var f FindingRow
+		var severityInDB string
+		if err := rows.Scan(&f.ID, &severityInDB, &f.Title, &f.Verdict, &f.Analyzer, &f.Detail, &f.HostKey, &f.Path); err != nil {
 			return nil, fmt.Errorf("scan finding: %w", err)
 		}
+		f.Severity = severityText(severityInDB)
 		out = append(out, f)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate findings: %w", err)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		wi, wj := severityWeight(out[i].severity), severityWeight(out[j].severity)
+		wi, wj := severityWeight(out[i].Severity), severityWeight(out[j].Severity)
 		if wi != wj {
 			return wi > wj // 严重度降序
 		}
-		return out[i].id < out[j].id // 同一档按 id 升序
+		return out[i].ID < out[j].ID // 同一档按 id 升序
 	})
 	return out, nil
 }
 
 // render 把已读出的数据拼成 Markdown。纯函数：不碰库、不看时钟，所以两次调用的输出必然相同。
-func render(run runRow, hosts []hostRow, findings []findingRow) string {
+func render(run runRow, hosts []HostRow, findings []FindingRow) string {
 	var sb strings.Builder
 
 	// 溯源信息只放"对一个 run 恒定"的值：导出时刻会让两次导出的字节不同，报告就没法 diff 了。
@@ -279,7 +297,7 @@ func render(run runRow, hosts []hostRow, findings []findingRow) string {
 	} else {
 		sb.WriteString("| 主机 | 请求数 |\n|---|---:|\n")
 		for _, h := range hosts {
-			fmt.Fprintf(&sb, "| %s | %d |\n", mdCell(h.host), h.requests)
+			fmt.Fprintf(&sb, "| %s | %d |\n", mdCell(h.HostKey), h.Requests)
 		}
 	}
 
@@ -290,13 +308,14 @@ func render(run runRow, hosts []hostRow, findings []findingRow) string {
 		fmt.Fprintf(&sb, "共 %d 条发现，按严重度降序排列。\n\n", len(findings))
 		sb.WriteString("| 严重度 | 标题 | 结论 | 分析器 | 位置 | 详情 |\n|---|---|---|---|---|---|\n")
 		for _, f := range findings {
+			// f.Severity 已经是显示形态（LoadFindings 折过），这里只做表格转义。
 			fmt.Fprintf(&sb, "| %s | %s | %s | %s | %s | %s |\n",
-				mdCell(severityText(f.severity)),
-				mdCell(f.title),
-				mdCell(f.verdict),
-				mdCell(f.analyzer),
-				mdCell(location(f.host, f.path)),
-				mdCell(f.detail),
+				mdCell(f.Severity),
+				mdCell(f.Title),
+				mdCell(f.Verdict),
+				mdCell(f.Analyzer),
+				mdCell(location(f.HostKey, f.Path)),
+				mdCell(f.Detail),
 			)
 		}
 	}

@@ -442,6 +442,41 @@ func TestInsertOrMergeRequestRefreshesResponseOnMerge(t *testing.T) {
 }
 
 // readSmallText 读一个 TEXT 列，值缺失或出错都让测试直接失败。
+// TestLatestRunIDAndRunExists 钉住读侧的两条查询：默认批次（最近一个）与存在性。
+//
+// "0 个批次"必须回 0 而不是错误：HTTP 界面会顺手建一个批次，MCP 必须说"先导入点什么"——
+// 怎么解释"没有"是调用方的事，这里只回答有没有、是哪一批。
+func TestLatestRunIDAndRunExists(t *testing.T) {
+	db := openTestDB(t)
+
+	if id, err := LatestRunID(db); err != nil || id != 0 {
+		t.Fatalf("LatestRunID on an empty database = %d, %v; want 0 and no error", id, err)
+	}
+	older, err := EnsureRun(db, "url", "http://older.example")
+	if err != nil {
+		t.Fatalf("run #1: %v", err)
+	}
+	newer, err := EnsureRun(db, "url", "http://newer.example")
+	if err != nil {
+		t.Fatalf("run #2: %v", err)
+	}
+	if id, err := LatestRunID(db); err != nil || id != newer {
+		t.Fatalf("LatestRunID = %d, %v; want the newest run %d", id, err, newer)
+	}
+	for _, c := range []struct {
+		id   int64
+		want bool
+	}{{older, true}, {newer, true}, {newer + 1000, false}} {
+		got, err := RunExists(db, c.id)
+		if err != nil {
+			t.Fatalf("RunExists(%d): %v", c.id, err)
+		}
+		if got != c.want {
+			t.Errorf("RunExists(%d) = %v, want %v", c.id, got, c.want)
+		}
+	}
+}
+
 func readSmallText(t *testing.T, db *sql.DB, query string, args ...any) string {
 	t.Helper()
 	var s string

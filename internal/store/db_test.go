@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -207,5 +208,85 @@ func TestForeignKeysAreEnforced(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToUpper(err.Error()), "FOREIGN KEY") {
 		t.Fatalf("want FOREIGN KEY constraint error, got %v", err)
+	}
+}
+
+// TestOpenExistingDoesNotCreateTheFile 是"库必须已经存在"的结构性版本：
+// 不是调用方先 stat 再决定，而是驱动**不能**创建它（SQLite 的 mode=rw）。
+// 一个只有表没有数据的空库会被当成健康的服务，然后对任何查询都答"没有"。
+func TestOpenExistingDoesNotCreateTheFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vh.db")
+	db, err := OpenExisting(path)
+	if err == nil {
+		db.Close()
+		t.Fatal("OpenExisting opened (and therefore created) a missing database")
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Errorf("the error must name the path %q, got %v", path, err)
+	}
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Fatalf("OpenExisting created %s (stat error: %v)", path, statErr)
+	}
+}
+
+// TestOpenExistingKeepsTheConnectionPragmas file: 前缀换了 DSN 的形态，四个连接级 PRAGMA
+// 必须跟着走到新连接上——否则 secure_delete / foreign_keys 会在"只打开已存在库"这条
+// 路径上静默失效，而那条路径正是 MCP 用的。
+func TestOpenExistingKeepsTheConnectionPragmas(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vh.db")
+	created, err := Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := Migrate(created); err != nil {
+		created.Close()
+		t.Fatalf("migrate: %v", err)
+	}
+	if err := created.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	again, err := OpenExisting(path)
+	if err != nil {
+		t.Fatalf("OpenExisting on an existing database: %v", err)
+	}
+	t.Cleanup(func() { again.Close() })
+	assertPragmas(t, again)
+	assertSchema(t, again)
+}
+
+// TestRequireSchema 挡住"文件在、表不在"的库：0 字节文件、手工放的空库、别人的 sqlite 库。
+// 它给出的必须是能照做的一句话，因为调用方（vhk mcp）会把这句原样打给操作者。
+func TestRequireSchema(t *testing.T) {
+	// 反例一：文件存在但一张表都没有（store.Open 会建文件、不会建表）。
+	emptyPath := filepath.Join(t.TempDir(), "empty.db")
+	emptyDB, err := Open(emptyPath)
+	if err != nil {
+		t.Fatalf("open empty: %v", err)
+	}
+	t.Cleanup(func() { emptyDB.Close() })
+	if err := RequireSchema(emptyDB); err == nil {
+		t.Fatal("RequireSchema accepted a database with no schema")
+	} else if !strings.Contains(err.Error(), "vhk serve") {
+		t.Errorf("the refusal must name the remedy, got %q", err)
+	}
+
+	// 反例二：有表，但不是我们的（别人的 sqlite 库）。
+	foreignPath := filepath.Join(t.TempDir(), "foreign.db")
+	foreignDB, err := Open(foreignPath)
+	if err != nil {
+		t.Fatalf("open foreign: %v", err)
+	}
+	t.Cleanup(func() { foreignDB.Close() })
+	if _, err := foreignDB.Exec(`CREATE TABLE theirs(x)`); err != nil {
+		t.Fatalf("create foreign table: %v", err)
+	}
+	if err := RequireSchema(foreignDB); err == nil {
+		t.Fatal("RequireSchema accepted a database that is not ours")
+	}
+
+	// 正例：迁移过的库。
+	if err := RequireSchema(openTestDB(t)); err != nil {
+		t.Fatalf("RequireSchema rejected a migrated database: %v", err)
 	}
 }

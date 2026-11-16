@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -480,21 +481,247 @@ func TestBadArgumentTypesAreToolErrors(t *testing.T) {
 	}
 }
 
-// TestUninitialisedDatabaseErrorNamesServe 一个只有文件、没有表的库（例如手工放进去的空文件）
-// 不能把 "no such table: run" 原样丢给模型：那句话没有给出任何可执行的动作。
-func TestUninitialisedDatabaseErrorNamesServe(t *testing.T) {
-	// store.Open 会建出文件，但不会建表——这正是要拦的那种库。
-	db, err := store.Open(filepath.Join(t.TempDir(), "vh.db"))
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
+// TestUninitialisedDatabaseErrorNamesServe 挪到了 cmd/vhk：schema 探测现在发生在启动阶段
+// （store.RequireSchema），工具层只如实上报驱动错误，不再自己拼一句补救说明——同一个
+// "先跑一次 vhk serve"的提示有且只有一处。
 
-	_, err = runToolText(t, db, "query.assets", `{}`)
-	if err == nil {
-		t.Fatal("a database without tables must not answer a query")
+// TestUnknownArgumentNamesTheAcceptedOnes 未知参数必须报错，不能静默丢掉。
+//
+// 一个把 run_id 拼成 runs_id 的客户端，如果键被丢掉，工具会按"最近一批"回答，于是
+// "查第 11 批"变成一个自信的错答案——比报错糟得多，因为没有人会去复查一个看起来正常的回答。
+func TestUnknownArgumentNamesTheAcceptedOnes(t *testing.T) {
+	db := newDB(t)
+	seedRun(t, db, "seed")
+	cases := []struct{ name, args, wantAccepted string }{
+		{"query.findings", `{"runs_id":11}`, "run_id, severity"},
+		{"query.assets", `{"runid":11}`, "run_id"},
+		{"report.export", `{"run":11}`, "run_id"},
 	}
-	if !strings.Contains(err.Error(), "vhk serve") {
-		t.Errorf("the error must tell the operator to run `vhk serve` once, got %q", err)
+	for _, c := range cases {
+		_, err := runToolText(t, db, c.name, c.args)
+		if err == nil {
+			t.Errorf("%s(%s) accepted an unknown argument; the answer would silently use the default run", c.name, c.args)
+			continue
+		}
+		if !strings.Contains(err.Error(), "unknown argument") {
+			t.Errorf("%s(%s) error = %q, want it to name the unknown argument", c.name, c.args, err)
+		}
+		if !strings.Contains(err.Error(), c.wantAccepted) {
+			t.Errorf("%s(%s) error = %q, want it to list the accepted arguments (%s)", c.name, c.args, err, c.wantAccepted)
+		}
+	}
+}
+
+// TestEmptySeverityMeansNoFilter 显式的空 severity（或只有空白）等价于没给这个参数。
+//
+// 另一种"更严格"的做法是报错；两种都可以，但**不能**是今天这样：当成"匹配不到任何严重度"，
+// 返回一个 "[]"——那个空数组与"这一批确实没有发现"字面上完全一样，是一次静默的谎。
+func TestEmptySeverityMeansNoFilter(t *testing.T) {
+	db := newDB(t)
+	run := seedRun(t, db, "seed")
+	req := seedRequest(t, db, run, "a.example", "/x")
+	seedFinding(t, db, run, req, "High", "high one", "suspected", "secret", "d")
+	seedFinding(t, db, run, req, "Low", "low one", "suspected", "secret", "d")
+
+	for _, args := range []string{`{"severity":""}`, `{"severity":"   "}`} {
+		got := decodeFindings(t, mustRunTool(t, db, "query.findings", args))
+		if len(got) != 2 {
+			t.Errorf("%s returned %d findings, want both: an empty filter value means no filter", args, len(got))
+		}
+	}
+	// 这条规则必须写在工具描述里：客户端看不到实现，只能读描述。
+	desc, _, ok := toolSchema("query.findings")
+	if !ok {
+		t.Fatal("query.findings is not registered")
+	}
+	if !strings.Contains(strings.ToLower(desc), "empty") {
+		t.Errorf("the description must state what an empty severity means, got:\n%s", desc)
+	}
+}
+
+// TestArgumentTypeErrorsArePlainEnglish 参数类型错误要给一句人能照做的话，
+// 不把 Go 的结构体名与 json 包的措辞漏给调用方（那些字会进模型的眼睛）。
+func TestArgumentTypeErrorsArePlainEnglish(t *testing.T) {
+	db := newDB(t)
+	run := seedRun(t, db, "seed")
+	seedRequest(t, db, run, "a.example", "/x")
+	cases := []struct{ name, args, want string }{
+		{"query.findings", `{"severity":5}`, `argument "severity" must be a string, got number`},
+		{"query.assets", `{"run_id":"one"}`, `argument "run_id" must be an integer, got string`},
+		{"report.export", `{"run_id":1.5}`, `argument "run_id" must be an integer, got number 1.5`},
+	}
+	for _, c := range cases {
+		_, err := runToolText(t, db, c.name, c.args)
+		if err == nil {
+			t.Errorf("%s(%s) accepted a wrongly typed argument", c.name, c.args)
+			continue
+		}
+		if !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s(%s) error = %q, want it to contain %q", c.name, c.args, err, c.want)
+		}
+		for _, leak := range []string{"Go struct field", "json: cannot unmarshal"} {
+			if strings.Contains(err.Error(), leak) {
+				t.Errorf("%s(%s) error leaks Go internals (%q): %q", c.name, c.args, leak, err)
+			}
+		}
+	}
+}
+
+// TestReportExportOnARunWithoutFindings 一个"有请求但没有结论"的批次导出的是**如实**的报告，
+// 不是一个错误、也不是一篇空白：报告里那句"本批次未产出发现"就是读者需要的信息。
+// 把它变成错误会让模型以为这一批导出失败；把它变成空白会让模型以为报告坏了。
+func TestReportExportOnARunWithoutFindings(t *testing.T) {
+	db := newDB(t)
+	run := seedRun(t, db, "seed")
+	seedRequest(t, db, run, "a.example", "/x")
+
+	want, err := report.ExportMarkdown(db, run)
+	if err != nil {
+		t.Fatalf("report.ExportMarkdown: %v", err)
+	}
+	got := mustRunTool(t, db, "report.export", `{}`)
+	if got != want {
+		t.Fatalf("report.export differs from report.ExportMarkdown:\n--- tool ---\n%q\n--- package ---\n%q", got, want)
+	}
+	if !strings.Contains(got, "本批次未产出发现") {
+		t.Errorf("the report of a run without findings must say so, got:\n%s", got)
+	}
+	// 请求是有的，所以资产表不能退化成"未采集到请求"。
+	if strings.Contains(got, "本批次未采集到请求") {
+		t.Errorf("the run has one request, so the asset table must list it:\n%s", got)
+	}
+}
+
+// TestMCPAndReportShareTheSameRows 两个读侧必须对"这一批有什么"给出同一份答案。
+//
+// 这不再是"两段 SQL 恰好一致"的巧合，而是共用 loader 的必然结果（见 report.LoadHosts /
+// report.LoadFindings）；本用例的价值在 fixture：大小写混合的主机名（BINARY collation 给出的
+// 顺序与 COLLATE NOCASE 相反）与一条 verdict=false_positive 的发现（任何"报告里藏起来、
+// MCP 里露出来"的过滤都会在这里露馅）。
+func TestMCPAndReportShareTheSameRows(t *testing.T) {
+	db := newDB(t)
+	run := seedRun(t, db, "seed")
+	seedRequest(t, db, run, "Example.COM", "/x")
+	seedRequest(t, db, run, "api.example.com", "/x")
+	seedRequest(t, db, run, "Example.COM", "/y")
+	first := seedRequest(t, db, run, "api.example.com", "/z")
+	fp := seedFinding(t, db, run, first, "High", "already-triaged", "false_positive", "secret", "d")
+	seedFinding(t, db, run, first, "", "unknown severity", "suspected", "secret", "d")
+
+	md, err := report.ExportMarkdown(db, run)
+	if err != nil {
+		t.Fatalf("report.ExportMarkdown: %v", err)
+	}
+
+	assets := decodeAssets(t, mustRunTool(t, db, "query.assets", `{}`))
+	if want := assetTableRows(t, md); !slices.Equal(assets, want) {
+		t.Fatalf("query.assets = %+v but the report's asset table says %+v", assets, want)
+	}
+	if len(assets) != 2 {
+		t.Fatalf("want 2 hosts (host_key keeps the case it was stored with), got %+v", assets)
+	}
+
+	findings := decodeFindings(t, mustRunTool(t, db, "query.findings", `{}`))
+	prev := -1
+	for _, f := range findings {
+		at := strings.Index(md, f.Title)
+		if at < 0 {
+			t.Fatalf("the tool returned %q but the report does not contain it:\n%s", f.Title, md)
+		}
+		if at <= prev {
+			t.Fatalf("the tool's order differs from the report's table: %+v\n%s", findings, md)
+		}
+		prev = at
+	}
+	// 报告里没有"隐藏已判定结论"这回事，工具也就不能有。
+	if !strings.Contains(md, "false_positive") {
+		t.Fatalf("the fixture is broken: the report should show the false_positive finding:\n%s", md)
+	}
+	var sawFalsePositive bool
+	for _, f := range findings {
+		if f.ID == fp {
+			sawFalsePositive = true
+		}
+	}
+	if !sawFalsePositive {
+		t.Fatalf("the tool hid the false_positive finding %d that the report shows: %+v", fp, findings)
+	}
+}
+
+// TestPackageHoldsNoSQL 把"读侧只有一份 SQL"钉成结构：本包里没有任何查询语句。
+//
+// 唯一的读入口是 report 的 loader，所以"AI 看到的行"与"人看到的行"不可能因为两段 SQL
+// 各自演化而分叉——不是靠一个 fixture 去猜哪种演化会发生。
+func TestPackageHoldsNoSQL(t *testing.T) {
+	for name, src := range productionSources(t) {
+		for _, hit := range sqlStatements(string(src)) {
+			t.Errorf("%s contains SQL (%q): read through report.LoadHosts/report.LoadFindings instead, "+
+				"so the tool cannot drift away from what the report shows", name, hit)
+		}
+	}
+	// 守卫自己的下限：探测器认不出已知的 SQL，这条用例就什么都没证明。
+	sample := "SELECT host_key, COUNT(*) FROM request WHERE run_id=? GROUP BY host_key ORDER BY host_key"
+	if got := sqlStatements(sample); len(got) == 0 {
+		t.Fatal("the SQL detector matches nothing, so this guard proves nothing")
+	}
+}
+
+// sqlStatements 找出文本里的 SQL 语句形态。用组合而不是单个关键字，是为了不误报英文散文：
+// 注释里出现 from / order 这样的词是正常的，出现"select … from"不是。
+func sqlStatements(text string) []string {
+	var hits []string
+	for _, re := range []*regexp.Regexp{
+		regexp.MustCompile(`(?is)\bselect\b[^;]{0,160}?\bfrom\b`),
+		regexp.MustCompile(`(?is)\binsert\s+into\b`),
+		regexp.MustCompile(`(?is)\bupdate\s+\w+\s+set\b`),
+		regexp.MustCompile(`(?is)\bdelete\s+from\b`),
+		regexp.MustCompile(`(?is)\bgroup\s+by\b`),
+		regexp.MustCompile(`(?is)\border\s+by\b`),
+		// "JOIN" 后面必须跟一个表名（空白 + 标识符），否则 strings.Join(...) 会被误报。
+		regexp.MustCompile(`(?is)\bjoin\s+\w`),
+	} {
+		for _, m := range re.FindAllString(text, -1) {
+			hits = append(hits, strings.Join(strings.Fields(m), " "))
+		}
+	}
+	return hits
+}
+
+// toolSchema 返回一个工具的描述与 schema；用例靠它检查"写给客户端看的那几句话"。
+func toolSchema(name string) (description string, schema map[string]any, ok bool) {
+	tl, found := findTool(name)
+	if !found {
+		return "", nil, false
+	}
+	return tl.Description, tl.InputSchema, true
+}
+
+// TestToolPanicBecomesAToolError 工具崩了不能掐断会话。
+//
+// 直接测 safeRun 这个机制，而不是伪造一个会 panic 的生产工具：调用链是
+// toolsCall → safeRun → t.Run，中间没有别的分支，而 panic 之后还活着的进程才是重点。
+// 一个没有 recover 的服务端在这里会以 panic 结束整个 Serve，客户端只看到一个 EOF，
+// 不知道是哪个工具、也不知道为什么。
+func TestToolPanicBecomesAToolError(t *testing.T) {
+	boom := tool{
+		Name: "test.boom",
+		Run: func(*sql.DB, json.RawMessage) (string, error) {
+			panic("kaboom")
+		},
+	}
+	text, err := safeRun(boom, nil, nil)
+	if err == nil {
+		t.Fatal("a panicking tool must come back as an error, not as a normal result")
+	}
+	if !strings.Contains(err.Error(), "kaboom") {
+		t.Errorf("the error must carry the panic text, got %q", err)
+	}
+	if text != "" {
+		t.Errorf("a panicking tool must not return partial content, got %q", text)
+	}
+	// 对照：正常的工具不受这层包裹影响。
+	ok := tool{Name: "test.ok", Run: func(*sql.DB, json.RawMessage) (string, error) { return "fine", nil }}
+	if text, err := safeRun(ok, nil, nil); err != nil || text != "fine" {
+		t.Errorf("safeRun changed a healthy tool's result: %q, %v", text, err)
 	}
 }

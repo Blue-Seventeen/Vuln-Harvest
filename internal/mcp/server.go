@@ -10,9 +10,13 @@
 //  1. 传输只有 stdio，一行一个 JSON-RPC 2.0 对象，不绑任何网络端口。本包不 import "net"
 //     （server_test.go 的 TestPackageCannotWriteToStdoutOrOpenPorts 守着），所以"顺手再加一个
 //     HTTP 传输"不会悄悄发生。
-//  2. stdout 只承载协议帧，别的什么都没有。所以本包不 import "os"：它拿不到 os.Stdout，
-//     写不出一个多余额字节；也不 import "log"，因为那是一个测试捕获不到的全进程 writer。
-//     协议输出只走 Serve 的 io.Writer 参数，诊断信息归 CLI 层（写 stderr）。
+//  2. stdout 只承载协议帧，别的什么都没有。协议输出只走 Serve 的 io.Writer 参数，
+//     诊断信息归 CLI 层（写 stderr）。守法分两层，都由
+//     TestPackageCannotWriteToStdoutOrOpenPorts 守着：一层是依赖面（本包不 import "os"，
+//     所以拿不到 os.Stdout；也不 import "log"，那是一个测试捕获不到的全进程 writer），
+//     另一层是源码文本（`fmt` 本来就在包里，`fmt.Println` 不 import 任何东西就能写 stdout，
+//     所以再扫一遍 fmt.Print* / print / println 的调用形态）。只靠第一层是不够的，
+//     这正是这条注释曾经写过头的地方。
 //  3. 三个工具只读。M1 不提供 ingest/analyze 类工具：把能改变取证库的动作挂到 AI 的自动
 //     调用上，需要审计与范围闸门（spec §9 的 scope.check），那是 M2 的活。
 package mcp
@@ -22,6 +26,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -119,8 +124,17 @@ func Serve(r io.Reader, w io.Writer, deps Deps) error {
 	// 一模一样，但原样的帧才是能用肉眼读、能用 diff 比较的东西。
 	enc.SetEscapeHTML(false)
 
+	firstLine := true
 	for sc.Scan() {
-		resp := handleLine(sc.Bytes(), deps)
+		line := sc.Bytes()
+		if firstLine {
+			// 首行的 UTF-8 BOM 要吃掉。这个 Windows/PowerShell 目标上，重定向与不少编辑器
+			// 都会给第一行带上它；BOM 不是空白，TrimSpace 不会动，于是整个会话因为一个看不见
+			// 的字节而"解析失败"，而客户端拿不到任何指向原因的线索。
+			line = bytes.TrimPrefix(line, utf8BOM)
+			firstLine = false
+		}
+		resp := handleLine(line, deps)
 		if resp == nil {
 			continue
 		}
@@ -129,15 +143,37 @@ func Serve(r io.Reader, w io.Writer, deps Deps) error {
 		}
 	}
 	if err := sc.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			// 超长的一行让 Scanner 永久停止：后面所有帧的分界已经不可知，所以这个会话该结束了。
+			// 但退出之前留下一个明确的答复，总比静默丢包好——客户端可能正等在某条响应上，
+			// 而"没有任何回应"表现为"服务端卡住了"。
+			frame := errorResponse(nullID(), codeParseError,
+				fmt.Sprintf("a line exceeded the %d byte limit, so this session is closed", maxLineBytes))
+			if encErr := enc.Encode(frame); encErr != nil {
+				return fmt.Errorf("read stdin: %w (and reporting the over-long line failed: %v)", err, encErr)
+			}
+			return fmt.Errorf("read stdin: %w", err)
+		}
 		return fmt.Errorf("read stdin: %w", err)
 	}
 	return nil
 }
 
+// utf8BOM 是 UTF-8 的字节序标记。它只可能出现在一个流的最前面，所以只有首行需要处理。
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
 // handleLine 处理一行输入，返回 nil 表示"这一行不要回复"（空行、通知）。
 //
-// 这个函数的返回值只有三种：一帧响应、零帧（通知/空行）、-32700/-32600 的错误帧。
+// 这个函数的返回值只有三种：一帧响应、零帧（通知/空行）、一个错误帧。
 // 没有第四种可能——尤其没有"写点什么到别处"。
+//
+// 四类坏输入的回答不一样，区分它们是承重的：
+//   - 根本不是 JSON → -32700 + id:null（连消息是什么都不知道）；
+//   - 合法 JSON 但不是对象 → -32600 + id:null；
+//   - 合法 JSON 对象、但某个字段类型不对 → -32600 + **尽量回显它的 id**。这一行没有传输
+//     问题，id 一读就出来；回 -32700 会让客户端永远对不上这条响应，还会因为"重试"语义
+//     对着一个永久写错的请求无限重试；
+//   - 通知（没有 id）→ 不回复，这是 JSON-RPC 2.0 的硬规则。
 func handleLine(line []byte, deps Deps) *response {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 {
@@ -145,25 +181,55 @@ func handleLine(line []byte, deps Deps) *response {
 		// 只是往流里塞一个客户端没请求过的帧。
 		return nil
 	}
-	if trimmed[0] != '{' {
-		if json.Valid(trimmed) {
-			return errorResponse(nullID(), codeInvalidRequest, "a JSON-RPC message must be an object")
-		}
+	if !json.Valid(trimmed) {
 		return errorResponse(nullID(), codeParseError, "the line is not valid JSON")
+	}
+	if trimmed[0] != '{' {
+		return errorResponse(nullID(), codeInvalidRequest, "a JSON-RPC message must be an object")
 	}
 	var req request
 	if err := json.Unmarshal(trimmed, &req); err != nil {
-		return errorResponse(nullID(), codeParseError, "parse error: "+err.Error())
+		return errorResponse(idOf(trimmed), codeInvalidRequest,
+			"the request object is malformed: "+describeMalformedRequest(err))
 	}
 	if len(req.ID) == 0 {
-		// 通知：JSON-RPC 2.0 规定不得回复。notifications/initialized 走的就是这条，M1 没有
-		// 握手状态要维护，于是"什么都不做"就是正确处理；回一个帧会让客户端收到它没请求过的响应。
+		// 通知：不得回复。notifications/initialized 走的就是这条，M1 没有握手状态要维护，
+		// 于是"什么都不做"就是正确处理；回一个帧会让客户端收到它没请求过的响应。
 		return nil
 	}
 	return dispatch(req, deps)
 }
 
+// idOf 尽量从一行合法 JSON 对象里取出 id；读不出来就返回 null（与"没有 id"同一个答复）。
+func idOf(line []byte) json.RawMessage {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(line, &envelope); err != nil {
+		return nullID()
+	}
+	id, ok := envelope["id"]
+	if !ok || len(id) == 0 {
+		return nullID()
+	}
+	return id
+}
+
+// describeMalformedRequest 把一个"字段类型不对"的解码错误说成人能照做的话。
+//
+// 不转述 Go 自己的错误文本（"json: cannot unmarshal number into Go struct field
+// request.method of type string"）：那串东西把内部类型名漏给客户端，而且既没说清哪个
+// 字段、也没说清应该是什么。
+func describeMalformedRequest(err error) string {
+	if field, reason, ok := fieldTypeMismatch(err); ok {
+		return fmt.Sprintf("field %q %s", field, reason)
+	}
+	return "a field has the wrong JSON type"
+}
+
 // dispatch 是方法表。方法名与工具名一样是协议，改名等于改协议。
+//
+// ping 是 MCP 基类协议里的健康检查：回它一个空对象，客户端据此判定服务端还活着。
+// 没实现的 resources/prompts 之类一律回 -32601——编一个 result 比回"没有这个方法"更糟，
+// 客户端会以为自己握手成功了一个能力。
 func dispatch(req request, deps Deps) *response {
 	switch req.Method {
 	case "initialize":
@@ -172,6 +238,8 @@ func dispatch(req request, deps Deps) *response {
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]any{"name": "vuln-harvest", "version": Version},
 		})
+	case "ping":
+		return resultResponse(req.ID, map[string]any{})
 	case "tools/list":
 		return resultResponse(req.ID, map[string]any{"tools": toolDefinitions()})
 	case "tools/call":
@@ -216,7 +284,7 @@ func toolsCall(req request, deps Deps) *response {
 		return errorResponse(req.ID, codeInternalError, "this server was started without a database")
 	}
 
-	text, err := t.Run(deps.DB, args)
+	text, err := safeRun(t, deps.DB, args)
 	if err != nil {
 		// 工具执行失败不是协议失败：调用形状是对的，只是这件事做不成。回一个正常的 result
 		// 并置 isError，让模型看见原因、自己决定下一步；回 JSON-RPC error 会被客户端当成

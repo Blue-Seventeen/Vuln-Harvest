@@ -227,13 +227,19 @@ func isLoopbackAddr(addr string) bool {
 
 // runMCP 实现 `vhk mcp`：把 stdin/stdout 交给 internal/mcp，诊断一律走 stderr。
 //
-// 这个函数只做四件事：解析数据目录 → 拒绝不存在的库 → 开库 → 接线。协议、分帧、三个工具
-// 全在 internal/mcp 里，所以 CLI 层没有可以独立于协议出错的分支；这里也**没有**任何一行
-// 写到 stdout 的东西——stdout 是客户端的协议流。
+// 这个函数只做五件事：解析数据目录 → 拒绝不存在的/空的/不是我们的库 → 开库 → 探测 schema
+// → 接线。协议、分帧、三个工具全在 internal/mcp 里，所以 CLI 层没有可以独立于协议出错的
+// 分支；这里也**没有**任何一行写到 stdout 的东西——stdout 是客户端的协议流。
 //
-// 库必须**已经存在**，而且这个判断必须发生在 store.Open 之前：Open 会替不存在的路径建出
-// 一个空库，那样 `vhk mcp` 会起在一个有表没数据的服务上，对任何查询都答"没有"，而操作者
-// （和 AI）看到的是一个健康的服务。空库是最坏的一种错误信息：它看不出自己被骗了。
+// 三道启动闸门，都发生在客户端连上之前：
+//   - 文件不存在：直接拒绝（store.OpenExisting 用 SQLite 的 mode=rw，驱动**不能**创建它，
+//     所以这不是"先 stat 再 Open"的竞争判断，而是驱动自己的保证）；
+//   - 文件是 0 字节：在**打开之前**就拒绝。打开一个 0 字节文件会让驱动把它写成 4096 字节的
+//     "空库"——拒绝一个库的同时又改了它，是最不该做的事；
+//   - 文件在、表不在（别人的 sqlite 库、手工放进去的空库）：store.RequireSchema 拒绝。
+//
+// 少了后两道，`vhk mcp` 会起在一个"有表没数据"或"连表都没有"的服务上，对任何查询都答
+// "没有"或"No such table"。空库是最坏的一种错误信息：它看不出自己被骗了。
 func runMCP(stdin io.Reader, stdout, stderr io.Writer) int {
 	dataDir, err := dataDirFn()
 	if err != nil {
@@ -241,7 +247,8 @@ func runMCP(stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 	dbPath := filepath.Join(dataDir, "vh.db")
-	if _, err := os.Stat(dbPath); err != nil {
+	info, err := os.Stat(dbPath)
+	if err != nil {
 		if os.IsNotExist(err) {
 			fmt.Fprintf(stderr,
 				"mcp: no database at %s (this command does not create one; run 'vhk serve' first and import something)\n",
@@ -251,12 +258,22 @@ func runMCP(stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "mcp: %v\n", err)
 		return 1
 	}
-	db, err := store.Open(dbPath)
+	if info.Size() == 0 {
+		fmt.Fprintf(stderr,
+			"mcp: the database at %s is empty (0 bytes): run 'vhk serve' once to create its schema, then import something\n",
+			dbPath)
+		return 1
+	}
+	db, err := store.OpenExisting(dbPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "mcp: %v\n", err)
 		return 1
 	}
 	defer db.Close()
+	if err := store.RequireSchema(db); err != nil {
+		fmt.Fprintf(stderr, "mcp: %s: %v\n", dbPath, err)
+		return 1
+	}
 
 	// 这三行是诊断，全部走 stderr。它们的存在本身就是本命令的说明：stdout 上只有帧。
 	fmt.Fprintf(stderr, "data dir: %s\n", dataDir)

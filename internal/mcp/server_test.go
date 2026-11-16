@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,13 +27,24 @@ import (
 // 而不是让客户端在一个看起来像服务端 bug 的 parse error 上掉线。
 func session(t *testing.T, deps Deps, in string) (string, []string) {
 	t.Helper()
-	var out bytes.Buffer
-	if err := Serve(strings.NewReader(in), &out, deps); err != nil {
+	raw, lines, err := sessionAndError(t, deps, in)
+	if err != nil {
 		t.Fatalf("Serve: %v", err)
 	}
+	return raw, lines
+}
+
+// sessionAndError 与 session 相同，但把 Serve 的返回值也交回来。
+//
+// 有些用例里"带着错误退出"本身就是契约的一部分（超长行），而那些用例仍然要求帧已经写出去，
+// 所以错误不能由辅助函数直接判死。
+func sessionAndError(t *testing.T, deps Deps, in string) (string, []string, error) {
+	t.Helper()
+	var out bytes.Buffer
+	serveErr := Serve(strings.NewReader(in), &out, deps)
 	raw := out.String()
 	if raw == "" {
-		return raw, nil
+		return raw, nil, serveErr
 	}
 	if !strings.HasSuffix(raw, "\n") {
 		t.Fatalf("stdout does not end with a newline, so the last frame is not framed: %q", raw)
@@ -43,7 +55,7 @@ func session(t *testing.T, deps Deps, in string) (string, []string) {
 			t.Fatalf("stdout line %d is not a single JSON value (something else wrote to stdout): %q", i, line)
 		}
 	}
-	return raw, lines
+	return raw, lines, serveErr
 }
 
 // frame 是响应的信封。ID 用 RawMessage：本包对 id 的全部承诺就是"原样送回"，
@@ -434,24 +446,17 @@ func TestBlankLinesAreIgnored(t *testing.T) {
 // "stdout 只有协议帧"与"绝不绑网络端口"最可靠的守法，是让本包**拿不到**那些东西：
 // 不 import os，就写不到 os.Stdout/os.Stderr；不 import net，就 Listen 不了；
 // 不 import log，就不存在一个测试捕获不到的全进程 writer。
+//
+// import 名单还不够：`fmt` 本来就在包里（错误消息要用），所以 `fmt.Println("debug")`
+// 能编译、能通过上面那一半。因此这里再扫一遍**源码文本**（扫描函数见 productionSources）。
 // 将来谁要加 Print 或 Listen，会先在这里红——而不是在一个客户端的 parse error 里红。
 func TestPackageCannotWriteToStdoutOrOpenPorts(t *testing.T) {
-	entries, err := os.ReadDir(".")
-	if err != nil {
-		t.Fatalf("read the package directory: %v", err)
-	}
 	fset := token.NewFileSet()
-	scanned := 0
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, filepath.Join(".", name), nil, parser.ImportsOnly)
+	for name, src := range productionSources(t) {
+		f, err := parser.ParseFile(fset, name, src, parser.ImportsOnly)
 		if err != nil {
 			t.Fatalf("parse %s: %v", name, err)
 		}
-		scanned++
 		for _, imp := range f.Imports {
 			path, err := strconv.Unquote(imp.Path.Value)
 			if err != nil {
@@ -468,8 +473,179 @@ func TestPackageCannotWriteToStdoutOrOpenPorts(t *testing.T) {
 				t.Errorf("%s imports %s: the M1 transport is stdio only and must never open a port", name, path)
 			}
 		}
+		for _, hit := range stdoutWritingCalls(src) {
+			t.Errorf("%s writes to stdout (%s): a single line there corrupts the frame stream and the client "+
+				"drops the session with a parse error that looks like a server bug", name, hit)
+		}
 	}
-	if scanned == 0 {
-		t.Fatal("scanned no production files, so this guard proves nothing")
+}
+
+// stdoutWritingCalls 找出源码里所有"往 stdout 写"的调用形态。
+//
+// 两种形态都要拦：`fmt.Println` 系列（包内已有 fmt），以及语言内建的 `print`/`println`
+// （不需要任何 import）。匹配要到词边界：`fmt.Fprintf` 里含有 "printf(" 这个子串，
+// 所以内建那一项必须要求前面不是标识符字符，否则每个 Fprintf 都会被误报。
+func stdoutWritingCalls(src []byte) []string {
+	var hits []string
+	for _, re := range []*regexp.Regexp{
+		regexp.MustCompile(`fmt\.Println?\(`),
+		regexp.MustCompile(`fmt\.Printf\(`),
+		regexp.MustCompile(`(?:^|[^\w.])print(?:ln)?\(`),
+	} {
+		for _, m := range re.FindAll(src, -1) {
+			hits = append(hits, strings.TrimSpace(string(m)))
+		}
+	}
+	return hits
+}
+
+// productionSources 读出本包所有非测试源文件，并用"扫到了东西"的下限保证守卫不会空转。
+func productionSources(t *testing.T) map[string][]byte {
+	t.Helper()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read the package directory: %v", err)
+	}
+	out := make(map[string][]byte, len(entries))
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(filepath.Join(".", name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		out[name] = src
+	}
+	if len(out) == 0 {
+		t.Fatal("no production source files found, so the guard proves nothing")
+	}
+	return out
+}
+
+// TestValidJSONObjectWithAMistypedFieldKeepsItsID 盖住一类很常见的客户端 bug：请求对象是
+// 合法 JSON，只是某个字段的类型写错了（method 写成数字、jsonrpc 写成布尔）。
+//
+// 这一行**不是**解析失败：id 一读就出来。回 -32700 + id:null 有两个后果，都很糟：
+// 客户端永远对不上这条响应；而 -32700（"传输坏了，重试"）会让一个永久写错的方法名
+// 触发无限重试。所以答案是 -32600（不是请求）+ 回显 id。
+func TestValidJSONObjectWithAMistypedFieldKeepsItsID(t *testing.T) {
+	cases := []struct {
+		line   string
+		wantID string
+	}{
+		{`{"jsonrpc":"2.0","id":1,"method":5}`, "1"},
+		{`{"jsonrpc":true,"id":"abc","method":"tools/list"}`, `"abc"`},
+	}
+	for _, c := range cases {
+		_, lines := session(t, Deps{}, c.line+"\n")
+		if len(lines) != 1 {
+			t.Fatalf("%s: want exactly one frame, got %d", c.line, len(lines))
+		}
+		f := decodeFrame(t, lines[0])
+		if f.Error == nil || f.Error.Code != -32600 {
+			t.Errorf("%s: want -32600 (not a request, and not a transport problem), got %+v", c.line, f.Error)
+			continue
+		}
+		if got := string(f.ID); got != c.wantID {
+			t.Errorf("%s: id = %s, want %s (a client can only correlate a response it can match)", c.line, got, c.wantID)
+		}
+		// 消息要能读，但不能把 Go 的内部类型名漏给客户端（它也会进模型的眼睛）。
+		if !strings.Contains(f.Error.Message, "must be") {
+			t.Errorf("%s: the message should say which field is wrong and what it should be, got %q", c.line, f.Error.Message)
+		}
+		for _, leak := range []string{"Go struct field", "mcp.request", "json: cannot unmarshal"} {
+			if strings.Contains(f.Error.Message, leak) {
+				t.Errorf("%s: the message leaks Go internals (%q): %q", c.line, leak, f.Error.Message)
+			}
+		}
+	}
+}
+
+// TestPingIsAnsweredWithAnEmptyResult 是 MCP 基类协议里的健康检查：回 -32601 会让一部分
+// 客户端判定服务端不可用，而它其实完全健康。
+func TestPingIsAnsweredWithAnEmptyResult(t *testing.T) {
+	raw, lines := session(t, Deps{}, `{"jsonrpc":"2.0","id":42,"method":"ping"}`+"\n")
+	if len(lines) != 1 {
+		t.Fatalf("ping must get exactly one response, got %d: %s", len(lines), raw)
+	}
+	f := decodeFrame(t, lines[0])
+	if f.Error != nil {
+		t.Fatalf("ping must not answer with an error, got %+v", f.Error)
+	}
+	if string(f.ID) != "42" {
+		t.Errorf("ping must echo the id, got %s", f.ID)
+	}
+	if got := strings.TrimSpace(string(f.Result)); got != "{}" {
+		t.Errorf("ping result = %s, want {}", got)
+	}
+}
+
+// TestUTF8BOMLineIsStripped 首行的 UTF-8 BOM 必须被吃掉。
+//
+// 在这个 Windows/PowerShell 目标上，重定向和不少编辑器都会给第一行带上 BOM；BOM 不是空白，
+// TrimSpace 不会动它，于是整个会话因为一个看不见的字节而"解析失败"，而客户端拿不到任何
+// 指向原因的线索。第一个字节而已，认得出来就吃掉。
+func TestUTF8BOMLineIsStripped(t *testing.T) {
+	in := "\xEF\xBB\xBF" + `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` + "\n"
+	raw, lines := session(t, Deps{}, in)
+	if len(lines) != 1 {
+		t.Fatalf("want exactly one frame, got %d: %q", len(lines), raw)
+	}
+	f := decodeFrame(t, lines[0])
+	if f.Error != nil {
+		t.Fatalf("a leading BOM must not be a parse error, got %+v", f.Error)
+	}
+	if string(f.ID) != "1" {
+		t.Errorf("id = %s, want 1", f.ID)
+	}
+}
+
+// TestOverlongLineGetsOneLastAnswer 一行超出上限时 Scanner 会永久停止，后面的分界已经不可知，
+// 所以这个会话该结束。但退出之前要留下一个明确的 -32700：客户端可能正等在某条响应上，
+// 静默丢包会表现为"服务端卡住了"。
+func TestOverlongLineGetsOneLastAnswer(t *testing.T) {
+	huge := strings.Repeat("x", maxLineBytes+1) + "\n"
+	raw, lines, err := sessionAndError(t, Deps{}, huge)
+	if err == nil {
+		t.Fatal("an over-long line must end the session with an error, not be silently tolerated")
+	}
+	if len(lines) != 1 {
+		t.Fatalf("an over-long line must produce exactly one final frame, got %d: %.80q", len(lines), raw)
+	}
+	f := decodeFrame(t, lines[0])
+	if f.Error == nil || f.Error.Code != -32700 {
+		t.Fatalf("want -32700 for an over-long line, got %+v", f.Error)
+	}
+	if string(f.ID) != "null" {
+		t.Errorf("id = %s, want null (we never got far enough to read one)", f.ID)
+	}
+	if !strings.Contains(f.Error.Message, "limit") {
+		t.Errorf("the message must name the cause (the line limit), got %q", f.Error.Message)
+	}
+}
+
+// TestNullAndZeroIDsAreRequests 只有**省略** id 才是通知。显式的 null 与 0 都是客户端
+// 明确给出的 id，必须照常回答并原样回显——把 0 当成"没有 id"会让一个用整数下标当 id 的
+// 客户端永远收不到 0 号响应的答案。
+func TestNullAndZeroIDsAreRequests(t *testing.T) {
+	raw, lines := session(t, Deps{}, strings.Join([]string{
+		`{"jsonrpc":"2.0","id":null,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":0,"method":"tools/list"}`,
+	}, "\n")+"\n")
+	if len(lines) != 2 {
+		t.Fatalf("want 2 responses, got %d: %s", len(lines), raw)
+	}
+	if got := string(decodeFrame(t, lines[0]).ID); got != "null" {
+		t.Errorf(`"id":null must come back as null, got %s`, got)
+	}
+	if got := string(decodeFrame(t, lines[1]).ID); got != "0" {
+		t.Errorf(`"id":0 must come back as 0, got %s`, got)
+	}
+	for i, line := range lines {
+		if f := decodeFrame(t, line); f.Error != nil {
+			t.Errorf("frame %d answered with an error: %+v", i, f.Error)
+		}
 	}
 }

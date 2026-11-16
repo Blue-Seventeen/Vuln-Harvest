@@ -119,3 +119,81 @@ func TestRunMCPRefusesAMissingDatabase(t *testing.T) {
 		t.Fatalf("vhk mcp created %s (stat error: %v); a database nobody imported into answers \"nothing\" forever", dbPath, err)
 	}
 }
+
+// TestRunMCPRefusesAnEmptyDatabaseFile 一个 0 字节的 vh.db 必须在**打开之前**被拒绝，
+// 而且一个字节都不能变。
+//
+// 打开一个 0 字节文件会让驱动把它重写成 4096 字节的"空库"（实测）：拒绝一个库的同时又改了
+// 它，是最不该做的事。所以先量尺寸，再做任何事。
+func TestRunMCPRefusesAnEmptyDatabaseFile(t *testing.T) {
+	dir := t.TempDir()
+	stubDataDir(t, dir)
+	dbPath := filepath.Join(dir, "vh.db")
+	if err := os.WriteFile(dbPath, nil, 0o600); err != nil {
+		t.Fatalf("create the empty database: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := runMCP(strings.NewReader(""), &stdout, &stderr); code != 1 {
+		t.Fatalf("runMCP = %d, want 1 for an empty database file", code)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("a startup failure must write nothing to stdout, got %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "vhk serve") {
+		t.Errorf("the refusal must name the remedy (`vhk serve` once), got %q", stderr.String())
+	}
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatalf("stat after the refusal: %v", err)
+	}
+	if info.Size() != 0 {
+		t.Fatalf("vhk mcp rewrote the empty database it refused to serve: %d bytes on disk", info.Size())
+	}
+}
+
+// TestRunMCPRefusesAForeignDatabase 文件在、表不是我们的（别人的 sqlite 库、手工放的空库）
+// 也必须在客户端连上之前被拒：否则它们会连上一个"健康"却每条查询都报 no such table 的服务，
+// 而那是最难诊断的一种失败。
+func TestRunMCPRefusesAForeignDatabase(t *testing.T) {
+	dir := t.TempDir()
+	stubDataDir(t, dir)
+	dbPath := filepath.Join(dir, "vh.db")
+
+	foreign, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := foreign.Exec(`CREATE TABLE theirs(x)`); err != nil {
+		foreign.Close()
+		t.Fatalf("create a foreign table: %v", err)
+	}
+	if err := foreign.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := runMCP(strings.NewReader(""), &stdout, &stderr); code != 1 {
+		t.Fatalf("runMCP = %d, want 1 for a database that is not ours", code)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("a startup failure must write nothing to stdout, got %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "vhk serve") {
+		t.Errorf("the refusal must name the remedy, got %q", stderr.String())
+	}
+
+	// 拒绝归拒绝，不能顺手把我们的 schema 建在这个库上。
+	after, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer after.Close()
+	var n int
+	if err := after.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name='run'`).Scan(&n); err != nil {
+		t.Fatalf("count tables: %v", err)
+	}
+	if n != 0 {
+		t.Fatal("vhk mcp migrated a database it refused to serve")
+	}
+}

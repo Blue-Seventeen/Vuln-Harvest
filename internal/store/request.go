@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"time"
@@ -34,6 +35,34 @@ func EnsureRun(db *sql.DB, seedKind, seedValue string) (int64, error) {
 		return 0, fmt.Errorf("last insert id for run: %w", err)
 	}
 	return id, nil
+}
+
+// LatestRunID 返回最近一个采集批次的 id；库里一个批次都没有时返回 0。
+//
+// "没有"不是错误：怎么把这件事说给调用方听是调用方的判断（HTTP 界面会顺手建一个批次，
+// MCP 必须说"先导入点什么"）。这里只回答"有没有、是哪一批"。
+//
+// 读侧只经这一条路径：MCP 省略 run_id 时的默认范围就是它，所以"默认读哪一批"只有一处定义。
+func LatestRunID(db *sql.DB) (int64, error) {
+	var id int64
+	if err := db.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM run`).Scan(&id); err != nil {
+		return 0, fmt.Errorf("read the latest run id: %w", err)
+	}
+	return id, nil
+}
+
+// RunExists 报告一个批次是否存在。不存在的批次与"存在但为空"是两件事，
+// 调用方必须能分开说，否则"查第 42 批"会静默得到一份空结果。
+func RunExists(db *sql.DB, runID int64) (bool, error) {
+	var one int
+	err := db.QueryRow(`SELECT 1 FROM run WHERE id=?`, runID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("look up run %d: %w", runID, err)
+	}
+	return true, nil
 }
 
 // InsertOrMergeRequest 把一条请求按 dedup_key 落库：首次观测插入，重复观测合并。
