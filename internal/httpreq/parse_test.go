@@ -88,10 +88,10 @@ func TestParseRawKeepsBodyWithoutContentLength(t *testing.T) {
 	}
 }
 
-// TestParseRawKeepsChunkedBodyByteExact 是证据保真保证：chunked 体部逐字节取自**原始输入**，
-// CRLF 原样、chunk 框架不解码。体部绝不能取自 CRLF->LF 归一后的副本——那样的体部看起来正确，
-// 但已经不是我们发出去的那些字节。
-func TestParseRawKeepsChunkedBodyByteExact(t *testing.T) {
+// TestParseRawKeepsChunkedHeadersAndBodyTogether 是证据保真保证的完整形态：chunk 框架的体部与
+// "这是 chunked"的声明必须同时幸存。只断言其中一个都会漏掉真正的缺陷：体部保留了框架、头部却丢了
+// Transfer-Encoding 行，记录自相矛盾（有 chunk 字节、没有 chunked 声明），既不能复现也不是证据。
+func TestParseRawKeepsChunkedHeadersAndBodyTogether(t *testing.T) {
 	const body = "5\r\nhello\r\n0\r\n\r\n"
 	const raw = "POST /u HTTP/1.1\r\n" +
 		"Host: h.example\r\n" +
@@ -102,11 +102,12 @@ func TestParseRawKeepsChunkedBodyByteExact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
+	const wantHeaders = "Host: h.example\nTransfer-Encoding: chunked\n"
+	if r.ReqHeaders != wantHeaders {
+		t.Errorf("ReqHeaders = %q, want %q (the chunked declaration must survive next to the body)", r.ReqHeaders, wantHeaders)
+	}
 	if got := string(r.ReqBody); got != body {
 		t.Errorf("body = %q, want %q (evidence bytes: chunk framing and CRLF intact)", got, body)
-	}
-	if string(r.ReqBody) == "hello" {
-		t.Error("chunked framing must be kept literally, not decoded")
 	}
 }
 
@@ -197,9 +198,9 @@ func TestParseRawKeepsSemicolonQueryText(t *testing.T) {
 	}
 }
 
-// TestParseRawHeadersSorted 钉住头部渲染的确定性：按名字排序，同名保持值顺序。
-// 未排序的 map 迭代会让两次解析同一段粘贴得到不同文本，后面的展示与 diff 都没法用。
-func TestParseRawHeadersSorted(t *testing.T) {
+// TestParseRawHeaderOrderAsWritten 钉住头部块的取法：逐行照抄原文，按书写顺序，不排序。
+// 排序是"确定性"的廉价替代品；而输入本身就是固定的，照抄原文同样确定，且它是证据。
+func TestParseRawHeaderOrderAsWritten(t *testing.T) {
 	const raw = "GET / HTTP/1.1\r\n" +
 		"Host: example.com\r\n" +
 		"X-Zeta: z\r\n" +
@@ -211,9 +212,72 @@ func TestParseRawHeadersSorted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	want := "Accept: */*\nHost: example.com\nUser-Agent: ua\nX-Alpha: a\nX-Zeta: z\n"
+	want := "Host: example.com\nX-Zeta: z\nUser-Agent: ua\nX-Alpha: a\nAccept: */*\n"
 	if r.ReqHeaders != want {
-		t.Errorf("ReqHeaders =\n%q\nwant\n%q", r.ReqHeaders, want)
+		t.Errorf("ReqHeaders =\n%q\nwant (written order, not sorted)\n%q", r.ReqHeaders, want)
+	}
+}
+
+// TestParseRawKeepsDuplicateHeaderLines：重复的头部行必须都活着（两条 Set-Cookie 就是两个 cookie），
+// 且保持与别的头部交错的原始位置。由 http.Header 反渲染会按名字把同名值聚成相邻两行、并按名字重排，
+// 于是 "a=1 … X-Mid … b=2" 这种原始顺序就丢了。
+func TestParseRawKeepsDuplicateHeaderLines(t *testing.T) {
+	const raw = "GET / HTTP/1.1\r\n" +
+		"Host: h.example\r\n" +
+		"Set-Cookie: a=1\r\n" +
+		"X-Mid: m\r\n" +
+		"Set-Cookie: b=2\r\n" +
+		"\r\n"
+	r, err := ParseRaw(raw)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	const want = "Host: h.example\nSet-Cookie: a=1\nX-Mid: m\nSet-Cookie: b=2\n"
+	if r.ReqHeaders != want {
+		t.Errorf("ReqHeaders = %q, want %q (both Set-Cookie lines, in written order)", r.ReqHeaders, want)
+	}
+}
+
+// TestParseRawKeepsHeaderNameCaseAndSpacing：名字大小写与冒号后的空格都按原文保留。
+// net/http 会把名字规范化成 MIME 形式（x-zeta -> X-Zeta），那是解析视图，不是发出去的字节。
+func TestParseRawKeepsHeaderNameCaseAndSpacing(t *testing.T) {
+	const raw = "GET / HTTP/1.1\r\nHost: h.example\r\nx-zeta:   1\r\n\r\n"
+	r, err := ParseRaw(raw)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	const want = "Host: h.example\nx-zeta:   1\n"
+	if r.ReqHeaders != want {
+		t.Errorf("ReqHeaders = %q, want %q (case and spacing as written)", r.ReqHeaders, want)
+	}
+}
+
+// TestParseRawAbsoluteFormAuthority：absolute-form 的粘贴。
+//   - 头部块就是粘贴里写过的那几行，绝不为了让记录"看起来完整"而补一行 Host；
+//   - URL 与 HostKey 的 authority 来自 absolute-form 的 request-target（Host 头与之不同也不影响）。
+func TestParseRawAbsoluteFormAuthority(t *testing.T) {
+	r, err := ParseRaw("GET http://other.example/p HTTP/1.1\r\nHost: pasted.example\r\n\r\n")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	const wantHeaders = "Host: pasted.example\n"
+	if r.ReqHeaders != wantHeaders {
+		t.Errorf("ReqHeaders = %q, want %q (as written, nothing added)", r.ReqHeaders, wantHeaders)
+	}
+	if r.HostKey != "other.example" || r.Path != "/p" {
+		t.Errorf("authority must come from the request-target: hostkey=%q path=%q", r.HostKey, r.Path)
+	}
+
+	// 完全没有 Host 行的粘贴：不得伪造一行。
+	noHost, err := ParseRaw("GET http://other.example/p HTTP/1.1\r\n\r\n")
+	if err != nil {
+		t.Fatalf("parse without Host line: %v", err)
+	}
+	if noHost.ReqHeaders != "" {
+		t.Errorf("ReqHeaders = %q, want empty (no Host line was sent)", noHost.ReqHeaders)
+	}
+	if noHost.HostKey != "other.example" {
+		t.Errorf("hostkey = %q, want other.example", noHost.HostKey)
 	}
 }
 
@@ -301,6 +365,54 @@ func TestParseCurlTwoHeadersSorted(t *testing.T) {
 	want := "X-Alpha: a1\nX-Alpha: a2\nX-Beta: b\n"
 	if r.ReqHeaders != want {
 		t.Errorf("ReqHeaders =\n%q\nwant\n%q", r.ReqHeaders, want)
+	}
+}
+
+// TestParseCurlRejectsDuplicateURL：一条 curl 两条 URL 是"两个请求"，静默只留后一个等于替用户丢掉
+// 一个目标。报错并点名两个值。
+func TestParseCurlRejectsDuplicateURL(t *testing.T) {
+	_, err := ParseCurl(`curl https://a.example/x https://b.example/y`)
+	if err == nil {
+		t.Fatal("want error for two urls; silently keeping the last one drops a target")
+	}
+	for _, want := range []string{"a.example", "b.example"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q must name %q", err, want)
+		}
+	}
+}
+
+// TestParseCurlRejectsRepeatedX：重复的 -X 同样是静默覆盖，报错并点名两个方法。
+func TestParseCurlRejectsRepeatedX(t *testing.T) {
+	_, err := ParseCurl(`curl -X POST -X GET https://example.com/`)
+	if err == nil {
+		t.Fatal("want error for a repeated -X; the first method would be lost silently")
+	}
+	for _, want := range []string{"POST", "GET"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q must name %q", err, want)
+		}
+	}
+}
+
+// TestParseCurlAcceptsCurlExe：Windows 上最常粘出来的是 "curl.exe …" 或带完整路径的
+// "C:\…\curl.exe …"，都要能当命令名剥掉；其他命令名仍然是错误。
+func TestParseCurlAcceptsCurlExe(t *testing.T) {
+	for _, cmd := range []string{
+		`curl.exe -X POST 'https://example.com/api' -d 'a=1'`,
+		`"C:\Tools\curl.exe" -X POST 'https://example.com/api' -d 'a=1'`,
+		`C:/Tools/CURL.EXE -X POST 'https://example.com/api' -d 'a=1'`,
+	} {
+		r, err := ParseCurl(cmd)
+		if err != nil {
+			t.Fatalf("%s: %v", cmd, err)
+		}
+		if r.Method != "POST" || r.HostKey != "example.com" || r.Path != "/api" {
+			t.Errorf("%s: unexpected record: %+v", cmd, r)
+		}
+	}
+	if _, err := ParseCurl(`wget https://example.com/`); err == nil {
+		t.Fatal("a non-curl program name must still be an error")
 	}
 }
 

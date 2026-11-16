@@ -28,9 +28,13 @@ const maxBodyBytes = 8 << 20
 // 各自 scheme 下的默认端口），聚合时会分成两台主机。不要为此加第二个入口或改签名——粘贴文本里没有
 // 这条信息，方案归属导入端点（T7）：由它接收可选 scheme 并覆盖 Record.Scheme。
 //
-// 头部按名字排序渲染、同名多值保持原顺序（见 headerBlock）：同一段粘贴每次渲染出同样的文本，展示与
-// diff 才可用。ReadRequest 把 Host 头摘进了 req.Host，这里补回一行，否则头部文本无法复现实际发出去
-// 的那一行。
+// 头部块（ReqHeaders）逐行取自**原始头部文本**：请求行之后、空行之前的那几行，按书写顺序照抄，保留原始
+// 名字大小写（不做 MIME 规范化）、冒号后的原始空格与重复行，只去掉行尾 CR，行与行之间及末尾统一用
+// "\n"。不伪造任何没写过的行：粘贴里没有 Host 就没有（HTTP/1.0 风格或 absolute-form 时很常见），
+// URL 与 HostKey 仍来自 request-target/authority。头部必须取自原文而不是由 http.Header 反渲染：net/http
+// 会把它"认领"的头从 map 里搬走（Host 进 req.Host，Transfer-Encoding 进 req.TransferEncoding），
+// 反渲染出来的头部会静默丢掉 Transfer-Encoding——结果是一条带 chunk 框架体部、却没有 chunked 声明的
+// 记录，自相矛盾、既不能复现也不是证据。ReadRequest 只负责请求行与校验。
 func ParseRaw(text string) (Record, error) {
 	if strings.TrimSpace(text) == "" {
 		return Record{}, errors.New("raw request: empty input")
@@ -54,10 +58,29 @@ func ParseRaw(text string) (Record, error) {
 		// OPTIONS * 的 request-target 无法用 Record 表达：拼成 URL 会造出一个主机键为 "h*" 的假目标。
 		return Record{}, errors.New(`raw request: request-target "*" is not supported`)
 	}
-	h := req.Header.Clone()
-	h.Set("Host", req.Host)
 	// ReadRequest 的体部按设计不用（见函数注释），所以不必关闭它。
-	return newRecord("raw request", req.Method, "http://"+req.Host+req.URL.RequestURI(), h, []byte(body))
+	return newRecord("raw request", req.Method, "http://"+req.Host+req.URL.RequestURI(), rawHeaderBlock(rawHead), []byte(body))
+}
+
+// rawHeaderBlock 从原始头部文本切出记录里的头部块：跳过请求行与结尾的空行，其余按书写顺序照抄——原始
+// 大小写、冒号后的原始空格、重复行都保留，只去掉行尾 CR；行与行之间及末尾用 "\n" 连接，与 ParseCurl 的
+// headerBlock 同形，两路记录可以互相 diff。
+//
+// 边界空行由 splitRaw 一起交回（头部以 "\n\n" 或 "\r\n\r\n" 结尾），所以这里先砍掉尾部空行再砍请求行。
+func rawHeaderBlock(rawHead string) string {
+	lines := strings.Split(strings.ReplaceAll(rawHead, "\r\n", "\n"), "\n")
+	for len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) <= 1 {
+		return ""
+	}
+	var sb strings.Builder
+	for _, line := range lines[1:] { // 第 0 行是请求行
+		sb.WriteString(line)
+		sb.WriteByte('\n')
+	}
+	return sb.String()
 }
 
 // splitRaw 在**原始未修改**的文本上切出头部与体部：边界先找 "\r\n\r\n"，再退到 "\n\n"；两者都命中时
@@ -91,7 +114,8 @@ func splitRaw(text string) (head, body string) {
 // 或一个 -b 的 Cookie，产出的记录就不是用户想发的那个请求；其他任何未知开关也报错，因为分词后无法
 // 判断一个未知开关是否带值，而"带值"的未知开关往往就是在改请求。
 //
-// 分词是最小化的 shell 分词（单双引号成组），不做转义、变量展开、重定向、管道与续行。
+// 分词是最小化的 shell 分词（单双引号成组），不做转义、变量展开、重定向、管道与续行。首个 token 是
+// curl 自己时（curl、curl.exe，可带完整路径）会被剥掉。
 func ParseCurl(cmd string) (Record, error) {
 	fields, err := splitCurlFields(cmd)
 	if err != nil {
@@ -112,6 +136,10 @@ func ParseCurl(cmd string) (Record, error) {
 			continue
 		}
 		if strings.HasPrefix(f, "http://") || strings.HasPrefix(f, "https://") {
+			if rawURL != "" {
+				// 一条 curl 两条 URL 就是两个请求；静默只留后一个等于替用户丢掉一个目标。
+				return Record{}, fmt.Errorf("curl: url given twice (%q then %q); one record is one request", rawURL, f)
+			}
 			rawURL = f
 			continue
 		}
@@ -131,6 +159,10 @@ func ParseCurl(cmd string) (Record, error) {
 		v := fields[i]
 		switch f {
 		case "-X", "--request":
+			if methodSet {
+				// 重复 -X 静默覆盖会让第一个方法消失；两个方法就是两个请求。
+				return Record{}, fmt.Errorf("curl: %s given twice (%q then %q); one record is one request", f, method, strings.ToUpper(v))
+			}
 			method, methodSet = strings.ToUpper(v), true
 		case "-H", "--header":
 			name, value, ok := strings.Cut(v, ":")
@@ -161,11 +193,12 @@ func ParseCurl(cmd string) (Record, error) {
 	if rawURL == "" {
 		return Record{}, errors.New("curl: no url found")
 	}
-	return newRecord("curl", method, rawURL, headers, body)
+	return newRecord("curl", method, rawURL, headerBlock(headers), body)
 }
 
 // newRecord 解析 rawURL 并组装记录，两个解析入口共用；origin 是错误前缀（"raw request" / "curl"）。
-func newRecord(origin, method, rawURL string, headers http.Header, body []byte) (Record, error) {
+// 头部文本由各入口自己产出：ParseRaw 从原始文本切片（证据），ParseCurl 从 -H 排序渲染（没有原文可抄）。
+func newRecord(origin, method, rawURL, reqHeaders string, body []byte) (Record, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return Record{}, fmt.Errorf("%s: parse url %q: %w", origin, rawURL, err)
@@ -180,7 +213,7 @@ func newRecord(origin, method, rawURL string, headers http.Header, body []byte) 
 		Path:       u.Path,
 		QueryKeys:  QueryKeyList(u),
 		URLRaw:     u.String(),
-		ReqHeaders: headerBlock(headers),
+		ReqHeaders: reqHeaders,
 		ReqBody:    body,
 	}, nil
 }
@@ -210,8 +243,8 @@ var curlUnsupportedFlags = map[string]string{
 	"--upload-file":    "file uploads are not supported; inline the body with -d",
 }
 
-// headerBlock 把 http.Header 渲染成 "Name: value\n" 行：名字排序、同名内保持值顺序。map 迭代顺序
-// 随机，不排序则同一请求每次渲染都不同，展示与 diff 都没法用。
+// headerBlock 把 curl 的 -H 集合渲染成 "Name: value\n" 行：名字排序、同名内保持值顺序。curl 路径没有
+// 原文可抄（头部只是 -H 参数），排序给出确定性；ParseRaw 不走这里，那条路径的头部逐行取自原始文本。
 func headerBlock(h http.Header) string {
 	names := make([]string, 0, len(h))
 	for name := range h {
@@ -258,8 +291,22 @@ func splitCurlFields(cmd string) ([]string, error) {
 		return nil, errors.New("curl: unbalanced quotes")
 	}
 	flush()
-	if len(out) > 0 && out[0] == "curl" {
+	if len(out) > 0 && isCurlProgram(out[0]) {
 		out = out[1:]
 	}
 	return out, nil
+}
+
+// isCurlProgram 判断首个 token 是不是 curl 自己：取最后一个路径分隔符之后的文件名、忽略大小写，接受
+// curl 与 curl.exe。Windows 上粘出来的最常见形态就是 "curl.exe …" 或 "C:\…\curl.exe …"。
+func isCurlProgram(tok string) bool {
+	if i := strings.LastIndexAny(tok, `/\`); i >= 0 {
+		tok = tok[i+1:]
+	}
+	switch strings.ToLower(tok) {
+	case "curl", "curl.exe":
+		return true
+	default:
+		return false
+	}
 }
