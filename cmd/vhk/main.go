@@ -19,10 +19,13 @@ import (
 	"github.com/Blue-Seventeen/vuln-harvest/internal/analyzer"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/config"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/httpapi"
+	"github.com/Blue-Seventeen/vuln-harvest/internal/mcp"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
 )
 
-const version = "0.1.0-m1"
+// version 是程序版本。定义在 internal/mcp 里、这里只做别名，是为了让 serverInfo 报告的版本与
+// `vhk version` 打印的版本永远是同一个字符串：两份字面量迟早会漂，而漂了没有编译错误。
+const version = mcp.Version
 
 // defaultAddr 只绑回环：M1 没有任何认证，一个默认配置就把渗透测试控制台
 // （以及它采集到的凭据）挂到所有网卡上，等于把它交给整个局域网。
@@ -32,6 +35,11 @@ const usageText = `usage:
   vhk                     print the resolved data dir
   vhk version             print the version
   vhk serve [-addr ADDR]  serve the local HTTP UI (default ` + defaultAddr + `)
+  vhk mcp                 serve the three MCP tools on stdin/stdout for an AI client.
+                          No network port is opened, and stdout carries protocol
+                          frames only (diagnostics go to stderr). The database must
+                          already exist: run 'vhk serve' once first. It may run at
+                          the same time as 'vhk serve'.
   vhk purge --run N [--yes]
   vhk purge --all    [--yes]
                           delete one run or the whole harvest from vh.db.
@@ -51,6 +59,8 @@ func main() {
 			return
 		case "serve":
 			os.Exit(runServe(os.Args[2:], os.Stderr))
+		case "mcp":
+			os.Exit(runMCP(os.Stdin, os.Stdout, os.Stderr))
 		case "purge":
 			os.Exit(runPurge(os.Args[2:], os.Stdout, os.Stderr))
 		default:
@@ -215,11 +225,57 @@ func isLoopbackAddr(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// dataDirFn 是 purge 解析数据目录的入口，生产环境就是 resolveDataDir。
+// runMCP 实现 `vhk mcp`：把 stdin/stdout 交给 internal/mcp，诊断一律走 stderr。
+//
+// 这个函数只做四件事：解析数据目录 → 拒绝不存在的库 → 开库 → 接线。协议、分帧、三个工具
+// 全在 internal/mcp 里，所以 CLI 层没有可以独立于协议出错的分支；这里也**没有**任何一行
+// 写到 stdout 的东西——stdout 是客户端的协议流。
+//
+// 库必须**已经存在**，而且这个判断必须发生在 store.Open 之前：Open 会替不存在的路径建出
+// 一个空库，那样 `vhk mcp` 会起在一个有表没数据的服务上，对任何查询都答"没有"，而操作者
+// （和 AI）看到的是一个健康的服务。空库是最坏的一种错误信息：它看不出自己被骗了。
+func runMCP(stdin io.Reader, stdout, stderr io.Writer) int {
+	dataDir, err := dataDirFn()
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp: %v\n", err)
+		return 1
+	}
+	dbPath := filepath.Join(dataDir, "vh.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		if os.IsNotExist(err) {
+			fmt.Fprintf(stderr,
+				"mcp: no database at %s (this command does not create one; run 'vhk serve' first and import something)\n",
+				dbPath)
+			return 1
+		}
+		fmt.Fprintf(stderr, "mcp: %v\n", err)
+		return 1
+	}
+	db, err := store.Open(dbPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp: %v\n", err)
+		return 1
+	}
+	defer db.Close()
+
+	// 这三行是诊断，全部走 stderr。它们的存在本身就是本命令的说明：stdout 上只有帧。
+	fmt.Fprintf(stderr, "data dir: %s\n", dataDir)
+	fmt.Fprintf(stderr, "database: %s\n", dbPath)
+	fmt.Fprintln(stderr, "mcp: stdio only, no port is opened; protocol frames go to stdout, this log goes to stderr")
+
+	if err := mcp.Serve(stdin, stdout, mcp.Deps{DB: db}); err != nil {
+		fmt.Fprintf(stderr, "mcp: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// dataDirFn 是 purge 与 mcp 解析数据目录的入口，生产环境就是 resolveDataDir。
 //
 // 留一个变量是为了让测试能把一次**真实的破坏性命令**限定在临时目录里：purge 走的是
 // 与 serve 完全相同的目录解析（exe 同级 data/，不可用时退到用户目录），
-// 测试如果照原样调用就会清空开发机上的用户数据。
+// 测试如果照原样调用就会清空开发机上的用户数据。`vhk mcp` 用同一条钩子，
+// 于是它的用例也不必碰开发机的数据目录——代价是这些用例不能并行跑（共用同一个变量）。
 var dataDirFn = resolveDataDir
 
 // purgeStopServerNote 是"先停服务"的提示，计划与结果两条路径都会打印。

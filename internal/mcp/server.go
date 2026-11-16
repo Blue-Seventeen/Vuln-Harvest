@@ -1,0 +1,232 @@
+// Package mcp 是 Vuln-Harvest 的 AI 入口：stdio 上的一个 MCP 服务，把产品已有的读侧能力
+// （资产、发现、报告）以三个工具交给外部 AI 客户端调用。
+//
+// 它与 HTTP 界面共用同一份能力实现：query.assets 查的是报告资产表那条相同的分组，
+// query.findings 用的是 report 的同一份严重度权重，report.export 直接返回
+// report.ExportMarkdown 的字节。没有第二套"给 AI 用的"实现。
+//
+// 三条约束是本包的结构，不是"注意一下"级别的约定：
+//
+//  1. 传输只有 stdio，一行一个 JSON-RPC 2.0 对象，不绑任何网络端口。本包不 import "net"
+//     （server_test.go 的 TestPackageCannotWriteToStdoutOrOpenPorts 守着），所以"顺手再加一个
+//     HTTP 传输"不会悄悄发生。
+//  2. stdout 只承载协议帧，别的什么都没有。所以本包不 import "os"：它拿不到 os.Stdout，
+//     写不出一个多余额字节；也不 import "log"，因为那是一个测试捕获不到的全进程 writer。
+//     协议输出只走 Serve 的 io.Writer 参数，诊断信息归 CLI 层（写 stderr）。
+//  3. 三个工具只读。M1 不提供 ingest/analyze 类工具：把能改变取证库的动作挂到 AI 的自动
+//     调用上，需要审计与范围闸门（spec §9 的 scope.check），那是 M2 的活。
+package mcp
+
+import (
+	"bufio"
+	"bytes"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+)
+
+// Version 是 serverInfo 里报告的版本号，也就是 `vhk version` 打印的那个版本。
+//
+// 只有一份定义（cmd/vhk 直接引用这里）：MCP 客户端看到的版本与命令行报告的版本各说一套，
+// 只会给排查多造一条假线索。
+const Version = "0.1.0-m1"
+
+// protocolVersion 是 initialize 回报的 MCP 协议版本。
+//
+// 本包实现的是它的一个子集：initialize、tools/list、tools/call 与"什么都不用回"的通知。
+// 没有 ping、没有 resources/prompts——对一个没实现的请求回一个编造的 result，比回
+// -32601 更糟：客户端会以为自己握手成功了一个能力。
+const protocolVersion = "2024-11-05"
+
+// maxLineBytes 是一行输入的上限（16 MiB，够放下任何一段报文或一份报告帧）。
+//
+// Scanner 超限后会永久停止（返回 ErrTooLong）。这既是内存护栏，也是"这个会话结束了"的
+// 判据：读不全的一行会把后面所有帧的分界搞乱，与其猜，不如带着错误退出让客户端看见。
+const maxLineBytes = 16 << 20
+
+// JSON-RPC 2.0 错误码。只列本包真的会发出的四个。
+const (
+	codeParseError     = -32700 // 这一行不是 JSON
+	codeInvalidRequest = -32600 // 是 JSON，但不是请求对象
+	codeMethodNotFound = -32601 // 方法不存在
+	codeInvalidParams  = -32602 // 方法与参数形状对不上（协议层）
+	codeInternalError  = -32603 // 服务端自己坏了（例如没接库）
+)
+
+// Deps 是 Serve 需要的依赖。
+//
+// M1 只有库：三个工具都是只读查询，没有一个需要 analyzer.Registry（分析类工具要过
+// scope.check 闸门，留到 M2）。少一个字段也就是少一条"两个入口各自装了一半依赖"的路。
+type Deps struct {
+	DB *sql.DB
+}
+
+// request 是一条进来的 JSON-RPC 消息。
+//
+// ID 用 json.RawMessage 而不是 any：本包对 id 的全部承诺是"原样送回"，而解成 any 再
+// 序列化一次会改掉数字的表示形式（1e2 → 100、大整数丢精度），客户端就在自己的待办表里
+// 找不到这条响应了。缺少 id 的消息是**通知**，len(ID)==0 就是它的判据；显式的 `"id":null`
+// 视为一条"id 为 null 的请求"并照常回复（JSON-RPC 只禁止省略 id 的通知，没有把 null 归进去，
+// 而两种情况在 len(ID) 上就分开了，不必再猜）。
+//
+// JSONRPC 字段会被解出来但**不参与校验**：本进程只服务一个客户端、不做多路复用，一个漏掉
+// "jsonrpc" 的消息仍然语义明确，回一个 -32600 只会让本来能用的客户端连不上。回复里永远写
+// "2.0"。
+type request struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+// response 是一条出去的 JSON-RPC 响应。Result 与 Error 互斥，用 omitempty 分开。
+type response struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func resultResponse(id json.RawMessage, result any) *response {
+	return &response{JSONRPC: "2.0", ID: id, Result: result}
+}
+
+func errorResponse(id json.RawMessage, code int, msg string) *response {
+	return &response{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: code, Message: msg}}
+}
+
+// nullID 是"没有 id 可回"时的 id：解析错误与非请求对象的响应必须带 id: null，
+// 而不是省掉这个字段（省掉之后有些客户端会把帧当成通知丢掉）。
+func nullID() json.RawMessage { return json.RawMessage("null") }
+
+// Serve 在 r 上读、往 w 上写，跑 MCP stdio 主循环。
+//
+// EOF 是正常结束（返回 nil，CLI 退出码 0）；读/写失败与超长行返回错误。
+// w 上只会出现协议帧：每个 Encode 输出一行，行内没有裸换行（正文里的换行由 JSON 转义）。
+// 这是本包唯一的写出口。
+func Serve(r io.Reader, w io.Writer, deps Deps) error {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64<<10), maxLineBytes)
+	enc := json.NewEncoder(w)
+	// 协议帧不做 HTML 转义：报告正文里的 < > & 本来会被编成 \u003c 之类，客户端解码后虽然
+	// 一模一样，但原样的帧才是能用肉眼读、能用 diff 比较的东西。
+	enc.SetEscapeHTML(false)
+
+	for sc.Scan() {
+		resp := handleLine(sc.Bytes(), deps)
+		if resp == nil {
+			continue
+		}
+		if err := enc.Encode(resp); err != nil {
+			return fmt.Errorf("write response: %w", err)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("read stdin: %w", err)
+	}
+	return nil
+}
+
+// handleLine 处理一行输入，返回 nil 表示"这一行不要回复"（空行、通知）。
+//
+// 这个函数的返回值只有三种：一帧响应、零帧（通知/空行）、-32700/-32600 的错误帧。
+// 没有第四种可能——尤其没有"写点什么到别处"。
+func handleLine(line []byte, deps Deps) *response {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		// 空行不是消息（不少客户端在最后一个帧之后还会多打一个换行）。回一个 parse error
+		// 只是往流里塞一个客户端没请求过的帧。
+		return nil
+	}
+	if trimmed[0] != '{' {
+		if json.Valid(trimmed) {
+			return errorResponse(nullID(), codeInvalidRequest, "a JSON-RPC message must be an object")
+		}
+		return errorResponse(nullID(), codeParseError, "the line is not valid JSON")
+	}
+	var req request
+	if err := json.Unmarshal(trimmed, &req); err != nil {
+		return errorResponse(nullID(), codeParseError, "parse error: "+err.Error())
+	}
+	if len(req.ID) == 0 {
+		// 通知：JSON-RPC 2.0 规定不得回复。notifications/initialized 走的就是这条，M1 没有
+		// 握手状态要维护，于是"什么都不做"就是正确处理；回一个帧会让客户端收到它没请求过的响应。
+		return nil
+	}
+	return dispatch(req, deps)
+}
+
+// dispatch 是方法表。方法名与工具名一样是协议，改名等于改协议。
+func dispatch(req request, deps Deps) *response {
+	switch req.Method {
+	case "initialize":
+		return resultResponse(req.ID, map[string]any{
+			"protocolVersion": protocolVersion,
+			"capabilities":    map[string]any{"tools": map[string]any{}},
+			"serverInfo":      map[string]any{"name": "vuln-harvest", "version": Version},
+		})
+	case "tools/list":
+		return resultResponse(req.ID, map[string]any{"tools": toolDefinitions()})
+	case "tools/call":
+		return toolsCall(req, deps)
+	default:
+		return errorResponse(req.ID, codeMethodNotFound, fmt.Sprintf("unknown method %q", req.Method))
+	}
+}
+
+// toolsCall 解开 tools/call 的信封，把执行结果包成 result。
+//
+// 这里的顺序是刻意的，而且被用例钉着：先校验信封（-32602），再看服务端有没有库（-32603），
+// 最后才执行工具（失败 → result + isError）。把三者混在一起就会让"参数写错了"和
+// "工具做不成"在客户端看来一模一样。
+func toolsCall(req request, deps Deps) *response {
+	params := bytes.TrimSpace(req.Params)
+	var p struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if len(params) == 0 || params[0] != '{' || json.Unmarshal(params, &p) != nil {
+		return errorResponse(req.ID, codeInvalidParams,
+			`tools/call needs params shaped like {"name": "<tool>", "arguments": {...}}`)
+	}
+	if p.Name == "" {
+		return errorResponse(req.ID, codeInvalidParams, "tools/call is missing the tool name")
+	}
+	t, ok := findTool(p.Name)
+	if !ok {
+		return errorResponse(req.ID, codeInvalidParams,
+			fmt.Sprintf("unknown tool %q (this server has: %s)", p.Name, strings.Join(toolNames(), ", ")))
+	}
+	args := bytes.TrimSpace(p.Arguments)
+	if string(args) == "null" {
+		// "arguments": null 与省略是同一个意思（三个工具的参数全可选）。
+		args = nil
+	}
+	if len(args) > 0 && args[0] != '{' {
+		return errorResponse(req.ID, codeInvalidParams, `tools/call "arguments" must be an object`)
+	}
+	if deps.DB == nil {
+		return errorResponse(req.ID, codeInternalError, "this server was started without a database")
+	}
+
+	text, err := t.Run(deps.DB, args)
+	if err != nil {
+		// 工具执行失败不是协议失败：调用形状是对的，只是这件事做不成。回一个正常的 result
+		// 并置 isError，让模型看见原因、自己决定下一步；回 JSON-RPC error 会被客户端当成
+		// 通信故障（有的重试，有的直接断开），真正的原因反而没人看见。
+		return resultResponse(req.ID, map[string]any{
+			"content": []map[string]any{{"type": "text", "text": err.Error()}},
+			"isError": true,
+		})
+	}
+	return resultResponse(req.ID, map[string]any{
+		"content": []map[string]any{{"type": "text", "text": text}},
+	})
+}

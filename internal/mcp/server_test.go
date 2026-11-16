@@ -1,0 +1,475 @@
+package mcp
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/Blue-Seventeen/vuln-harvest/internal/report"
+)
+
+// 本文件的用例全部经过真实的 stdin/stdout 两个流：连 Serve 的签名（io.Reader/io.Writer）都是
+// 被测试的对象。不启子进程——stdio 的语义在这两个流上已经完整。
+
+// session 把一段 stdin 文本喂给 Serve，返回原始 stdout 与按行切开的帧。
+//
+// 帧的判据在这里一次做掉，因为它是本包最容易被破坏的性质：**stdout 上每一行都必须是一个
+// 完整的 JSON 值，并且以换行结尾**。任何一个走偏的 fmt.Print 都会让这里的用例红，
+// 而不是让客户端在一个看起来像服务端 bug 的 parse error 上掉线。
+func session(t *testing.T, deps Deps, in string) (string, []string) {
+	t.Helper()
+	var out bytes.Buffer
+	if err := Serve(strings.NewReader(in), &out, deps); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	raw := out.String()
+	if raw == "" {
+		return raw, nil
+	}
+	if !strings.HasSuffix(raw, "\n") {
+		t.Fatalf("stdout does not end with a newline, so the last frame is not framed: %q", raw)
+	}
+	lines := strings.Split(strings.TrimSuffix(raw, "\n"), "\n")
+	for i, line := range lines {
+		if !json.Valid([]byte(line)) {
+			t.Fatalf("stdout line %d is not a single JSON value (something else wrote to stdout): %q", i, line)
+		}
+	}
+	return raw, lines
+}
+
+// frame 是响应的信封。ID 用 RawMessage：本包对 id 的全部承诺就是"原样送回"，
+// 任何把它解成 any 的写法（再序列化一次）都会悄悄改掉数字的表示形式。
+type frame struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func decodeFrame(t *testing.T, line string) frame {
+	t.Helper()
+	var f frame
+	if err := json.Unmarshal([]byte(line), &f); err != nil {
+		t.Fatalf("the frame is not JSON-RPC: %v\n%s", err, line)
+	}
+	if f.JSONRPC != "2.0" {
+		t.Errorf("the frame must carry jsonrpc \"2.0\": %s", line)
+	}
+	return f
+}
+
+// callResult 是 tools/call 的 result 形状。
+type callResult struct {
+	Content []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+	IsError bool `json:"isError"`
+}
+
+// toolResult 取出 tools/call 的 result，并断言这一帧**不是** JSON-RPC 错误。
+// 工具执行失败必须是 result + isError：折成 JSON-RPC error 会让客户端把它当成通信故障
+// （有的客户端会重试、有的会断开），而真相是"这件事做不成"。
+func toolResult(t *testing.T, f frame) callResult {
+	t.Helper()
+	if f.Error != nil {
+		t.Fatalf("tools/call answered with a JSON-RPC error %d (%s); a tool failure belongs in result.isError",
+			f.Error.Code, f.Error.Message)
+	}
+	var res callResult
+	if err := json.Unmarshal(f.Result, &res); err != nil {
+		t.Fatalf("tools/call result is not the expected shape: %v\n%s", err, f.Result)
+	}
+	if len(res.Content) != 1 || res.Content[0].Type != "text" {
+		t.Fatalf("tools/call result must carry exactly one text content block, got %+v", res.Content)
+	}
+	return res
+}
+
+func TestInitializeReportsProtocolVersionAndToolsCapability(t *testing.T) {
+	_, lines := session(t, Deps{}, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`+"\n")
+	if len(lines) != 1 {
+		t.Fatalf("initialize must get exactly one response, got %d: %v", len(lines), lines)
+	}
+	f := decodeFrame(t, lines[0])
+	if f.Error != nil {
+		t.Fatalf("initialize failed: %+v", f.Error)
+	}
+	if string(f.ID) != "1" {
+		t.Errorf("id = %s, want 1", f.ID)
+	}
+	var res struct {
+		ProtocolVersion string                     `json:"protocolVersion"`
+		Capabilities    map[string]json.RawMessage `json:"capabilities"`
+		ServerInfo      struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"serverInfo"`
+	}
+	if err := json.Unmarshal(f.Result, &res); err != nil {
+		t.Fatalf("initialize result: %v\n%s", err, f.Result)
+	}
+	if res.ProtocolVersion == "" {
+		t.Error("initialize must report protocolVersion; a client that cannot pin a version may refuse the session")
+	}
+	if _, ok := res.Capabilities["tools"]; !ok {
+		t.Errorf("capabilities must announce tools, got %v", res.Capabilities)
+	}
+	if res.ServerInfo.Name != "vuln-harvest" {
+		t.Errorf("serverInfo.name = %q, want \"vuln-harvest\"", res.ServerInfo.Name)
+	}
+	if res.ServerInfo.Version != Version {
+		t.Errorf("serverInfo.version = %q, want %q (the same version `vhk version` prints)", res.ServerInfo.Version, Version)
+	}
+}
+
+// TestNotificationsGetNoReply 通知（没有 id 的消息）一个字节都不能回。
+// notifications/initialized 是最常被顺手回一句的那条：M1 没有握手状态要维护，
+// "什么都不做"就是正确处理；回一个帧会让客户端收到它没请求过的响应。
+func TestNotificationsGetNoReply(t *testing.T) {
+	raw, lines := session(t, Deps{}, `{"jsonrpc":"2.0","method":"notifications/initialized"}`+"\n")
+	if raw != "" || len(lines) != 0 {
+		t.Fatalf("a notification must produce zero bytes of output, got %q", raw)
+	}
+
+	raw, lines = session(t, Deps{}, strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":"two","method":"tools/list","params":{}}`,
+	}, "\n")+"\n")
+	if len(lines) != 2 {
+		t.Fatalf("three lines, one of them a notification, must produce exactly 2 responses; got %d:\n%s", len(lines), raw)
+	}
+	if strings.Contains(raw, "initialized") {
+		t.Errorf("the notification leaked into stdout: %s", raw)
+	}
+}
+
+// TestIDsKeepTheirOriginalJSONType id 必须原样送回。字符串 id 变成数字（或反过来）
+// 会让客户端在自己的待办表里找不到这条响应：请求就永远挂着。
+func TestIDsKeepTheirOriginalJSONType(t *testing.T) {
+	raw, lines := session(t, Deps{}, strings.Join([]string{
+		`{"jsonrpc":"2.0","id":"two","method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":1.5,"method":"tools/list"}`,
+	}, "\n")+"\n")
+	if len(lines) != 3 {
+		t.Fatalf("want 3 responses, got %d:\n%s", len(lines), raw)
+	}
+	want := []string{`"two"`, `7`, `1.5`}
+	for i, w := range want {
+		if got := string(decodeFrame(t, lines[i]).ID); got != w {
+			t.Errorf("frame %d id = %s, want %s", i, got, w)
+		}
+	}
+	if !strings.Contains(raw, `"id":"two"`) {
+		t.Errorf("a string id must come back quoted, not bare: %s", raw)
+	}
+}
+
+func TestUnknownMethodIsMethodNotFound(t *testing.T) {
+	_, lines := session(t, Deps{}, `{"jsonrpc":"2.0","id":1,"method":"nope"}`+"\n")
+	f := decodeFrame(t, lines[0])
+	if f.Error == nil || f.Error.Code != -32601 {
+		t.Fatalf("unknown method must answer -32601, got %+v", f.Error)
+	}
+	if string(f.ID) != "1" {
+		t.Errorf("the error must still echo the request id, got %s", f.ID)
+	}
+}
+
+// TestMalformedLineIsAParseErrorWithNullID 解析不出来的行只能回 -32700 且 id 为 null：
+// 这一刻我们没有 id 可以回（连请求是什么都不知道）。
+func TestMalformedLineIsAParseErrorWithNullID(t *testing.T) {
+	raw, lines := session(t, Deps{}, `{"jsonrpc":"2.0","id":1,"method":`+"\n")
+	if len(lines) != 1 {
+		t.Fatalf("an unparseable line must still produce exactly one error frame, got %d:\n%s", len(lines), raw)
+	}
+	f := decodeFrame(t, lines[0])
+	if f.Error == nil || f.Error.Code != -32700 {
+		t.Fatalf("a malformed line must answer -32700, got %+v", f.Error)
+	}
+	if string(f.ID) != "null" {
+		t.Errorf("a parse error must carry id null, got %s", f.ID)
+	}
+	if !strings.Contains(raw, `"id":null`) {
+		t.Errorf("the frame must literally carry \"id\":null, got %s", raw)
+	}
+}
+
+// TestValidJSONThatIsNotARequestIsInvalidRequest 合法 JSON 但不是请求对象（数组、数字）
+// 不是"解析失败"，而是"这不是请求"——回 -32700 会把一个格式正确的客户端 bug 说成传输错误。
+func TestValidJSONThatIsNotARequestIsInvalidRequest(t *testing.T) {
+	for _, in := range []string{`[1,2]`, `"tools/list"`, `42`} {
+		_, lines := session(t, Deps{}, in+"\n")
+		if len(lines) != 1 {
+			t.Fatalf("%s: want exactly one frame, got %d", in, len(lines))
+		}
+		f := decodeFrame(t, lines[0])
+		if f.Error == nil || f.Error.Code != -32600 {
+			t.Errorf("%s: want -32600, got %+v", in, f.Error)
+		}
+		if string(f.ID) != "null" {
+			t.Errorf("%s: want id null, got %s", in, f.ID)
+		}
+	}
+}
+
+func TestToolsListReturnsExactlyTheThreeNames(t *testing.T) {
+	_, lines := session(t, Deps{}, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`+"\n")
+	if len(lines) != 1 {
+		t.Fatalf("want 1 frame, got %d", len(lines))
+	}
+	f := decodeFrame(t, lines[0])
+	if f.Error != nil {
+		t.Fatalf("tools/list failed: %+v", f.Error)
+	}
+	var res struct {
+		Tools []struct {
+			Name        string         `json:"name"`
+			Description string         `json:"description"`
+			InputSchema map[string]any `json:"inputSchema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(f.Result, &res); err != nil {
+		t.Fatalf("tools/list result: %v\n%s", err, f.Result)
+	}
+	names := make([]string, 0, len(res.Tools))
+	for _, tl := range res.Tools {
+		names = append(names, tl.Name)
+		if tl.Description == "" {
+			t.Errorf("%s has no description", tl.Name)
+		}
+		if tl.InputSchema["type"] != "object" {
+			t.Errorf("%s: inputSchema.type = %v, want \"object\"", tl.Name, tl.InputSchema["type"])
+		}
+	}
+	want := []string{"query.assets", "query.findings", "report.export"}
+	if !slices.Equal(names, want) {
+		t.Fatalf("tools/list = %v, want exactly %v", names, want)
+	}
+}
+
+// TestToolCallQueryFindingsOverTheWire 是最常见的那条链路：同一批数据，一次不过滤、
+// 一次按 severity 过滤。断言落在正文的 JSON 上（不是子串），因为模型读的就是它。
+func TestToolCallQueryFindingsOverTheWire(t *testing.T) {
+	db := newDB(t)
+	run := seedRun(t, db, "seed")
+	req := seedRequest(t, db, run, "a.example", "/x")
+	seedFinding(t, db, run, req, "High", "high one", "suspected", "secret", "d-high")
+	seedFinding(t, db, run, req, "Low", "low one", "suspected", "secret", "d-low")
+
+	_, lines := session(t, Deps{DB: db}, strings.Join([]string{
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"query.findings","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"query.findings","arguments":{"severity":"high"}}}`,
+	}, "\n")+"\n")
+	if len(lines) != 2 {
+		t.Fatalf("want 2 frames, got %d", len(lines))
+	}
+	all := toolResult(t, decodeFrame(t, lines[0]))
+	if all.IsError {
+		t.Fatalf("query.findings failed: %s", all.Content[0].Text)
+	}
+	findings := decodeFindings(t, all.Content[0].Text)
+	if len(findings) != 2 || findings[0].Title != "high one" || findings[1].Title != "low one" {
+		t.Fatalf("query.findings = %+v, want the two planted findings ordered High then Low", findings)
+	}
+
+	filtered := toolResult(t, decodeFrame(t, lines[1]))
+	if filtered.IsError {
+		t.Fatalf(`query.findings({"severity":"high"}) failed: %s`, filtered.Content[0].Text)
+	}
+	only := decodeFindings(t, filtered.Content[0].Text)
+	if len(only) != 1 || only[0].Title != "high one" {
+		t.Fatalf(`query.findings({"severity":"high"}) = %+v, want only the High finding`, only)
+	}
+}
+
+// TestReportExportOverTheWireIsOneLineAndMatchesThePackage 报告正文有很多换行，
+// 但帧仍然只能占一行（换行在 JSON 字符串里被转义）。这条同时钉住两件事：
+// 一行一个对象的分帧，以及"逐字节等于 report.ExportMarkdown"。
+func TestReportExportOverTheWireIsOneLineAndMatchesThePackage(t *testing.T) {
+	db := newDB(t)
+	run := seedRun(t, db, "seed")
+	req := seedRequest(t, db, run, "a.example", "/x")
+	seedFinding(t, db, run, req, "Critical", "标题", "suspected", "secret", "详情")
+
+	want, err := report.ExportMarkdown(db, run)
+	if err != nil {
+		t.Fatalf("report.ExportMarkdown: %v", err)
+	}
+	raw, lines := session(t, Deps{DB: db},
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"report.export","arguments":{}}}`+"\n")
+	if len(lines) != 1 {
+		t.Fatalf("the report must arrive as exactly one frame, got %d:\n%s", len(lines), raw)
+	}
+	res := toolResult(t, decodeFrame(t, lines[0]))
+	if res.IsError {
+		t.Fatalf("report.export failed: %s", res.Content[0].Text)
+	}
+	if res.Content[0].Text != want {
+		t.Fatalf("the exported text differs from report.ExportMarkdown:\n--- tool ---\n%q\n--- package ---\n%q",
+			res.Content[0].Text, want)
+	}
+}
+
+// TestToolCallsOnAnEmptyDatabaseAreToolErrors 空库（没有任何批次）对每个工具都必须是
+// isError + 一句可执行的说明，而不是"零条结论"。
+func TestToolCallsOnAnEmptyDatabaseAreToolErrors(t *testing.T) {
+	db := newDB(t)
+	for _, name := range []string{"query.assets", "query.findings", "report.export"} {
+		in := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":{}}}`, name) + "\n"
+		_, lines := session(t, Deps{DB: db}, in)
+		if len(lines) != 1 {
+			t.Fatalf("%s: want 1 frame, got %d", name, len(lines))
+		}
+		res := toolResult(t, decodeFrame(t, lines[0]))
+		if !res.IsError {
+			t.Errorf("%s on an empty database must set isError, got %+v", name, res)
+			continue
+		}
+		if !strings.Contains(res.Content[0].Text, "import") {
+			t.Errorf("%s: the message must name the remedy, got %q", name, res.Content[0].Text)
+		}
+	}
+}
+
+// TestToolExecutionFailureIsNotAJSONRPCError 参数类型不对（severity 是数字）是工具执行失败。
+// 这一条与上面那条分开写，是为了让"不折成 JSON-RPC error"这句话有自己的用例。
+func TestToolExecutionFailureIsNotAJSONRPCError(t *testing.T) {
+	db := newDB(t)
+	run := seedRun(t, db, "seed")
+	seedRequest(t, db, run, "a.example", "/x")
+	raw, lines := session(t, Deps{DB: db},
+		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"query.findings","arguments":{"severity":5}}}`+"\n")
+	f := decodeFrame(t, lines[0])
+	if f.Error != nil {
+		t.Fatalf("a failing tool must not become a JSON-RPC error: %s", raw)
+	}
+	res := toolResult(t, f)
+	if !res.IsError {
+		t.Fatalf("a failing tool must set isError, got %+v", res)
+	}
+	if !strings.Contains(res.Content[0].Text, "severity") {
+		t.Errorf("the message must say what was wrong, got %q", res.Content[0].Text)
+	}
+}
+
+// TestToolsCallParamShapeErrorsAreInvalidParams 信封层面的形状错误属于协议层（-32602）：
+// 参数不是对象、没有工具名、工具名不存在、arguments 不是对象。
+// 这些判断都在"服务端有没有库"之前发生，所以 Deps{} 就够——顺序本身也是被断言的。
+func TestToolsCallParamShapeErrorsAreInvalidParams(t *testing.T) {
+	cases := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":[]}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nope"}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query.assets","arguments":[1]}}`,
+	}
+	for _, in := range cases {
+		_, lines := session(t, Deps{}, in+"\n")
+		if len(lines) != 1 {
+			t.Fatalf("%s: want 1 frame, got %d", in, len(lines))
+		}
+		f := decodeFrame(t, lines[0])
+		if f.Error == nil || f.Error.Code != -32602 {
+			t.Errorf("%s → %+v, want -32602", in, f.Error)
+		}
+	}
+}
+
+// TestToolCallWithoutADatabaseIsAnInternalError 没接库是服务端装配错误，不是客户端参数错误：
+// -32603 让客户端知道"重试同样的请求没有意义"。
+func TestToolCallWithoutADatabaseIsAnInternalError(t *testing.T) {
+	_, lines := session(t, Deps{}, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query.assets"}}`+"\n")
+	f := decodeFrame(t, lines[0])
+	if f.Error == nil || f.Error.Code != -32603 {
+		t.Fatalf("want -32603 for a server without a database, got %+v", f.Error)
+	}
+}
+
+// TestEOFTerminatesTheLoopCleanly stdin 结束是正常结束：没有错误、没有多余的帧。
+// 另外，最后一帧即使没有换行也必须被处理——客户端写完最后一个对象就关管道是合法的。
+func TestEOFTerminatesTheLoopCleanly(t *testing.T) {
+	var out bytes.Buffer
+	if err := Serve(strings.NewReader(""), &out, Deps{}); err != nil {
+		t.Fatalf("empty stdin must end the loop with no error, got %v", err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("empty stdin must produce no output, got %q", out.String())
+	}
+
+	out.Reset()
+	if err := Serve(strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`), &out, Deps{}); err != nil {
+		t.Fatalf("a last frame without a trailing newline must still be served: %v", err)
+	}
+	if got := strings.Count(out.String(), "\n"); got != 1 {
+		t.Fatalf("want exactly 1 frame, got %d:\n%s", got, out.String())
+	}
+}
+
+// TestBlankLinesAreIgnored 空行不是消息（很多客户端在最后补一个换行）。回一个 parse error
+// 只会往流里塞一个客户端没请求过的帧。
+func TestBlankLinesAreIgnored(t *testing.T) {
+	raw, lines := session(t, Deps{}, "\n\n"+`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n\n")
+	if len(lines) != 1 {
+		t.Fatalf("blank lines must produce no frames, got %d:\n%q", len(lines), raw)
+	}
+}
+
+// TestPackageCannotWriteToStdoutOrOpenPorts 是两条结构性要求的机械守卫。
+//
+// "stdout 只有协议帧"与"绝不绑网络端口"最可靠的守法，是让本包**拿不到**那些东西：
+// 不 import os，就写不到 os.Stdout/os.Stderr；不 import net，就 Listen 不了；
+// 不 import log，就不存在一个测试捕获不到的全进程 writer。
+// 将来谁要加 Print 或 Listen，会先在这里红——而不是在一个客户端的 parse error 里红。
+func TestPackageCannotWriteToStdoutOrOpenPorts(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read the package directory: %v", err)
+	}
+	fset := token.NewFileSet()
+	scanned := 0
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, filepath.Join(".", name), nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		scanned++
+		for _, imp := range f.Imports {
+			path, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				t.Fatalf("%s: unquote import %s: %v", name, imp.Path.Value, err)
+			}
+			switch {
+			case path == "os":
+				t.Errorf("%s imports os: this package must not be able to reach os.Stdout; "+
+					"diagnostics belong to the CLI layer and frames go to the io.Writer passed to Serve", name)
+			case path == "log":
+				t.Errorf("%s imports log: log writes to a process-wide writer no test can capture, "+
+					"which is exactly the stray-output hazard this package avoids", name)
+			case path == "net" || strings.HasPrefix(path, "net/"):
+				t.Errorf("%s imports %s: the M1 transport is stdio only and must never open a port", name, path)
+			}
+		}
+	}
+	if scanned == 0 {
+		t.Fatal("scanned no production files, so this guard proves nothing")
+	}
+}
