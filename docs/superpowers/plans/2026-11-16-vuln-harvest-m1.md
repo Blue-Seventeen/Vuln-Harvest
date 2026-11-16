@@ -1860,7 +1860,7 @@ git commit -m "feat(m1): verifiable purge by run and full wipe with vacuum and c
 
 ---
 
-### Task 10: MCP stdio 服务（最小三工具）
+### Task 10: MCP stdio 服务（三个工具完整实现）
 
 **Files:**
 - Create: `internal/mcp/server.go`
@@ -1869,7 +1869,7 @@ git commit -m "feat(m1): verifiable purge by run and full wipe with vacuum and c
 
 **Interfaces:**
 - Consumes: `*sql.DB`、`*analyzer.Registry`
-- Produces: `mcp.Serve(rw io.ReadWriter, deps Deps) error`；`type Deps struct { DB *sql.DB; Reg *analyzer.Registry }`
+- Produces: `mcp.Serve(r io.Reader, w io.Writer, deps Deps) error`；`type Deps struct { DB *sql.DB; Reg *analyzer.Registry }`；`tools/call` 支持 `query_requests` / `query_findings` / `analyze_run` 三个工具的真实实现
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -1879,8 +1879,13 @@ package mcp
 import (
 	"bytes"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Blue-Seventeen/vuln-harvest/internal/analyzer"
+	"github.com/Blue-Seventeen/vuln-harvest/internal/httpreq"
+	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
 )
 
 func TestServeHandlesInitializeAndToolsList(t *testing.T) {
@@ -1917,6 +1922,62 @@ func TestServeRejectsUnknownMethod(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"error"`) {
 		t.Fatalf("want error response, got %s", out.String())
+	}
+}
+
+func newDeps(t *testing.T) Deps {
+	t.Helper()
+	db, err := store.Open(filepath.Join(t.TempDir(), "vh.db"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := store.Migrate(db); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	runID, err := store.EnsureRun(db, "url", "http://example.com")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	rec := httpreq.Record{
+		Method: "GET", Scheme: "http", HostKey: "example.com", Path: "/a",
+		URLRaw:   "http://example.com/a",
+		RespBody: []byte("-----BEGIN RSA PRIVATE KEY-----"),
+	}
+	if _, _, err := store.InsertOrMergeRequest(db, runID, "import", rec, "inline"); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	return Deps{DB: db, Reg: analyzer.NewRegistry(analyzer.NewSecretAnalyzer())}
+}
+
+func TestToolsCallQueryRequestsReturnsStoredHost(t *testing.T) {
+	deps := newDeps(t)
+	var out bytes.Buffer
+	in := strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"query_requests","arguments":{"limit":10}}}` + "\n")
+	if err := Serve(in, &out, deps); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if !strings.Contains(out.String(), "example.com") {
+		t.Fatalf("want stored host in result, got %s", out.String())
+	}
+}
+
+func TestToolsCallAnalyzeRunProducesFinding(t *testing.T) {
+	deps := newDeps(t)
+	var out bytes.Buffer
+	in := strings.NewReader(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"analyze_run","arguments":{"request_id":1,"analyzer":"secret"}}}` + "\n")
+	if err := Serve(in, &out, deps); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if strings.Contains(out.String(), `"error"`) {
+		t.Fatalf("unexpected error response: %s", out.String())
+	}
+	var n int
+	if err := deps.DB.QueryRow(`SELECT COUNT(*) FROM finding`).Scan(&n); err != nil {
+		t.Fatalf("count findings: %v", err)
+	}
+	if n == 0 {
+		t.Fatal("want at least one finding after analyze_run")
 	}
 }
 ```
@@ -1956,6 +2017,7 @@ import (
 	"io"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/analyzer"
+	"github.com/Blue-Seventeen/vuln-harvest/internal/pipeline"
 )
 
 type Deps struct {
@@ -2022,14 +2084,108 @@ func toolsCall(req request, deps Deps) (any, error) {
 	if err := json.Unmarshal(req.Params, &p); err != nil {
 		return errResp(req.ID, -32602, "bad params"), nil
 	}
+	if deps.DB == nil {
+		return errResp(req.ID, -32603, "server has no store"), nil
+	}
 	switch p.Name {
-	case "query_requests", "query_findings":
-		return okResp(req.ID, map[string]any{"content": []map[string]any{{"type": "text", "text": "M1 not implemented"}}}), nil
+	case "query_requests":
+		rows, err := queryRequests(deps.DB, limitFrom(p.Arguments))
+		if err != nil {
+			return errResp(req.ID, -32603, err.Error()), nil
+		}
+		return okResp(req.ID, textResult(rows)), nil
+	case "query_findings":
+		rows, err := queryFindings(deps.DB, limitFrom(p.Arguments))
+		if err != nil {
+			return errResp(req.ID, -32603, err.Error()), nil
+		}
+		return okResp(req.ID, textResult(rows)), nil
 	case "analyze_run":
-		return okResp(req.ID, map[string]any{"content": []map[string]any{{"type": "text", "text": "M1 not implemented"}}}), nil
+		var a struct {
+			RequestID int64  `json:"request_id"`
+			Analyzer  string `json:"analyzer"`
+		}
+		if err := json.Unmarshal(p.Arguments, &a); err != nil {
+			return errResp(req.ID, -32602, "bad arguments"), nil
+		}
+		if deps.Reg == nil {
+			return errResp(req.ID, -32603, "server has no analyzer registry"), nil
+		}
+		results, err := pipeline.RunOne(deps.DB, deps.Reg, a.RequestID, a.Analyzer)
+		if err != nil {
+			return errResp(req.ID, -32603, err.Error()), nil
+		}
+		return okResp(req.ID, textResult(results)), nil
 	default:
 		return errResp(req.ID, -32602, "unknown tool "+p.Name), nil
 	}
+}
+
+func limitFrom(args json.RawMessage) int {
+	const def, max = 50, 500
+	if len(args) == 0 {
+		return def
+	}
+	var a struct {
+		Limit int `json:"limit"`
+	}
+	if err := json.Unmarshal(args, &a); err != nil || a.Limit <= 0 {
+		return def
+	}
+	if a.Limit > max {
+		return max
+	}
+	return a.Limit
+}
+
+func queryRequests(db *sql.DB, limit int) ([]map[string]any, error) {
+	rows, err := db.Query(
+		`SELECT id, method, host_key, path, resp_status, hit_count FROM request ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query requests: %w", err)
+	}
+	defer rows.Close()
+	var out []map[string]any
+	for rows.Next() {
+		var id, status, hits int64
+		var method, host, path string
+		if err := rows.Scan(&id, &method, &host, &path, &status, &hits); err != nil {
+			return nil, fmt.Errorf("scan request: %w", err)
+		}
+		out = append(out, map[string]any{
+			"id": id, "method": method, "host_key": host, "path": path, "status": status, "hits": hits,
+		})
+	}
+	return out, rows.Err()
+}
+
+func queryFindings(db *sql.DB, limit int) ([]map[string]any, error) {
+	rows, err := db.Query(
+		`SELECT id, request_id, analyzer, title, severity, verdict FROM finding ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query findings: %w", err)
+	}
+	defer rows.Close()
+	var out []map[string]any
+	for rows.Next() {
+		var id, reqID int64
+		var an, title, sev, verdict string
+		if err := rows.Scan(&id, &reqID, &an, &title, &sev, &verdict); err != nil {
+			return nil, fmt.Errorf("scan finding: %w", err)
+		}
+		out = append(out, map[string]any{
+			"id": id, "request_id": reqID, "analyzer": an, "title": title, "severity": sev, "verdict": verdict,
+		})
+	}
+	return out, rows.Err()
+}
+
+func textResult(v any) map[string]any {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		b = []byte(`{"error":"encode failed"}`)
+	}
+	return map[string]any{"content": []map[string]any{{"type": "text", "text": string(b)}}}
 }
 
 func okResp(id any, result any) map[string]any {
@@ -2052,7 +2208,7 @@ Expected: PASS
 go build -o vhk.exe ./cmd/vhk
 go test ./... -count=1
 git add internal/mcp
-git commit -m "feat(m1): minimal mcp stdio server with tools list and call dispatch"
+git commit -m "feat(m1): mcp stdio server with query_requests query_findings and analyze_run tools"
 ```
 
 ---
@@ -2076,7 +2232,7 @@ git commit -m "feat(m1): minimal mcp stdio server with tools list and call dispa
 
 **缺口（有意留到 M2）**：知识库文件形态与索引（C3）、外部工具适配器（C10）、版本区间匹配器、资产/参数视图、报告的证据章节。
 
-**2. 占位符扫描**：T10 的 `toolsCall` 返回 `"M1 not implemented"` 是**有意的最小实现**（M1 目标是跑通协议），并非占位符；对应接口已在 tools/list 中固定，M2 只补实现体，不改协议形状。
+**2. 占位符扫描**：无占位符。T10 的三个 MCP 工具均为真实实现（查询走 SQL、执行走 `pipeline.RunOne`），并有断言到数据库的测试覆盖；原计划的 "not implemented" 桩已按评审意见删除。
 
 **3. 类型一致性核对**：`httpreq.Record` 字段在各任务中一致；`store.InsertOrMergeRequest` 签名 T5 定义、T9 测试使用一致；`analyzer.Result` T6 定义、T8 报告取用一致；`PurgeReport` T9 定义与测试一致。
 
