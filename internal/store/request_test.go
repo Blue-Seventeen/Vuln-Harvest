@@ -1,0 +1,297 @@
+package store
+
+import (
+	"database/sql"
+	"testing"
+	"time"
+
+	"github.com/Blue-Seventeen/vuln-harvest/internal/httpreq"
+)
+
+// TestEnsureRunStoresSeedAndReturnsDistinctIDs 钉住 EnsureRun 的另一半契约：
+// 每次调用都是新批次（ID 互不相同），种子字段与 RFC3339 UTC 起始时间真的落库。
+// 这一条不依赖 InsertOrMergeRequest，避免 EnsureRun 的错误被合并测试顺带掩盖。
+func TestEnsureRunStoresSeedAndReturnsDistinctIDs(t *testing.T) {
+	db := openTestDB(t)
+	id1, err := EnsureRun(db, "url", "http://example.com")
+	if err != nil {
+		t.Fatalf("run #1: %v", err)
+	}
+	id2, err := EnsureRun(db, "cidr", "10.0.0.0/30")
+	if err != nil {
+		t.Fatalf("run #2: %v", err)
+	}
+	if id1 == id2 {
+		t.Fatalf("both runs got id %d; each call must create a new run", id1)
+	}
+	var kind, value, startedAt string
+	if err := db.QueryRow(`SELECT seed_kind, seed_value, started_at FROM run WHERE id=?`, id2).
+		Scan(&kind, &value, &startedAt); err != nil {
+		t.Fatalf("query run: %v", err)
+	}
+	if kind != "cidr" || value != "10.0.0.0/30" {
+		t.Fatalf("seed stored as (%q, %q), want (\"cidr\", \"10.0.0.0/30\")", kind, value)
+	}
+	ts, err := time.Parse(time.RFC3339, startedAt)
+	if err != nil {
+		t.Fatalf("started_at = %q is not RFC3339: %v", startedAt, err)
+	}
+	if ts.Location() != time.UTC {
+		t.Fatalf("started_at = %q is not UTC", startedAt)
+	}
+}
+
+// TestInsertOrMergeRequestMergesDuplicates 是计划里的合并测试。
+// 除 hit_count == 2 之外，这里追加了两条合并语义的断言：first_seen 保持首次观测值，
+// last_seen 不早于 first_seen（两次插入可能落在同一秒，所以用 >=）。
+func TestInsertOrMergeRequestMergesDuplicates(t *testing.T) {
+	db := openTestDB(t)
+	runID, err := EnsureRun(db, "url", "http://example.com")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	rec := httpreq.Record{Method: "GET", Scheme: "http", HostKey: "example.com", Path: "/a", URLRaw: "http://example.com/a"}
+	firstID, merged, err := InsertOrMergeRequest(db, runID, "import", rec, "raw/1.txt")
+	if err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	if merged {
+		t.Fatal("first insert must not merge")
+	}
+	firstSeen := readSmallText(t, db, "SELECT first_seen FROM request WHERE id=?", firstID)
+
+	secondID, merged, err := InsertOrMergeRequest(db, runID, "import", rec, "raw/2.txt")
+	if err != nil {
+		t.Fatalf("insert2: %v", err)
+	}
+	if !merged {
+		t.Fatal("second insert must merge")
+	}
+	if firstID != secondID {
+		t.Fatalf("ids differ: %d vs %d", firstID, secondID)
+	}
+	var hits int
+	if err := db.QueryRow(`SELECT hit_count FROM request WHERE id=?`, firstID).Scan(&hits); err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if hits != 2 {
+		t.Fatalf("hit_count = %d, want 2", hits)
+	}
+	if got := readSmallText(t, db, "SELECT first_seen FROM request WHERE id=?", firstID); got != firstSeen {
+		t.Fatalf("first_seen changed on merge: %q -> %q (the first observation must stand)", firstSeen, got)
+	}
+	lastSeen := readSmallText(t, db, "SELECT last_seen FROM request WHERE id=?", firstID)
+	if lastSeen < firstSeen {
+		t.Fatalf("last_seen = %q is older than first_seen = %q", lastSeen, firstSeen)
+	}
+}
+
+// TestInsertOrMergeRequestKeepsDistinctQueries 是 T3 规范化工作的落库侧守卫：
+// 只差 query 的两条请求必须各自成行。用 Scheme+HostKey+Path 拼规范 URL 会让
+// ?x=1 与 ?y=2 撞成同一个 dedup_key，两条目标被静默合并成一条。
+func TestInsertOrMergeRequestKeepsDistinctQueries(t *testing.T) {
+	db := openTestDB(t)
+	runID, err := EnsureRun(db, "url", "http://example.com")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	recX := httpreq.Record{
+		Method: "GET", Scheme: "http", HostKey: "example.com", Path: "/a",
+		QueryKeys: "x", URLRaw: "http://example.com/a?x=1",
+	}
+	recY := recX
+	recY.QueryKeys = "y"
+	recY.URLRaw = "http://example.com/a?y=2"
+
+	idX, merged, err := InsertOrMergeRequest(db, runID, "import", recX, "raw/x.txt")
+	if err != nil {
+		t.Fatalf("insert ?x=1: %v", err)
+	}
+	if merged {
+		t.Fatal("first insert must not merge")
+	}
+	idY, merged, err := InsertOrMergeRequest(db, runID, "import", recY, "raw/y.txt")
+	if err != nil {
+		t.Fatalf("insert ?y=2: %v", err)
+	}
+	if merged {
+		t.Fatalf("?x=1 and ?y=2 merged into one record (id %d): the query was dropped from the dedup key", idY)
+	}
+	if idX == idY {
+		t.Fatalf("both queries got id %d; a different query must be a different request", idX)
+	}
+	if n := readCount(t, db, "SELECT COUNT(*) FROM request WHERE run_id=?", runID); n != 2 {
+		t.Fatalf("rows for run = %d, want 2 (one per distinct query)", n)
+	}
+}
+
+// TestInsertOrMergeRequestKeepsDistinctBodies 覆盖 dedup 的第三个分量：
+// 同一个 URL 同一个方法，请求体不同就是两个不同的请求（POST /login 的两种凭据）。
+func TestInsertOrMergeRequestKeepsDistinctBodies(t *testing.T) {
+	db := openTestDB(t)
+	runID, err := EnsureRun(db, "url", "http://example.com")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	recA := httpreq.Record{
+		Method: "POST", Scheme: "http", HostKey: "example.com", Path: "/login",
+		URLRaw: "http://example.com/login", ReqHeaders: "Host: example.com\n", ReqBody: []byte("user=alice"),
+	}
+	recB := recA
+	recB.ReqBody = []byte("user=bob")
+
+	idA, _, err := InsertOrMergeRequest(db, runID, "import", recA, "raw/a.txt")
+	if err != nil {
+		t.Fatalf("insert body a: %v", err)
+	}
+	idB, merged, err := InsertOrMergeRequest(db, runID, "import", recB, "raw/b.txt")
+	if err != nil {
+		t.Fatalf("insert body b: %v", err)
+	}
+	if merged {
+		t.Fatalf("different bodies merged into one record (id %d): the body was dropped from the dedup key", idB)
+	}
+	if idA == idB {
+		t.Fatalf("both bodies got id %d; a different body must be a different request", idA)
+	}
+	if n := readCount(t, db, "SELECT COUNT(*) FROM request WHERE run_id=?", runID); n != 2 {
+		t.Fatalf("rows for run = %d, want 2 (one per distinct body)", n)
+	}
+}
+
+// TestInsertOrMergeRequestMergesReorderedQuery 钉住"去重键吃的是 CanonicalURL，
+// 不是 URLRaw 原文"：参数顺序不同的同一个请求必须合并成一条。
+// 只证明"query 没被丢掉"是不够的——直接把 rec.URLRaw 传给 DedupKey 也能过那些断言，
+// 却把 T3 的"query 顺序无关"整条性质丢在了库外。
+func TestInsertOrMergeRequestMergesReorderedQuery(t *testing.T) {
+	db := openTestDB(t)
+	runID, err := EnsureRun(db, "url", "http://example.com")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	recAB := httpreq.Record{
+		Method: "GET", Scheme: "http", HostKey: "example.com", Path: "/a",
+		QueryKeys: "a,b", URLRaw: "http://example.com/a?a=1&b=2",
+	}
+	recBA := recAB
+	recBA.URLRaw = "http://example.com/a?b=2&a=1"
+
+	idAB, merged, err := InsertOrMergeRequest(db, runID, "import", recAB, "raw/ab.txt")
+	if err != nil {
+		t.Fatalf("insert ?a=1&b=2: %v", err)
+	}
+	if merged {
+		t.Fatal("first insert must not merge")
+	}
+	idBA, merged, err := InsertOrMergeRequest(db, runID, "import", recBA, "raw/ba.txt")
+	if err != nil {
+		t.Fatalf("insert ?b=2&a=1: %v", err)
+	}
+	if !merged {
+		t.Fatalf("?a=1&b=2 and ?b=2&a=1 got ids %d and %d; query order must not matter, so the dedup key must come from CanonicalURL, not URLRaw", idAB, idBA)
+	}
+	if idAB != idBA {
+		t.Fatalf("ids differ: %d vs %d", idAB, idBA)
+	}
+	if n := readCount(t, db, "SELECT COUNT(*) FROM request WHERE run_id=?", runID); n != 1 {
+		t.Fatalf("rows for run = %d, want 1 (same request, query order only)", n)
+	}
+}
+
+// TestInsertOrMergeRequestRefreshesResponseOnMerge 钉住合并时的刷新语义：
+// last_seen / raw_ref / resp_* 换成最新一次观测，first_seen 与 req_* 保持首次观测。
+// 第二次观测刻意换掉请求头：dedup 键不含请求头，所以这仍是"同一个请求"（例如同一
+// POST 带着不同的 Cookie），落库后保留的应是首次那份请求证据。
+func TestInsertOrMergeRequestRefreshesResponseOnMerge(t *testing.T) {
+	db := openTestDB(t)
+	runID, err := EnsureRun(db, "url", "http://example.com")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	first := httpreq.Record{
+		Method: "POST", Scheme: "http", HostKey: "example.com", Path: "/login",
+		URLRaw:     "http://example.com/login",
+		ReqHeaders: "Host: example.com\nCookie: sid=1\n",
+		ReqBody:    []byte("user=alice"), RespStatus: 200,
+		RespHeaders: "Content-Type: text/html\n", RespBody: []byte("v1"),
+	}
+	second := first
+	second.ReqHeaders = "Host: example.com\nCookie: sid=2\n"
+	second.RespStatus = 500
+	second.RespHeaders = "Content-Type: text/plain\n"
+	second.RespBody = []byte("v2")
+
+	id, merged, err := InsertOrMergeRequest(db, runID, "import", first, "raw/1.txt")
+	if err != nil {
+		t.Fatalf("insert first: %v", err)
+	}
+	if merged {
+		t.Fatal("first insert must not merge")
+	}
+	firstSeen := readSmallText(t, db, "SELECT first_seen FROM request WHERE id=?", id)
+
+	id2, merged, err := InsertOrMergeRequest(db, runID, "import", second, "raw/2.txt")
+	if err != nil {
+		t.Fatalf("insert second: %v", err)
+	}
+	if !merged || id2 != id {
+		t.Fatalf("same request must merge into id %d, got id %d (merged=%v)", id, id2, merged)
+	}
+
+	var status int
+	var respHeaders, respBody, rawRef, reqHeaders, reqBody, urlRaw, lastSeen string
+	var firstSeenNow string
+	err = db.QueryRow(`SELECT resp_status, resp_headers, resp_body, raw_ref, req_headers, req_body,
+		        url_raw, first_seen, last_seen FROM request WHERE id=?`, id).
+		Scan(&status, &respHeaders, &respBody, &rawRef, &reqHeaders, &reqBody, &urlRaw, &firstSeenNow, &lastSeen)
+	if err != nil {
+		t.Fatalf("query merged row: %v", err)
+	}
+	if status != 500 {
+		t.Fatalf("resp_status = %d, want 500 (the newest response is the current truth)", status)
+	}
+	if respHeaders != "Content-Type: text/plain\n" {
+		t.Fatalf("resp_headers = %q, want the newest block", respHeaders)
+	}
+	if respBody != "v2" {
+		t.Fatalf("resp_body = %q, want \"v2\"", respBody)
+	}
+	if rawRef != "raw/2.txt" {
+		t.Fatalf("raw_ref = %q, want \"raw/2.txt\"", rawRef)
+	}
+	if reqHeaders != first.ReqHeaders {
+		t.Fatalf("req_headers = %q, want the first observation %q", reqHeaders, first.ReqHeaders)
+	}
+	if reqBody != string(first.ReqBody) {
+		t.Fatalf("req_body = %q, want the first observation %q", reqBody, first.ReqBody)
+	}
+	if urlRaw != first.URLRaw {
+		t.Fatalf("url_raw = %q, want the first observation %q", urlRaw, first.URLRaw)
+	}
+	if firstSeenNow != firstSeen {
+		t.Fatalf("first_seen changed on merge: %q -> %q", firstSeen, firstSeenNow)
+	}
+	if lastSeen < firstSeen {
+		t.Fatalf("last_seen = %q is older than first_seen = %q", lastSeen, firstSeen)
+	}
+}
+
+// readSmallText 读一个 TEXT 列，值缺失或出错都让测试直接失败。
+func readSmallText(t *testing.T, db *sql.DB, query string, args ...any) string {
+	t.Helper()
+	var s string
+	if err := db.QueryRow(query, args...).Scan(&s); err != nil {
+		t.Fatalf("query %q: %v", query, err)
+	}
+	return s
+}
+
+// readCount 读一个 COUNT(*)。
+func readCount(t *testing.T, db *sql.DB, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRow(query, args...).Scan(&n); err != nil {
+		t.Fatalf("query %q: %v", query, err)
+	}
+	return n
+}
