@@ -883,6 +883,7 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"net/url"
 	"time"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/httpreq"
@@ -903,8 +904,14 @@ func EnsureRun(db *sql.DB, seedKind, seedValue string) (int64, error) {
 }
 
 // InsertOrMergeRequest 按 dedup_key 合并同一请求；合并时累加命中次数并刷新 last_seen。
+// dedup 必须用 CanonicalURL 从 URLRaw 重算：只用 Scheme/HostKey/Path 拼会丢掉 query，
+// 于是 ?a=1 与 ?b=2 会被合并成同一条记录——这正是 T3 那轮规范化要防的静默合并。
 func InsertOrMergeRequest(db *sql.DB, runID int64, source string, rec httpreq.Record, rawRef string) (int64, bool, error) {
-	dedup := httpreq.DedupKey(rec.Method, rawRefCanonical(rec), rec.ReqBody)
+	u, err := url.Parse(rec.URLRaw)
+	if err != nil {
+		return 0, false, fmt.Errorf("parse url_raw %q: %w", rec.URLRaw, err)
+	}
+	dedup := httpreq.DedupKey(rec.Method, httpreq.CanonicalURL(u), rec.ReqBody)
 	var existing int64
 	err := db.QueryRow(`SELECT id FROM request WHERE run_id=? AND dedup_key=?`, runID, dedup).Scan(&existing)
 	switch {
@@ -938,10 +945,8 @@ func InsertOrMergeRequest(db *sql.DB, runID int64, source string, rec httpreq.Re
 	return id, false, nil
 }
 
-// rawRefCanonical 用已归一化的字段重建规范 URL，避免依赖调用方传入原始串。
-func rawRefCanonical(rec httpreq.Record) string {
-	return rec.Scheme + "://" + rec.HostKey + rec.Path
-}
+// 注意：不存在"从字段拼 canonical URL"的捷径——query 必须参与去重，
+// 因此一律走 url.Parse(rec.URLRaw) + httpreq.CanonicalURL。
 ```
 
 - [ ] **Step 4: 运行测试确认通过**
