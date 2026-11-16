@@ -269,6 +269,16 @@ func (s purgeScope) purge(db *sql.DB) (store.PurgeReport, error) {
 	return store.PurgeRun(db, s.runID)
 }
 
+// purgeFn 执行一次清空，生产环境就是 scope.purge。
+//
+// 留成变量是为了让 CLI 测试能制造"删除已提交、随后测量失败"的情形：行已经没了、不可撤销，
+// 而报告一旦被错误吞掉，操作者就失去了唯一的凭据——这条路径必须由测试驱动，而不是靠读代码。
+// store 内部的尺寸测量在这条包边界之外注入不进来，所以钩子放在这里。
+// 测试不能并行跑（会共享这个变量）。
+var purgeFn = func(db *sql.DB, scope purgeScope) (store.PurgeReport, error) {
+	return scope.purge(db)
+}
+
 // runPurge 实现 `vhk purge`：解析范围 → 解析数据目录 → 开库 → 报计划 →（-yes 时）删除
 // → 关库 → 另开连接核对 → 打印。
 //
@@ -345,6 +355,15 @@ func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.
 		fmt.Fprintf(stderr, "purge: %v\n", err)
 		return 1
 	}
+	// 尺寸必须在**打开之前**量。store.Open 会给每条连接下发 _journal_mode=WAL：对回滚日志
+	// 模式的老库那是一次持久变更，而且打开本身会立刻建出 -wal/-shm（≈32 KiB）。
+	// "你将要毁掉的东西"这一栏里的数字必须是对象的状态，不能是探针自己的脚印——
+	// Inspect 也是先量后开（见 inspect.go 的注释），两条路径同一个口径。
+	sizes, err := store.FileSizes(dbPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "purge: %v\n", err)
+		return 1
+	}
 	db, err := store.Open(dbPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "purge: %v\n", err)
@@ -368,12 +387,6 @@ func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.
 			return 1
 		}
 	}
-	sizes, err := store.FileSizes(dbPath)
-	if err != nil {
-		db.Close()
-		fmt.Fprintf(stderr, "purge: %v\n", err)
-		return 1
-	}
 	printPlan(stdout, before, sizes, dbPath, rawDir)
 
 	if !yes {
@@ -389,18 +402,30 @@ func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.
 		return 1
 	}
 
-	rep, err := scope.purge(db)
+	rep, purgeErr := purgeFn(db, scope)
 	// 句柄必须在核对之前关掉：核对的意义就是另开一个连接重读一遍。
 	closeErr := db.Close()
-	if err != nil {
-		fmt.Fprintf(stderr, "purge: %v\n", err)
+	if !rep.Committed {
+		// 事务没提交 = 一行都没删（回滚了）。此时一个数字都不能报——报了就是编造。
+		// 也可能是调用方给了个自相矛盾的报告（无错误却又没提交），那同样不许当成功处理。
+		fmt.Fprintln(stdout, "deletions: NOT committed (the delete transaction was rolled back; no rows were deleted)")
+		if purgeErr != nil {
+			fmt.Fprintf(stderr, "purge: %v\n", purgeErr)
+		} else {
+			fmt.Fprintln(stderr, "purge: internal error: the purge reported success without a committed transaction")
+		}
+		fmt.Fprintln(stdout, purgeBoundaryNote)
 		return 1
+	}
+	// 走到这里，行已经真的没了、且不可撤销。**不管后面出什么错，已提交的计数都必须打出来**：
+	// 这是操作者事后唯一能拿到的凭据，不能因为一次测量失败就跟着错误一起丢掉。
+	printPurgeReport(stdout, rep, sizes, purgeErr == nil)
+	if purgeErr != nil {
+		fmt.Fprintf(stderr, "purge: %v\n", purgeErr)
 	}
 	if closeErr != nil {
 		fmt.Fprintf(stderr, "purge: close %s: %v\n", dbPath, closeErr)
-		return 1
 	}
-	printPurgeReport(stdout, rep, sizes)
 
 	insp, inspErr := store.Inspect(dbPath, dataDir)
 	if inspErr != nil {
@@ -416,10 +441,10 @@ func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.
 	}
 
 	rowsAgree := printReadBack(stdout, insp, total, rep.DeletedRows, dbPath, rawDir)
-	freedAgree := printFreedCrossCheck(stdout, rep, sizes, insp)
+	freedAgree := printFreedCrossCheck(stdout, rep, sizes, insp, purgeErr == nil)
 	fmt.Fprintln(stdout, purgeBoundaryNote)
 
-	if !rowsAgree || !freedAgree || !rep.Compacted {
+	if purgeErr != nil || closeErr != nil || !rowsAgree || !freedAgree || !rep.Compacted {
 		return 1
 	}
 	return 0
@@ -441,13 +466,22 @@ func printPlan(w io.Writer, rows map[string]int64, sizes store.DBSizes, dbPath, 
 
 // printPurgeReport 打印清空进程的自报结果。标题里写清"self-reported"，是因为
 // 这一屏幕的数字与下面那块独立核对不是一回事，不能让人把自报当成验证。
-func printPurgeReport(w io.Writer, rep store.PurgeReport, before store.DBSizes) {
-	fmt.Fprintln(w, "deleted rows (self-reported by this process, before compaction; this is not the verification):")
+//
+// measured 说明尺寸测量是否成功：FreedBytes 只在测量成功时有意义，测量失败时它是 0，
+// 而 0 的含义是"没量到"，绝不能打印成"释放了 0 字节"。
+func printPurgeReport(w io.Writer, rep store.PurgeReport, before store.DBSizes, measured bool) {
+	fmt.Fprintln(w, "deletions: committed (irreversible) - rows removed by the transaction, counted before compaction")
+	fmt.Fprintln(w, "  (self-reported by this process; this is not the verification)")
 	for _, table := range sortedTables(rep.DeletedRows) {
 		fmt.Fprintf(w, "  %-14s %d\n", table, rep.DeletedRows[table])
 	}
-	fmt.Fprintf(w, "freed bytes: %d (db+wal+shm were %d bytes before; a negative value means the files grew)\n",
-		rep.FreedBytes, before.Total())
+	if measured {
+		fmt.Fprintf(w, "freed bytes: %d (db+wal were %d bytes before; a negative value means the files grew)\n",
+			rep.FreedBytes, before.DB+before.WAL)
+	} else {
+		fmt.Fprintln(w, "freed bytes: not reported (measuring the database after the purge failed; "+
+			"the sizes in the read-back below still say what is on disk)")
+	}
 	if rep.Compacted {
 		fmt.Fprintln(w, "compaction: ok (wal_checkpoint(TRUNCATE) + VACUUM + wal_checkpoint(TRUNCATE), outside any transaction)")
 		return
@@ -460,6 +494,11 @@ func printPurgeReport(w io.Writer, rep store.PurgeReport, before store.DBSizes) 
 // 一致性判据是 before - deleted == now：这三个数来自两个不同的观察者（清空进程自报的删除数、
 // 另一个连接重读的行数），对不上就说明其中一个在说谎或者中间有人动了数据。
 // 对不上时把两边的数字都打出来，不做任何"合并"或"修正"。
+//
+// meta 不在删除范围里，但它必须活着：清空之后 meta 为 0 意味着 schema_version 没了，
+// 下一次 serve 打开的就是一个没有版本的库。这不是"没删 meta"这一句话能盖过去的事，
+// 所以 meta 为 0 直接判核对失败——只管"删掉的表都归零了"而放过它，等于把最贵的一条约束
+// 交给测试去守。
 func printReadBack(w io.Writer, insp store.InspectReport, before, deleted map[string]int64, dbPath, rawDir string) bool {
 	agree := true
 	fmt.Fprintln(w, "independent read-back (a fresh connection opened by path, not the purge handle):")
@@ -467,6 +506,12 @@ func printReadBack(w io.Writer, insp store.InspectReport, before, deleted map[st
 		was, purged := deleted[table]
 		now := insp.Rows[table]
 		if !purged {
+			if now == 0 && table == "meta" {
+				agree = false
+				fmt.Fprintf(w, "  %-14s now %-7d but meta must never be empty: schema_version is gone: "+
+					"DISAGREEMENT (a later serve would open an unversioned database)\n", table, now)
+				continue
+			}
 			fmt.Fprintf(w, "  %-14s now %-7d (never purged)\n", table, now)
 			continue
 		}
@@ -495,18 +540,28 @@ func printReadBack(w io.Writer, insp store.InspectReport, before, deleted map[st
 // printFreedCrossCheck 用两次独立测量（清空前的 os.Stat 与核对时的 os.Stat）算一遍释放量，
 // 与清空进程自报的 FreedBytes 对照。
 //
-// 两者的观察窗口差一点点：清空进程量"之后"时它的连接还开着（-shm 在场），
-// 核对时库已被干净关闭（-shm 已删），所以允许 64 KiB 的偏差；超出就报 DISAGREEMENT。
-// 允许偏差不等于悄悄对齐：两个数字总是都打出来。
-func printFreedCrossCheck(w io.Writer, rep store.PurgeReport, before store.DBSizes, insp store.InspectReport) bool {
-	nowTotal := insp.DBBytes + insp.WALBytes + insp.SHMBytes
-	measured := before.Total() - nowTotal
-	fmt.Fprintf(w, "freed bytes cross-check: purge reported %d, before-after sizes say %d (before %d, after %d)\n",
-		rep.FreedBytes, measured, before.Total(), nowTotal)
-	const tolerance = 64 << 10
-	if diff := rep.FreedBytes - measured; diff > tolerance || diff < -tolerance {
+// 两边数的是**同一组文件**：db + -wal，不含 -shm。理由是 -shm 只在有连接打开时存在
+// （清空进程量"之后"时它在，核对量的时候库已干净关闭、它已被删），把它算进来会让自报数
+// 天生比核对数多约 32 KiB——那正是上一轮"容差 64 KiB 恰好是偏差的两倍"的来源。
+// 换成同一口径之后，剩下的偏差只可能来自"打开库本身产生的一个 WAL 帧"（实测 4152 字节：
+// WAL 头 + 一帧），所以容差取 8 KiB 就够了，而不是 64 KiB。
+//
+// measured 为 false（清空进程没量到尺寸）时不做对照：0 不是"释放了 0"，
+// 拿它去比只会伪造一个一致或不一致出来。
+func printFreedCrossCheck(w io.Writer, rep store.PurgeReport, before store.DBSizes, insp store.InspectReport, measured bool) bool {
+	if !measured {
+		fmt.Fprintln(w, "freed bytes cross-check: skipped, the purge could not measure the database after deleting")
+		return true
+	}
+	beforeTotal := before.DB + before.WAL
+	afterTotal := insp.DBBytes + insp.WALBytes
+	measuredBytes := beforeTotal - afterTotal
+	fmt.Fprintf(w, "freed bytes cross-check (db+wal on both sides): purge reported %d, before-after sizes say %d "+
+		"(before %d, after %d)\n", rep.FreedBytes, measuredBytes, beforeTotal, afterTotal)
+	const tolerance = 8 << 10
+	if diff := rep.FreedBytes - measuredBytes; diff > tolerance || diff < -tolerance {
 		fmt.Fprintf(w, "  DISAGREEMENT: the two measurements differ by %d bytes, more than the %d byte tolerance "+
-			"for the -shm file that a clean close removes\n", diff, tolerance)
+			"for the one WAL frame that opening the database can add\n", diff, tolerance)
 		return false
 	}
 	return true

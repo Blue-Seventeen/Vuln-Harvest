@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,21 @@ import (
 	"github.com/Blue-Seventeen/vuln-harvest/internal/httpreq"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
 )
+
+// assertLabelledCount 断言输出里有一行"表名 + 该表的行数"。
+//
+// 逐行比整行，而不是 strings.Contains(out, "3")：后者能匹配任何出现过的数字，
+// 计划里少打一张表的行数、或者把 request 的数打到 run 那一行上，它都会照样通过。
+func assertLabelledCount(t *testing.T, out, table string, want int64) {
+	t.Helper()
+	wantLine := fmt.Sprintf("%-14s %d", table, want)
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) == wantLine {
+			return
+		}
+	}
+	t.Fatalf("output has no line %q (table %s = %d):\n%s", wantLine, table, want, out)
+}
 
 // withDataDir 把 purge 的数据目录指向临时目录。
 //
@@ -120,23 +137,45 @@ func TestPurgeWithoutYesRefusesAndKeepsData(t *testing.T) {
 	withDataDir(t, dir)
 	dbPath := seedCLIDB(t, dir, 3)
 
+	// 计划里的尺寸必须是**打开之前**的真实尺寸。测试先自己量一遍：如果 CLI 先 Open 再量，
+	// 它会量到自己刚建出来的 -shm（32768 字节），而这行断言就会红。
+	sizes, err := store.FileSizes(dbPath)
+	if err != nil {
+		t.Fatalf("sizes: %v", err)
+	}
+	if sizes.SHM != 0 || sizes.WAL != 0 {
+		t.Fatalf("fixture should be cleanly closed (db only), got wal=%d shm=%d", sizes.WAL, sizes.SHM)
+	}
+
 	code, stdout, stderr := runPurgeCLI(t, "--all")
 	if code == 0 {
-		t.Fatalf("purge without -yes must exit non-zero, got 0 (stdout %q)", stdout)
+		t.Fatalf("purge without --yes must exit non-zero, got 0 (stdout %q)", stdout)
 	}
 	if code == 2 {
-		t.Fatalf("purge without -yes is a refusal (1), not a usage error (2); stderr %q", stderr)
+		t.Fatalf("purge without --yes is a refusal (1), not a usage error (2); stderr %q", stderr)
 	}
 	for _, want := range []string{
 		"data dir: " + dir,
 		"database: " + dbPath,
-		"request",
-		"3", // 计划里点名的行数
-		"run",
 		"--yes",
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("plan output missing %q:\n%s", want, stdout)
+		}
+	}
+	// 点名的行数必须逐表对上，而不是"输出里出现过 3 这个数字"。
+	assertLabelledCount(t, stdout, "request", 3)
+	assertLabelledCount(t, stdout, "run", 3)
+	assertLabelledCount(t, stdout, "finding", 0)
+	assertLabelledCount(t, stdout, "finding_event", 0)
+	// 三个文件的尺寸行（纠正 2 要求计划里给出库文件大小与解析到的路径）。
+	for _, want := range []string{
+		fmt.Sprintf("  db  %12d  %s", sizes.DB, dbPath),
+		fmt.Sprintf("  wal %12d  %s-wal", sizes.WAL, dbPath),
+		fmt.Sprintf("  shm %12d  %s-shm", sizes.SHM, dbPath),
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("plan must print the real file sizes; missing %q:\n%s", want, stdout)
 		}
 	}
 	if !strings.Contains(stdout, "no rows were deleted") {
@@ -251,5 +290,156 @@ func TestPurgeRefusesWhenDatabaseIsMissing(t *testing.T) {
 	}
 	if _, err := store.FileSizes(filepath.Join(dir, "vh.db")); err == nil {
 		t.Fatalf("purge created %s", filepath.Join(dir, "vh.db"))
+	}
+}
+
+// TestPurgePrintsCommittedCountsWhenPurgeFailsAfterCommit 覆盖本轮最重要的一条：
+// 删除已经提交、随后量尺寸失败时，CLI **必须**把已提交的行数打出来。
+//
+// 之前的行为是"打印错误、丢掉报告"：行不可撤销地没了，而操作者只看到一个错误，
+// 连"删了多少"都不知道——那份报告是清空命令唯一的价值，不能跟着错误一起被吞掉。
+//
+// 注入点：purgeFn 先做一次真实清空，然后把报告原样返回、附上一个"测量失败"的错误，
+// 这正是 store 里 post-commit 失败时的形状（Committed=true + 真实计数 + 错误）。
+func TestPurgePrintsCommittedCountsWhenPurgeFailsAfterCommit(t *testing.T) {
+	dir := t.TempDir()
+	withDataDir(t, dir)
+	seedCLIDB(t, dir, 3)
+
+	orig := purgeFn
+	purgeFn = func(db *sql.DB, scope purgeScope) (store.PurgeReport, error) {
+		rep, err := scope.purge(db)
+		if err != nil {
+			return rep, err
+		}
+		rep.FreedBytes = 0 // 没量到尺寸
+		return rep, errors.New("deletions are committed, but measuring them failed: injected")
+	}
+	t.Cleanup(func() { purgeFn = orig })
+
+	code, stdout, stderr := runPurgeCLI(t, "--all", "--yes")
+	if code == 0 {
+		t.Fatalf("a failed purge must exit non-zero even though the deletes committed (stdout %q)", stdout)
+	}
+	// 已提交的计数必须逐表出现，而且要说清"已提交、不可撤销"。
+	assertLabelledCount(t, stdout, "request", 3)
+	assertLabelledCount(t, stdout, "run", 3)
+	if !strings.Contains(stdout, "committed (irreversible)") {
+		t.Fatalf("output must say the deletions are committed and irreversible:\n%s", stdout)
+	}
+	if !strings.Contains(stdout, "freed bytes: not reported") {
+		t.Fatalf("an unmeasured freed byte count must not be printed as a number:\n%s", stdout)
+	}
+	// 错误本身仍然要出现在 stderr 上（报告与错误并存，不是二选一）。
+	if !strings.Contains(stderr, "injected") {
+		t.Fatalf("the error must still be reported on stderr, got %q", stderr)
+	}
+	// 核对也照做：行确实没了，所以 read-back 会说 agree。
+	if !strings.Contains(stdout, "independent read-back") {
+		t.Fatalf("the read-back must still run after a post-commit error:\n%s", stdout)
+	}
+	insp := inspectRows(t, dir)
+	if got := insp.Rows["request"]; got != 0 {
+		t.Fatalf("the injected purge did delete for real: request = %d, want 0", got)
+	}
+}
+
+// TestPurgeReportsNotCommittedWhenTheTransactionFails 是上一条的镜像，走的是真实 store 路径：
+// 用一条 BEFORE DELETE 触发器把 run 的删除打成失败，整笔删除因此回滚。
+// 此时 CLI 必须说"没有提交、一行都没删"，并且一个删除行数都不许报。
+func TestPurgeReportsNotCommittedWhenTheTransactionFails(t *testing.T) {
+	dir := t.TempDir()
+	withDataDir(t, dir)
+	dbPath := seedCLIDB(t, dir, 2)
+
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TRIGGER t9_block_run_delete BEFORE DELETE ON run
+		BEGIN SELECT RAISE(ABORT, 'injected: run delete blocked'); END`); err != nil {
+		db.Close()
+		t.Fatalf("create trigger: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	code, stdout, stderr := runPurgeCLI(t, "--all", "--yes")
+	if code == 0 {
+		t.Fatalf("a rolled-back purge must exit non-zero (stdout %q)", stdout)
+	}
+	if !strings.Contains(stdout, "NOT committed") {
+		t.Fatalf("output must say the deletions were not committed:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "committed (irreversible)") {
+		t.Fatalf("a rolled-back purge must not claim a commit:\n%s", stdout)
+	}
+	if !strings.Contains(stderr, "injected") {
+		t.Fatalf("the error must be reported on stderr, got %q", stderr)
+	}
+	// 数据一行不少：这是"回滚真的发生了"的证据，也是"没报行数"的正当理由。
+	if got := inspectRows(t, dir).Rows["request"]; got != 2 {
+		t.Fatalf("after the failed purge request = %d, want 2 (rolled back)", got)
+	}
+}
+
+// TestPurgeVerificationFailsWhenSchemaVersionIsGone 把"meta 必须活下来"从测试约定变成
+// 运行期的核对项：库里的 meta 已经被清空时，全清之后的 read-back 必须判失败。
+//
+// 之前这一行只会打印 "(never purged)" 并照常 exit 0——最贵的一条约束（下次 serve 不能
+// 看到一个没有版本的库）只由测试守着，运行期假装没看见。
+func TestPurgeVerificationFailsWhenSchemaVersionIsGone(t *testing.T) {
+	dir := t.TempDir()
+	withDataDir(t, dir)
+	dbPath := seedCLIDB(t, dir, 1)
+
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := db.Exec(`DELETE FROM meta`); err != nil {
+		db.Close()
+		t.Fatalf("delete meta: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	code, stdout, _ := runPurgeCLI(t, "--all", "--yes")
+	if code == 0 {
+		t.Fatalf("a database whose schema_version vanished must fail verification (stdout %q)", stdout)
+	}
+	if !strings.Contains(stdout, "schema_version is gone") {
+		t.Fatalf("the read-back must name the missing schema_version:\n%s", stdout)
+	}
+	if insp := inspectRows(t, dir); insp.Rows["meta"] != 0 {
+		t.Fatalf("fixture wants an empty meta, got %+v", insp.Rows)
+	}
+}
+
+// TestPurgeMissingRunIsANoOp 钉住一个刻意的决定：--run 指向不存在的 run 时，
+// 四张表都删 0 行、退出码 0（可重复执行优先于"手误保护"，因为计划已经先把 0 打给操作者看了）。
+//
+// 这不是"随便写写"的行为——它决定了一个 typo 是静默成功还是显式报错。钉住它，
+// 将来谁要改成 error，就必须先改这条测试，而不是悄悄改掉线上语义。
+func TestPurgeMissingRunIsANoOp(t *testing.T) {
+	dir := t.TempDir()
+	withDataDir(t, dir)
+	seedCLIDB(t, dir, 2)
+
+	code, stdout, stderr := runPurgeCLI(t, "--run", "999", "--yes")
+	if code != 0 {
+		t.Fatalf("purging a missing run is a documented no-op, exit = %d (stdout %q, stderr %q)", code, stdout, stderr)
+	}
+	assertLabelledCount(t, stdout, "request", 0)
+	assertLabelledCount(t, stdout, "run", 0)
+	if !strings.Contains(stdout, "committed (irreversible)") {
+		t.Fatalf("an empty purge still commits an (empty) transaction:\n%s", stdout)
+	}
+	// 别的 run 一行不少。
+	insp := inspectRows(t, dir)
+	if insp.Rows["request"] != 2 || insp.Rows["run"] != 2 {
+		t.Fatalf("purging a missing run touched other runs: %+v", insp.Rows)
 	}
 }

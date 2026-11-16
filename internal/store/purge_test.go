@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -96,6 +97,9 @@ func TestPurgeRunRemovesOnlyThatRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("purge run %d: %v", drop, err)
 	}
+	if !rep.Committed {
+		t.Fatalf("report must say the delete transaction committed: %+v", rep)
+	}
 	want := map[string]int64{"finding_event": 1, "finding": 1, "request": 1, "run": 1}
 	for table, n := range want {
 		if got := rep.DeletedRows[table]; got != n {
@@ -160,6 +164,9 @@ func TestPurgeAllEmptiesDataAndKeepsSchemaVersion(t *testing.T) {
 	rep, err := PurgeAll(db)
 	if err != nil {
 		t.Fatalf("purge all: %v", err)
+	}
+	if !rep.Committed {
+		t.Fatalf("report must say the delete transaction committed: %+v", rep)
 	}
 	if got := rep.DeletedRows["request"]; got != 3 {
 		t.Fatalf("deleted request = %d, want 3 (%v)", got, rep.DeletedRows)
@@ -241,6 +248,9 @@ func TestPurgeAllReclaimsFileSpace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("purge all: %v", err)
 	}
+	if !rep.Committed {
+		t.Fatalf("report must say the delete transaction committed: %+v", rep)
+	}
 	if !rep.Compacted {
 		t.Fatalf("compaction did not run: CompactErr=%q", rep.CompactErr)
 	}
@@ -257,22 +267,23 @@ func TestPurgeAllReclaimsFileSpace(t *testing.T) {
 		t.Fatalf("inspect: %v", err)
 	}
 	after := DBSizes{DB: insp.DBBytes, WAL: insp.WALBytes, SHM: insp.SHMBytes}
-	freed := before.Total() - after.Total()
+	// 口径与 PurgeReport.FreedBytes 一致：db + -wal（不含 -shm，它只在有连接打开时存在）。
+	freed := durableBytes(before) - durableBytes(after)
 	const minFreed = 800 << 10 // 800 KiB：留足余量，但只要回收没生效就必定失败
-	t.Logf("sizes: before db=%d wal=%d shm=%d total=%d; after db=%d wal=%d shm=%d total=%d; freed=%d; report FreedBytes=%d",
-		before.DB, before.WAL, before.SHM, before.Total(),
-		after.DB, after.WAL, after.SHM, after.Total(), freed, rep.FreedBytes)
+	t.Logf("sizes: before db=%d wal=%d shm=%d durable=%d; after db=%d wal=%d shm=%d durable=%d; freed=%d; report FreedBytes=%d",
+		before.DB, before.WAL, before.SHM, durableBytes(before),
+		after.DB, after.WAL, after.SHM, durableBytes(after), freed, rep.FreedBytes)
 	if freed < minFreed {
-		t.Fatalf("space not reclaimed: before %d bytes, after %d bytes, freed %d (want >= %d)",
-			before.Total(), after.Total(), freed, minFreed)
+		t.Fatalf("space not reclaimed: before %d durable bytes, after %d, freed %d (want >= %d)",
+			durableBytes(before), durableBytes(after), freed, minFreed)
 	}
-	if after.Total() > 1<<20 {
-		t.Fatalf("after purge the three files still hold %d bytes, want well under 1 MiB", after.Total())
+	if durableBytes(after) > 1<<20 {
+		t.Fatalf("after purge db+wal still hold %d bytes, want well under 1 MiB", durableBytes(after))
 	}
 
-	// PurgeReport 自报的释放量必须与两次实测的差一致（容差 64 KiB：
-	// 关库会删掉 -wal/-shm，重开又会建新的，尾部那几个页不值得让断言变脆）。
-	if diff := rep.FreedBytes - freed; diff > 64<<10 || diff < -(64<<10) {
+	// PurgeReport 自报的释放量必须与两次独立实测一致。两边数的是同一组文件（db+wal），
+	// 所以容差可以很小：8 KiB 只用来吸收"打开库本身写出的那一个 WAL 帧"（实测 4152 字节）。
+	if diff := rep.FreedBytes - freed; diff > 8<<10 || diff < -(8<<10) {
 		t.Fatalf("FreedBytes = %d, but real sizes say %d (diff %d)", rep.FreedBytes, freed, diff)
 	}
 }
@@ -342,6 +353,241 @@ func TestPurgeAllReclaimsSpaceWithoutAutoVacuum(t *testing.T) {
 	if freed := before.Total() - after.Total(); freed < minFreed {
 		t.Fatalf("space not reclaimed on an auto_vacuum=NONE database: before %d, after %d, freed %d (want >= %d); "+
 			"this is what a skipped VACUUM looks like", before.Total(), after.Total(), freed, minFreed)
+	}
+}
+
+// TestPurgeAllReportsCommittedRowsWhenMeasurementFails 覆盖清空最危险的一条路径：
+// 删除事务已经提交（行真的没了、不可撤销），随后量尺寸失败。
+//
+// 此时的契约是：**报告必须带着已提交的计数一起返回**，错误只是补充说明，不能取代计数。
+// 一个把计数丢掉、只留一个错误的实现，会让操作者在数据已经消失之后拿不到任何行数证据——
+// 而这正是清空命令唯一的价值。
+func TestPurgeAllReportsCommittedRowsWhenMeasurementFails(t *testing.T) {
+	dir := t.TempDir()
+	db, dbPath := openTestDBIn(t, dir)
+
+	for i := 0; i < 3; i++ {
+		runID, err := EnsureRun(db, "url", fmt.Sprintf("m%d", i))
+		if err != nil {
+			t.Fatalf("ensure run: %v", err)
+		}
+		seedRun(t, db, runID, fmt.Sprintf("/m%d", i))
+	}
+
+	orig := measureFiles
+	calls := 0
+	measureFiles = func(db *sql.DB) (DBSizes, error) {
+		calls++
+		if calls > 1 { // 第一次（删之前）正常，第二次（删之后）失败
+			return DBSizes{}, errors.New("injected: measurement failed after the delete was committed")
+		}
+		return orig(db)
+	}
+	t.Cleanup(func() { measureFiles = orig })
+
+	rep, err := PurgeAll(db)
+	if err == nil {
+		t.Fatalf("want an error from the post-commit measurement, got nil")
+	}
+	if !strings.Contains(err.Error(), "committed") {
+		t.Fatalf("the error must say the deletions are already committed, got %v", err)
+	}
+	if !rep.Committed {
+		t.Fatalf("report must say the transaction was committed: %+v", rep)
+	}
+	if got := rep.DeletedRows["request"]; got != 3 {
+		t.Fatalf("committed deletion count lost: DeletedRows = %v, want request=3", rep.DeletedRows)
+	}
+	if got := rep.DeletedRows["run"]; got != 3 {
+		t.Fatalf("committed deletion count lost: DeletedRows = %v, want run=3", rep.DeletedRows)
+	}
+	// 独立证据：行真的没了，所以这份计数不是自说自话。
+	if err := db.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	insp, err := Inspect(dbPath, dir)
+	if err != nil {
+		t.Fatalf("inspect: %v", err)
+	}
+	if got := insp.Rows["request"]; got != 0 {
+		t.Fatalf("inspect request = %d, want 0 (the delete was committed)", got)
+	}
+	if got := insp.Rows["meta"]; got != 1 {
+		t.Fatalf("inspect meta = %d, want 1", got)
+	}
+}
+
+// TestPurgeAllRolledBackDeletesAreNotReported 是上一条的镜像：事务没提交，就一行也没删，
+// 报告里绝不能出现任何行数。
+//
+// 手法是不加任何生产代码钩子——用一条 BEFORE DELETE 触发器把 run 的删除打成失败。
+// 此时 finding_event/finding/request 已经在这个事务里删过了，只有回滚能救回来：
+// 所以这条测试同时证明了两件事——(a) 计数只在提交后才交出去；(b) 失败的事务确实回滚了。
+func TestPurgeAllRolledBackDeletesAreNotReported(t *testing.T) {
+	dir := t.TempDir()
+	db, _ := openTestDBIn(t, dir)
+
+	for i := 0; i < 3; i++ {
+		runID, err := EnsureRun(db, "url", fmt.Sprintf("r%d", i))
+		if err != nil {
+			t.Fatalf("ensure run: %v", err)
+		}
+		seedRun(t, db, runID, fmt.Sprintf("/r%d", i))
+	}
+	if _, err := db.Exec(`CREATE TRIGGER t9_block_run_delete BEFORE DELETE ON run
+		BEGIN SELECT RAISE(ABORT, 'injected: run delete blocked'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	rep, err := PurgeAll(db)
+	if err == nil {
+		t.Fatalf("want the delete to fail, got nil")
+	}
+	if rep.Committed {
+		t.Fatalf("report claims a commit for a transaction that failed: %+v", rep)
+	}
+	if len(rep.DeletedRows) != 0 {
+		t.Fatalf("rolled-back deletions must not be reported, got DeletedRows = %v", rep.DeletedRows)
+	}
+	// 回滚必须真的发生：所有行都还在。
+	for _, table := range []string{"request", "finding", "finding_event", "run"} {
+		if n := countRows(t, db, table); n != 3 {
+			t.Fatalf("after the failed purge, %s = %d, want 3 (the transaction must be rolled back)", table, n)
+		}
+	}
+}
+
+// TestPurgeAllReportsCompactionFailure 覆盖 Compacted=false 这一支：纠正 4 要求
+// "压缩不成要如实记录原因、并且照样返回行数"，但此前每个测试都断言 Compacted=true。
+//
+// 手法：另一个连接持有一个打开的读事务（读快照），WAL 就无法被截断，于是
+// PRAGMA wal_checkpoint(TRUNCATE) 返回 busy=1。这不是人造的钩子，而是真实的并发读者场景
+// （例如把库放进 DB 浏览器里看着的时候执行清空）。
+func TestPurgeAllReportsCompactionFailure(t *testing.T) {
+	dir := t.TempDir()
+	db, dbPath := openTestDBIn(t, dir)
+
+	runID, err := EnsureRun(db, "url", "busy")
+	if err != nil {
+		t.Fatalf("ensure run: %v", err)
+	}
+	seedRun(t, db, runID, "/busy")
+
+	// 第二个连接：打开一个读事务并真的读一次，持有快照不放。
+	reader, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open reader: %v", err)
+	}
+	defer reader.Close()
+	reader.SetMaxOpenConns(1)
+	tx, err := reader.Begin()
+	if err != nil {
+		t.Fatalf("begin read tx: %v", err)
+	}
+	defer tx.Rollback()
+	var seen int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM request`).Scan(&seen); err != nil {
+		t.Fatalf("read snapshot: %v", err)
+	}
+	if seen != 1 {
+		t.Fatalf("reader sees %d requests, want 1", seen)
+	}
+
+	rep, err := PurgeAll(db)
+	if err != nil {
+		t.Fatalf("purge must not fail just because compaction cannot run: %v", err)
+	}
+	if rep.Compacted {
+		t.Fatalf("compaction must report failure while a reader holds a snapshot: %+v", rep)
+	}
+	if rep.CompactErr == "" {
+		t.Fatalf("Compacted=false must carry the reason")
+	}
+	if !strings.Contains(rep.CompactErr, "busy") {
+		t.Fatalf("CompactErr should name the busy checkpoint, got %q", rep.CompactErr)
+	}
+	if !rep.Committed {
+		t.Fatalf("the deletes are committed even though compaction failed: %+v", rep)
+	}
+	if got := rep.DeletedRows["request"]; got != 1 {
+		t.Fatalf("rows must still be reported when compaction fails: DeletedRows = %v", rep.DeletedRows)
+	}
+}
+
+// TestPurgeTableListsCoverEveryTable 是"检查看得见被检查对象"的机械守卫。
+//
+// purgeTableOrder（删什么）与 inspectTables（核什么）是两份手写的表名清单：两份都在 v1 里
+// 写对了，但 v2 新加一张表时，它既不会被删、也不会被数——于是核对仍然会说 "agree"，
+// 而那张表的数据一直躺在库里。这个项目已经四次栽在"检查看不见自己要检查的东西"上（见
+// progress.md），所以这里把它钉成测试：库里的每一张表必须要么在删除清单里，
+// 要么在显式的"幸存者清单"里（并且写清为什么它能活）。
+func TestPurgeTableListsCoverEveryTable(t *testing.T) {
+	db := openTestDB(t)
+
+	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`)
+	if err != nil {
+		t.Fatalf("list tables: %v", err)
+	}
+	defer rows.Close()
+	var existing []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan table name: %v", err)
+		}
+		existing = append(existing, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("list tables: %v", err)
+	}
+	if len(existing) == 0 {
+		t.Fatal("no tables found: the schema did not migrate")
+	}
+
+	// 幸存者：保留是刻意的，理由必须写在这里。
+	survivors := map[string]string{
+		"meta":            "schema_version must survive a purge",
+		"sqlite_sequence": "AUTOINCREMENT counters; holding no captured data and keeping ids from being reused",
+	}
+	purged := make(map[string]bool, len(purgeTableOrder))
+	for _, table := range purgeTableOrder {
+		purged[table] = true
+	}
+
+	for _, name := range existing {
+		if purged[name] {
+			continue
+		}
+		if why, ok := survivors[name]; ok {
+			if why == "" {
+				t.Fatalf("table %q is listed as a survivor without a reason", name)
+			}
+			continue
+		}
+		t.Fatalf("table %q is neither in purgeTableOrder nor an explicitly listed survivor: "+
+			"add it to purgeTableOrder (and to inspectTables so the read-back can see it), or list it as a survivor with a reason", name)
+	}
+	// 反向：删除清单里的每个名字都必须是真的表（防手误、防改名后静默失效）。
+	for _, table := range purgeTableOrder {
+		found := false
+		for _, name := range existing {
+			if name == table {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("purgeTableOrder names %q, which is not a table in this database", table)
+		}
+	}
+	// 核对清单必须覆盖删除清单：少一张表，核对就看不见那张表被删干净了没有。
+	inspected := make(map[string]bool, len(inspectTables))
+	for _, table := range inspectTables {
+		inspected[table] = true
+	}
+	for _, table := range purgeTableOrder {
+		if !inspected[table] {
+			t.Fatalf("purgeTableOrder purges %q but inspectTables never counts it: the read-back could not verify it", table)
+		}
 	}
 }
 

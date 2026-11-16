@@ -20,15 +20,33 @@ var purgeTableOrder = []string{"finding_event", "finding", "request", "run"}
 // 它刻意不是验证。一个把删除数与释放量都算错的进程，自报也会自洽；验证只能来自
 // 另一个观察者——关掉句柄、按路径重开、数一遍行、量一遍文件（见 Inspect）。
 //
-// FreedBytes 由**真实文件尺寸**的差得出（db + -wal + -shm），而不是 page_count * page_size。
-// 它可能为负：那说明三个文件反而变大了（例如压缩失败、WAL 长出来了），
-// 负数照样如实报出来，不做截断——把 -5000 报成 0 就是一次漂亮的谎言。
+// 三件事必须能被调用方分开判断，否则一次清空失败时，操作者就失去了唯一的凭据：
+//
+//   - Committed：删除事务是否真的提交了。为 false 时 DeletedRows 一定是空的——
+//     没提交的事务什么都没删（回滚了），此时报出任何行数都是编造。
+//   - Compacted/CompactErr：压缩有没有做成（没做成不等于没删成）。
+//   - FreedBytes 只有当 PurgeRun/PurgeAll 返回 nil 错误时才有意义：尺寸测量失败时
+//     这个字段是 0，含义是"没量到"，不是"没释放"。调用方不能用 0 当结论。
+//
+// FreedBytes 由**真实文件尺寸**的差得出，不是 page_count * page_size；统计的是
+// db + -wal 这两份**持久**文件（见 durableBytes：-shm 是会话期索引文件，只在有连接
+// 打开时存在，把它算进来会让"释放了多少"取决于谁在看）。它可能为负：那说明文件反而
+// 变大了（例如压缩失败、WAL 长出来了），负数照样如实报出来，不做截断——
+// 把 -5000 报成 0 就是一次漂亮的谎言。
 type PurgeReport struct {
 	DeletedRows map[string]int64
 	FreedBytes  int64
+	Committed   bool   // false 表示删除事务没有提交，DeletedRows 因此为空
 	Compacted   bool   // false 表示压缩没做成
 	CompactErr  string // 没做成的原因，Compacted 为 true 时为空
 }
+
+// durableBytes 是"数据在磁盘上占了多少"的口径：主库文件 + WAL。
+//
+// 不含 -shm（WAL 的共享内存索引）：它只在有连接打开时存在，清空进程量得到、关库之后
+// 量的却是 0，于是同一个动作会因为"谁在量"差出约 32 KiB。要让自报数与独立核对能直接比大小，
+// 两边必须数同一组文件。
+func durableBytes(s DBSizes) int64 { return s.DB + s.WAL }
 
 // PurgeRun 删除某个 run 及其全部下级数据：finding_event → finding → request → run。
 //
@@ -67,59 +85,77 @@ func CountRun(db *sql.DB, runID int64) (map[string]int64, error) {
 // CountAll 数出整库四张表的行数，不动任何数据。
 func CountAll(db *sql.DB) (map[string]int64, error) { return countScoped(db, 0) }
 
+// measureFiles 量出主库文件与两个伴生文件的尺寸（PRAGMA database_list → FileSizes）。
+//
+// 留成变量只为了一个测试：制造"删除已经提交、随后量尺寸却失败"的情形。那是清空命令最危险的
+// 分支——行已经不在了、无法撤销，而报告必须仍然说出这件事实。测试不能并行跑（会共享这个变量）。
+var measureFiles = mainFileSizes
+
 // purge 是 PurgeRun/PurgeAll 的共同实现：量尺寸 → 在一个事务里删 → 压缩 → 再量尺寸。
+//
+// 提交是唯一的分界线。提交之前的任何失败都意味着"一行都没删"（事务回滚），此时返回的
+// PurgeReport 里 Committed=false、DeletedRows 为空；提交之后行就真的没了，从那一刻起的
+// 任何失败都**带着**已提交的计数一起返回，绝不把证据丢掉。
 //
 // runID == 0 表示不限范围（整库）。这一个哨兵值只活在包内部，对调用方是两个具名函数。
 func purge(db *sql.DB, runID int64) (PurgeReport, error) {
-	rep := PurgeReport{DeletedRows: make(map[string]int64, len(purgeTableOrder))}
+	var rep PurgeReport
 
-	before, err := mainFileSizes(db)
+	before, err := measureFiles(db)
 	if err != nil {
-		return rep, fmt.Errorf("measure before purge: %w", err)
+		return rep, fmt.Errorf("measure before purge (nothing was deleted): %w", err)
 	}
-	if err := deleteScoped(db, runID, rep.DeletedRows); err != nil {
+	deleted, err := deleteScoped(db, runID)
+	if err != nil {
+		// deleteScoped 只在 Commit 成功之后才交回计数，所以这里 rep 保持"没删"。
 		return rep, err
 	}
+	// —— 分界线：事务已经提交，行真的没了。——
+	rep.Committed = true
+	rep.DeletedRows = deleted
+
 	// 压缩失败不中止：行已经删了，报告仍然有意义。失败原因如实记进 CompactErr，
 	// 由调用方决定怎么呈现——这里既不改写成成功，也不悄悄重试。
 	rep.Compacted, rep.CompactErr = compact(db)
-	after, err := mainFileSizes(db)
+	after, err := measureFiles(db)
 	if err != nil {
-		return rep, fmt.Errorf("measure after purge: %w", err)
+		return rep, fmt.Errorf("deletions are committed, but measuring them failed: %w", err)
 	}
 	// 正的差值才是"释放"。反过来的减法会得到一个漂亮的负数，看起来像"什么都没省"。
-	rep.FreedBytes = before.Total() - after.Total()
+	rep.FreedBytes = durableBytes(before) - durableBytes(after)
 	return rep, nil
 }
 
-// deleteScoped 在一个事务里按 purgeTableOrder 删除。
+// deleteScoped 在一个事务里按 purgeTableOrder 删除，**提交成功之后**才交回行数。
 //
-// 一个事务的理由：半途失败时不会有"finding 没了但 request 还在"的中间态落盘，
-// 读者不必从回滚去推断清空到底做完了没有。
-func deleteScoped(db *sql.DB, runID int64, out map[string]int64) error {
+// 两个约束都在保护同一件事：报告不能声称删掉了被回滚的行。
+//   - 计数先收在本地 map 里，Commit 成功才 return（中途失败就什么都没交回去）；
+//   - 一个事务覆盖四张表：半途失败时不会有"finding 没了但 request 还在"的中间态落盘。
+func deleteScoped(db *sql.DB, runID int64) (map[string]int64, error) {
 	tx, err := db.Begin()
 	if err != nil {
-		return fmt.Errorf("begin purge: %w", err)
+		return nil, fmt.Errorf("begin purge: %w", err)
 	}
 	// 提交成功后再 Rollback 是空操作；这里只用于失败路径。
 	defer func() { _ = tx.Rollback() }()
 
+	counts := make(map[string]int64, len(purgeTableOrder))
 	for _, table := range purgeTableOrder {
 		where, args := scopeWhere(table, runID)
 		res, err := tx.Exec("DELETE FROM "+table+where, args...)
 		if err != nil {
-			return fmt.Errorf("purge %s: %w", table, err)
+			return nil, fmt.Errorf("purge %s: %w", table, err)
 		}
 		n, err := res.RowsAffected()
 		if err != nil {
-			return fmt.Errorf("purge %s: rows affected: %w", table, err)
+			return nil, fmt.Errorf("purge %s: rows affected: %w", table, err)
 		}
-		out[table] = n
+		counts[table] = n
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit purge: %w", err)
+		return nil, fmt.Errorf("commit purge (nothing was deleted): %w", err)
 	}
-	return nil
+	return counts, nil
 }
 
 // countScoped 与 deleteScoped 共用同一份范围映射：数的和删的必须是同一个范围，
@@ -162,6 +198,13 @@ func scopeWhere(table string, runID int64) (string, []any) {
 // 折回主库并清空 WAL；VACUUM 重写整库、消除碎片；第二次 checkpoint 把 VACUUM 写出来的页面
 // 折回主库并把 WAL 截到 0——少了这一步，紧接着量到的"释放字节数"里会混着一份刚写出来的 WAL，
 // 数字对操作者就没有意义了。
+//
+// 关于 VACUUM 到底有没有用，实测结论要写在这里，免得下一个人以为它是死代码：
+// **对本产品自己建的库（auto_vacuum=FULL，建库时就写进文件头），VACUUM 的边际贡献是 0 字节**——
+// 那种库在每次提交时就把空闲页挪到文件尾并截断（变异测试：把这条 VACUUM 删掉，
+// TestPurgeAllReclaimsFileSpace 依旧通过，前后都是 13 页）。VACUUM 真正承重的是
+// **不是本产品建的库**（auto_vacuum=NONE 的老库）：那种库只在 VACUUM 时才回收空间，
+// 见 TestPurgeAllReclaimsSpaceWithoutAutoVacuum（删掉这条 VACUUM 它必红）。
 //
 // 任何一步失败都返回 (false, 原因)，而不是吞掉或重试：并发读者、被占用的文件都会让这两条
 // PRAGMA 做不成事，而"没压缩成"与"压缩了"对用户是两个不同的结论，不允许含糊。
