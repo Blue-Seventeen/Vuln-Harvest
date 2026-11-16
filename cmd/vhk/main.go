@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/config"
 )
@@ -23,6 +24,13 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cannot resolve data dir: %v\n", err)
 		os.Exit(1)
+	}
+	// 退回用户主目录时必须在 stderr 明确提示，stdout 的正常输出保持不变。
+	if candidate := filepath.Join(filepath.Dir(exe), "data"); dataDir != candidate {
+		fmt.Fprintf(os.Stderr, "warning: exe-sibling data dir unusable, fell back to %s\n", dataDir)
+		if reason := config.LastFallbackReason(); reason != nil {
+			fmt.Fprintf(os.Stderr, "warning: reason: %v\n", reason)
+		}
 	}
 	fmt.Println("data dir:", dataDir)
 }
