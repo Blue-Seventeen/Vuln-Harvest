@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -19,6 +20,39 @@ func openTestDB(t *testing.T) *sql.DB {
 	return db
 }
 
+// assertPragmas 断言这条连接上的四个 PRAGMA 都是生效值。
+// 对**新建连接**调用它才有意义：同一条设置过 PRAGMA 的连接读回来必然是自己设的值，
+// 只有新连接读回同样的值才能证明这些 PRAGMA 是逐连接下发的。
+func assertPragmas(t *testing.T, db *sql.DB) {
+	t.Helper()
+	var autoVacuum, secureDelete, foreignKeys int
+	var journalMode string
+	if err := db.QueryRow("PRAGMA auto_vacuum").Scan(&autoVacuum); err != nil {
+		t.Fatalf("pragma auto_vacuum: %v", err)
+	}
+	if err := db.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err != nil {
+		t.Fatalf("pragma journal_mode: %v", err)
+	}
+	if err := db.QueryRow("PRAGMA secure_delete").Scan(&secureDelete); err != nil {
+		t.Fatalf("pragma secure_delete: %v", err)
+	}
+	if err := db.QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys); err != nil {
+		t.Fatalf("pragma foreign_keys: %v", err)
+	}
+	if autoVacuum != 1 {
+		t.Fatalf("want auto_vacuum=FULL(1), got %d", autoVacuum)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		t.Fatalf("want journal_mode=wal, got %q", journalMode)
+	}
+	if secureDelete != 1 {
+		t.Fatalf("want secure_delete=1, got %d", secureDelete)
+	}
+	if foreignKeys != 1 {
+		t.Fatalf("want foreign_keys=1, got %d", foreignKeys)
+	}
+}
+
 func TestNewDBUsesFullAutoVacuum(t *testing.T) {
 	db := openTestDB(t)
 	var v int
@@ -30,45 +64,6 @@ func TestNewDBUsesFullAutoVacuum(t *testing.T) {
 	}
 }
 
-// TestMigrateIsIdempotentOnExistingDB 覆盖 resolution #5：同一路径重复 Open+Migrate
-// 必须安全（后续任务每次运行都会重开同一个库），并且 v1 的每张表都真的建出来了。
-func TestMigrateIsIdempotentOnExistingDB(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "vh.db")
-	tables := []string{"meta", "run", "request", "finding", "finding_event"}
-	for round := 1; round <= 2; round++ {
-		db, err := Open(path)
-		if err != nil {
-			t.Fatalf("open #%d: %v", round, err)
-		}
-		for i := 0; i < 2; i++ { // 同一次打开内再重放一次
-			if err := Migrate(db); err != nil {
-				db.Close()
-				t.Fatalf("migrate #%d.%d: %v", round, i+1, err)
-			}
-		}
-		var version string
-		if err := db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version); err != nil {
-			db.Close()
-			t.Fatalf("schema_version: %v", err)
-		}
-		if version != "1" {
-			db.Close()
-			t.Fatalf("want schema_version=1, got %q", version)
-		}
-		for _, name := range tables {
-			var got string
-			err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&got)
-			if err != nil {
-				db.Close()
-				t.Fatalf("table %s missing: %v", name, err)
-			}
-		}
-		if err := db.Close(); err != nil {
-			t.Fatalf("close #%d: %v", round, err)
-		}
-	}
-}
-
 func TestSecureDeleteIsOn(t *testing.T) {
 	db := openTestDB(t)
 	var v int
@@ -77,5 +72,140 @@ func TestSecureDeleteIsOn(t *testing.T) {
 	}
 	if v != 1 {
 		t.Fatalf("want secure_delete=1, got %d", v)
+	}
+}
+
+// assertSchema 断言 schema 版本与 v1 的五张表都在。
+func assertSchema(t *testing.T, db *sql.DB) {
+	t.Helper()
+	var version string
+	if err := db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version); err != nil {
+		t.Fatalf("schema_version: %v", err)
+	}
+	if version != "1" {
+		t.Fatalf("want schema_version=1, got %q", version)
+	}
+	for _, name := range []string{"meta", "run", "request", "finding", "finding_event"} {
+		var got string
+		if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&got); err != nil {
+			t.Fatalf("table %s missing: %v", name, err)
+		}
+	}
+}
+
+// TestMigrateIsIdempotentOnExistingDB 覆盖 resolution #5：同一路径重复 Open+Migrate
+// 必须安全（后续任务每次运行都会重开同一个库），并且 v1 的 schema 真的落盘了。
+// 三个检查面刻意分开，避免"同一条连接的读回值"冒充持久化：
+//  1. 第一轮建完新库就关掉句柄；
+//  2. 用**不带任何 DSN 参数**的连接读 auto_vacuum/journal_mode——那条连接不设任何
+//     PRAGMA，读到的只能是文件里的状态；
+//  3. 第二轮重开时在新连接上断言四个 PRAGMA，证明它们是逐连接下发的（Finding 1）。
+func TestMigrateIsIdempotentOnExistingDB(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vh.db")
+
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("open #1: %v", err)
+	}
+	t.Cleanup(func() { db.Close() }) // 兜底：断言失败时句柄也关掉，否则 Windows 拒绝删 TempDir
+	for i := 0; i < 2; i++ {         // 同一次打开内再重放一次
+		if err := Migrate(db); err != nil {
+			t.Fatalf("migrate #1.%d: %v", i+1, err)
+		}
+	}
+	assertSchema(t, db)
+	if err := db.Close(); err != nil {
+		t.Fatalf("close #1: %v", err)
+	}
+
+	raw, err := sql.Open("sqlite", path) // 不带 pragma 参数：只能看到文件状态
+	if err != nil {
+		t.Fatalf("raw open: %v", err)
+	}
+	t.Cleanup(func() { raw.Close() })
+	var autoVacuum int
+	var journalMode string
+	if err := raw.QueryRow("PRAGMA auto_vacuum").Scan(&autoVacuum); err != nil {
+		t.Fatalf("raw pragma auto_vacuum: %v", err)
+	}
+	if err := raw.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err != nil {
+		t.Fatalf("raw pragma journal_mode: %v", err)
+	}
+	if autoVacuum != 1 {
+		t.Fatalf("file header wants auto_vacuum=FULL(1), got %d", autoVacuum)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		t.Fatalf("file wants journal_mode=wal, got %q", journalMode)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("raw close: %v", err)
+	}
+
+	db2, err := Open(path) // 重开同一个库
+	if err != nil {
+		t.Fatalf("open #2: %v", err)
+	}
+	t.Cleanup(func() { db2.Close() })
+	assertPragmas(t, db2) // 新连接上四个 PRAGMA 都必须生效
+	for i := 0; i < 2; i++ {
+		if err := Migrate(db2); err != nil {
+			t.Fatalf("migrate #2.%d: %v", i+1, err)
+		}
+	}
+	assertSchema(t, db2)
+	if err := db2.Close(); err != nil {
+		t.Fatalf("close #2: %v", err)
+	}
+}
+
+// TestForeignKeysAreEnforced 证明外键真的在执行，而不只是 PRAGMA 报了个数：
+// 先插一条合法的 run→request→finding 链作为正例，再插 run_id 不存在的 finding，
+// 必须被外键拦住。schema_v1.sql 里每个 REFERENCES ... ON DELETE CASCADE 都依赖这一点。
+func TestForeignKeysAreEnforced(t *testing.T) {
+	db := openTestDB(t)
+
+	res, err := db.Exec(`INSERT INTO run(seed_kind, seed_value, started_at) VALUES('cidr', '10.0.0.0/30', '2026-01-01T00:00:00Z')`)
+	if err != nil {
+		t.Fatalf("insert run: %v", err)
+	}
+	runID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("run id: %v", err)
+	}
+
+	res, err = db.Exec(`INSERT INTO request(run_id, source, method, host_key, path, url_raw, dedup_key, first_seen, last_seen)
+		VALUES(?, 'crawler', 'GET', 'example.com', '/', 'http://example.com/', 'k1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`, runID)
+	if err != nil {
+		t.Fatalf("insert request: %v", err)
+	}
+	requestID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("request id: %v", err)
+	}
+
+	// 正例：合法引用链必须插入成功，否则下面的失败可能来自别的约束（NOT NULL 等）。
+	if _, err := db.Exec(`INSERT INTO finding(run_id, request_id, analyzer, title, created_at, updated_at)
+		VALUES(?, ?, 'sqli', '疑似注入', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`, runID, requestID); err != nil {
+		t.Fatalf("insert finding with valid chain: %v", err)
+	}
+
+	// 反例：run_id 不存在，必须报外键错误。
+	_, err = db.Exec(`INSERT INTO finding(run_id, request_id, analyzer, title, created_at, updated_at)
+		VALUES(?, ?, 'sqli', '孤儿 finding', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`, runID+1000, requestID)
+	if err == nil {
+		t.Fatal("want foreign key violation for unknown run_id, got nil")
+	}
+	if !strings.Contains(strings.ToUpper(err.Error()), "FOREIGN KEY") {
+		t.Fatalf("want FOREIGN KEY constraint error, got %v", err)
+	}
+
+	// 反例：request_id 不存在同样必须被拦住（finding → request 也是一条 CASCADE 边）。
+	_, err = db.Exec(`INSERT INTO finding(run_id, request_id, analyzer, title, created_at, updated_at)
+		VALUES(?, ?, 'sqli', '孤儿 finding', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`, runID, requestID+1000)
+	if err == nil {
+		t.Fatal("want foreign key violation for unknown request_id, got nil")
+	}
+	if !strings.Contains(strings.ToUpper(err.Error()), "FOREIGN KEY") {
+		t.Fatalf("want FOREIGN KEY constraint error, got %v", err)
 	}
 }
