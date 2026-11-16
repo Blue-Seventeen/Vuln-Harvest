@@ -2,6 +2,7 @@ package httpreq
 
 import (
 	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -20,6 +21,11 @@ func TestHostKeyStripsDefaultPortAndLowercases(t *testing.T) {
 		{"http://example.com:80/a", "example.com"},
 		{"https://example.com:443/a", "example.com"},
 		{"https://example.com:8443/a", "example.com:8443"},
+		// 默认端口只在自己 scheme 下折叠：443 在 http 下、80 在 https 下都是普通端口。
+		{"http://x.com:443/a", "x.com:443"},
+		{"https://x.com:80/a", "x.com:80"},
+		// 空 scheme 无法判断是否默认端口，一律不折叠。
+		{"//x.com:80/a", "x.com:80"},
 		// IPv6：方括号必须保留。u.Hostname() 会去掉方括号，HostKey 负责装回去——
 		// 否则 "[::1]:8080" 会渲染成 "::1:8080"，与主机字面量 ::1:8080 撞键。
 		{"http://[::1]:8080/x", "[::1]:8080"},
@@ -78,6 +84,52 @@ func TestCanonicalURLDeliberateForms(t *testing.T) {
 	}
 }
 
+// TestCanonicalURLKeepsUnparseableQuery 钉住解析失败时的语义：query 文本原样保留，不能丢。
+//
+// url.ParseQuery 会拒绝含 ";" 分隔符的段和坏百分号转义，并返回错误（旧实现走 u.Query()，
+// 那个错误被静默吞掉、该段被丢弃）：于是 http://h/p?a=1;b=2 会规范化成 "http://h/p?"，
+// 与真正无 query 的 http://h/p 字节相同，去重时把两个不同目标合并成一个，
+// 一个目标连同它的证据被静默丢掉。反过来多拆一条只是多一条记录。
+// 所以这条规则是"失败朝拆分开放，绝不朝合并开放"。
+func TestCanonicalURLKeepsUnparseableQuery(t *testing.T) {
+	cases := []struct{ in, want string }{
+		// 分号分隔（合法但已过时的写法）：整段保留，不做规范化。
+		{"http://h/p?a=1;b=2", "http://h/p?a=1;b=2"},
+		// 部分可解析：丢掉 a=1;c=3 只剩 b=2 才是旧行为的病，这里要求原样全留。
+		{"http://h/p?b=2&a=1;c=3", "http://h/p?b=2&a=1;c=3"},
+		// 坏百分号转义。
+		{"http://h/p?a=%zz", "http://h/p?a=%zz"},
+		// 空 query 仍然只是尾部 "?"。
+		{"http://h/p", "http://h/p?"},
+	}
+	for _, c := range cases {
+		if got := CanonicalURL(mustURL(t, c.in)); got != c.want {
+			t.Errorf("CanonicalURL(%s) = %q, want %q", c.in, got, c.want)
+		}
+	}
+
+	// 关键后果：无法解析的 query 不得与"无 query"共享去重键，否则一个目标消失。
+	broken := CanonicalURL(mustURL(t, "http://h/p?a=1;b=2"))
+	plain := CanonicalURL(mustURL(t, "http://h/p"))
+	if broken == plain {
+		t.Fatalf("unparseable query collapsed onto empty query: %q", broken)
+	}
+	if DedupKey("GET", broken, nil) == DedupKey("GET", plain, nil) {
+		t.Fatal("unparseable query must not dedup onto the no-query request")
+	}
+}
+
+// TestQueryKeyListKeepsUnparseableQuery 保证解析失败时 QueryKeyList 返回原始 query 文本，
+// 而不是 ""——展示/检索的消费者宁可看到一段看不懂的原文，也不要被谎报"没有参数"。
+func TestQueryKeyListKeepsUnparseableQuery(t *testing.T) {
+	if got := QueryKeyList(mustURL(t, "http://h/p?a=1;b=2")); got != "a=1;b=2" {
+		t.Errorf("QueryKeyList(unparseable) = %q, want %q", got, "a=1;b=2")
+	}
+	if got := QueryKeyList(mustURL(t, "http://h/p?a=%zz")); got != "a=%zz" {
+		t.Errorf("QueryKeyList(bad escape) = %q, want %q", got, "a=%zz")
+	}
+}
+
 // TestQueryKeyListNamesOnly 保证 QueryKeyList 只输出排序后的参数名、不含值。
 func TestQueryKeyListNamesOnly(t *testing.T) {
 	if got := QueryKeyList(mustURL(t, "http://x.com/a?b=2&a=1&a=3")); got != "a,b" {
@@ -85,6 +137,30 @@ func TestQueryKeyListNamesOnly(t *testing.T) {
 	}
 	if got := QueryKeyList(mustURL(t, "http://x.com/a")); got != "" {
 		t.Errorf("QueryKeyList(no query) = %q, want empty", got)
+	}
+}
+
+// TestDedupKeyPinsItsInputs 逐个钉住去重键的输入与形状。此前只测了"该相同的时候相同"，
+// 没测"该不同的时候不同"：删掉 DedupKey 里写 canonicalURL 的那一行，所有 GET 会坍缩成一条，
+// 而旧测试全绿。截断到 32 位十六进制同样需要钉住（128 位，落库列宽依赖它）。
+func TestDedupKeyPinsItsInputs(t *testing.T) {
+	a := CanonicalURL(mustURL(t, "http://x.com/a?b=2&a=1"))
+	b := CanonicalURL(mustURL(t, "http://x.com/b"))
+	body := []byte("x")
+
+	if DedupKey("GET", a, body) == DedupKey("POST", a, body) {
+		t.Error("different methods must produce different dedup keys")
+	}
+	if DedupKey("GET", a, body) == DedupKey("GET", b, body) {
+		t.Errorf("different canonical URLs must produce different dedup keys: %s vs %s", a, b)
+	}
+
+	key := DedupKey("GET", a, body)
+	if len(key) != 32 {
+		t.Errorf("dedup key length = %d, want 32 (128-bit truncation)", len(key))
+	}
+	if strings.Trim(key, "0123456789abcdef") != "" {
+		t.Errorf("dedup key must be lowercase hex only, got %q", key)
 	}
 }
 
