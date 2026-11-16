@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>发现 · Vuln-Harvest</title>
+<style>
+body{font:14px system-ui;margin:24px;max-width:1100px}
+nav{margin-bottom:16px}
+a{color:#06c}
+table{border-collapse:collapse;width:100%}
+td,th{border-bottom:1px solid #ddd;padding:6px;text-align:left}
+pre{background:#f6f6f6;padding:8px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<h1>发现</h1>
+<nav><a href="/">首页</a> · <a href="/static/requests.html">请求</a> · <a href="/static/findings.html">发现</a></nav>
+<p><button id="reload">刷新</button></p>
+<table>
+<thead><tr><th>ID</th><th>请求</th><th>分析器</th><th>标题</th><th>严重度</th><th>判定</th><th>置信度</th></tr></thead>
+<tbody id="rows"></tbody>
+</table>
+<pre id="out">等待加载…</pre>
+<script>
+const $ = (id) => document.getElementById(id);
+const cell = (tr, text) => {
+  const td = document.createElement('td');
+  td.textContent = String(text);
+  tr.appendChild(td);
+};
+async function load() {
+  const res = await fetch('/api/findings');
+  const data = await res.json();
+  const rows = $('rows');
+  rows.textContent = '';
+  for (const it of data.items || []) {
+    const tr = document.createElement('tr');
+    cell(tr, it.id); cell(tr, it.request_id); cell(tr, it.analyzer); cell(tr, it.title);
+    cell(tr, it.severity); cell(tr, it.verdict); cell(tr, it.confidence);
+    rows.appendChild(tr);
+  }
+  $('out').textContent = res.status + ' ' + ((data.items || []).length) + ' 条';
+}
+$('reload').onclick = load;
+load();
+</script>
+</body></html>

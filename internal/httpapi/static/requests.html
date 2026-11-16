@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>请求 · Vuln-Harvest</title>
+<style>
+body{font:14px system-ui;margin:24px;max-width:1100px}
+nav{margin-bottom:16px}
+a{color:#06c}
+table{border-collapse:collapse;width:100%}
+td,th{border-bottom:1px solid #ddd;padding:6px;text-align:left}
+pre{background:#f6f6f6;padding:8px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<h1>请求</h1>
+<nav><a href="/">首页</a> · <a href="/static/requests.html">请求</a> · <a href="/static/findings.html">发现</a></nav>
+<p>分析器 <select id="analyzer"></select> <button id="reload">刷新</button></p>
+<table>
+<thead><tr><th>ID</th><th>方法</th><th>主机</th><th>路径</th><th>状态</th><th>命中</th><th>最近</th><th>操作</th></tr></thead>
+<tbody id="rows"></tbody>
+</table>
+<pre id="out">等待操作…</pre>
+<script>
+const $ = (id) => document.getElementById(id);
+const cell = (tr, text) => {
+  const td = document.createElement('td');
+  td.textContent = String(text);
+  tr.appendChild(td);
+};
+async function loadAnalyzers() {
+  const res = await fetch('/api/analyzers');
+  const data = await res.json();
+  for (const name of data.items || []) {
+    const opt = document.createElement('option');
+    opt.value = name;
+    opt.textContent = name;
+    $('analyzer').appendChild(opt);
+  }
+}
+async function load() {
+  const res = await fetch('/api/requests');
+  const data = await res.json();
+  const rows = $('rows');
+  rows.textContent = '';
+  for (const it of data.items || []) {
+    const tr = document.createElement('tr');
+    cell(tr, it.id); cell(tr, it.method); cell(tr, it.host); cell(tr, it.path);
+    cell(tr, it.status); cell(tr, it.hits); cell(tr, it.last_seen);
+    const td = document.createElement('td');
+    const btn = document.createElement('button');
+    btn.textContent = '分析';
+    btn.onclick = () => analyze(it.id);
+    td.appendChild(btn);
+    tr.appendChild(td);
+    rows.appendChild(tr);
+  }
+}
+async function analyze(id) {
+  const res = await fetch('/api/analyze', {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({request_id: id, analyzer: $('analyzer').value})
+  });
+  $('out').textContent = res.status + ' ' + await res.text();
+  if (res.ok) load();
+}
+$('reload').onclick = load;
+loadAnalyzers();
+load();
+</script>
+</body></html>

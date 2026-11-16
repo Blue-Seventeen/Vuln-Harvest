@@ -1,0 +1,299 @@
+package httpapi
+
+import (
+	"bytes"
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Blue-Seventeen/vuln-harvest/internal/analyzer"
+	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
+)
+
+func newTestDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db, err := store.Open(filepath.Join(t.TempDir(), "vh.db"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := store.Migrate(db); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	return db
+}
+
+// newTestServer 构造一个带内置 secret 分析器的服务，返回 db 供测试直接查库断言。
+func newTestServer(t *testing.T) (*Server, *sql.DB) {
+	t.Helper()
+	db := newTestDB(t)
+	return New(db, analyzer.NewRegistry(analyzer.NewSecretAnalyzer())), db
+}
+
+func postJSON(t *testing.T, srv *Server, path string, payload any) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(payload); err != nil {
+		t.Fatalf("encode payload for %s: %v", path, err)
+	}
+	req := httptest.NewRequest(http.MethodPost, path, &buf)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func getPath(t *testing.T, srv *Server, path string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	return rec
+}
+
+// importResponse 是 POST /api/import 的响应体。
+type importResponse struct {
+	RequestID int64 `json:"request_id"`
+	RunID     int64 `json:"run_id"`
+	Merged    bool  `json:"merged"`
+}
+
+// mustImport 导入一条请求；非 200 直接失败，响应体原样带进失败信息。
+func mustImport(t *testing.T, srv *Server, payload map[string]any) importResponse {
+	t.Helper()
+	rec := postJSON(t, srv, "/api/import", payload)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("import code = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var got importResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode import response %q: %v", rec.Body.String(), err)
+	}
+	if got.RequestID == 0 {
+		t.Fatalf("import returned no request_id: %s", rec.Body.String())
+	}
+	return got
+}
+
+func TestImportEndpointCreatesRequest(t *testing.T) {
+	db := newTestDB(t)
+	srv := New(db, analyzer.NewRegistry(analyzer.NewSecretAnalyzer()))
+	body := `{"raw":"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/import", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"request_id"`) {
+		t.Fatalf("unexpected body: %s", rec.Body.String())
+	}
+}
+
+func TestIndexPageIsServed(t *testing.T) {
+	db := newTestDB(t)
+	srv := New(db, analyzer.NewRegistry())
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code = %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "<html") {
+		t.Fatal("want html page")
+	}
+}
+
+// 静态页必须从内嵌 FS 里取得到：文件服务器按前缀原样服务，所以路径是 /static/<name>.html。
+func TestStaticPagesAreServedFromEmbeddedFS(t *testing.T) {
+	srv, _ := newTestServer(t)
+	for _, path := range []string{"/static/requests.html", "/static/findings.html"} {
+		rec := getPath(t, srv, path)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s code = %d, body = %s", path, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "<html") {
+			t.Fatalf("%s is not an html page: %s", path, rec.Body.String())
+		}
+	}
+}
+
+func TestUnknownPathIsNotFound(t *testing.T) {
+	srv, _ := newTestServer(t)
+	if rec := getPath(t, srv, "/nope"); rec.Code != http.StatusNotFound {
+		t.Fatalf("code = %d, body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestImportRejectsNonPost(t *testing.T) {
+	srv, _ := newTestServer(t)
+	if rec := getPath(t, srv, "/api/import"); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("code = %d, body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+// analyze 的成功路径：响应体里带私钥块 → secret 分析器至少给出一条结论。
+func TestAnalyzeEndpointReportsSecretFindings(t *testing.T) {
+	srv, _ := newTestServer(t)
+	imp := mustImport(t, srv, map[string]any{
+		"raw":         "GET /leak HTTP/1.1\r\nHost: example.com\r\n\r\n",
+		"resp_status": 200,
+		"resp_body":   "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n",
+	})
+
+	rec := postJSON(t, srv, "/api/analyze", map[string]any{
+		"request_id": imp.RequestID,
+		"analyzer":   "secret",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("analyze code = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Count   int `json:"count"`
+		Results []struct {
+			Analyzer string `json:"analyzer"`
+			Title    string `json:"title"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode analyze response %q: %v", rec.Body.String(), err)
+	}
+	if out.Count < 1 {
+		t.Fatalf("count = %d, want >= 1; body = %s", out.Count, rec.Body.String())
+	}
+	if len(out.Results) != out.Count {
+		t.Fatalf("len(results) = %d but count = %d", len(out.Results), out.Count)
+	}
+
+	// 结论必须真的落库：findings 列表里能看到它。
+	findings := getPath(t, srv, "/api/findings")
+	if findings.Code != http.StatusOK {
+		t.Fatalf("findings code = %d, body = %s", findings.Code, findings.Body.String())
+	}
+	if !strings.Contains(findings.Body.String(), `"analyzer":"secret"`) {
+		t.Fatalf("findings body should contain the secret finding: %s", findings.Body.String())
+	}
+}
+
+// analyze 的失败路径：未知分析器必须是带 error 字段的非 2xx，而不是 {"count":0}。
+func TestAnalyzeEndpointUnknownAnalyzerIsAnError(t *testing.T) {
+	srv, _ := newTestServer(t)
+	imp := mustImport(t, srv, map[string]any{
+		"raw": "GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n",
+	})
+
+	rec := postJSON(t, srv, "/api/analyze", map[string]any{
+		"request_id": imp.RequestID,
+		"analyzer":   "does-not-exist",
+	})
+	if rec.Code < 400 || rec.Code >= 600 {
+		t.Fatalf("code = %d, want a non-2xx error; body = %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode error response %q: %v", rec.Body.String(), err)
+	}
+	if !strings.Contains(out.Error, "does-not-exist") {
+		t.Fatalf("error = %q, want it to name the analyzer", out.Error)
+	}
+}
+
+// 一次导入的分析里“请求不存在”必须是 404，不是 500：调用方的 request_id 错了。
+func TestAnalyzeEndpointMissingRequestIsNotFound(t *testing.T) {
+	srv, _ := newTestServer(t)
+	rec := postJSON(t, srv, "/api/analyze", map[string]any{
+		"request_id": 424242,
+		"analyzer":   "secret",
+	})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("code = %d, want 404; body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+// 一个进程一个 session run：多次导入全部落在同一个 run_id 下（否则按 run 汇总的报告只会剩最后一次导入），
+// 同一请求第二次导入走合并而不是在别的 run 下再开一行。
+func TestSessionRunIsStableAcrossImports(t *testing.T) {
+	srv, db := newTestServer(t)
+	rawA := "GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n"
+	rawB := "GET /b HTTP/1.1\r\nHost: example.com\r\n\r\n"
+
+	first := mustImport(t, srv, map[string]any{"raw": rawA})
+	second := mustImport(t, srv, map[string]any{"raw": rawA, "source": "replay"})
+	third := mustImport(t, srv, map[string]any{"raw": rawB})
+
+	for name, imp := range map[string]importResponse{"first": first, "second": second, "third": third} {
+		if imp.RunID != first.RunID {
+			t.Fatalf("%s import run_id = %d, want %d (one session run per process)", name, imp.RunID, first.RunID)
+		}
+	}
+	if second.Merged != true {
+		t.Fatalf("second import of the same request should be merged, got merged=%v", second.Merged)
+	}
+	if third.Merged {
+		t.Fatalf("a different request must not be merged, got merged=%v", third.Merged)
+	}
+
+	var distinctRuns, rows int
+	if err := db.QueryRow(`SELECT COUNT(DISTINCT run_id) FROM request`).Scan(&distinctRuns); err != nil {
+		t.Fatalf("count distinct run_id: %v", err)
+	}
+	if distinctRuns != 1 {
+		t.Fatalf("COUNT(DISTINCT run_id) = %d, want 1", distinctRuns)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM request`).Scan(&rows); err != nil {
+		t.Fatalf("count request: %v", err)
+	}
+	if rows != 2 {
+		t.Fatalf("request rows = %d, want 2 (one merged row + one new)", rows)
+	}
+}
+
+// 响应证据按“字段是否出现”判定，而不是“是否非空”：抓到一个空响应体也是一次观测，
+// 而“这次没抓到响应体”是另一件事（库里是 NULL）。
+//
+// 断言走 SQL 的 IS NULL / length，而不是扫进 []byte 再看 nil：零长 BLOB 扫进 []byte
+// 得到的是 nil（实测），Go 这一层分辨不出“空”与“没有”，但库里的区别是真的存在，
+// 下游 store 的合并语义正是靠这个区别工作的。
+func TestImportAppliesResponseEvidence(t *testing.T) {
+	srv, db := newTestServer(t)
+	withEmptyBody := mustImport(t, srv, map[string]any{
+		"raw":         "GET /empty HTTP/1.1\r\nHost: example.com\r\n\r\n",
+		"resp_status": 204,
+		"resp_body":   "",
+	})
+	withoutBody := mustImport(t, srv, map[string]any{
+		"raw": "GET /nobody HTTP/1.1\r\nHost: example.com\r\n\r\n",
+	})
+
+	var status, isNull, length int
+	if err := db.QueryRow(
+		`SELECT resp_status, resp_body IS NULL, length(resp_body) FROM request WHERE id=?`,
+		withEmptyBody.RequestID,
+	).Scan(&status, &isNull, &length); err != nil {
+		t.Fatalf("load request %d: %v", withEmptyBody.RequestID, err)
+	}
+	if status != 204 {
+		t.Fatalf("resp_status = %d, want 204", status)
+	}
+	if isNull != 0 {
+		t.Fatal("resp_body is NULL for an explicitly empty body; want an empty (non-NULL) blob")
+	}
+	if length != 0 {
+		t.Fatalf("length(resp_body) = %d, want 0", length)
+	}
+
+	if err := db.QueryRow(
+		`SELECT resp_status, resp_body IS NULL FROM request WHERE id=?`,
+		withoutBody.RequestID,
+	).Scan(&status, &isNull); err != nil {
+		t.Fatalf("load request %d: %v", withoutBody.RequestID, err)
+	}
+	if status != 0 || isNull != 1 {
+		t.Fatalf("request without response evidence: status = %d, resp_body IS NULL = %d; want 0 and 1", status, isNull)
+	}
+}

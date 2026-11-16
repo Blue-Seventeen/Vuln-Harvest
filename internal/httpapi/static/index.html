@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>Vuln-Harvest</title>
+<style>
+body{font:14px system-ui;margin:24px;max-width:1100px}
+nav{margin-bottom:16px}
+a{color:#06c}
+label{display:block;margin:8px 0 4px}
+textarea{width:100%;font-family:ui-monospace,monospace}
+table{border-collapse:collapse;width:100%}
+td,th{border-bottom:1px solid #ddd;padding:6px;text-align:left}
+pre{background:#f6f6f6;padding:8px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<h1>Vuln-Harvest</h1>
+<nav><a href="/">首页</a> · <a href="/static/requests.html">请求</a> · <a href="/static/findings.html">发现</a></nav>
+<h2>导入原始 HTTP 包</h2>
+<label for="raw">原始请求（Burp / Yakit 复制出来的形态）</label>
+<textarea id="raw" rows="12" placeholder="GET /a HTTP/1.1&#10;Host: example.com"></textarea>
+<label for="resp_status">响应状态码（可选）</label>
+<input id="resp_status" type="number" min="0" max="999" size="4">
+<label for="resp_body">响应体（可选，作为证据落库并被分析器扫描）</label>
+<textarea id="resp_body" rows="6"></textarea>
+<button id="go">导入</button>
+<pre id="out">等待导入…</pre>
+<script>
+const $ = (id) => document.getElementById(id);
+$('go').onclick = async () => {
+  const payload = {raw: $('raw').value};
+  const status = $('resp_status').value.trim();
+  if (status !== '') payload.resp_status = Number(status);
+  const body = $('resp_body').value;
+  if (body !== '') payload.resp_body = body;
+  $('out').textContent = '导入中…';
+  try {
+    const res = await fetch('/api/import', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    $('out').textContent = res.status + ' ' + await res.text();
+  } catch (err) {
+    $('out').textContent = '请求失败：' + err;
+  }
+};
+</script>
+</body></html>
