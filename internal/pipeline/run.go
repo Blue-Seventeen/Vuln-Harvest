@@ -1,0 +1,139 @@
+// Package pipeline 是能力层到执行层的那一条链路：取一条已落库的请求，交给一个分析器，
+// 把结论写回 finding。
+//
+// 本包只做"取记录 → 跑分析器 → 写结论"，不提供任何 finding 的查询/列表/判定接口：
+// 读侧归 Task 7（HTTP）与 Task 8（报告），这里加读接口只会多一个没人负责的一致性面。
+// 唯一用到的读操作是取那条请求本身（loadRecord），它是 RunOne 的输入，不是 CRUD。
+package pipeline
+
+import (
+	"database/sql"
+	"fmt"
+	"time"
+
+	"github.com/Blue-Seventeen/vuln-harvest/internal/analyzer"
+	"github.com/Blue-Seventeen/vuln-harvest/internal/httpreq"
+)
+
+// verdictSuspected 是自动分析产出的结论的初始判定。
+//
+// 分析器只给"疑似"，判定权在人与后续 AI（finding_event 记的就是这条判定链）。
+// 写入时显式给出而不是依赖表默认值：默认值改了不该让写入语义跟着漂。
+const verdictSuspected = "suspected"
+
+// upsertFindingSQL 把一条结论写成 finding，按 (request_id, analyzer, title) 幂等。
+//
+// 冲突时只更新 confidence/severity/detail/updated_at，这是承重的取舍：
+//   - id 与 created_at 不动：这是"这条结论第一次出现"的时刻，重跑不该改写历史；
+//   - verdict **不在 SET 列表里**：人工或后续 AI 把结论判成 confirmed/false_positive 之后，
+//     再点一次"分析"必须保留那个判定；把 verdict 放进 SET 会让重跑把人的判断静默抹掉，
+//     而 finding_event 里已有的那条判定链就与当前 verdict 自相矛盾；
+//   - run_id 也不在 SET 列表里：finding 留在它首次出现的那次采集批次下，重跑不搬它。
+//
+// 冲突目标的**列集合**必须与 ux_finding_dedup 完全一致。列序无所谓（实测 pinned 驱动上
+// ON CONFLICT(c,b,a) 同样匹配 (a,b,c) 上的索引），但少一列就退化成
+// "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"，
+// 多一个不存在的列则报 "no such column"。两种都在第一次 Exec 就显式失败，不会静默不生效。
+const upsertFindingSQL = `INSERT INTO finding(run_id, request_id, analyzer, title, verdict,
+        confidence, severity, detail, created_at, updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(request_id, analyzer, title) DO UPDATE SET
+        confidence = excluded.confidence,
+        severity   = excluded.severity,
+        detail     = excluded.detail,
+        updated_at = excluded.updated_at`
+
+// RunOne 对单条已落库的请求跑一个具名分析器，把结论写入 finding 并按分析器的返回顺序
+// 原样返回它们（重复执行不新增行，见 upsertFindingSQL）。
+//
+// 三条契约：
+//   - 分析器 panic 不拖垮进程，但**不许把故障伪装成结论**：safeAnalyze 把 panic 变成一个
+//     显式错误，RunOne 原样上抛，一行 finding 都不写。把"分析器跑挂了"写成一条
+//     title="分析器内部错误" 的 finding，等于往漏洞报告里塞基础设施故障——
+//     报告会多出一条不是漏洞的"漏洞"，而真正的故障反而没人看见。
+//   - 幂等：重复点"分析"按钮只更新同一行；重跑不动 verdict（见 upsertFindingSQL）。
+//   - 确定性：结论按分析器返回顺序写入（id 单调），报告才能干净地 diff。
+//
+// 多条结论写在一个事务里：分析器返回 3 条时不会因为第 3 条失败而留下 2 条已提交的碎片。
+func RunOne(db *sql.DB, reg *analyzer.Registry, requestID int64, analyzerName string) ([]analyzer.Result, error) {
+	a, ok := reg.Get(analyzerName)
+	if !ok {
+		return nil, fmt.Errorf("unknown analyzer %q", analyzerName)
+	}
+	rec, runID, err := loadRecord(db, requestID)
+	if err != nil {
+		return nil, err
+	}
+	results, err := safeAnalyze(a, rec)
+	if err != nil {
+		return nil, err
+	}
+	if len(results) == 0 {
+		return results, nil
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("begin finding transaction: %w", err)
+	}
+	// 提交成功后再 Rollback 是空操作，所以这里只用于失败路径；错误无处可报，显式丢弃。
+	defer func() { _ = tx.Rollback() }()
+
+	// 一轮分析一个时间戳是刻意的：同一轮的多条结论共享 created_at/updated_at，
+	// 报告里"这一轮分析"才是一个可辨认的批次。格式与 store 的 now() 一致（UTC RFC3339 秒级）。
+	ts := time.Now().UTC().Format(time.RFC3339)
+	for _, r := range results {
+		if r.Analyzer != analyzerName {
+			// 分析器把自己的名字写错成空串或别的值，会让 finding.analyzer 与执行者不一致，
+			// 于是去重键被悄悄劈成两半、报告里的归属也是错的。显式失败，不静默纠正。
+			return nil, fmt.Errorf("analyzer %q returned a result stamped with analyzer %q", analyzerName, r.Analyzer)
+		}
+		if _, err := tx.Exec(upsertFindingSQL,
+			runID, requestID, r.Analyzer, r.Title, verdictSuspected,
+			r.Confidence, r.Severity, r.Detail, ts, ts,
+		); err != nil {
+			return nil, fmt.Errorf("upsert finding %q of analyzer %q: %w", r.Title, analyzerName, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit findings for request %d: %w", requestID, err)
+	}
+	return results, nil
+}
+
+// safeAnalyze 隔离单个分析器的 panic：把它变成显式错误，而不是一条伪造的结论。
+//
+// 命名返回值 err 必须在这里被赋值——recover 只能在 defer 里调用，而 defer 无法改变
+// 已经返回的值，只有具名返回值才能让调用方看见这次失败。panic 时 out 保持 nil：
+// 不返回半截结论，调用方不会把"跑到一半的结果"当成完整结果写库。
+func safeAnalyze(a analyzer.Analyzer, rec httpreq.Record) (out []analyzer.Result, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = nil
+			err = fmt.Errorf("analyzer %q panicked: %v", a.Name(), r)
+		}
+	}()
+	return a.Analyze(rec), nil
+}
+
+// loadRecord 取一条请求的全部证据列，外加它所属的 run_id。
+//
+// resp_body/req_body 在库里是可空 BLOB，扫进 []byte 时 NULL 会得到 nil：
+// pipeline 只需要"能交给分析器的字节"，nil 与 []byte{} 的区别（是否抓到过响应体）
+// 由 store 的合并语义负责，这里不额外区分。
+func loadRecord(db *sql.DB, id int64) (httpreq.Record, int64, error) {
+	var (
+		rec   httpreq.Record
+		runID int64
+	)
+	err := db.QueryRow(
+		`SELECT run_id, method, scheme, host_key, path, query_keys, url_raw,
+		        req_headers, req_body, resp_status, resp_headers, resp_body
+		 FROM request WHERE id=?`, id,
+	).Scan(&runID, &rec.Method, &rec.Scheme, &rec.HostKey, &rec.Path, &rec.QueryKeys, &rec.URLRaw,
+		&rec.ReqHeaders, &rec.ReqBody, &rec.RespStatus, &rec.RespHeaders, &rec.RespBody)
+	if err != nil {
+		return httpreq.Record{}, 0, fmt.Errorf("load request %d: %w", id, err)
+	}
+	return rec, runID, nil
+}

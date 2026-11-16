@@ -50,6 +50,9 @@ CREATE TABLE IF NOT EXISTS finding (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_finding_request ON finding(request_id);
+-- 同一 (request_id, analyzer, title) 只留一条结论：重复执行分析不复制 finding，
+-- 重跑只刷新 confidence/severity/detail/updated_at，verdict 保留人工与后续 AI 的判定。
+CREATE UNIQUE INDEX IF NOT EXISTS ux_finding_dedup ON finding(request_id, analyzer, title);
 
 CREATE TABLE IF NOT EXISTS finding_event (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
