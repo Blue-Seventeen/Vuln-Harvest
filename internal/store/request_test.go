@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"strings"
 	"testing"
 	"time"
 
@@ -198,8 +199,172 @@ func TestInsertOrMergeRequestMergesReorderedQuery(t *testing.T) {
 	}
 }
 
+// TestInsertOrMergeRequestKeepsResponseEvidenceWhenObservationHasNone 是响应证据的
+// 保命测试：一条只抓到请求、没抓到响应的观测（RespStatus 0、无响应头、nil 响应体）
+// 合并时只许累加 hit_count 与刷新 last_seen，绝不能把已有的响应覆盖成 0/NULL，
+// 更不能把 raw_ref 指向那个没有响应的包。
+//
+// 时间戳先回拨到 2020：now() 是秒级精度，同一秒内的两次插入拿到的字符串相同，
+// 只有回拨才能把"last_seen 真的被刷新"与"原样没动"区分成两个可判定的断言。
+func TestInsertOrMergeRequestKeepsResponseEvidenceWhenObservationHasNone(t *testing.T) {
+	db := openTestDB(t)
+	runID, err := EnsureRun(db, "url", "http://example.com")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	withResp := httpreq.Record{
+		Method: "GET", Scheme: "http", HostKey: "example.com", Path: "/a",
+		URLRaw:     "http://example.com/a",
+		ReqHeaders: "Host: example.com\n",
+		RespStatus: 200, RespHeaders: "Content-Type: text/plain\n", RespBody: []byte("ok"),
+	}
+	id, merged, err := InsertOrMergeRequest(db, runID, "import", withResp, "raw/1")
+	if err != nil {
+		t.Fatalf("insert with response: %v", err)
+	}
+	if merged {
+		t.Fatal("first insert must not merge")
+	}
+	const backdated = "2020-01-01T00:00:00Z"
+	if _, err := db.Exec(`UPDATE request SET first_seen=?, last_seen=? WHERE id=?`, backdated, backdated, id); err != nil {
+		t.Fatalf("backdate: %v", err)
+	}
+
+	noResp := withResp
+	noResp.RespStatus = 0
+	noResp.RespHeaders = ""
+	noResp.RespBody = nil
+	id2, merged, err := InsertOrMergeRequest(db, runID, "import", noResp, "raw/2")
+	if err != nil {
+		t.Fatalf("insert without response: %v", err)
+	}
+	if !merged || id2 != id {
+		t.Fatalf("same request must merge into id %d, got id %d (merged=%v)", id, id2, merged)
+	}
+
+	var status, hits int
+	var respHeaders, rawRef, firstSeen, lastSeen string
+	var respBody sql.NullString
+	if err := db.QueryRow(`SELECT resp_status, resp_headers, resp_body, raw_ref, hit_count,
+		        first_seen, last_seen FROM request WHERE id=?`, id).
+		Scan(&status, &respHeaders, &respBody, &rawRef, &hits, &firstSeen, &lastSeen); err != nil {
+		t.Fatalf("query merged row: %v", err)
+	}
+	if status != 200 {
+		t.Fatalf("resp_status = %d, want 200 (a response-less observation must not blank captured evidence)", status)
+	}
+	if respHeaders != "Content-Type: text/plain\n" {
+		t.Fatalf("resp_headers = %q, want the captured block", respHeaders)
+	}
+	if !respBody.Valid || respBody.String != "ok" {
+		t.Fatalf("resp_body = %v, want \"ok\" (a response-less observation must not blank captured evidence)", respBody)
+	}
+	if rawRef != "raw/1" {
+		t.Fatalf("raw_ref = %q, want \"raw/1\": raw_ref must keep pointing at the packet that carries the response", rawRef)
+	}
+	if hits != 2 {
+		t.Fatalf("hit_count = %d, want 2 (a response-less observation still counts as a hit)", hits)
+	}
+	if firstSeen != backdated {
+		t.Fatalf("first_seen = %q, want the original %q", firstSeen, backdated)
+	}
+	if lastSeen <= backdated {
+		t.Fatalf("last_seen = %q did not move; a merge must always refresh last_seen", lastSeen)
+	}
+}
+
+// TestInsertOrMergeRequestHeadersOnlyCountsAsResponse 钉住"带响应"判据的第三项：
+// status 为 0、响应体为 nil，但带着非空响应头，仍算一条响应证据，四列一起刷新。
+// 这一条与上一条互为反面，判据只要退化成"只看 resp_status"就会有一条红。
+func TestInsertOrMergeRequestHeadersOnlyCountsAsResponse(t *testing.T) {
+	db := openTestDB(t)
+	runID, err := EnsureRun(db, "url", "http://example.com")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	first := httpreq.Record{
+		Method: "GET", Scheme: "http", HostKey: "example.com", Path: "/a",
+		URLRaw:     "http://example.com/a",
+		RespStatus: 200, RespHeaders: "Content-Type: text/plain\n", RespBody: []byte("ok"),
+	}
+	second := first
+	second.RespStatus = 0
+	second.RespHeaders = "X-Debug: 1\n"
+	second.RespBody = nil
+
+	id, _, err := InsertOrMergeRequest(db, runID, "import", first, "raw/1")
+	if err != nil {
+		t.Fatalf("insert first: %v", err)
+	}
+	id2, merged, err := InsertOrMergeRequest(db, runID, "import", second, "raw/3")
+	if err != nil {
+		t.Fatalf("insert headers-only: %v", err)
+	}
+	if !merged || id2 != id {
+		t.Fatalf("same request must merge into id %d, got id %d (merged=%v)", id, id2, merged)
+	}
+
+	var status int
+	var respHeaders, rawRef string
+	var respBody sql.NullString
+	if err := db.QueryRow(`SELECT resp_status, resp_headers, resp_body, raw_ref FROM request WHERE id=?`, id).
+		Scan(&status, &respHeaders, &respBody, &rawRef); err != nil {
+		t.Fatalf("query merged row: %v", err)
+	}
+	if respHeaders != "X-Debug: 1\n" {
+		t.Fatalf("resp_headers = %q, want \"X-Debug: 1\\n\" (non-empty headers make it a response)", respHeaders)
+	}
+	if status != 0 {
+		t.Fatalf("resp_status = %d, want 0 (the refreshing observation's status)", status)
+	}
+	if respBody.Valid {
+		t.Fatalf("resp_body = %q, want NULL (the refreshing observation carried no body)", respBody.String)
+	}
+	if rawRef != "raw/3" {
+		t.Fatalf("raw_ref = %q, want \"raw/3\"", rawRef)
+	}
+}
+
+// TestInsertOrMergeRequestRejectsNonAbsoluteURL 覆盖退化 URLRaw：空串与相对路径都能被
+// url.Parse 接受，但它们的规范 URL 会退化，若放行则所有这类记录共用一个 dedup_key、
+// 被静默并成一条。必须报错，且一行都不许写进去。
+func TestInsertOrMergeRequestRejectsNonAbsoluteURL(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		urlRaw string
+	}{
+		{"empty", ""},
+		{"relative_path", "a/b?x=1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openTestDB(t)
+			runID, err := EnsureRun(db, "url", "http://example.com")
+			if err != nil {
+				t.Fatalf("run: %v", err)
+			}
+			rec := httpreq.Record{Method: "GET", Path: "/a", URLRaw: tc.urlRaw}
+			_, merged, err := InsertOrMergeRequest(db, runID, "import", rec, "raw/x")
+			if err == nil {
+				t.Fatalf("url_raw %q accepted; a degenerate URL must be an error, not a shared dedup key", tc.urlRaw)
+			}
+			if !strings.Contains(err.Error(), "url_raw must be absolute") {
+				t.Fatalf("error must say the URL must be absolute, got: %v", err)
+			}
+			if merged {
+				t.Fatalf("rejected insert must not report a merge, got merged=true")
+			}
+			if n := readCount(t, db, "SELECT COUNT(*) FROM request WHERE run_id=?", runID); n != 0 {
+				t.Fatalf("rows for run = %d, want 0 (nothing may be stored for a rejected URL)", n)
+			}
+		})
+	}
+}
+
 // TestInsertOrMergeRequestRefreshesResponseOnMerge 钉住合并时的刷新语义：
 // last_seen / raw_ref / resp_* 换成最新一次观测，first_seen 与 req_* 保持首次观测。
+// 第二条观测**真的带响应**（500 + text/plain + "v2"），所以它是"带响应的后到观测仍然
+// 赢"的那一侧；"不带响应的后到观测不许覆盖"由
+// TestInsertOrMergeRequestKeepsResponseEvidenceWhenObservationHasNone 覆盖。
 // 第二次观测刻意换掉请求头：dedup 键不含请求头，所以这仍是"同一个请求"（例如同一
 // POST 带着不同的 Cookie），落库后保留的应是首次那份请求证据。
 func TestInsertOrMergeRequestRefreshesResponseOnMerge(t *testing.T) {
