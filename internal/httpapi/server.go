@@ -1,18 +1,22 @@
 // Package httpapi 是 Vuln-Harvest 的第一个可运行界面：一套本地 JSON API 加三张内嵌页面。
 //
-// 这一层只做搬运与整形（httpreq 解析、store 落库合并、pipeline 跑分析），不实现任何分析
-// 或去重规则：每个 handler 只负责把输入校验成下游能接受的形状，把结果/错误原样报出去。
-// 没有鉴权，所以只允许绑回环地址（见 cmd/vhk 的 serve），默认 127.0.0.1:8080。
+// 这一层只做搬运与整形（httpreq 解析、store 落库合并、pipeline 跑分析），不实现任何分析或
+// 去重规则。服务没有鉴权，所以只允许绑回环地址（见 cmd/vhk 的 serve），且每个入口的第一行
+// 都是 allow，拦掉从别的页面发起的请求（见 guard）。
 package httpapi
 
 import (
+	"cmp"
 	"database/sql"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"net"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/analyzer"
@@ -25,20 +29,18 @@ import (
 var staticFS embed.FS
 
 const (
-	// indexPage 由 handleIndex 直接写到 "/" 上：内嵌 FS 的路径带 static/ 前缀，文件服务器
-	// 又按原路径在 FS 里找文件，所以内嵌页的真实地址是 /static/<name>.html；把 "/" 交给
-	// 文件服务器会去找 FS 根下的 index.html（不存在）而 404。
+	// indexPage 由 handleIndex 直接写到 "/" 上。内嵌 FS 的路径带 static/ 前缀，文件服务器又
+	// 按原路径找文件（真实地址是 /static/<name>.html），所以 "/" 交给文件服务器会 404。
 	indexPage = "static/index.html"
 
-	// sessionRunSeedKind 是本进程那个唯一 run 的种子类型。M1 的界面没有"扫描目标"概念，
-	// 种子值取第一次导入里可选填的 seed_value（操作者心里的目标），没填就是空串。
+	// sessionRunSeedKind 是本进程那个唯一 run 的种子类型；种子值取第一次导入里的 seed_value。
 	sessionRunSeedKind = "session"
 
 	// maxBodyBytes 只是内存护栏：报文大小的真正上限在 httpreq（8 MiB 体部）。
 	maxBodyBytes = 16 << 20
 )
 
-// Server 持有依赖与路由。Handler 是唯一对外的入口：测试直接调 srv.Handler.ServeHTTP，
+// Server 持有依赖与路由。Handler 是唯一对外入口：测试调 srv.Handler.ServeHTTP，
 // cmd/vhk 把它装进 http.Server。
 type Server struct {
 	db      *sql.DB
@@ -58,15 +60,81 @@ func New(db *sql.DB, reg *analyzer.Registry) *Server {
 	mux.HandleFunc("/api/requests", s.handleRequests)
 	mux.HandleFunc("/api/findings", s.handleFindings)
 	mux.HandleFunc("/api/analyzers", s.handleAnalyzers)
-	mux.Handle("/static/", http.FileServer(http.FS(staticFS)))
+	// 文件服务器不是我们写的 handler，套一层 allowed 让 Host 校验同样覆盖 /static/。
+	mux.Handle("/static/", allowed(http.FileServer(http.FS(staticFS))))
 	mux.HandleFunc("/", s.handleIndex)
 	s.Handler = mux
 	return s
 }
 
-// importInput 是 POST /api/import 的输入。响应证据用指针而不是 string：
-// store.InsertOrMergeRequest 靠 nil 与 []byte{} 区分"这次没抓到响应体"和"抓到了、就是空的"；
-// 用 string 的话"字段没出现"与"字段是空串"都是 ""，一次只贴了请求的导入会把已有响应证据清空。
+// guardError 是 guard 的拒绝原因，带上要上报的状态码。
+type guardError struct {
+	status int
+	reason string
+}
+
+func (e guardError) Error() string { return e.reason }
+
+// guard 判定这个请求是不是"从本机界面上发的"，是每个入口的第一道检查。
+//
+//  1. Host 必须是回环名字或地址。只绑回环端口不够：DNS rebinding 能让外部页面把
+//     evil.example 解析到 127.0.0.1 后当同源地址去读 /api/findings 里的证据；
+//     校验请求自带的 Host 才是这一层的实质，读请求同样要校验。
+//  2. POST 必须声明 Content-Type: application/json。跨站表单发不出这个类型而不触发 CORS
+//     预检，而本服务从不授予 CORS（绝不写 Access-Control-Allow-*：写了第二道锁就作废）。
+func guard(r *http.Request) error {
+	if !loopbackHost(r.Host) {
+		return guardError{http.StatusForbidden, fmt.Sprintf(
+			"host %q is not a loopback host: this API only answers to 127.0.0.1, [::1] and localhost", r.Host)}
+	}
+	if r.Method == http.MethodPost && !isJSONContentType(r.Header.Get("Content-Type")) {
+		return guardError{http.StatusUnsupportedMediaType,
+			`content-type must be "application/json": form posts are rejected because this API grants no CORS`}
+	}
+	return nil
+}
+
+// allow 是每个 handler 的第一行：策略在 guard 里，这里只负责把拒绝写成响应。
+// 不是 guardError 的错误按 500 上报（不该发生，但不能把它伪装成成功）。
+func allow(w http.ResponseWriter, r *http.Request) bool {
+	err := guard(r)
+	if err == nil {
+		return true
+	}
+	var ge guardError
+	status := http.StatusInternalServerError
+	if errors.As(err, &ge) {
+		status = ge.status
+	}
+	writeErr(w, status, err.Error())
+	return false
+}
+
+// loopbackHost 判断 Host 的主机部分是不是回环名字或地址（localhost、127.0.0.0/8、::1）。
+// 判不出来（空、乱码、外站名）一律 false。域名不做 DNS 解析——那正是 rebinding 的着力点。
+func loopbackHost(host string) bool {
+	name, _, err := net.SplitHostPort(host)
+	if err != nil {
+		name = host // 没有端口（裸 localhost、[::1]）时整段就是主机
+	}
+	name = strings.TrimSuffix(strings.TrimPrefix(name, "["), "]")
+	if strings.EqualFold(name, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(name) // 空串与乱码都得到 nil
+	return ip != nil && ip.IsLoopback()
+}
+
+// isJSONContentType 判断 Content-Type 是否为 application/json（允许 charset 等参数）。
+// 空串不算：否则"不发类型"就成了绕过口子。
+func isJSONContentType(ct string) bool {
+	mediaType, _, err := mime.ParseMediaType(ct)
+	return err == nil && mediaType == "application/json"
+}
+
+// importInput 是 POST /api/import 的输入。响应证据用指针而不是 string：store 靠 nil 与
+// []byte{} 区分"这次没抓到响应体"和"抓到了、就是空的"；用 string 的话"字段没出现"与
+// "字段是空串"都是 ""，一次只贴了请求的导入会把已有响应证据清空。
 type importInput struct {
 	Raw         string  `json:"raw"`
 	Source      string  `json:"source"`
@@ -77,6 +145,9 @@ type importInput struct {
 }
 
 func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
+	if !allow(w, r) {
+		return
+	}
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST only")
 		return
@@ -100,10 +171,7 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 	if in.RespBody != nil {
 		rec.RespBody = []byte(*in.RespBody)
 	}
-	source := in.Source
-	if source == "" {
-		source = "import"
-	}
+	source := cmp.Or(in.Source, "import")
 	runID, err := s.sessionRun(in.SeedValue)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -142,6 +210,9 @@ func (s *Server) sessionRun(seedValue string) (int64, error) {
 }
 
 func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
+	if !allow(w, r) {
+		return
+	}
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST only")
 		return
@@ -167,8 +238,8 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"count": len(results), "results": resultViews(results)})
 }
 
-// analyzeStatus 决定 pipeline 失败时的状态码：分析器未注册是调用方传错名字（400），
-// 请求不存在是资源问题（404），其余——分析器 panic、结果集非法、事务失败——是服务端（500）。
+// analyzeStatus 决定 pipeline 失败时的状态码：分析器未注册是调用方传错名字（400），请求
+// 不存在是 404，其余——分析器 panic、结果集非法、事务失败——是服务端（500）。
 func analyzeStatus(reg *analyzer.Registry, name string, err error) int {
 	if _, ok := reg.Get(name); !ok {
 		return http.StatusBadRequest
@@ -177,111 +248,4 @@ func analyzeStatus(reg *analyzer.Registry, name string, err error) int {
 		return http.StatusNotFound
 	}
 	return http.StatusInternalServerError
-}
-
-// resultViews 把 analyzer.Result 翻成小写键的 map：直接序列化 Result 会得到 PascalCase 键，
-// 前端就要为 /api/analyze 与 /api/findings 写两套取值方式。
-func resultViews(results []analyzer.Result) []map[string]any {
-	out := make([]map[string]any, 0, len(results))
-	for _, r := range results {
-		out = append(out, map[string]any{
-			"analyzer": r.Analyzer, "title": r.Title, "severity": r.Severity,
-			"confidence": r.Confidence, "detail": r.Detail,
-		})
-	}
-	return out
-}
-
-func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.Query(
-		`SELECT id, method, host_key, path, resp_status, hit_count, last_seen
-		 FROM request ORDER BY id DESC LIMIT 200`)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer rows.Close()
-	out := make([]map[string]any, 0, 32)
-	for rows.Next() {
-		var id, status, hits int64
-		var method, host, path, last string
-		if err := rows.Scan(&id, &method, &host, &path, &status, &hits, &last); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		out = append(out, map[string]any{
-			"id": id, "method": method, "host": host, "path": path,
-			"status": status, "hits": hits, "last_seen": last,
-		})
-	}
-	if err := rows.Err(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, map[string]any{"items": out})
-}
-
-func (s *Server) handleFindings(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.Query(
-		`SELECT f.id, f.request_id, f.analyzer, f.title, f.severity, f.verdict, f.confidence
-		 FROM finding f ORDER BY f.id DESC LIMIT 200`)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer rows.Close()
-	out := make([]map[string]any, 0, 32)
-	for rows.Next() {
-		var id, reqID, conf int64
-		var an, title, sev, verdict string
-		if err := rows.Scan(&id, &reqID, &an, &title, &sev, &verdict, &conf); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		out = append(out, map[string]any{
-			"id": id, "request_id": reqID, "analyzer": an, "title": title,
-			"severity": sev, "verdict": verdict, "confidence": conf,
-		})
-	}
-	if err := rows.Err(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, map[string]any{"items": out})
-}
-
-// handleAnalyzers 让页面知道有哪些分析器可选，而不是把名字硬编码进 HTML。
-func (s *Server) handleAnalyzers(w http.ResponseWriter, r *http.Request) {
-	names := make([]string, 0, 4)
-	for _, a := range s.reg.All() {
-		names = append(names, a.Name())
-	}
-	writeJSON(w, map[string]any{"items": names})
-}
-
-func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" {
-		writeErr(w, http.StatusNotFound, "not found")
-		return
-	}
-	page, err := staticFS.ReadFile(indexPage)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "embedded index page unreadable: "+err.Error())
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(page) // 响应已经开始写了，失败无处可报，显式丢弃
-}
-
-func writeJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if err := json.NewEncoder(w).Encode(v); err != nil {
-		fmt.Fprintf(w, `{"error":"encode failed"}`)
-	}
-}
-
-func writeErr(w http.ResponseWriter, code int, msg string) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }

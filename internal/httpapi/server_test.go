@@ -27,6 +27,11 @@ func newTestDB(t *testing.T) *sql.DB {
 	return db
 }
 
+// testHost 是测试用的回环 Host。guard 对所有请求校验 Host 必须是回环名字/地址
+// （防 DNS rebinding），而 httptest.NewRequest 对相对 target 会把 Host 填成
+// "example.com"，所以每个请求都必须显式覆盖它——不覆盖就等于在测"外站 Host 被拒"。
+const testHost = "127.0.0.1:18080"
+
 // newTestServer 构造一个带内置 secret 分析器的服务，返回 db 供测试直接查库断言。
 func newTestServer(t *testing.T) (*Server, *sql.DB) {
 	t.Helper()
@@ -41,6 +46,7 @@ func postJSON(t *testing.T, srv *Server, path string, payload any) *httptest.Res
 		t.Fatalf("encode payload for %s: %v", path, err)
 	}
 	req := httptest.NewRequest(http.MethodPost, path, &buf)
+	req.Host = testHost
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	srv.Handler.ServeHTTP(rec, req)
@@ -49,8 +55,10 @@ func postJSON(t *testing.T, srv *Server, path string, payload any) *httptest.Res
 
 func getPath(t *testing.T, srv *Server, path string) *httptest.ResponseRecorder {
 	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Host = testHost
 	rec := httptest.NewRecorder()
-	srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	srv.Handler.ServeHTTP(rec, req)
 	return rec
 }
 
@@ -83,6 +91,8 @@ func TestImportEndpointCreatesRequest(t *testing.T) {
 	srv := New(db, analyzer.NewRegistry(analyzer.NewSecretAnalyzer()))
 	body := `{"raw":"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/import", strings.NewReader(body))
+	req.Host = testHost
+	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	srv.Handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -97,6 +107,7 @@ func TestIndexPageIsServed(t *testing.T) {
 	db := newTestDB(t)
 	srv := New(db, analyzer.NewRegistry())
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Host = testHost
 	rec := httptest.NewRecorder()
 	srv.Handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {

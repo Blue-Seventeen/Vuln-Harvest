@@ -500,6 +500,9 @@ func TestRunOneValidatesWholeResultSetBeforeWriting(t *testing.T) {
 	if !strings.Contains(err.Error(), "someone-else") {
 		t.Fatalf("error %q does not name the foreign stamp", err)
 	}
+	if got != nil {
+		t.Fatalf("RunOne returned results %+v alongside the validation error", got)
+	}
 	if n := countFindings(t, db, requestID); n != 0 {
 		t.Fatalf("%d finding rows written although the result set was rejected; the first (valid) result must not be stored", n)
 	}
