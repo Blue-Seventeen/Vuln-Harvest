@@ -35,13 +35,20 @@ type Record struct {
 //   - 显式写出的默认端口归一到无端口：http:80 与 https:443 都被折叠掉
 //     （u.Port() 对显式写出的端口返回非空，所以这里能看见它）；
 //   - 其他端口保留，例如 example.com:8443 与 example.com 是不同主机；
-//   - IPv6 取 u.Hostname()，即不带方括号的字面量，返回形式也保持一致不带括号：
-//     http://[::1]:8080/x 得到 "::1:8080"。
+//   - IPv6 字面量保留方括号：u.Hostname() 返回的 ::1 不带括号，这里把 "[::1]" 装回去。
+//     方括号必须保留——若写成无括号的 "::1:8080"，它同时也是一个合法的主机字面量
+//     （::1:8080 = 0:0:0:0:0:0:1:8080），于是"主机 ::1 + 端口 8080"与
+//     "主机字面量 ::1:8080 + 无端口"这两个完全不同的目标会撞成同一个聚合键，
+//     被静默合并进同一份资产视图。
 //
-// 因此 HostKey 不是 URL 的 authority（authority 含括号与大小写），不要拿它拼回 URL；
-// 需要 URL 时用 CanonicalURL。空 scheme 的端口不做折叠（无法判断是否为默认端口）。
+// 因此 HostKey 不等同于 URL 的 authority：它做了小写、去尾点与默认端口折叠，
+// 但保留了 IPv6 的方括号，不要直接拿它拼回 URL；需要 URL 时用 CanonicalURL。
+// 空 scheme 的端口不做折叠（无法判断是否为默认端口）。
 func HostKey(u *url.URL) string {
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if strings.Contains(host, ":") { // Hostname() 已去掉方括号，这里补回，避免与主机字面量撞键
+		host = "[" + host + "]"
+	}
 	port := u.Port()
 	if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
 		port = ""
@@ -61,7 +68,8 @@ func HostKey(u *url.URL) string {
 //     规范形永远恰好含一个 "?"，query 段的位置是固定的，读的人不必再分支处理"有无 query"；
 //   - fragment：不参与规范化，也不出现在结果中——它不随请求发往服务端。
 //
-// scheme 原样保留，主机部分用 HostKey，因此默认端口同样被折叠。
+// scheme 原样保留，主机部分用 HostKey，因此默认端口同样被折叠；IPv6 的方括号由 HostKey
+// 保留，规范形仍是合法 URL（http://[::1]:8080/x 规范化为 "http://[::1]:8080/x?"）。
 func CanonicalURL(u *url.URL) string {
 	q := u.Query()
 	keys := make([]string, 0, len(q))
@@ -102,6 +110,13 @@ func QueryKeyList(u *url.URL) string {
 // 方法先转大写，所以 get 与 GET 是同一个键。结果是 32 个十六进制字符（128 位截断）：
 // 去重键只需要"低碰撞概率"，不是安全哈希——128 位对 adversarially 构造的输入不保证抗碰撞，
 // 不能用于完整性校验或任何安全判定，只用来判断"两条记录是否同一请求"。
+//
+// 第二个参数必须是 CanonicalURL(u) 的结果，不能是 u.String()。落库方（Task 5）的唯一正确写法：
+//
+//	key := httpreq.DedupKey(rec.Method, httpreq.CanonicalURL(u), rec.ReqBody)
+//
+// 传原始 URL 字符串不会报错，但会静默丢掉"query 顺序无关"这条性质——?a=1&b=2 与
+// ?b=2&a=1 会被算成两个请求，去重从此失效且没有任何提示。
 func DedupKey(method, canonicalURL string, body []byte) string {
 	h := sha256.New()
 	h.Write([]byte(strings.ToUpper(method)))

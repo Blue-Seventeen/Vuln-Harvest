@@ -20,14 +20,37 @@ func TestHostKeyStripsDefaultPortAndLowercases(t *testing.T) {
 		{"http://example.com:80/a", "example.com"},
 		{"https://example.com:443/a", "example.com"},
 		{"https://example.com:8443/a", "example.com:8443"},
-		// IPv6：u.Hostname() 去掉方括号，HostKey 保持无括号形式，端口按同一规则处理。
-		{"http://[::1]:8080/x", "::1:8080"},
-		{"https://[2001:DB8::1]:443/x", "2001:db8::1"},
+		// IPv6：方括号必须保留。u.Hostname() 会去掉方括号，HostKey 负责装回去——
+		// 否则 "[::1]:8080" 会渲染成 "::1:8080"，与主机字面量 ::1:8080 撞键。
+		{"http://[::1]:8080/x", "[::1]:8080"},
+		{"http://[::1]/x", "[::1]"},
+		{"https://[::1]:443/x", "[::1]"},
+		{"http://[2001:DB8::1]:80/x", "[2001:db8::1]"},
 	}
 	for _, c := range cases {
 		if got := HostKey(mustURL(t, c.in)); got != c.want {
 			t.Errorf("HostKey(%s) = %s, want %s", c.in, got, c.want)
 		}
+	}
+}
+
+// TestHostKeyIPv6BracketsPreventCollision 是撞键回归测试。两个不同目标：
+//   - http://[::1]:8080/x —— 主机 ::1，端口 8080
+//   - http://[::1:8080]/x —— 主机字面量 ::1:8080，无端口
+//
+// 若 HostKey 再次去掉方括号，两者都会变成 "::1:8080"，聚合键撞在一起，
+// 两个无关目标会被静默合并成同一个资产。本测试就是为了让那种改动先红。
+func TestHostKeyIPv6BracketsPreventCollision(t *testing.T) {
+	withPort := HostKey(mustURL(t, "http://[::1]:8080/x"))
+	literal := HostKey(mustURL(t, "http://[::1:8080]/x"))
+	if withPort != "[::1]:8080" {
+		t.Errorf("HostKey([::1]:8080) = %q, want %q", withPort, "[::1]:8080")
+	}
+	if literal != "[::1:8080]" {
+		t.Errorf("HostKey([::1:8080]) = %q, want %q", literal, "[::1:8080]")
+	}
+	if withPort == literal {
+		t.Fatalf("distinct targets must not share a host key: %q", withPort)
 	}
 }
 
