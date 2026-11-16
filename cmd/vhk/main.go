@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -30,6 +32,15 @@ const usageText = `usage:
   vhk                     print the resolved data dir
   vhk version             print the version
   vhk serve [-addr ADDR]  serve the local HTTP UI (default ` + defaultAddr + `)
+  vhk purge --run N [--yes]
+  vhk purge --all    [--yes]
+                          delete one run or the whole harvest from vh.db.
+                          --run and --all are mutually exclusive and exactly one is required.
+                          Without --yes it only prints the plan (rows per table, file
+                          sizes, resolved paths) and exits non-zero; it deletes nothing.
+                          Stop 'vhk serve' first: a running server holds its session
+                          run id in memory, so after a purge its next import fails on
+                          the foreign key.
 `
 
 func main() {
@@ -40,6 +51,8 @@ func main() {
 			return
 		case "serve":
 			os.Exit(runServe(os.Args[2:], os.Stderr))
+		case "purge":
+			os.Exit(runPurge(os.Args[2:], os.Stdout, os.Stderr))
 		default:
 			fmt.Fprintf(os.Stderr, "unknown command %q\n%s", os.Args[1], usageText)
 			os.Exit(2)
@@ -200,4 +213,312 @@ func isLoopbackAddr(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// dataDirFn 是 purge 解析数据目录的入口，生产环境就是 resolveDataDir。
+//
+// 留一个变量是为了让测试能把一次**真实的破坏性命令**限定在临时目录里：purge 走的是
+// 与 serve 完全相同的目录解析（exe 同级 data/，不可用时退到用户目录），
+// 测试如果照原样调用就会清空开发机上的用户数据。
+var dataDirFn = resolveDataDir
+
+// purgeStopServerNote 是"先停服务"的提示，计划与结果两条路径都会打印。
+//
+// 清空是另一个进程，跟 `vhk serve` 之间没有任何协调（M1 刻意不做）：服务端在第一次导入时
+// 建 session run 并把 id 缓存到进程结束，purge 把那个 run 删掉之后，它的下一次导入会撞上
+// 外键（FOREIGN KEY constraint failed）。这条提示是 M1 唯一的防线。
+const purgeStopServerNote = "note: stop 'vhk serve' before purging. A running server keeps its session run id in " +
+	"memory, and after a purge that id is gone, so its next import fails on the foreign key."
+
+// purgeBoundaryNote 说明这次清空**做到**了什么、**没有**承诺什么。
+//
+// 设计与全局约束都要求把边界写在输出里：本产品只负责自己库里的行与自己目录下的文件，
+// 对操作系统层面的副本（卷影、USN 日志、杀软隔离区、页面文件、SSD 磨损均衡）没有任何能力，
+// 因此不作任何承诺。措辞上刻意避开"彻底/不可恢复/无残留"——那些是做不到的承诺，
+// 写出来就是把风险转嫁给相信它的人。
+const purgeBoundaryNote = "boundary: this command deleted rows from the database above and reports files under the " +
+	"data dir. What happens to copies outside that directory - volume shadow copies, the USN journal, antivirus " +
+	"quarantine, the pagefile, SSD wear levelling - is outside this program's control and is not claimed here."
+
+// purgeScope 是这次清空的范围：整库，还是单个 run。
+type purgeScope struct {
+	all   bool
+	runID int64
+}
+
+func (s purgeScope) String() string {
+	if s.all {
+		return "whole database (run + request + finding + finding_event)"
+	}
+	return fmt.Sprintf("run %d only (its requests, findings, finding_events, and the run row)", s.runID)
+}
+
+// count 与 purge 走 store 里同一份范围定义（CountRun/CountAll 与 PurgeRun/PurgeAll 共用
+// scopeWhere），所以"计划里说要删的"与"实际删掉的"不可能是两个范围。
+func (s purgeScope) count(db *sql.DB) (map[string]int64, error) {
+	if s.all {
+		return store.CountAll(db)
+	}
+	return store.CountRun(db, s.runID)
+}
+
+func (s purgeScope) purge(db *sql.DB) (store.PurgeReport, error) {
+	if s.all {
+		return store.PurgeAll(db)
+	}
+	return store.PurgeRun(db, s.runID)
+}
+
+// runPurge 实现 `vhk purge`：解析范围 → 解析数据目录 → 开库 → 报计划 →（-yes 时）删除
+// → 关库 → 另开连接核对 → 打印。
+//
+// 这个文件里没有一条 SQL：删除与压缩归 internal/store/purge.go，独立核对归 inspect.go，
+// 这里只做 flag 解析、先后顺序和打印。破坏性命令的入口是 CLI 子命令而不是 HTTP 路由：
+// 一个能把取证库清空的动作不该是一个页面能发出来的 URL。
+func runPurge(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("purge", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprint(stderr, usageText) }
+	var (
+		runID = fs.Int64("run", 0, "delete one run and everything under it (mutually exclusive with -all)")
+		all   = fs.Bool("all", false, "delete every run/request/finding; meta (schema_version) is kept")
+		yes   = fs.Bool("yes", false, "really delete; without it purge only prints the plan and exits non-zero")
+	)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "purge: unexpected argument %q\n", fs.Arg(0))
+		return 2
+	}
+	// 用 Visit 而不是"runID > 0"判断 -run 有没有给：-run 0 与 -run -3 需要报的是
+	// "id 必须是正数"，而不是"你必须给一个范围"。
+	runSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "run" {
+			runSet = true
+		}
+	})
+	switch {
+	case *all && runSet:
+		fmt.Fprintln(stderr, "purge: --run and --all are mutually exclusive")
+		return 2
+	case !*all && !runSet:
+		fmt.Fprintln(stderr, "purge: one of --run N or --all is required")
+		return 2
+	case runSet && *runID <= 0:
+		fmt.Fprintf(stderr, "purge: --run must be a positive run id, got %d\n", *runID)
+		return 2
+	}
+
+	dataDir, err := dataDirFn()
+	if err != nil {
+		fmt.Fprintf(stderr, "purge: %v\n", err)
+		return 1
+	}
+	return purgeDataDir(dataDir, purgeScope{all: *all, runID: *runID}, *yes, stdout, stderr)
+}
+
+// purgeDataDir 是 purge 的序列本身。退出码约定：
+//
+//	0  删了，而且两道核对（行数、字节数）都对得上，压缩也做成了
+//	1  拒绝执行（没有 -yes）、库不存在、出错，或者核对/压缩没通过
+//	2  用法错误（由 runPurge 返回，不会走到这里）
+//
+// 核对没通过也返回 1：报告照实打印，但退出码要能让脚本知道"这次清理没有得到确认"。
+func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.Writer) int {
+	dbPath := filepath.Join(dataDir, "vh.db")
+	rawDir := filepath.Join(dataDir, "raw")
+	fmt.Fprintf(stdout, "data dir: %s\n", dataDir)
+	fmt.Fprintf(stdout, "database: %s\n", dbPath)
+	fmt.Fprintln(stdout, purgeStopServerNote)
+
+	// 先看文件在不在：Open 会创建不存在的库，而 purge 不该在磁盘上留下一个空库。
+	if _, err := os.Stat(dbPath); err != nil {
+		if os.IsNotExist(err) {
+			fmt.Fprintf(stderr, "purge: no database at %s (nothing to purge, and this command does not create one)\n", dbPath)
+			return 1
+		}
+		fmt.Fprintf(stderr, "purge: %v\n", err)
+		return 1
+	}
+	db, err := store.Open(dbPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "purge: %v\n", err)
+		return 1
+	}
+
+	fmt.Fprintf(stdout, "scope: %s\n", scope)
+	before, err := scope.count(db)
+	if err != nil {
+		db.Close()
+		fmt.Fprintf(stderr, "purge: %v\n", err)
+		return 1
+	}
+	// 整库基线：核对读的是整库的行数（Inspect 不知道范围），所以"删前 - 删除"里的
+	// "删前"必须是整库的。按 run 清空时，范围内的计数与整库计数根本不是一个数。
+	total := before
+	if !scope.all {
+		if total, err = store.CountAll(db); err != nil {
+			db.Close()
+			fmt.Fprintf(stderr, "purge: %v\n", err)
+			return 1
+		}
+	}
+	sizes, err := store.FileSizes(dbPath)
+	if err != nil {
+		db.Close()
+		fmt.Fprintf(stderr, "purge: %v\n", err)
+		return 1
+	}
+	printPlan(stdout, before, sizes, dbPath, rawDir)
+
+	if !yes {
+		// 没有 --yes：把"将要失去什么"全部打出来，然后什么都不删。
+		// 句柄也要在这里关掉：Windows 上留着句柄连数据目录都删不掉，
+		// 而"拒绝执行"本来就不该留下任何占用。
+		closeErr := db.Close()
+		fmt.Fprintln(stdout, "no rows were deleted: this is the plan, and an irreversible command needs --yes.")
+		fmt.Fprintln(stdout, purgeBoundaryNote)
+		if closeErr != nil {
+			fmt.Fprintf(stderr, "purge: close %s: %v\n", dbPath, closeErr)
+		}
+		return 1
+	}
+
+	rep, err := scope.purge(db)
+	// 句柄必须在核对之前关掉：核对的意义就是另开一个连接重读一遍。
+	closeErr := db.Close()
+	if err != nil {
+		fmt.Fprintf(stderr, "purge: %v\n", err)
+		return 1
+	}
+	if closeErr != nil {
+		fmt.Fprintf(stderr, "purge: close %s: %v\n", dbPath, closeErr)
+		return 1
+	}
+	printPurgeReport(stdout, rep, sizes)
+
+	insp, inspErr := store.Inspect(dbPath, dataDir)
+	if inspErr != nil {
+		// 核对失败也要把已经拿到的部分打出来：Inspect 会带回半份报告，
+		// 丢掉它只会让操作者连"删了多少行"都看不见。
+		fmt.Fprintf(stderr, "purge: verification failed: %v\n", inspErr)
+		fmt.Fprintf(stdout, "independent read-back: INCOMPLETE (%v)\n", inspErr)
+		for _, table := range sortedTables(insp.Rows) {
+			fmt.Fprintf(stdout, "  %-14s %d\n", table, insp.Rows[table])
+		}
+		fmt.Fprintln(stdout, purgeBoundaryNote)
+		return 1
+	}
+
+	rowsAgree := printReadBack(stdout, insp, total, rep.DeletedRows, dbPath, rawDir)
+	freedAgree := printFreedCrossCheck(stdout, rep, sizes, insp)
+	fmt.Fprintln(stdout, purgeBoundaryNote)
+
+	if !rowsAgree || !freedAgree || !rep.Compacted {
+		return 1
+	}
+	return 0
+}
+
+// printPlan 打印"将要删除什么"：这个范围下每张表的行数、三个文件的真实尺寸、解析到的路径。
+func printPlan(w io.Writer, rows map[string]int64, sizes store.DBSizes, dbPath, rawDir string) {
+	fmt.Fprintln(w, "rows this scope holds right now (counted before anything is deleted):")
+	for _, table := range sortedTables(rows) {
+		fmt.Fprintf(w, "  %-14s %d\n", table, rows[table])
+	}
+	fmt.Fprintf(w, "  %-14s kept: schema_version must survive, so meta is never purged\n", "meta")
+	fmt.Fprintf(w, "database files right now, measured on disk (%d bytes in total):\n", sizes.Total())
+	fmt.Fprintf(w, "  db  %12d  %s\n", sizes.DB, dbPath)
+	fmt.Fprintf(w, "  wal %12d  %s-wal\n", sizes.WAL, dbPath)
+	fmt.Fprintf(w, "  shm %12d  %s-shm\n", sizes.SHM, dbPath)
+	fmt.Fprintf(w, "no file in the data dir is deleted: %s is neither cleared nor created by this command\n", rawDir)
+}
+
+// printPurgeReport 打印清空进程的自报结果。标题里写清"self-reported"，是因为
+// 这一屏幕的数字与下面那块独立核对不是一回事，不能让人把自报当成验证。
+func printPurgeReport(w io.Writer, rep store.PurgeReport, before store.DBSizes) {
+	fmt.Fprintln(w, "deleted rows (self-reported by this process, before compaction; this is not the verification):")
+	for _, table := range sortedTables(rep.DeletedRows) {
+		fmt.Fprintf(w, "  %-14s %d\n", table, rep.DeletedRows[table])
+	}
+	fmt.Fprintf(w, "freed bytes: %d (db+wal+shm were %d bytes before; a negative value means the files grew)\n",
+		rep.FreedBytes, before.Total())
+	if rep.Compacted {
+		fmt.Fprintln(w, "compaction: ok (wal_checkpoint(TRUNCATE) + VACUUM + wal_checkpoint(TRUNCATE), outside any transaction)")
+		return
+	}
+	fmt.Fprintf(w, "compaction: FAILED, space was not reclaimed: %s\n", rep.CompactErr)
+}
+
+// printReadBack 打印独立核对，并回报"自报数与重读结果是否一致"。
+//
+// 一致性判据是 before - deleted == now：这三个数来自两个不同的观察者（清空进程自报的删除数、
+// 另一个连接重读的行数），对不上就说明其中一个在说谎或者中间有人动了数据。
+// 对不上时把两边的数字都打出来，不做任何"合并"或"修正"。
+func printReadBack(w io.Writer, insp store.InspectReport, before, deleted map[string]int64, dbPath, rawDir string) bool {
+	agree := true
+	fmt.Fprintln(w, "independent read-back (a fresh connection opened by path, not the purge handle):")
+	for _, table := range sortedTables(insp.Rows) {
+		was, purged := deleted[table]
+		now := insp.Rows[table]
+		if !purged {
+			fmt.Fprintf(w, "  %-14s now %-7d (never purged)\n", table, now)
+			continue
+		}
+		if want := before[table] - was; want == now {
+			fmt.Fprintf(w, "  %-14s now %-7d = before %d - deleted %d: agree\n", table, now, before[table], was)
+			continue
+		}
+		agree = false
+		fmt.Fprintf(w, "  %-14s now %-7d but before %d - deleted %d = %d: DISAGREEMENT (both numbers printed as they are)\n",
+			table, now, before[table], was, before[table]-was)
+	}
+	fmt.Fprintf(w, "  files: db %d bytes, wal %d bytes, shm %d bytes (stat of %s before this read opened it)\n",
+		insp.DBBytes, insp.WALBytes, insp.SHMBytes, dbPath)
+	switch {
+	case insp.Leftovers == nil:
+		fmt.Fprintf(w, "  leftovers under %s: none (the directory does not exist)\n", rawDir)
+	case len(insp.Leftovers) == 0:
+		fmt.Fprintf(w, "  leftovers under %s: none (the directory exists and is empty)\n", rawDir)
+	default:
+		fmt.Fprintf(w, "  leftovers under %s: %s (this command does not delete them)\n",
+			rawDir, strings.Join(insp.Leftovers, ", "))
+	}
+	return agree
+}
+
+// printFreedCrossCheck 用两次独立测量（清空前的 os.Stat 与核对时的 os.Stat）算一遍释放量，
+// 与清空进程自报的 FreedBytes 对照。
+//
+// 两者的观察窗口差一点点：清空进程量"之后"时它的连接还开着（-shm 在场），
+// 核对时库已被干净关闭（-shm 已删），所以允许 64 KiB 的偏差；超出就报 DISAGREEMENT。
+// 允许偏差不等于悄悄对齐：两个数字总是都打出来。
+func printFreedCrossCheck(w io.Writer, rep store.PurgeReport, before store.DBSizes, insp store.InspectReport) bool {
+	nowTotal := insp.DBBytes + insp.WALBytes + insp.SHMBytes
+	measured := before.Total() - nowTotal
+	fmt.Fprintf(w, "freed bytes cross-check: purge reported %d, before-after sizes say %d (before %d, after %d)\n",
+		rep.FreedBytes, measured, before.Total(), nowTotal)
+	const tolerance = 64 << 10
+	if diff := rep.FreedBytes - measured; diff > tolerance || diff < -tolerance {
+		fmt.Fprintf(w, "  DISAGREEMENT: the two measurements differ by %d bytes, more than the %d byte tolerance "+
+			"for the -shm file that a clean close removes\n", diff, tolerance)
+		return false
+	}
+	return true
+}
+
+// sortedTables 让打印顺序稳定（map 的遍历顺序是随机的）。
+// 报告要能 diff，输出就不能每次换一个样子。
+func sortedTables(m map[string]int64) []string {
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }

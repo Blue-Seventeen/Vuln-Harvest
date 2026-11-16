@@ -1,0 +1,198 @@
+package store
+
+import (
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+// DBSizes 是数据库文件与它两个伴生文件的**实测字节数**（os.Stat 量出来的）。
+//
+// 刻意不是 page_count * page_size：那只是 SQLite 自己的说法，说对了也不能证明文件缩了。
+// 删数据之后真正决定"用户看到多少磁盘被占用"的是这三个文件的尺寸——WAL 与 SHM 也是它的一部分，
+// 只看主库会把刚刚写进 WAL 的几 MB 当成"已释放"。
+type DBSizes struct {
+	DB  int64
+	WAL int64
+	SHM int64
+}
+
+// Total 是三个文件之和：FreedBytes 就是它的前后差。
+func (s DBSizes) Total() int64 { return s.DB + s.WAL + s.SHM }
+
+// FileSizes 量出 <dbPath>、<dbPath>-wal、<dbPath>-shm 的真实字节数。
+//
+// 主库不存在时报错而不是报 0：一个"0 字节的数据库"不是可用的测量结果，
+// 调用方（清空前的计划、清空后的核对）拿它算差值会得出一个假数字。
+// 两个伴生文件不存在则记 0——那是正常状态（干净关库会删掉 -wal/-shm）。
+func FileSizes(dbPath string) (DBSizes, error) {
+	if _, err := os.Stat(dbPath); err != nil {
+		if os.IsNotExist(err) {
+			return DBSizes{}, fmt.Errorf("measure %s: no such file", dbPath)
+		}
+		return DBSizes{}, fmt.Errorf("measure %s: %w", dbPath, err)
+	}
+	var sizes DBSizes
+	for _, part := range []struct {
+		path string
+		dst  *int64
+	}{
+		{dbPath, &sizes.DB},
+		{dbPath + "-wal", &sizes.WAL},
+		{dbPath + "-shm", &sizes.SHM},
+	} {
+		n, err := statSize(part.path)
+		if err != nil {
+			return sizes, err
+		}
+		*part.dst = n
+	}
+	return sizes, nil
+}
+
+func statSize(path string) (int64, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if info.IsDir() {
+		return 0, fmt.Errorf("stat %s: is a directory", path)
+	}
+	return info.Size(), nil
+}
+
+// InspectReport 是独立核对的结果。
+//
+// "独立"是它的全部价值：它只由"按路径重开库 + 数行 + stat 文件"得出，
+// 既不读 PurgeReport，也不共享清空期间留下的任何状态。清空进程自报的计数
+// 无论多么自洽，都不能代替这个第二个观察者。
+type InspectReport struct {
+	Rows      map[string]int64
+	DBBytes   int64
+	WALBytes  int64
+	SHMBytes  int64
+	Leftovers []string // <data>/raw 下的直接条目：nil 表示该目录不存在，空切片表示存在但为空
+}
+
+// inspectTables 是要数行的表：四张数据表 + meta。
+//
+// meta 不在清空的删除范围内，但它必须活下来（schema_version）——把它一起数出来，
+// "保留"这件事才有独立证据，而不只是靠 PurgeAll 的注释保证。
+var inspectTables = []string{"request", "finding", "finding_event", "run", "meta"}
+
+// Inspect 按路径自己打开数据库，数每张表的行、量三个文件的字节数、列出 <data>/raw 的条目。
+//
+// 顺序上的三个要点：
+//   - 先 stat 再打开。SQLite 打开一个不存在的路径会**创建**它，而核对动作不许有副作用：
+//     一次 Inspect 不该在磁盘上留下一个空库，也不该让"库不存在"这个事实变成"库存在但没数据"。
+//   - 尺寸在打开**之前**量。打开这个库本身就会建出 -wal/-shm，量到的就变成"核对程序自己的
+//     脚印"，而不是清空动作留下的那个状态。报出来的数字要描述被核对的对象，不是核对者。
+//   - 行数在打开之后数（那是唯一的读法）。于是报告里"文件多大"与"有多少行"来自同一次
+//     短窗口内的两次观察——它们属于同一个瞬间，不会出现"文件是清空前的、行是清空后的"。
+//
+// 连接用 openForInspect：不带任何连接级 PRAGMA，所以核对不会把老库的日志模式改掉。
+//
+// 出错时返回一份已经填好的报告加错误：调用方可以把已经拿到的行数打出来，
+// 不必因为"残留列不出来"就丢掉"行数是多少"这个已经获得的证据。
+func Inspect(dbPath, dataDir string) (InspectReport, error) {
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return InspectReport{}, fmt.Errorf("inspect: no database at %s (refusing to create one)", dbPath)
+		}
+		return InspectReport{}, fmt.Errorf("inspect: stat %s: %w", dbPath, err)
+	}
+	if info.IsDir() {
+		return InspectReport{}, fmt.Errorf("inspect: %s is a directory", dbPath)
+	}
+
+	sizes, err := FileSizes(dbPath)
+	if err != nil {
+		return InspectReport{}, fmt.Errorf("inspect: %w", err)
+	}
+
+	db, err := openForInspect(dbPath)
+	if err != nil {
+		return InspectReport{}, err
+	}
+	defer db.Close()
+
+	rep := InspectReport{
+		Rows:     make(map[string]int64, len(inspectTables)),
+		DBBytes:  sizes.DB,
+		WALBytes: sizes.WAL,
+		SHMBytes: sizes.SHM,
+	}
+	for _, table := range inspectTables {
+		var n int64
+		if err := db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&n); err != nil {
+			return rep, fmt.Errorf("inspect: count %s: %w", table, err)
+		}
+		rep.Rows[table] = n
+	}
+
+	leftovers, err := rawLeftovers(dataDir)
+	if err != nil {
+		return rep, err
+	}
+	rep.Leftovers = leftovers
+	return rep, nil
+}
+
+// openForInspect 为核对开一条**只读意图**的连接：不带任何连接级 PRAGMA。
+//
+// 为什么不用 Open：Open 会给每条连接下发 _journal_mode=WAL，而**设置 WAL 是对文件的持久变更**。
+// 拿它去核对一个回滚日志模式的老库，就会顺手把那个库改成 WAL——核对动作的契约是"没有副作用"，
+// 所以这里用裸 DSN。单连接的理由与 Open 相同：多条池化连接各自持有快照，
+// 交错读会数出互相矛盾的数。代价是没有 busy_timeout：库被占用时立刻报错，
+// 而不是等 5 秒——对"核对没做成"这件事，早说比晚说好。
+func openForInspect(dbPath string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("inspect: open %s: %w", dbPath, err)
+	}
+	db.SetMaxOpenConns(1)
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("inspect: open %s: %w", dbPath, err)
+	}
+	return db, nil
+}
+
+// rawLeftovers 列出 <data>/raw 下的直接条目。它不递归、不删除、不动任何东西。
+//
+// 这个目录 M1 还不创建（原始留档属于 C2/M2），所以通常不存在——不存在就是零残留，
+// 而不是"没有检查"。目录存在时把条目名报出来，是因为清空命令对它们没有所有权：
+// 它们可能是操作者自己放进去的东西（用户的原始包、截图、笔记），本产品既不该删，
+// 也不该假装它们不存在。目录条目带尾分隔符，读的人不会把子目录误当成文件。
+//
+// 返回值区分两种"空"：目录不存在返回 nil，目录存在但为空返回空切片。
+// 两者对操作者的含义不同（"没有这个目录" vs "目录在、里面没东西"），
+// 打印时必须分开说，不能都写成"没有残留"。
+func rawLeftovers(dataDir string) ([]string, error) {
+	if dataDir == "" {
+		return nil, nil
+	}
+	dir := filepath.Join(dataDir, "raw")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		// 包括"raw 存在但不是目录"：这时读不到内容，就不能说"没有残留"。
+		return nil, fmt.Errorf("inspect leftovers: read %s: %w", dir, err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() {
+			name += string(os.PathSeparator)
+		}
+		names = append(names, name)
+	}
+	return names, nil
+}
