@@ -88,25 +88,87 @@ func TestParseRawKeepsBodyWithoutContentLength(t *testing.T) {
 	}
 }
 
-// TestParseRawPreservesChunkedFraming 钉住"分块框架原样保留、不解码"。
-//
-// 注意期望值是 LF：ParseRaw 先把 CRLF 归一成 LF 再切分，所以 paste 里的 CRLF 变成 LF，
-// chunk 框架（长度行/结束行）仍在体部里，没有被解码成 "hello"。
-func TestParseRawPreservesChunkedFraming(t *testing.T) {
+// TestParseRawKeepsChunkedBodyByteExact 是证据保真保证：chunked 体部逐字节取自**原始输入**，
+// CRLF 原样、chunk 框架不解码。体部绝不能取自 CRLF->LF 归一后的副本——那样的体部看起来正确，
+// 但已经不是我们发出去的那些字节。
+func TestParseRawKeepsChunkedBodyByteExact(t *testing.T) {
+	const body = "5\r\nhello\r\n0\r\n\r\n"
 	const raw = "POST /u HTTP/1.1\r\n" +
 		"Host: h.example\r\n" +
 		"Transfer-Encoding: chunked\r\n" +
 		"\r\n" +
-		"5\r\nhello\r\n0\r\n\r\n"
+		body
 	r, err := ParseRaw(raw)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if got := string(r.ReqBody); got != "5\nhello\n0\n\n" {
-		t.Errorf("body = %q, want %q", got, "5\nhello\n0\n\n")
+	if got := string(r.ReqBody); got != body {
+		t.Errorf("body = %q, want %q (evidence bytes: chunk framing and CRLF intact)", got, body)
 	}
 	if string(r.ReqBody) == "hello" {
 		t.Error("chunked framing must be kept literally, not decoded")
+	}
+}
+
+// TestParseRawKeepsMultipartBodyByteExact：multipart 体部里的 CRLF 是语法的一部分（边界分隔符要求
+// CRLF），必须逐字节 round-trip。归一成 LF 会把体部改坏，而记录看起来仍然"正常"——这正是
+// 比缺证据更糟的那类证据。体部里还含有一个内嵌的 "\r\n\r\n"，顺带钉住边界必须取最早的那个分隔符。
+func TestParseRawKeepsMultipartBodyByteExact(t *testing.T) {
+	const body = "--BOUNDARY\r\n" +
+		"Content-Disposition: form-data; name=\"a\"\r\n" +
+		"\r\n" +
+		"1\r\n" +
+		"--BOUNDARY\r\n" +
+		"Content-Disposition: form-data; name=\"b\"\r\n" +
+		"\r\n" +
+		"2\r\n" +
+		"--BOUNDARY--\r\n"
+	const raw = "POST /upload HTTP/1.1\r\n" +
+		"Host: h.example\r\n" +
+		"Content-Type: multipart/form-data; boundary=BOUNDARY\r\n" +
+		"\r\n" +
+		body
+	r, err := ParseRaw(raw)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got := string(r.ReqBody); got != body {
+		t.Errorf("body = %q, want %q (multipart CRLF must survive byte-exact)", got, body)
+	}
+}
+
+// TestParseRawLFOnlyBodyParses：对照组。整段粘贴只有 LF（没有任何 CRLF）时，边界走 "\n\n" 回退，
+// 体部仍然逐字节保留。
+func TestParseRawLFOnlyBodyParses(t *testing.T) {
+	const body = "field=value&other=2"
+	const raw = "POST /x HTTP/1.1\n" +
+		"Host: h.example\n" +
+		"Content-Type: application/x-www-form-urlencoded\n" +
+		"\n" +
+		body
+	r, err := ParseRaw(raw)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if string(r.ReqBody) != body {
+		t.Errorf("body = %q, want %q", string(r.ReqBody), body)
+	}
+	if r.Method != "POST" || r.HostKey != "h.example" || r.Path != "/x" {
+		t.Fatalf("unexpected record: %+v", r)
+	}
+}
+
+// TestParseRawLFHeadKeepsCRLFBody：头部用 LF、体部用 CRLF 的混搭粘贴（从终端里拼出来的常见形态）。
+// 边界必须取头部那个更早的空行，体部里更靠后的 "\r\n\r\n" 不能被误当成边界。
+func TestParseRawLFHeadKeepsCRLFBody(t *testing.T) {
+	const body = "part\r\n\r\nstill-body"
+	const raw = "POST /m HTTP/1.1\nHost: h.example\n\n" + body
+	r, err := ParseRaw(raw)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if string(r.ReqBody) != body {
+		t.Errorf("body = %q, want %q", string(r.ReqBody), body)
 	}
 }
 

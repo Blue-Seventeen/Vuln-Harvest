@@ -15,11 +15,13 @@ const maxBodyBytes = 8 << 20
 
 // ParseRaw 解析一段粘贴过来的原始 HTTP 请求文本（Burp/Yakit 复制出来的形态）。
 //
-// 体部取第一个空行之后的字面字节，不用 http.ReadRequest 交出来的体部：ReadRequest 只认
+// 体部逐字节取自**原始输入**，不用 http.ReadRequest 交出来的体部：ReadRequest 只认
 // Content-Length/Transfer-Encoding，粘贴流量常常两者都没有，它便把体部当空丢掉，而本包服务的是证据
-// 库，"我们实际发出去的字节"就是证据。刻意保留的后果：chunked 的 chunk 框架原样留在体部里、不解码；
-// Content-Length 小于实际体部也不截断；文本先做 CRLF->LF 归一（粘贴来源换行不统一），所以体部里的
-// CRLF 也变成 LF；超过 8 MiB 显式报错，不截断。
+// 库，"我们实际发出去的字节"就是证据。边界的定位与体部的取法见 splitRaw：先找 "\r\n\r\n"，再退到
+// "\n\n"，之后的字节原样存下。头部可以被归一（CRLF->LF）后交给 ReadRequest——那只是一次性视图；
+// 体部绝不取自归一后的副本，被悄悄重新编码过的证据比缺失更糟，因为它看起来是对的。刻意保留的后果：
+// chunked 体部的 chunk 框架与 CRLF 原样保留、不解码；multipart 体部里的 CRLF 原样保留（那是语法的
+// 一部分）；Content-Length 小于实际体部也不截断；整段没有空行时体部为空；超过 8 MiB 显式报错，不截断。
 //
 // 文本里没有 scheme，这里固定取 "http"，不猜。后果：HTTPS 请求若 Host 头写成 "example.com:443"，
 // 它的主机键就是 "example.com:443"，而扫描到的同一台 HTTPS 资产是 "example.com"（HostKey 只折叠
@@ -30,13 +32,16 @@ const maxBodyBytes = 8 << 20
 // diff 才可用。ReadRequest 把 Host 头摘进了 req.Host，这里补回一行，否则头部文本无法复现实际发出去
 // 的那一行。
 func ParseRaw(text string) (Record, error) {
-	norm := strings.ReplaceAll(text, "\r\n", "\n")
-	if strings.TrimSpace(norm) == "" {
+	if strings.TrimSpace(text) == "" {
 		return Record{}, errors.New("raw request: empty input")
 	}
-	head, body := splitHead(norm)
+	rawHead, body := splitRaw(text)
 	if len(body) > maxBodyBytes {
 		return Record{}, fmt.Errorf("raw request: body is %d bytes, over the %d-byte limit", len(body), maxBodyBytes)
+	}
+	head := strings.ReplaceAll(rawHead, "\r\n", "\n") // 只有头部视图被归一，体部不碰
+	if !strings.HasSuffix(head, "\n\n") {
+		head = strings.TrimRight(head, "\n") + "\n\n"
 	}
 	req, err := http.ReadRequest(bufio.NewReader(strings.NewReader(head)))
 	if err != nil {
@@ -55,16 +60,23 @@ func ParseRaw(text string) (Record, error) {
 	return newRecord("raw request", req.Method, "http://"+req.Host+req.URL.RequestURI(), h, []byte(body))
 }
 
-// splitHead 在已做 CRLF->LF 归一的文本上切出头部（含结尾空行）与体部；找不到空行时整段都是头部、
-// 体部为空——粘贴常丢掉末尾那个空行，而头部本身是完整的，不该因此报 EOF。
-func splitHead(norm string) (head, body string) {
-	if i := strings.Index(norm, "\n\n"); i >= 0 {
-		return norm[:i+2], norm[i+2:]
+// splitRaw 在**原始未修改**的文本上切出头部与体部：边界先找 "\r\n\r\n"，再退到 "\n\n"；两者都命中时
+// 取位置更早的那个——否则"LF 头 + CRLF 体部"这种从终端里拼出来的粘贴会把体部里更靠后的 "\r\n\r\n"
+// 误当成边界。找不到边界时整段都是头部、体部为空：粘贴常丢掉末尾那个空行，而头部本身是完整的，
+// 不该因此报 EOF。
+//
+// 头部随后会被归一成 LF 交给 http.ReadRequest，那只是一次性解析视图；体部必须逐字节取自原文，
+// 因为它是证据。
+func splitRaw(text string) (head, body string) {
+	crlf := strings.Index(text, "\r\n\r\n")
+	lf := strings.Index(text, "\n\n")
+	switch {
+	case crlf >= 0 && (lf < 0 || crlf < lf):
+		return text[:crlf+4], text[crlf+4:]
+	case lf >= 0:
+		return text[:lf+2], text[lf+2:]
 	}
-	if !strings.HasSuffix(norm, "\n") {
-		norm += "\n"
-	}
-	return norm + "\n", ""
+	return text, ""
 }
 
 // ParseCurl 解析一条 curl 命令，支持 -X/--request、-H/--header、
