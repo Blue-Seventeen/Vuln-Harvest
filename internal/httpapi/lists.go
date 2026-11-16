@@ -1,7 +1,7 @@
 // 本文件是 httpapi 的读侧：列表端点、内嵌首页与 JSON 响应写出。
 //
 // 与 server.go 分开只为让两边都读得完：这里没有任何状态变更，也没有 guard 之外的策略
-// （每个 handler 的第一行仍然是 allow，因为 guard 必须对每个入口都成立）。
+// （每个 handler 的第一行仍然是 allow，见 guard.go）。
 package httpapi
 
 import (
@@ -11,16 +11,6 @@ import (
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/analyzer"
 )
-
-// allowed 把 guard 套在不是我们写的 handler 上（内嵌静态文件的 FileServer）：
-// 静态页是 GET，不需要 Content-Type 那一条，但 Host 校验必须同样覆盖到。
-func allowed(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if allow(w, r) {
-			next.ServeHTTP(w, r)
-		}
-	})
-}
 
 // handleIndex 把内嵌首页写到 "/" 上；其余未匹配路径 404。
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {

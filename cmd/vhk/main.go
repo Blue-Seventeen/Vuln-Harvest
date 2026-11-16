@@ -138,9 +138,9 @@ func runServe(args []string, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stderr, "data dir: %s\n", dataDir)
 	fmt.Fprintf(stderr, "database: %s\n", dbPath)
-	// 打印的是操作者写的地址而不是 ln.Addr()：后者会把 "0.0.0.0:8080" 报成 "[::]:8080"
-	// （真实的 socket，但不是人能点开的 URL）。只有请求了 0 端口时才需要补上内核分配的端口。
-	fmt.Fprintf(stderr, "listening on http://%s/\n", *addr)
+	// 打印的地址要能直接点开：ln.Addr() 会把 "0.0.0.0:8080" 报成 "[::]:8080"（真实的 socket，
+	// 但不是能用的 URL）；"-addr :8080" 是"所有网卡"的写法，实际能连的入口仍是回环地址。
+	fmt.Fprintf(stderr, "listening on %s\n", listenURL(*addr))
 	if _, port, err := net.SplitHostPort(*addr); err == nil && port == "0" {
 		fmt.Fprintf(stderr, "actual listen address: %s (port 0 was requested)\n", ln.Addr())
 	}
@@ -167,6 +167,22 @@ func runServe(args []string, stderr io.Writer) int {
 		}
 		return 0
 	}
+}
+
+// listenURL 把监听地址变成给操作者看的 URL。
+//
+// 空 host（"-addr :8080"，即所有网卡）补成 127.0.0.1：这是操作者在同一台机器上实际
+// 能用的入口，而 "http://:8080/" 既不是合法 URL 也没法点。端口 0 原样保留，调用方
+// 会另打一行 "actual listen address" 给出内核分配的端口。
+func listenURL(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "http://" + addr + "/"
+	}
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/"
 }
 
 // isLoopbackAddr 判断监听地址是否只对本机开放。

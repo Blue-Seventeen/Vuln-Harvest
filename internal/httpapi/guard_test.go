@@ -116,12 +116,31 @@ func TestRequestsWithoutHostAreRejected(t *testing.T) {
 	}
 }
 
+// countFindings 数库里的 finding 行，用来断言被拒绝的 analyze 没有副作用。
+func countFindings(t *testing.T, db *sql.DB) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM finding`).Scan(&n); err != nil {
+		t.Fatalf("count finding rows: %v", err)
+	}
+	return n
+}
+
 // 每一个改状态的端点都要自己过 guard，不能靠"别的端点已经拦了"。
 func TestEveryPostEndpointIsGuarded(t *testing.T) {
 	srv, db := newTestServer(t)
+	// 先造一条真有结论的请求：这样"被拒的 analyze 没写行"才是可观察的（0 → 0 是空断言）。
 	mustImport(t, srv, map[string]any{
-		"raw": "GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n",
+		"raw":       "GET /leak HTTP/1.1\r\nHost: example.com\r\n\r\n",
+		"resp_body": "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----\n",
 	})
+	if rec := postJSON(t, srv, "/api/analyze", map[string]any{"request_id": 1, "analyzer": "secret"}); rec.Code != http.StatusOK {
+		t.Fatalf("seed analyze code = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	requests, findings := countRequests(t, db), countFindings(t, db)
+	if findings != 1 {
+		t.Fatalf("seed produced %d findings, want 1", findings)
+	}
 	analyzeBody := `{"request_id":1,"analyzer":"secret"}`
 
 	cases := []struct {
@@ -142,17 +161,23 @@ func TestEveryPostEndpointIsGuarded(t *testing.T) {
 				c.path, c.host, c.contentType, rec.Code, c.want, rec.Body.String())
 		}
 	}
-	if n := countRequests(t, db); n != 1 {
-		t.Fatalf("request rows = %d after the rejected posts, want 1 (only the seed import)", n)
+	if n := countRequests(t, db); n != requests {
+		t.Fatalf("request rows = %d after the rejected posts, want %d", n, requests)
+	}
+	if n := countFindings(t, db); n != findings {
+		t.Fatalf("finding rows = %d after the rejected analyze calls, want %d: a rejected request must mutate nothing", n, findings)
 	}
 }
 
 // 回环的几种写法都必须被接受，否则操作者换个地址访问就被自己的工具挡住。
+// localhost. 是带根的 FQDN 写法（浏览器把 http://localhost.:8080/ 原样送到这里），
+// 去掉一个尾点后仍是 localhost，所以必须接受。
 func TestLoopbackHostVariantsAreAccepted(t *testing.T) {
 	srv, _ := newTestServer(t)
 	for _, host := range []string{
 		"127.0.0.1:18080", "127.0.0.1", "127.0.0.2:18080", "localhost:18080",
-		"LOCALHOST:18080", "localhost", "[::1]:18080", "[::1]",
+		"LOCALHOST:18080", "localhost", "localhost.:18080", "localhost.",
+		"[::1]:18080", "[::1]",
 	} {
 		rec := send(t, srv, http.MethodGet, "/api/requests", host, "", "")
 		if rec.Code != http.StatusOK {
@@ -177,18 +202,72 @@ func TestNonLoopbackHostsAreRejected(t *testing.T) {
 
 // 绝不授予任何 CORS 许可：一旦有 Access-Control-Allow-Origin，第二道锁（Content-Type）
 // 就作废了——浏览器会允许外部页面直接发 JSON 并读回响应。
+//
+// 这里按**头名字前缀**扫全部响应头，而不是点两个常量名：要"从不出现"，就得对每一类响应
+// 都成立——200、403、415、404 与静态文件响应各扫一遍。
 func TestNoCORSGrant(t *testing.T) {
 	srv, _ := newTestServer(t)
-	recs := []*httptest.ResponseRecorder{
-		send(t, srv, http.MethodGet, "/api/requests", testHost, "", ""),
-		send(t, srv, http.MethodGet, "/api/requests", "evil.example", "", ""),
-		send(t, srv, http.MethodPost, "/api/import", testHost, "text/plain", rawImportBody),
+	cases := []struct {
+		name string
+		rec  *httptest.ResponseRecorder
+	}{
+		{"200", send(t, srv, http.MethodGet, "/api/requests", testHost, "", "")},
+		{"403", send(t, srv, http.MethodGet, "/api/requests", "evil.example", "", "")},
+		{"415", send(t, srv, http.MethodPost, "/api/import", testHost, "text/plain", rawImportBody)},
+		{"404", send(t, srv, http.MethodGet, "/not-registered", testHost, "", "")},
+		{"static file", send(t, srv, http.MethodGet, "/static/index.html", testHost, "", "")},
 	}
-	for i, rec := range recs {
-		for _, h := range []string{"Access-Control-Allow-Origin", "Access-Control-Allow-Credentials"} {
-			if v := rec.Header().Get(h); v != "" {
-				t.Fatalf("response %d carries %s: %q; this server must never grant CORS", i, h, v)
+	for _, c := range cases {
+		for name := range c.rec.Header() {
+			if strings.HasPrefix(strings.ToLower(name), "access-control-allow-") {
+				t.Fatalf("%s response carries %s: %q; this server must never grant CORS",
+					c.name, name, c.rec.Header().Get(name))
 			}
 		}
+	}
+}
+
+// Content-Type 带参数也必须被接受（浏览器/客户端都会带 charset）。这是把"解析媒体类型"
+// 与"字符串相等"区分开的那条线：退化成 == 之后只有人肉发现页面挂了。
+func TestJSONContentTypeWithCharsetIsAccepted(t *testing.T) {
+	srv, _ := newTestServer(t)
+	rec := send(t, srv, http.MethodPost, "/api/import", testHost, "application/json; charset=utf-8", rawImportBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code = %d, want 200; body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+// ServeMux 自己合成的响应（301 补斜杠、301 路径清理、404、400）根本不进 handler，
+// 所以边界必须在外层：allowed(mux) 让它们同样先过 Host 校验。否则"该拦的都拦了"就退化成
+// 一张需要人工维护的清单，下一个新路由忘了写 allow 就是静默放行。
+func TestMuxSynthesizedResponsesAreGuarded(t *testing.T) {
+	srv, _ := newTestServer(t)
+	cases := []struct {
+		name   string
+		method string
+		target string
+	}{
+		{"trailing-slash redirect", http.MethodGet, "/static"},
+		{"repeated-slash redirect", http.MethodGet, "http://127.0.0.1:18080//api/requests"},
+		{"dot-segment redirect", http.MethodGet, "http://127.0.0.1:18080/api/./import"},
+		{"options to the page", http.MethodOptions, "/"},
+		{"unregistered path", http.MethodGet, "/not-registered"},
+	}
+	for _, c := range cases {
+		rec := send(t, srv, c.method, c.target, "evil.example", "", "")
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s (%s %s) with Host evil.example -> %d, want 403 (a mux-synthesized response must not escape the guard); body = %s",
+				c.name, c.method, c.target, rec.Code, rec.Body.String())
+			continue
+		}
+		// 断言 403 的 JSON body：没有 body 的 403 和"碰巧也是 4xx"的其它响应必须分得开。
+		if body := rec.Body.String(); !strings.Contains(body, "evil.example") {
+			t.Errorf("%s: body = %q, want it to name the rejected host", c.name, body)
+		}
+	}
+
+	// 反向对照：同一个 mux，回环 Host 下正常路径必须还是 200。
+	if rec := send(t, srv, http.MethodGet, "/", testHost, "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("GET / with a loopback Host -> %d, want 200; body = %s", rec.Code, rec.Body.String())
 	}
 }

@@ -33,3 +33,24 @@ func TestIsLoopbackAddr(t *testing.T) {
 		}
 	}
 }
+
+// listenURL 打印给操作者的地址必须能直接点开："-addr :8080" 这种空 host 的写法
+// 如果原样打印成 http://:8080/ 就是个坏 URL，实际能连的是回环地址。
+func TestListenURL(t *testing.T) {
+	cases := []struct {
+		addr string
+		want string
+	}{
+		{"127.0.0.1:8080", "http://127.0.0.1:8080/"},
+		{":8080", "http://127.0.0.1:8080/"},
+		{":0", "http://127.0.0.1:0/"},
+		{"0.0.0.0:8080", "http://0.0.0.0:8080/"},
+		{"[::1]:8080", "http://[::1]:8080/"},
+		{"localhost:8080", "http://localhost:8080/"},
+	}
+	for _, c := range cases {
+		if got := listenURL(c.addr); got != c.want {
+			t.Errorf("listenURL(%q) = %q, want %q", c.addr, got, c.want)
+		}
+	}
+}
