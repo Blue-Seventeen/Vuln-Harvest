@@ -364,6 +364,38 @@ func TestReportMarkdownRejectsNonGet(t *testing.T) {
 	}
 }
 
+// 导出失败必须是"非 2xx + JSON error"，不能是一篇空报告，也不能是空 200：
+// 一篇空报告和"这个批次没有结论"在读者眼里完全一样，那是报告唯一不许说错的谎。
+//
+// 强制失败的办法：先导入一次（于是 session run 已缓存在 Server 里），然后关掉库。
+// handler 会跳过建 run，直接死在 ExportMarkdown 的读库上——正是 lists.go 里那条分支。
+func TestReportMarkdownExportFailureIsAnError(t *testing.T) {
+	srv, db := newTestServer(t)
+	mustImport(t, srv, map[string]any{
+		"raw": "GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n",
+	})
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+
+	rec := getPath(t, srv, "/api/report.md")
+	if rec.Code < 400 || rec.Code >= 600 {
+		t.Fatalf("code = %d, want a non-2xx error; body = %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+	var out struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("error body is not JSON (%q): %v", rec.Body.String(), err)
+	}
+	if !strings.Contains(out.Error, "load run") {
+		t.Fatalf("error = %q, want it to name the step that failed", out.Error)
+	}
+}
+
 // 首页必须有一个能点开报告的链接：没有入口的生成器不算交付。
 func TestIndexPageLinksToTheReport(t *testing.T) {
 	srv, _ := newTestServer(t)

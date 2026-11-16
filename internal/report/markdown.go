@@ -16,7 +16,14 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
+
+// rankUnknown 是认不出的严重度的权重，与显式的 "Unknown" 同档。
+//
+// severityRank 直接引用它，而不是各自写一个 0：两处各写一份字面量，改一处就会让"写着
+// unknown 的行"和"认不出的行"排进不同档位，而这种偏差在报告里看不出来。
+const rankUnknown = 0
 
 // severityRank 是严重度的**显式**排序权重：数字越大越严重。
 //
@@ -29,11 +36,8 @@ var severityRank = map[string]int{
 	"medium":   3,
 	"low":      2,
 	"info":     1,
-	"unknown":  0,
+	"unknown":  rankUnknown,
 }
-
-// rankUnknown 是认不出的严重度的权重，与显式的 "Unknown" 同档。
-const rankUnknown = 0
 
 // severityWeight 把库里的严重度折成权重：大小写与首尾空白不影响判定。
 func severityWeight(severity string) int {
@@ -61,40 +65,67 @@ func severityText(severity string) string {
 //   - `\`、`|`、`[`、`]`、反引号 前各加一个反斜杠：`|` 会当场断开表格（多切出几格，甚至伪造出一行）；
 //     `[文字](地址)` 会在**收报告的人**那里变成一个可点的链接——标题来自响应体，攻击者能
 //     控制它，于是"导出报告"就成了钓鱼投递；`[` `]` 不加保护还会被当成任务列表/脚注的起始；
+//   - 方案式自动链接（autolink literal）：`:` 后面紧跟 `//` 时在冒号前加反斜杠
+//     （`http\://x`）；`www.` 前缀里的点同样加反斜杠（`www\.x`）；`@` 一律加反斜杠
+//     （`a\@x`）。理由同上一条但入口不同：GFM 不需要 `[x](y)` 语法，裸的 `http://x`、
+//     `www.x`、`a@x` 会被直接渲染成 `<a href>`，于是"报告里的一段目标文本"照样能让人点出去。
+//     报告是交给**别人**的，不能要求收报告的人先去怀疑报告里的每一个链接。
+//     这三个字符都是 ASCII 标点、都在 CommonMark 的可转义集合里，所以加反斜杠后渲染结果
+//     与原文逐字符相同（`\:` 显示为 `:`、`\.` 为 `.`、`\@` 为 `@`）——列表、细节、路径
+//     照常可读，变化只发生在 Markdown **源码**里；
 //   - `<` `>` 换成 `&lt;` `&gt;`：报告会被粘进支持 HTML 的渲染器，原文里的标签不能活着过去；
 //   - CR/LF 折成**一个**空格：多行标题在表格里会另起一行（或把表格从中间截断），在表格外
 //     则会变成新的块，两种情况下报告显示的内容都和数据不一致。连续换行（含 `\r\n`）只压成
-//     一个空格，否则 `\r\n` 会变成两个空格。
+//     一个空格，否则 `\r\n` 会变成两个空格。U+2028/U+2029 一并按换行处理：它们不是
+//     CommonMark 的换行，但客户端把它们归一成 `\n` 就会造出新行，代价只是压平一个空格。
 //
 // 刻意不做的两件事：`*` `_` 之类只影响字形、不造行也不造链接，转了只会让原文多出可见噪声；
 // 裸 `&` 在 Markdown 里既起不了标签也断不了表格，不转义——代价是原文里本来就写着 `&lt;`
 // 的字符串会显示成 `<`，这是唯一的内容失真，且不会造成结构或脚本注入。
 func mdCell(s string) string {
 	var b strings.Builder
-	b.Grow(len(s))
+	b.Grow(len(s) + 8)
 	prevBreak := false
-	for _, r := range s {
-		if r == '\r' || r == '\n' {
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == '\r' || r == '\n' || r == '\u2028' || r == '\u2029' {
 			if !prevBreak {
 				b.WriteByte(' ')
 			}
 			prevBreak = true
+			i += size
 			continue
 		}
 		prevBreak = false
-		switch r {
-		case '\\', '|', '[', ']', '`':
+		rest := s[i+size:] // 后面那段：自动链接的两条规则要看下一个字符
+		switch {
+		case r == '\\', r == '|', r == '[', r == ']', r == '`', r == '@':
+			// 表格分隔、链接/任务列表/脚注的起始、代码跨度，以及邮箱自动链接的 @。
 			b.WriteByte('\\')
 			b.WriteRune(r)
-		case '<':
+		case r == ':' && strings.HasPrefix(rest, "//"):
+			// 断在冒号上：`http://`、`ftp://`、`file://` 一并失效。
+			b.WriteString(`\:`)
+		case r == '.' && endsWithWWW(s[:i]):
+			// 断在 www 后面那个点上。
+			b.WriteString(`\.`)
+		case r == '<':
 			b.WriteString("&lt;")
-		case '>':
+		case r == '>':
 			b.WriteString("&gt;")
 		default:
 			b.WriteRune(r)
 		}
+		i += size
 	}
 	return b.String()
+}
+
+// endsWithWWW 判断这个点前面紧邻的三个字节是不是 www（大小写都算）：GFM 的自动链接把
+// `www.` 开头的裸域名当成 URL，断掉这个点它就不起火。多断几个（例如 `abcwww.x`）无害——
+// 转义后的渲染结果与原文相同，只是源码里多一个反斜杠。
+func endsWithWWW(before string) bool {
+	return len(before) >= 3 && strings.EqualFold(before[len(before)-3:], "www")
 }
 
 // runRow 是报告头需要的 run 元数据。

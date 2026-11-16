@@ -16,6 +16,15 @@ const fixtureRunID int64 = 1
 // newTestDBWithFixture 造一个库：一个 run + 一条请求（example.com /a）。
 func newTestDBWithFixture(t *testing.T) *sql.DB {
 	t.Helper()
+	db := newTestDBWithRun(t)
+	addRequest(t, db, "example.com", "/a")
+	return db
+}
+
+// newTestDBWithRun 造一个只有 run（fixtureRunID）、还没有请求的库。需要"第一条请求就带恶意
+// host/path"的测试用它——insertFinding 挂的正是第一条请求。
+func newTestDBWithRun(t *testing.T) *sql.DB {
+	t.Helper()
 	db, err := store.Open(filepath.Join(t.TempDir(), "vh.db"))
 	if err != nil {
 		t.Fatalf("open: %v", err)
@@ -24,15 +33,31 @@ func newTestDBWithFixture(t *testing.T) *sql.DB {
 	if err := store.Migrate(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	runID, err := store.EnsureRun(db, "url", "http://example.com")
-	if err != nil {
+	if _, err := store.EnsureRun(db, "url", "http://example.com"); err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	rec := httpreq.Record{Method: "GET", Scheme: "http", HostKey: "example.com", Path: "/a", URLRaw: "http://example.com/a"}
-	if _, _, err := store.InsertOrMergeRequest(db, runID, "import", rec, "inline"); err != nil {
-		t.Fatalf("insert: %v", err)
-	}
 	return db
+}
+
+// insertRawRequest 直接写一条 request 行。host/path 里要带表格字符时不能走 store：
+// 它先用 url.Parse 校验 URLRaw，恶意 host 会先撞在解析器上，测不到报告这一层。
+// 报告只读这几列（run_id、host_key、path），所以直写是诚实的构造方式。
+func insertRawRequest(t *testing.T, db *sql.DB, host, path string) int64 {
+	t.Helper()
+	const ts = "2026-11-16T00:00:00Z"
+	res, err := db.Exec(
+		`INSERT INTO request(run_id, source, method, scheme, host_key, path, url_raw, dedup_key, first_seen, last_seen)
+		 VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		fixtureRunID, "import", "GET", "http", host, path, "http://evil.example/a", "raw-"+host+path, ts, ts,
+	)
+	if err != nil {
+		t.Fatalf("insert raw request %q%q: %v", host, path, err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("request id: %v", err)
+	}
+	return id
 }
 
 // addRequest 往 fixture 的 run 里再加一条请求（资产表按 host_key 分组，两个主机才看得出排序）。
@@ -120,6 +145,22 @@ func unescapedCount(s string, ch byte) int {
 	return n
 }
 
+// unescapedHas 判断 s 里是否**存在**一处没有反斜杠保护的 marker（多字符标记用，例如 "://"）：
+// 只要有一处裸的就算有，全部被保护才算没有。
+func unescapedHas(s, marker string) bool {
+	for i := 0; ; {
+		j := strings.Index(s[i:], marker)
+		if j < 0 {
+			return false
+		}
+		j += i
+		if j == 0 || s[j-1] != '\\' {
+			return true
+		}
+		i = j + len(marker)
+	}
+}
+
 func mustExport(t *testing.T, db *sql.DB, runID int64) string {
 	t.Helper()
 	md, err := ExportMarkdown(db, runID)
@@ -156,13 +197,30 @@ func TestMDCellEscapesTableDangerousCharacters(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"plain 文本", "plain 文本"},
 		{"a|b", `a\|b`},
-		{"[点我](http://evil.example)", `\[点我\](http://evil.example)`},
+		{"[点我](http://evil.example)", `\[点我\](http\://evil.example)`},
 		{"`cmd`", "\\`cmd\\`"},
 		{`C:\temp`, `C:\\temp`},
 		{"<b>x</b>", "&lt;b&gt;x&lt;/b&gt;"},
 		{"a\r\nb", "a b"},
 		{"a\n\nb", "a b"},
 		{"a\rb", "a b"},
+		// GFM 的 autolink literal：裸 URL / 裸 www 域名 / 邮箱会被直接渲染成可点的 <a href>。
+		{"http://evil.example", `http\://evil.example`},
+		{"https://evil.example/x", `https\://evil.example/x`},
+		{"ftp://files.example", `ftp\://files.example`},
+		{"www.evil.example", `www\.evil.example`},
+		{"WWW.evil.example", `WWW\.evil.example`},
+		{"a@evil.example", `a\@evil.example`},
+		{"see http://x and www.y.example or a@z.example",
+			`see http\://x and www\.y.example or a\@z.example`},
+		// 不构成 autolink 的形态必须原样保留：转义不能把正常文本一起改形。
+		{"time 12:30", "time 12:30"},
+		{"example.com", "example.com"},
+		{"user, pw", "user, pw"},
+		// U+2028/U+2029 不是 CommonMark 的换行，但客户端把它们归一成 \n 就会造出新行。
+		{"a\u2028b", "a b"},
+		{"a\u2029b", "a b"},
+		{"a\r\u2028\nb", "a b"},
 	}
 	for _, c := range cases {
 		if got := mdCell(c.in); got != c.want {
@@ -209,8 +267,8 @@ func TestExportMarkdownEscapesTargetControlledText(t *testing.T) {
 	if !strings.Contains(row, "&lt;b&gt;x&lt;/b&gt;") {
 		t.Fatalf("title was not HTML-escaped as expected:\n%s", row)
 	}
-	if !strings.Contains(row, `\[c\](http://evil.example)`) {
-		t.Fatalf("brackets were not escaped as expected:\n%s", row)
+	if !strings.Contains(row, `\[c\](http\://evil.example)`) {
+		t.Fatalf("brackets/scheme were not escaped as expected:\n%s", row)
 	}
 	// 标题以反斜杠结尾，转义后不能顺手把后面的单元格分隔符也吃掉。
 	if !strings.Contains(row, `\\`) {
@@ -218,21 +276,108 @@ func TestExportMarkdownEscapesTargetControlledText(t *testing.T) {
 	}
 }
 
-// 一条带 CRLF 的 detail 必须仍留在同一行里：折行要么另起一行（多一条假发现），
-// 要么把表格从中间截断。
-func TestExportMarkdownKeepsMultilineDetailInOneRow(t *testing.T) {
+// GFM 的 autolink literal 会把**裸**的 `http://x`、`www.x`、`a@x` 直接渲染成可点的 <a href>，
+// 不需要方括号语法。所以只转义 `[`/`]` 是不够的：收报告的人不该被要求先怀疑报告里的链接。
+// 断言的是**发出去的源码**：`:://` 前面必须有反斜杠，而不是"渲染结果看起来没问题"。
+func TestExportMarkdownDefangsAutolinkShapedValues(t *testing.T) {
 	db := newTestDBWithFixture(t)
-	insertFinding(t, db, "High", "多行详情", "suspected", "secret", "第一行\r\n第二行")
+	insertFinding(t, db, "High", "响应里出现 http://evil.example/via", "suspected", "secret",
+		"线索：www.evil.example 或者 a@evil.example")
 	sec := section(t, mustExport(t, db, fixtureRunID), "## 发现清单")
 
-	if !strings.Contains(sec, "第一行 第二行") {
-		t.Fatalf("CRLF was not collapsed to a single space:\n%s", sec)
+	// 行用"去掉方案也还在"的标记定位：定位词自己不能依赖被修的那一处，否则规则一坏，
+	// 测试会死在"找不到行"上，而不是死在那条安全断言上。
+	row := rowLine(t, sec, "evil.example/via")
+	if unescapedHas(row, "://") {
+		t.Fatalf("the row still contains an unescaped :// (autolink would fire):\n%s", row)
+	}
+	if !strings.Contains(row, `http\://evil.example/via`) {
+		t.Fatalf("the emitted source should carry http\\://evil.example/via:\n%s", row)
+	}
+	if unescapedHas(sec, "www.") {
+		t.Fatalf("the section still contains an unescaped www. (autolink would fire):\n%s", sec)
+	}
+	if !strings.Contains(sec, `www\.evil.example`) {
+		t.Fatalf("www. prefix was not defanged:\n%s", sec)
+	}
+	if unescapedHas(sec, "@") {
+		t.Fatalf("the section still contains an unescaped @ (email autolink would fire):\n%s", sec)
+	}
+	if !strings.Contains(sec, `a\@evil.example`) {
+		t.Fatalf("@ was not defanged:\n%s", sec)
+	}
+	// 三条新规则不能顺手破坏表格结构。
+	if got := unescapedCount(row, '|'); got != 7 {
+		t.Fatalf("row has %d unescaped pipes, want 7:\n%s", got, row)
+	}
+}
+
+// "没有例外"这条不变式之前只被 title/detail 钉住：analyzer、verdict、host、path 的 fixture 全是
+// 良民，所以把 mdCell 从 f.analyzer / f.verdict / location(...) 上摘掉，套件依然全绿。
+// 这里让一行里的**四列同时恶意**，任何一处漏转义都会让"零个未转义字符"的断言当场变红。
+func TestExportMarkdownEscapesEveryColumnNotJustTitle(t *testing.T) {
+	hostileHost := "evil.example|[x](http://e)"
+	hostilePath := "/a|b"
+
+	db := newTestDBWithRun(t)
+	insertRawRequest(t, db, hostileHost, hostilePath)
+	insertFinding(t, db, "High", "标题普通", "su|spected", "ev`il", "详情普通")
+
+	md := mustExport(t, db, fixtureRunID)
+
+	findings := section(t, md, "## 发现清单")
+	row := rowLine(t, findings, "标题普通") // 用没被转义影响的标记定位，否则规则一坏就死在"找不到行"上
+	if got, want := unescapedCount(row, '|'), 7; got != want {
+		t.Fatalf("findings row has %d unescaped pipes, want %d (6 cells + 1):\n%s", got, want, row)
+	}
+	for _, ch := range []byte{'[', ']', '`'} {
+		if got := unescapedCount(row, ch); got != 0 {
+			t.Fatalf("findings row has %d unescaped %q, want 0:\n%s", got, string(ch), row)
+		}
+	}
+	// 三列各自的转义形态必须真的出现（否则"零未转义"可能只是这一列根本没被渲染）。
+	if !strings.Contains(row, "ev\\`il") {
+		t.Fatalf("analyzer cell was not escaped:\n%s", row)
+	}
+	if !strings.Contains(row, `su\|spected`) {
+		t.Fatalf("verdict cell was not escaped:\n%s", row)
+	}
+	if !strings.Contains(row, `evil.example\|\[x\](http\://e)/a\|b`) {
+		t.Fatalf("location cell (host+path) was not escaped:\n%s", row)
+	}
+
+	// 资产表的 host 列来自同一份恶意输入，必须同样干净（2 列 → 3 个分隔符）。
+	assets := section(t, md, "## 资产概览")
+	assetRow := rowLine(t, assets, "evil.example")
+	if got, want := unescapedCount(assetRow, '|'), 3; got != want {
+		t.Fatalf("asset row has %d unescaped pipes, want %d (2 cells + 1):\n%s", got, want, assetRow)
+	}
+	for _, ch := range []byte{'[', ']', '`'} {
+		if got := unescapedCount(assetRow, ch); got != 0 {
+			t.Fatalf("asset row has %d unescaped %q, want 0:\n%s", got, string(ch), assetRow)
+		}
+	}
+}
+
+// 一条带 CRLF 的 detail 必须仍留在同一行里：折行要么另起一行（多一条假发现），
+// 要么把表格从中间截断。U+2028/U+2029 不是 CommonMark 的换行，但客户端把它们归一成 \n
+// 就会造出新行，所以按同一规则压平。
+func TestExportMarkdownKeepsMultilineDetailInOneRow(t *testing.T) {
+	db := newTestDBWithFixture(t)
+	insertFinding(t, db, "High", "多行详情", "suspected", "secret", "第一行\r\n第二行\u2028第三行\u2029第四行")
+	sec := section(t, mustExport(t, db, fixtureRunID), "## 发现清单")
+
+	if !strings.Contains(sec, "第一行 第二行 第三行 第四行") {
+		t.Fatalf("CRLF/U+2028/U+2029 were not collapsed to single spaces:\n%s", sec)
 	}
 	if got, want := rowCount(sec), 3; got != want {
 		t.Fatalf("findings rows = %d, want %d (a line break created a second row):\n%s", got, want, sec)
 	}
-	if strings.Contains(sec, "第二行\n") {
+	if strings.Contains(sec, "第四行\n") {
 		t.Fatalf("the detail broke out of its row:\n%s", sec)
+	}
+	if strings.ContainsAny(sec, "\u2028\u2029") {
+		t.Fatalf("a Unicode line separator survived into the report:\n%q", sec)
 	}
 }
 
