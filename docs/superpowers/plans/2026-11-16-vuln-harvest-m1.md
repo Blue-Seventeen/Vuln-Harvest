@@ -14,7 +14,7 @@
 
 - 单可执行文件 ≤ 30 MB；冷启动 ≤ 300 ms
 - 唯一第三方依赖 `modernc.org/sqlite`；禁止引入 Web 框架、ORM、前端构建链
-- SQLite 单文件；**建库时必须设 `PRAGMA auto_vacuum=FULL`**（建表前设置，事后不可改）
+- SQLite 单文件；**建库时必须设 `PRAGMA auto_vacuum=FULL`**（建表前设置，事后不可改），且**必须排在 `journal_mode=WAL` 之前**——切到 WAL 会先落盘文件头，之后设 auto_vacuum 静默不生效
 - 每个数据库连接都必须设 `PRAGMA secure_delete=ON` 与 `PRAGMA foreign_keys=ON`
 - 数据目录默认 `exe同级/data`；目录不可写时退回用户主目录并提示
 - 前端为多页 HTML，不引入框架、不做单页应用
@@ -280,8 +280,11 @@ func Open(dbPath string) (*sql.DB, error) {
 	}
 	db.SetMaxOpenConns(1)
 	for _, p := range []string{
-		"PRAGMA journal_mode=WAL",
+		// auto_vacuum 必须排在 journal_mode 之前：切到 WAL 会先把文件头落盘，
+		// 之后再设 auto_vacuum 只留在本连接内、写不进文件头，新库会静默保持 NONE(0)。
+		// 实测：journal_mode=WAL 在前时，PRAGMA auto_vacuum 读回 0。
 		"PRAGMA auto_vacuum=FULL",
+		"PRAGMA journal_mode=WAL",
 		"PRAGMA secure_delete=ON",
 		"PRAGMA foreign_keys=ON",
 		"PRAGMA busy_timeout=5000",

@@ -295,7 +295,7 @@ upstream   (tool, repo, adapted_version, output_schema, checked_at, status)
 
 ### 技术要点（做错等于没清）
 
-1. **建库时就要设** `PRAGMA auto_vacuum=FULL` —— 该参数只能在建库时设定，事后改不了。011（ARTEX）的历史库正是因为没设，删数据后空间长期不释放。
+1. **建库时就要设** `PRAGMA auto_vacuum=FULL` —— 该参数只能在建库时设定，事后改不了。011（ARTEX）的历史库正是因为没设，删数据后空间长期不释放。**并且必须排在 `journal_mode=WAL` 之前**：切 WAL 会先把文件头落盘，之后设 auto_vacuum 只留在当前连接、写不进文件头，新库会静默保持 `NONE(0)`（M1 实测：WAL 在前时读回 0）。
 2. `PRAGMA secure_delete=ON`：删除内容用零覆写，而不是只标空闲页。
 3. 清空后执行 `WAL checkpoint(TRUNCATE)` + `VACUUM`，再核对文件体积与剩余行数。
 4. **全文索引（FTS5）不能只删主表**：要么用 `delete-all` 指令，要么清空后重建索引。
