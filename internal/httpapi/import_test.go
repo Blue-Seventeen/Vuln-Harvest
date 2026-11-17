@@ -229,32 +229,44 @@ func TestImportRawStillReportsItsParser(t *testing.T) {
 // 断言用的是"整段凭据与整段体部都不出现"，而不是"错误非空"——后者对回显毫无约束。
 func TestImportFailureNamesTheFormsAndDoesNotEchoTheInput(t *testing.T) {
 	srv, db := newTestServer(t)
-	pasted := "POST https://example.com/api\r\n" +
-		"Authorization: Bearer SECRET-BEARER-TOKEN\r\n" +
-		"Cookie: session=SECRET-SESSION\r\n" +
-		"\r\n" +
-		"password=SECRET-BODY"
-	msg := importError(t, srv, []byte(`{"raw":`+strconvQuote(pasted)+`}`))
-
-	for _, echoed := range []string{
-		"SECRET-BEARER-TOKEN", "SECRET-SESSION", "SECRET-BODY",
-		"Authorization", "Cookie", "password=", "example.com",
-	} {
-		if strings.Contains(msg, echoed) {
-			t.Fatalf("the error echoes the pasted input (%q): %q", echoed, msg)
-		}
+	// 三种"读不懂"的形状各走一条错误分支，三条都必须不回显：
+	//   a) 像原始报文（第一个词是 HTTP 方法）；
+	//   b) 像 curl（走到 curl 解析器，它自己失败）；
+	//   c) 什么都不是（最后一个兜底分支）。
+	shapes := map[string]string{
+		"looks like a raw request": "POST https://example.com/api\r\n" +
+			"Authorization: Bearer SECRET-BEARER-TOKEN\r\n" +
+			"Cookie: session=SECRET-SESSION\r\n" +
+			"\r\n" +
+			"password=SECRET-BODY",
+		"looks like curl": "curl https://example.com/ -H 'Authorization Bearer SECRET-BEARER-TOKEN'",
+		"looks like nothing": "notes-from-a-paste SECRET-BEARER-TOKEN SECRET-SESSION " +
+			"password=SECRET-BODY",
 	}
-	// 它仍然要有用：两种被接受的形态都得说出来。
-	for _, want := range []string{"raw HTTP request", "curl", "accepted input forms"} {
-		if !strings.Contains(msg, want) {
-			t.Fatalf("the error must name the accepted forms (%q): %q", want, msg)
+	for name, pasted := range shapes {
+		msg := importError(t, srv, []byte(`{"raw":`+strconvQuote(pasted)+`}`))
+
+		for _, echoed := range []string{
+			"SECRET-BEARER-TOKEN", "SECRET-SESSION", "SECRET-BODY",
+			"Authorization", "Cookie", "password=", "example.com",
+		} {
+			if strings.Contains(msg, echoed) {
+				t.Fatalf("%s: the error echoes the pasted input (%q): %q", name, echoed, msg)
+			}
+		}
+		// 它仍然要有用：两种被接受的形态都得说出来。
+		for _, want := range []string{"raw HTTP request", "curl", "accepted input forms"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("%s: the error must name the accepted forms (%q): %q", name, want, msg)
+			}
 		}
 	}
 	if n := countRequests(t, db); n != 0 {
 		t.Fatalf("%d request rows written by a failed parse, want 0", n)
 	}
 
-	// 认出来的那个词只可以是"类型"（HTTP 方法），不能是内容。
+	// 认出来的那个词只可以是"类型"（HTTP 方法），不能是内容——而这句话只在那条分支上说。
+	msg := importError(t, srv, []byte(`{"raw":`+strconvQuote(shapes["looks like a raw request"])+`}`))
 	if !strings.Contains(msg, `"POST"`) {
 		t.Fatalf("the error should say the input starts with the method it does start with: %q", msg)
 	}
