@@ -7,46 +7,53 @@
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body data-page="recon">
-<div id="chrome"></div>
+<div class="shell">
+<header class="top" id="chrome"></header>
+<div class="body">
+<aside class="rail" id="rail" aria-label="主导航"></aside>
 <main class="main">
-<div class="container">
-  <div id="scope-warnings"></div>
-  <div class="page-head">
-    <h1>资产侦察</h1>
-    <span class="sub">本批次里出现过的主机，以及各自有多少条请求。</span>
-  </div>
+<h1 class="sr-only">资产侦察</h1>
 
-  <div class="answers">
-    <section class="answer">
-      <h2>这一页将来放什么</h2>
-      <p>域名 → 主机 → 端口 → 端点 → 参数的资产树，每一级都能回溯到产生它的那一条请求（spec §10）。</p>
-    </section>
-    <section class="answer">
-      <h2>现在为什么还不完整</h2>
-      <p>现在只有 <strong>host 级聚合</strong>：<code>store.LoadHosts</code> 按 <code>host_key</code> 分组数请求。
-         端点、参数、端口这些层级在 schema 里<b>没有表</b>，也没有从请求里推导它们的代码。</p>
-      <p>「资产」是从请求里推导出来的，不是先有资产再抓请求（spec §2）——所以这一页的行数永远等于
-         本批次里出现过的主机数，不会因为"扫描过"而变多。</p>
-    </section>
-    <section class="answer">
-      <h2>缺什么才能有</h2>
-      <ul>
-        <li>端点表（host + method + path 的归一形态）与从请求推导它的代码</li>
-        <li>参数名抽取（<code>query_keys</code> 已经在库里，但还没有按参数聚合的读模型）</li>
-        <li>主动探测面：端口与指纹只有发包才能知道，而 M1 不主动发包</li>
-      </ul>
-    </section>
+<section>
+  <div class="sec-h"><span class="n">主机清单 · HOSTS</span><span class="l"></span><span class="r">按 host_key 聚合</span></div>
+  <div class="tablewrap">
+    <table class="grid">
+      <thead>
+        <tr><th>主机</th><th>请求数</th><th>高危</th><th>占比</th><th>操作</th></tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
   </div>
-
-  <table class="grid">
-    <thead>
-      <tr><th>主机</th><th>请求数</th><th>操作</th></tr>
-    </thead>
-    <tbody id="rows"></tbody>
-  </table>
   <p class="statusline" id="list-status">加载中…</p>
-</div>
+</section>
+
+<section>
+  <div class="sec-h"><span class="n">这一页的边界</span><span class="l"></span><span class="r">诚实说明</span></div>
+  <div class="notice is-quiet">
+    <p>资产树现在只有 <strong>host 级聚合</strong>：<code>store.LoadHosts</code> 按 <code>host_key</code> 分组数请求；每行都能跳到「看这台的请求」。</p>
+    <p>端点、参数、端口这些层级在 schema 里<b>没有表</b>，也没有从请求里推导它们的代码。所以这一页的行数永远等于本批次里出现过的主机数，不会因为"扫描过"而变多——「资产」是从请求里推导出来的，不是先有资产再抓请求（spec §2）。</p>
+  </div>
+</section>
 </main>
+<aside class="side" aria-label="上下文面板">
+  <div class="panel corner">
+    <div class="h">主机分布<span class="r">HOSTS</span></div>
+    <div class="c" id="host-dist"><div class="msg-note">加载中…</div></div>
+  </div>
+  <div class="panel corner">
+    <div class="h">资产层级<span class="r">M1</span></div>
+    <div class="c" id="asset-levels"><div class="msg-note">加载中…</div></div>
+  </div>
+  <div class="panel corner">
+    <div class="h">缺什么才能有<span class="r">NOT YET</span></div>
+    <div class="c">
+      <p class="msg-note">端点表（host + method + path 的归一形态）与从请求推导它的代码；参数名抽取（<code>query_keys</code> 已经在库里，但还没有按参数聚合的读模型）；主动探测面（端口与指纹只有发包才能知道，而 M1 不主动发包）。</p>
+    </div>
+  </div>
+</aside>
+</div>
+<footer class="status" id="statusbar"></footer>
+</div>
 <script src="/static/app.js" defer></script>
 </body>
 </html>

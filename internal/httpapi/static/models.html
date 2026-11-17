@@ -7,40 +7,50 @@
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body data-page="models">
-<div id="chrome"></div>
+<div class="shell">
+<header class="top" id="chrome"></header>
+<div class="body">
+<aside class="rail" id="rail" aria-label="主导航"></aside>
 <main class="main">
-<div class="container">
-  <div id="scope-warnings"></div>
-  <div class="page-head">
-    <h1>模型管理</h1>
-    <span class="sub">本产品不内置模型。这一页解释这件事，以及 AI 从哪里接进来。</span>
-  </div>
+<h1 class="sr-only">模型管理</h1>
 
-  <div class="answers">
-    <section class="answer">
-      <h2>这一页将来放什么</h2>
-      <p>如果哪天本产品需要一个内置的推理环节（例如自动判定某条结论是不是误报），配置管理员的模型会放在
-         这一页：地址、模型名、密钥的存放位置、以及每次调用留了什么痕。</p>
-    </section>
-    <section class="answer">
-      <h2>现在为什么是空的</h2>
-      <p>spec §5 的护栏写得很直接：<b>内置 AI 决策不做，只做 MCP 出口</b>。AI 由客户端提供——
-         Memfit AI 这类原生支持 MCP 的编排框架直接挂载我们的五个工具，模型在哪、用哪个，由客户端决定。</p>
-      <p>所以这一页没有"已配置的模型"可显示：库里没有模型配置表，程序也没有任何模型客户端。
-         界面上一个假的"添加模型"按钮会让这条边界看起来像是漏做了。</p>
-    </section>
-    <section class="answer">
-      <h2>缺什么才能有</h2>
-      <ul>
-        <li>一个真的需要内置推理的功能（现在没有：分析器都是确定性规则）</li>
-        <li>密钥的存放与读取规则（不能落在数据目录里，purge 够不着的地方不该有秘密）</li>
-        <li>调用审计：谁在什么时候让模型看了哪条证据</li>
-      </ul>
-      <p>在那之前，AI 侧的入口是「报告导出」页底部列出的 MCP 连接信息。</p>
-    </section>
+<section>
+  <div class="sec-h"><span class="n">模型管理 · MODELS</span><span class="l"></span><span class="r">NOT IMPLEMENTED</span></div>
+  <div class="empty-state corner">
+    <div class="empty-glyph">◈</div>
+    <h2>没有模型配置</h2>
+    <p>本产品不内置模型。这一页没有可读的数据：库里没有模型配置表，程序也没有任何模型客户端。AI 由客户端提供——原生支持 MCP 的编排框架直接挂载我们的五个工具，模型在哪、用哪个，由客户端决定。</p>
   </div>
-</div>
+</section>
+
+<section>
+  <div class="sec-h"><span class="n">这一页的边界</span><span class="l"></span><span class="r">诚实说明</span></div>
+  <div class="notice is-quiet">
+    <p><strong>这一页将来放什么</strong>：如果哪天本产品需要一个内置的推理环节（例如自动判定某条结论是不是误报），配置管理员的模型会放在这一页：地址、模型名、密钥的存放位置、以及每次调用留了什么痕。</p>
+    <p><strong>现在为什么是空的</strong>：spec §5 的护栏写得很直接：<b>内置 AI 决策不做，只做 MCP 出口</b>。AI 由客户端提供——Memfit AI 这类原生支持 MCP 的编排框架直接挂载我们的五个工具，模型在哪、用哪个，由客户端决定。所以这一页没有"已配置的模型"可显示：库里没有模型配置表，程序也没有任何模型客户端。界面上一个假的"添加模型"按钮会让这条边界看起来像是漏做了。</p>
+    <p><strong>缺什么才能有</strong>：一个真的需要内置推理的功能（现在没有：分析器都是确定性规则）；密钥的存放与读取规则（不能落在数据目录里，purge 够不着的地方不该有秘密）；调用审计（谁在什么时候让模型看了哪条证据）。</p>
+  </div>
+</section>
 </main>
+<aside class="side" aria-label="上下文面板">
+  <div class="panel corner">
+    <div class="h">AI 从哪里接进来<span class="r">MCP</span></div>
+    <div class="c">
+      <p class="msg-note">入口是「报告导出」页列出的 MCP 连接信息：启动命令 <code>vhk mcp</code>，传输 <code>stdio</code>，五个工具与界面是同一份实现。</p>
+      <p class="msg-note">模型在哪、用哪个由客户端决定；本产品不保存模型密钥，也不做内置推理。</p>
+    </div>
+  </div>
+  <div class="panel corner">
+    <div class="h">表<span class="r">NONE</span></div>
+    <div class="c">
+      <div class="tool"><span class="nm">model_config</span><span class="st warn">未建</span></div>
+      <div class="tool"><span class="nm">model_audit</span><span class="st warn">未建</span></div>
+    </div>
+  </div>
+</aside>
+</div>
+<footer class="status" id="statusbar"></footer>
+</div>
 <script src="/static/app.js" defer></script>
 </body>
 </html>

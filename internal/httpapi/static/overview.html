@@ -7,41 +7,111 @@
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body data-page="overview">
-<div id="chrome"></div>
+<div class="shell">
+<header class="top" id="chrome"></header>
+<div class="body">
+<aside class="rail" id="rail" aria-label="主导航"></aside>
 <main class="main">
-<div class="container">
-  <div id="scope-warnings"></div>
-  <div class="page-head">
-    <h1>项目概览</h1>
-    <span class="sub">当前批次的四个数字，全部来自库里的行，不做推断。</span>
-  </div>
+<h1 class="sr-only">项目概览</h1>
 
-  <div class="stats" id="stats"></div>
-  <p class="statusline" id="list-status">加载中…</p>
-
-  <div class="answers">
-    <section class="answer">
-      <h2>这一页将来放什么</h2>
-      <p>一个项目级的视图：批次时间线、资产规模变化、每批新增的结论、以及「这一轮做了什么」的摘要。</p>
-    </section>
-    <section class="answer">
-      <h2>现在为什么只有四个数字</h2>
-      <p>这四个数字是能对得上的：它们分别来自 <code>store.LoadRequests</code> / <code>LoadHosts</code> /
-         <code>LoadFindings</code> 的 <code>total</code>，与报告、MCP 用的是同一批行、同一个范围。</p>
-      <p>没有时间线，是因为 M1 的批次概念只有"最近一批"（导入总是写进包里最新那一批）：
-         同一份数据画一条线，线上一共一个点，那不是趋势而是装饰。</p>
-    </section>
-    <section class="answer">
-      <h2>缺什么才能有</h2>
-      <ul>
-        <li>多批次管理：新建批次、切换、命名（现在只有自动产生的那一批）</li>
-        <li>参数视图与知识视图的读模型（spec §10 的后两行）</li>
-        <li>主动探测面：没有发包就没有端口/指纹，概览里也就没有那一块</li>
-      </ul>
-    </section>
+<section>
+  <div class="sec-h"><span class="n">批次态势</span><span class="l"></span><span class="r" id="ov-batch-meta">—</span></div>
+  <div class="hero">
+    <div class="gaugebox corner">
+      <svg width="200" height="200" viewBox="0 0 200 200" role="img" aria-label="发现数与严重度构成">
+        <circle class="ring-base" cx="100" cy="100" r="88"></circle>
+        <circle class="ring-ticks" cx="100" cy="100" r="88"></circle>
+        <circle class="ring-inner" cx="100" cy="100" r="64"></circle>
+        <circle class="ring-prog" id="ring-findings" cx="100" cy="100" r="80" stroke-dasharray="0 502.65" transform="rotate(135 100 100)"></circle>
+        <circle class="ring-prog-2" id="ring-response" cx="100" cy="100" r="72" stroke-dasharray="0 452.39" transform="rotate(135 100 100)"></circle>
+        <line id="ring-gap" x1="100" y1="28" x2="100" y2="36" stroke="#ff4d7d" stroke-width="2" opacity="0"></line>
+      </svg>
+      <div class="gauge-c">
+        <div class="v" id="gauge-value">—</div>
+        <div class="l">FINDINGS</div>
+        <div class="s" id="gauge-sub">加载中…</div>
+      </div>
+    </div>
+    <div class="tiles">
+      <div class="tile corner">
+        <div class="lb">请求 REQ</div>
+        <div class="n" id="tile-requests">—</div>
+        <div class="sub" id="tile-requests-sub">加载中…</div>
+      </div>
+      <div class="tile corner">
+        <div class="lb">主机 HOST</div>
+        <div class="n" id="tile-hosts">—</div>
+        <div class="sub" id="tile-hosts-sub">加载中…</div>
+      </div>
+      <div class="tile corner">
+        <div class="lb">发现 FINDINGS</div>
+        <div class="n" id="tile-findings">—</div>
+        <div class="sub" id="tile-findings-sub">加载中…</div>
+      </div>
+      <div class="tile hot corner">
+        <div class="lb">高危 CRITICAL</div>
+        <div class="n" id="tile-critical">—</div>
+        <div class="sub" id="tile-critical-sub">加载中…</div>
+      </div>
+    </div>
   </div>
-</div>
+</section>
+
+<section>
+  <div class="sec-h"><span class="n">采集密度</span><span class="l"></span><span class="r">每格按批次跨度合并 · 来自 request.last_seen</span></div>
+  <div class="tl corner">
+    <div class="ruler" id="tl-ruler"></div>
+    <div class="tlbars" id="tl-bars"><div class="msg-note">加载中…</div></div>
+    <div class="tlfoot" id="tl-foot"></div>
+  </div>
+</section>
+
+<section>
+  <div class="sec-h"><span class="n">资产拓扑</span><span class="l"></span><span class="r">HOSTS · REQUESTS · FINDINGS</span></div>
+  <div class="net corner">
+    <svg id="topo" viewBox="0 0 860 150" role="img" aria-label="项目到主机的拓扑关系"></svg>
+    <div class="tel" id="topo-tel"></div>
+  </div>
+</section>
+
+<section>
+  <div class="sec-h"><span class="n">扫描面覆盖</span><span class="l"></span><span class="r">分析器 × 主机 · 格内为该分析器留下的结论数</span></div>
+  <div class="matrix corner">
+    <table>
+      <thead id="matrix-head"><tr><th>分析器 / 主机</th><th>—</th></tr></thead>
+      <tbody id="matrix-rows"><tr><td class="empty-cell" colspan="2">加载中…</td></tr></tbody>
+    </table>
+  </div>
+</section>
+
+<section>
+  <div class="sec-h"><span class="n">这一页的边界</span><span class="l"></span><span class="r">诚实说明</span></div>
+  <div class="notice is-quiet">
+    <p><strong>这一页将来放什么</strong>：多批次趋势、资产规模变化、每批新增的结论、以及「这一轮做了什么」的摘要。</p>
+    <p><strong>现在为什么只有这一批</strong>：M1 的批次概念只有"最近一批"（导入总是写进包里最新那一批）。同一份数据画一条趋势线，线上一共一个点，那不是趋势而是装饰。</p>
+    <p><strong>缺什么才能有</strong>：多批次管理（新建 / 切换 / 命名）、参数视图与知识视图的读模型、主动探测面（端口与指纹只有发包才能知道，而 M1 不主动发包）。</p>
+  </div>
+</section>
+
+<p class="statusline" id="list-status">加载中…</p>
 </main>
+<aside class="side" aria-label="上下文面板">
+  <div class="panel corner">
+    <div class="h">分析器就绪<span class="r" id="ready-count">—</span></div>
+    <div class="c" id="ready-list"><div class="msg-note">加载中…</div></div>
+  </div>
+  <div class="panel corner">
+    <div class="h">批次状态<span class="r">RUN</span></div>
+    <div class="c" id="run-panel"><div class="msg-note">加载中…</div></div>
+  </div>
+  <div class="panel corner">
+    <div class="h">最近结论<span class="r" id="recent-count">—</span></div>
+    <div class="c" id="recent-list"><div class="msg-note">加载中…</div></div>
+  </div>
+</aside>
+</div>
+<footer class="status" id="statusbar"></footer>
+</div>
 <script src="/static/app.js" defer></script>
 </body>
 </html>

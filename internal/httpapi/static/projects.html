@@ -7,47 +7,50 @@
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body data-page="projects">
-<div id="chrome"></div>
+<div class="shell">
+<header class="top" id="chrome"></header>
+<div class="body">
+<aside class="rail" id="rail" aria-label="主导航"></aside>
 <main class="main">
-<div class="container">
-  <div id="scope-warnings"></div>
-  <div class="page-head">
-    <h1>项目管理</h1>
-    <span class="sub">项目是顶层的容器：一个项目下有多个采集批次，授权范围也挂在项目上。</span>
-  </div>
+<h1 class="sr-only">项目管理</h1>
 
-  <div class="answers">
-    <section class="answer">
-      <h2>这一页将来放什么</h2>
-      <p>新建 / 重命名 / 归档项目，把批次在项目之间移动，以及按项目清空（"这个客户的资料全部删除"）。</p>
-    </section>
-    <section class="answer">
-      <h2>现在为什么只有一行</h2>
-      <p>schema v2 有 <code>project</code> 表，但<b>没有写入通道</b>：只有 <code>vhk serve</code> 首次启动时
-         建的「默认项目」（<code>Migrate</code> 里那一句），以及它下面自动产生的批次。下面那张表是
-         库里真实的行，不是样例。</p>
-      <p>清空命令（<code>vhk purge</code>）的范围是"某一批"或"整库"，<b>没有"按项目"</b>：
-         项目是容器，把它当删除范围需要先定义"项目里的知识库条目怎么办"，而那件事还没定义。</p>
-    </section>
-    <section class="answer">
-      <h2>缺什么才能有</h2>
-      <ul>
-        <li>写接口：POST /api/projects、PATCH 重命名</li>
-        <li>批次与项目的归属规则：现在导入永远写进"最新一批"，多项目时这条规则要重写</li>
-        <li>按项目清空的 Scope 与它的核对（<code>store.Scope</code> 现在只有 run 与整库两种）</li>
-      </ul>
-    </section>
+<section>
+  <div class="sec-h"><span class="n">项目列表 · PROJECTS</span><span class="l"></span><span class="r">本 build 一个默认项目</span></div>
+  <div class="tablewrap">
+    <table class="grid">
+      <thead>
+        <tr><th>ID</th><th>名称</th><th>状态</th><th>批次数</th><th>创建于</th><th>备注</th></tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
   </div>
-
-  <table class="grid">
-    <thead>
-      <tr><th>ID</th><th>名称</th><th>状态</th><th>批次数</th><th>创建于（本地时间）</th></tr>
-    </thead>
-    <tbody id="rows"></tbody>
-  </table>
   <p class="statusline" id="list-status">加载中…</p>
-</div>
+</section>
+
+<section>
+  <div class="sec-h"><span class="n">这一页的边界</span><span class="l"></span><span class="r">诚实说明</span></div>
+  <div class="notice is-quiet">
+    <p><strong>这一页将来放什么</strong>：新建 / 重命名 / 归档项目，把批次在项目之间移动，以及按项目清空（"这个客户的资料全部删除"）。</p>
+    <p><strong>现在为什么只有一行</strong>：schema v2 有 <code>project</code> 表，但<b>没有写入通道</b>：只有 <code>vhk serve</code> 首次启动时建的「默认项目」（<code>Migrate</code> 里那一句），以及它下面自动产生的批次。下面那张表是库里真实的行，不是样例。</p>
+    <p><strong>缺什么才能有</strong>：写接口 <code>POST /api/projects</code>、<code>PATCH</code> 重命名；批次与项目的归属规则（现在导入永远写进"最新一批"，多项目时这条规则要重写）；按项目清空的 Scope 与它的核对（<code>store.Scope</code> 现在只有 run 与整库两种）。</p>
+  </div>
+</section>
 </main>
+<aside class="side" aria-label="上下文面板">
+  <div class="panel corner">
+    <div class="h">项目字段<span class="r">PROJECT</span></div>
+    <div class="c" id="project-fields"><div class="msg-note">加载中…</div></div>
+  </div>
+  <div class="panel corner">
+    <div class="h">说明<span class="r">READ-ONLY</span></div>
+    <div class="c">
+      <p class="msg-note">清空命令（<code>vhk purge</code>）的范围是"某一批"或"整库"，<b>没有"按项目"</b>：项目是容器，把它当删除范围需要先定义"项目里的知识库条目怎么办"，而那件事还没定义。</p>
+    </div>
+  </div>
+</aside>
+</div>
+<footer class="status" id="statusbar"></footer>
+</div>
 <script src="/static/app.js" defer></script>
 </body>
 </html>

@@ -7,27 +7,29 @@
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body data-page="why">
-<div id="chrome"></div>
+<div class="shell">
+<header class="top" id="chrome"></header>
+<div class="body">
+<aside class="rail" id="rail" aria-label="主导航"></aside>
 <main class="main">
-<div class="container">
-  <div id="scope-warnings"></div>
-  <div class="page-head">
-    <h1>为什么文本框不是逐字节保真的</h1>
-    <span class="sub">导入页那条提示的完整解释（正文也写在 README 的「证据保真」一节里）。</span>
-  </div>
+<h1 class="sr-only">为什么文本框不是逐字节保真的</h1>
+<p class="msg-note">导入页那条提示的完整解释（正文也写在 README 的「证据保真」一节里）。</p>
 
-  <div class="panel">
-    <div class="panel-head">一句话</div>
-    <div class="panel-body">
+<section>
+  <div class="sec-h"><span class="n">一句话</span><span class="l"></span><span class="r">JSON</span></div>
+  <div class="panel corner">
+    <div class="c">
       <p>导入框走的是 JSON：<b>JSON 的字符串只能是 Unicode 文本</b>。抓到的字节如果不是合法 UTF-8
          （GBK / GB18030 网页、二进制响应、被截断的报文），它们在到达服务端之前就已经变成了 U+FFFD（替换字符），
          存下来的不再是抓到的字节。要逐字节保真，用 API 的 <code>resp_body_b64</code> 字段。</p>
     </div>
   </div>
+</section>
 
-  <div class="panel">
-    <div class="panel-head">坏在哪两步</div>
-    <div class="panel-body">
+<section>
+  <div class="sec-h"><span class="n">坏在哪两步</span><span class="l"></span><span class="r">TWO STEPS</span></div>
+  <div class="panel corner">
+    <div class="c">
       <ol>
         <li><b>浏览器序列化</b>：页面把文本框的内容放进 <code>JSON.stringify</code>，非 UTF-8 的字节在这一步
             无法表达，于是被替换成 U+FFFD。</li>
@@ -38,12 +40,14 @@
          合法转义不会被改写。所以这条限制伤的是"非 UTF-8 的响应体"，不是"所有中文"。</p>
     </div>
   </div>
+</section>
 
-  <div class="panel">
-    <div class="panel-head">怎么办</div>
-    <div class="panel-body">
+<section>
+  <div class="sec-h"><span class="n">怎么办</span><span class="l"></span><span class="r">B64</span></div>
+  <div class="panel corner">
+    <div class="c">
       <p>用 HTTP API 的 base64 通道：</p>
-      <pre class="message">POST /api/import
+      <pre class="msg">POST /api/import
 {"raw":"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n","resp_status":200,"resp_body_b64":"6K+05piO77yM5L2g5aW9"}</pre>
       <p><code>resp_body_b64</code> 是标准 base64（补不补 <code>=</code> 都接受）。它与 <code>resp_body</code>
          互斥：同一字段的两种形态同时出现会被拒绝，因为"这段文本"与"这些字节"同时声称代表响应体时，
@@ -52,10 +56,28 @@
          所以文本通道被明确标注为"有损"，而不是假装它无损。</p>
     </div>
   </div>
+</section>
 
-  <p class="statusline"><a href="/requests">← 回到请求记录</a></p>
-</div>
+<p class="statusline"><a href="/requests">← 回到请求记录</a></p>
 </main>
+<aside class="side" aria-label="上下文面板">
+  <div class="panel corner">
+    <div class="h">相关<span class="r">LINKS</span></div>
+    <div class="c">
+      <p class="msg-note"><a class="btn-link" href="/requests">请求记录</a> · 导入面板在那个页面里。</p>
+      <p class="msg-note"><a class="btn-link" href="/report">报告导出</a> · 交付物的时间口径写在报告页。</p>
+    </div>
+  </div>
+  <div class="panel corner">
+    <div class="h">证据保真<span class="r">C1 / I3</span></div>
+    <div class="c">
+      <p class="msg-note">证据必须是抓到的字节，不是重新渲染的结果。文本通道被标注为"有损"，而不是假装它无损。</p>
+    </div>
+  </div>
+</aside>
+</div>
+<footer class="status" id="statusbar"></footer>
+</div>
 <script src="/static/app.js" defer></script>
 </body>
 </html>

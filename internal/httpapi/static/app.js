@@ -1,32 +1,38 @@
 'use strict';
 // ===========================================================================
-// Vuln-Harvest 界面的全部 JS。十个页面共用这一份，页面里没有一行内联脚本。
+// Vuln-Harvest 界面的全部 JS。十页共用这一份，页面里没有一行内联脚本。
 //
 // 三条规矩（都有一条测试在守）：
-//   1. 只用 textContent 写文本，**任何地方都不许用 innerHTML**：页面上显示的每一个值
-//      （主机、路径、标题、报文原文、报告正文）都可能来自被扫目标。
-//   2. 每一次 fetch 都包在 try/catch 里，并且先看 res.ok：一个没被 catch 的请求会让页面
+//   1. 只用 textContent 写文本，任何地方都不许给 innerHTML / outerHTML /
+//      insertAdjacentHTML 赋值：页面上显示的每一个值（主机、路径、标题、报文原文、
+//      报告正文）都可能来自被扫目标。
+//   2. 每一次网络请求都包在 try/catch 里，并且先看 res.ok：一个没被 catch 的请求会让页面
 //      停在上一句话上，"连接断了"与"没有数据"从此同形。
 //   3. 时间与状态的**显示形态由服务端给**（*_text 字段）：状态 0 是 "—"，时间是本地时间。
 //      页面只负责把它放进格子里，不自己再算一遍。
+//
+// 视觉上（V9 紫色 HUD）：发光只给"活的东西"（当前导航项、运行中的任务、高危数字、扫描线），
+// 静态内容一律平涂。页面本身不滚动，滚动只发生在面板内部。
 // ===========================================================================
 
 // ---------------------------------------------------------------- 页面清单
 // 两层导航：全局四页与项目内六页。它是导航的唯一清单（URL 与页面文件在 pages.go 的
 // pageFiles 里，两处必须同时改；页面守卫会核对每个路径都有一张页面）。
+//
+// label 一律四个汉字（架构决定）；glyph 是左栏的机括符号；count 指向左栏的分区计数。
 const GLOBAL_PAGES = [
-  { path: '/projects', label: '项目管理' },
-  { path: '/plugins', label: '插件管理' },
-  { path: '/models', label: '模型管理' },
-  { path: '/kb', label: '知识中心' }
+  { path: '/projects', label: '项目管理', glyph: '▣', count: 'projects' },
+  { path: '/plugins', label: '插件管理', glyph: '⚙', count: 'plugins' },
+  { path: '/models', label: '模型管理', glyph: '◈', count: 'models' },
+  { path: '/kb', label: '知识中心', glyph: '◫', count: 'kb' }
 ];
 const PROJECT_PAGES = [
-  { path: '/overview', label: '项目概览' },
-  { path: '/scope', label: '目标范围' },
-  { path: '/recon', label: '资产侦察' },
-  { path: '/requests', label: '请求记录' },
-  { path: '/findings', label: '漏洞发现' },
-  { path: '/report', label: '报告导出' }
+  { path: '/overview', label: '项目概览', glyph: '▤' },
+  { path: '/scope', label: '目标范围', glyph: '⌖' },
+  { path: '/recon', label: '资产侦察', glyph: '◇', count: 'hosts' },
+  { path: '/requests', label: '请求记录', glyph: '⇄', count: 'requests' },
+  { path: '/findings', label: '漏洞发现', glyph: '⚑', count: 'findings' },
+  { path: '/report', label: '报告导出', glyph: '↧' }
 ];
 
 // ---------------------------------------------------------------- 小工具
@@ -67,6 +73,130 @@ function navigate(key, value) {
   else params.set(key, value);
   const qs = params.toString();
   location.href = location.pathname + (qs ? '?' + qs : '');
+}
+
+function pad2(n) {
+  return (n < 10 ? '0' : '') + n;
+}
+
+function percent(part, whole) {
+  if (!whole) return '0%';
+  return Math.round((part / whole) * 100) + '%';
+}
+
+// setStatus 写状态行；isError 决定它是不是一条失败消息（失败必须与"没有数据"分开配色）。
+function setStatus(node, text, isError) {
+  if (!node) return;
+  node.textContent = text;
+  node.className = isError ? 'statusline is-error' : 'statusline';
+}
+
+// setText 写一个单元格/标签，并可选地补一句 title（悬停解释"为什么是 —"）。
+function setText(id, text, title) {
+  const node = $(id);
+  if (!node) return;
+  node.textContent = text === undefined || text === null ? '—' : String(text);
+  if (title) node.title = title;
+}
+
+// describeList 是列表页共用的那一句"这一批有多少条、显示了几条"。
+//
+// 分母来自服务端的 total，不是 items.length：列表被上限截断时页面必须写"显示 N / 共 M"，
+// 而不是把显示出来的那 N 条当成整批（那是 LIMIT 200 被当成总数的界面版本）。
+function describeList(data, noun) {
+  if (data.run_id === 0) {
+    return '这个项目里还没有任何批次：导入一条请求之后再刷新（列表按批次统计）。';
+  }
+  const shown = data.items.length;
+  const total = (typeof data.total === 'number') ? data.total : shown;
+  let text = '显示 ' + shown + ' / 共 ' + total + ' 条' + noun + '（批次 ' + data.run_id + '）';
+  if (data.truncated || total > shown) {
+    text += '：列表上限已截断，剩下的 ' + (total - shown) + ' 条没有显示';
+  } else if (total === 0) {
+    text += '：这个批次里还没有' + noun;
+  }
+  return text;
+}
+
+// 空表占位：一行跨满所有列，写明"确实没有"而不是留一片白。
+function emptyRow(tbody, cols, title, body) {
+  const tr = el('tr');
+  const td = el('td', 'empty-cell');
+  td.colSpan = cols;
+  td.appendChild(el('div', 'empty-title', title));
+  if (body) td.appendChild(el('div', 'empty-body', body));
+  tr.appendChild(td);
+  tbody.appendChild(tr);
+}
+
+// severityKey 把服务端给的严重度折成英文枚举键（颜色映射用，不是文案映射）。
+function severityKey(severity) {
+  const s = String(severity || '').toLowerCase();
+  if (s === 'critical' || s === 'high' || s === 'medium' || s === 'low' || s === 'info') return s;
+  return 'unknown';
+}
+
+// severityBadge 画严重度徽章：类名取英文枚举，文字取服务端给的中文标签。
+//
+// 中文标签（高危 / 中危 / …）由 store.SeverityLabel 在服务端算好，界面三处（发现列表、
+// 详情页签、报告预览）用的是同一个字段 severity_label。界面只负责"哪个档配哪个颜色"。
+function severityBadge(severity, label) {
+  return el('span', 'badge badge-' + severityKey(severity), label || severity || '未知');
+}
+
+// sevLed 把严重度折成 LED 的颜色类：高危/严重 = bad，中危 = warn，其余 = ok。
+function sevLed(severity) {
+  const k = severityKey(severity);
+  if (k === 'critical' || k === 'high') return 'bad';
+  if (k === 'medium') return 'warn';
+  return 'ok';
+}
+
+// positionOf 从 detail 里取出"位置：请求体"这一段（规则出处的后半句）。
+function positionOf(detail) {
+  const s = String(detail || '');
+  const i = s.indexOf('位置：');
+  return i >= 0 ? s.slice(i + 3) : '';
+}
+
+// kvGrid 造一个 <dl class="kv">：dt 是小写英文键，dd 是等宽值。
+function kvGrid(pairs) {
+  const kv = el('dl', 'kv');
+  for (const pair of pairs) {
+    kv.appendChild(el('dt', '', pair[0]));
+    kv.appendChild(el('dd', '', pair[1] === undefined || pair[1] === null ? '—' : pair[1]));
+  }
+  return kv;
+}
+
+// telItem 是拓扑图底部那一行"节点 5 / 边 4"里的一项。
+function telItem(label, value) {
+  const span = el('span', '', label + ' ');
+  span.appendChild(el('b', '', value));
+  return span;
+}
+
+// ---------------------------------------------------------------- 时间
+// 只有"排序/分桶"用 ISO 字符串；**显示**一律用服务端折好的本地时间（*_text）。
+// 这里不构造 Date 对象：时间显示形态属于服务端。
+function isoMinute(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(String(iso || ''));
+  if (!m) return null;
+  return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
+}
+
+function localClock(text) {
+  const m = /(\d{2}):(\d{2})/.exec(String(text || ''));
+  return m ? m[1] + ':' + m[2] : '—';
+}
+
+// hhmmAdd 在 "HH:MM" 上加减分钟（只用于时间线的刻度标签，不用于证据时间）。
+function hhmmAdd(startText, addMinutes) {
+  const m = /(\d{2}):(\d{2})/.exec(String(startText || ''));
+  if (!m) return '—';
+  let total = (+m[1]) * 60 + (+m[2]) + addMinutes;
+  total = ((total % 1440) + 1440) % 1440;
+  return pad2(Math.floor(total / 60)) + ':' + pad2(total % 60);
 }
 
 // ---------------------------------------------------------------- 网络
@@ -118,143 +248,228 @@ async function postJSON(url, payload) {
   return data;
 }
 
-// setStatus 写状态行；isError 决定它是不是一条失败消息（失败必须与"没有数据"分开配色）。
-function setStatus(node, text, isError) {
-  if (!node) return;
-  node.textContent = text;
-  node.className = isError ? 'statusline is-error' : 'statusline';
-}
+// ---------------------------------------------------------------- 共用数据
+// 左栏计数与状态栏要"这一批有多少请求/主机/发现"，而每个页面都显示这套壳。四个端点各读
+// 一次并缓存：页面自己的 boot 复用同一份，不重复打库。
+let navData = null;
+let lastScope = null;
 
-// describeList 是列表页共用的那一句"这一批有多少条、显示了几条"。
-//
-// 分母来自服务端的 total，不是 items.length：列表被上限截断时页面必须写"显示 N / 共 M"，
-// 而不是把显示出来的那 N 条当成整批（那是 LIMIT 200 被当成总数的界面版本）。
-function describeList(data, noun) {
-  if (data.run_id === 0) {
-    return '这个项目里还没有任何批次：导入一条请求之后再刷新（列表按批次统计）。';
+// safeJSON 把一次失败折成 { error }，让 Promise.all 不会因为某一个端点失败而整体失败：
+// 一个计数读不到时左栏写 "—"，而不是让整页停在加载中。
+async function safeJSON(url) {
+  try {
+    return await getJSON(url);
+  } catch (err) {
+    return { error: err.message };
   }
-  const shown = data.items.length;
-  const total = (typeof data.total === 'number') ? data.total : shown;
-  let text = '显示 ' + shown + ' / 共 ' + total + ' 条' + noun + '（批次 ' + data.run_id + '）';
-  if (data.truncated || total > shown) {
-    text += '：列表上限已截断，剩下的 ' + (total - shown) + ' 条没有显示';
-  } else if (total === 0) {
-    text += '：这个批次里还没有' + noun;
-  }
-  return text;
 }
 
-// 空表占位：一行跨满所有列，写明"确实没有"而不是留一片白。
-function emptyRow(tbody, cols, title, body) {
-  const tr = el('tr');
-  const td = el('td', 'empty-cell');
-  td.colSpan = cols;
-  td.appendChild(el('div', 'empty-title', title));
-  if (body) td.appendChild(el('div', 'empty-body', body));
-  tr.appendChild(td);
-  tbody.appendChild(tr);
-}
-
-// severityBadge 把服务端给的严重度显示形态折成一个徽章（颜色按档）。
-// severityBadge 画严重度徽章：**类名取英文枚举，文字取服务端给的中文标签**。
-//
-// 中文标签（高危 / 中危 / …）由 store.SeverityLabel 在服务端算好，界面三处（发现列表、抽屉、
-// 报告预览）用的是同一个字段 severity_label。界面这一层只负责"哪个档配哪个颜色"——那是样式
-// 映射，不是文案映射；文案在这里再写一份的话，报告与列表迟早会各叫一套。
-function severityBadge(severity, label) {
-  const s = String(severity || '').toLowerCase();
-  const map = {
-    critical: 'badge badge-critical',
-    high: 'badge badge-high',
-    medium: 'badge badge-medium',
-    low: 'badge badge-low',
-    info: 'badge badge-info'
+async function loadNavData() {
+  if (navData) return navData;
+  const q = runQuery();
+  const results = await Promise.all([
+    safeJSON('/api/requests' + q),
+    safeJSON('/api/hosts' + q),
+    safeJSON('/api/findings' + q),
+    safeJSON('/api/analyzers')
+  ]);
+  navData = {
+    requests: results[0],
+    hosts: results[1],
+    findings: results[2],
+    analyzers: results[3]
   };
-  const text = label || severity || '未知';
-  return el('span', map[s] || 'badge badge-unknown', text);
+  applyNavCounts(navData);
+  return navData;
 }
-// ------------------------------------------------------------------ 顶部框架
-// renderChrome 画出顶部范围条、全局导航与项目内页签。
+
+function setCount(key, value, title, hot) {
+  const node = $('count-' + key);
+  if (!node) return;
+  node.textContent = String(value);
+  node.className = 'k' + (hot ? ' hot' : '') + (String(value) === '—' ? ' none' : '');
+  if (title) node.title = title;
+}
+
+function applyNavCounts(nav) {
+  // 项目数与批次范围来自 /api/scope；这里先不覆盖，由 renderScopeBar 填。
+  if (!nav.requests.error && typeof nav.requests.total === 'number') {
+    setCount('requests', nav.requests.total);
+  } else {
+    setCount('requests', '—', '请求数加载失败：' + (nav.requests.error || '响应形状不对'));
+  }
+  if (!nav.hosts.error && typeof nav.hosts.total === 'number') {
+    setCount('hosts', nav.hosts.total);
+  } else {
+    setCount('hosts', '—', '主机数加载失败：' + (nav.hosts.error || '响应形状不对'));
+  }
+  if (!nav.findings.error && typeof nav.findings.total === 'number') {
+    setCount('findings', nav.findings.total, null, true);
+  } else {
+    setCount('findings', '—', '发现数加载失败：' + (nav.findings.error || '响应形状不对'));
+  }
+  if (!nav.analyzers.error && Array.isArray(nav.analyzers.items)) {
+    setCount('plugins', nav.analyzers.items.length);
+    setText('sb-tools', nav.analyzers.items.length + ' / ' + nav.analyzers.items.length,
+      '已注册的分析器数；外部工具适配器本版本未接入');
+    setLed('sb-tools-led', nav.analyzers.items.length > 0 ? 'ok' : 'warn');
+  } else {
+    setCount('plugins', '—', '分析器清单加载失败：' + (nav.analyzers.error || '响应形状不对'));
+    setText('sb-tools', '—', '分析器清单加载失败');
+    setLed('sb-tools-led', 'bad');
+  }
+  // 模型与知识库在本版本没有数据表：计数写 "—"（不是 0，0 会读成"有表但是空的"）。
+  setCount('models', '—', '本版本没有模型配置表：这一格不是 0 个模型');
+  setCount('kb', '—', '本版本没有知识库表：这一格不是 0 条条目');
+}
+
+function setLed(id, cls) {
+  const node = $(id);
+  if (node) node.className = 'led ' + cls;
+}
+
+// ---------------------------------------------------------------- 顶部框架
+// renderChrome 画出顶栏、左栏与底部状态栏；中间的正文由各页的 HTML 自带。
 //
-// 当前项靠 aria-current="page" + .is-active 两条同时表态（前者给读屏器与测试，后者给人眼）。
+// 当前项靠 aria-current="page" + .on 两条同时表态（前者给读屏器与测试，后者给人眼）。
 function renderChrome() {
-  const holder = $('chrome');
-  if (!holder) return;
-  clear(holder);
+  renderTop();
+  renderRail();
+  renderStatusBar();
+}
 
-  const top = el('header', 'topbar');
+function renderTop() {
+  const top = $('chrome');
+  if (!top) return;
+  clear(top);
+
   const brand = el('div', 'brand');
-  brand.appendChild(el('span', 'brand-mark', 'Vuln-Harvest'));
-  brand.appendChild(el('span', 'brand-ver', '0.1.0-m1'));
+  brand.appendChild(el('b', '', 'Vuln-Harvest'));
+  brand.appendChild(el('i', '', '0.1.0-m1'));
   top.appendChild(brand);
+  top.appendChild(el('div', 'sep'));
 
-  const scope = el('div', 'scope');
-
-  const projectField = el('div', 'scope-field');
-  const projectLabel = el('label', '', '项目');
-  projectLabel.htmlFor = 'project-select';
-  const projectSelect = el('select');
+  // 项目选择
+  const projectPick = el('div', 'pick');
+  projectPick.appendChild(el('span', 'k', '项目'));
+  const projectSelect = el('select', 'sel');
   projectSelect.id = 'project-select';
   projectSelect.setAttribute('aria-label', '当前项目');
-  projectField.appendChild(projectLabel);
-  projectField.appendChild(projectSelect);
-  scope.appendChild(projectField);
+  projectPick.appendChild(projectSelect);
+  projectPick.appendChild(el('span', 'car', '▾'));
+  top.appendChild(projectPick);
 
-  const batchField = el('div', 'scope-field');
-  const batchLabel = el('label', '', '批次');
-  batchLabel.htmlFor = 'batch-select';
-  const batchSelect = el('select');
+  // 批次选择
+  const batchPick = el('div', 'pick');
+  batchPick.appendChild(el('span', 'k', '批次'));
+  const batchSelect = el('select', 'sel');
   batchSelect.id = 'batch-select';
   batchSelect.setAttribute('aria-label', '当前批次');
-  batchField.appendChild(batchLabel);
-  batchField.appendChild(batchSelect);
-  scope.appendChild(batchField);
+  batchPick.appendChild(batchSelect);
+  batchPick.appendChild(el('span', 'car', '▾'));
+  top.appendChild(batchPick);
 
-  top.appendChild(scope);
+  top.appendChild(el('div', 'grow'));
+
+  // scope_json 读不动时的 warning 落点（不挡住整页打开）
+  const warn = el('div', 'warnbar');
+  warn.id = 'scope-warnings';
+  top.appendChild(warn);
+
+  // 授权胶囊
   const authSlot = el('div');
   authSlot.id = 'auth-slot';
   top.appendChild(authSlot);
-  holder.appendChild(top);
 
-  // 全局条：低对比。
-  const global = el('nav', 'globalnav');
-  global.setAttribute('aria-label', '全局');
-  for (const page of GLOBAL_PAGES) {
-    const a = el('a', '', page.label);
-    a.href = navHref(page.path);
-    if (here() === page.path) {
-      a.className = 'is-active';
-      a.setAttribute('aria-current', 'page');
-    }
-    global.appendChild(a);
-  }
-  holder.appendChild(global);
-
-  // 项目内页签：高对比、贴着内容区。
-  const tabs = el('nav', 'tabbar');
-  tabs.setAttribute('aria-label', '项目内');
-  for (const page of PROJECT_PAGES) {
-    const a = el('a', '', page.label);
-    a.href = navHref(page.path);
-    // "/" 与 "/requests" 是同一页（首页就是请求记录），所以两者都点亮"请求记录"。
-    const current = here() === page.path || (here() === '/' && page.path === '/requests');
-    if (current) {
-      a.className = 'is-active';
-      a.setAttribute('aria-current', 'page');
-    }
-    tabs.appendChild(a);
-  }
-  const meta = el('span', 'tab-meta');
-  meta.id = 'tab-meta';
-  tabs.appendChild(meta);
-  holder.appendChild(tabs);
+  const who = el('div', 'who', 'VH');
+  who.title = '本地工作台（没有登录态）';
+  top.appendChild(who);
 }
 
-// renderScopeBar 把 /api/scope 的答案放进范围条的两个下拉与授权胶囊。
-//
-// 只有一个项目、一个批次时这两个下拉照样正常工作（一个选项也是选项）：它们的值来自服务端，
-// 不是写死的。
+function renderRail() {
+  const rail = $('rail');
+  if (!rail) return;
+  clear(rail);
+
+  rail.appendChild(el('div', 'grp', '工作区'));
+  for (const page of GLOBAL_PAGES) rail.appendChild(railLink(page));
+  rail.appendChild(el('div', 'grp', '本项目'));
+  for (const page of PROJECT_PAGES) rail.appendChild(railLink(page));
+}
+
+function railLink(page) {
+  const current = here() === page.path || (here() === '/' && page.path === '/requests');
+  const a = el('a');
+  a.href = navHref(page.path);
+  a.appendChild(el('span', 'g', page.glyph));
+  a.appendChild(el('span', 't', page.label));
+  if (page.count) {
+    const k = el('span', 'k' + (page.count === 'findings' ? ' hot' : '') + (page.count === 'models' || page.count === 'kb' ? ' none' : ''), '—');
+    k.id = 'count-' + page.count;
+    a.appendChild(k);
+  }
+  if (current) {
+    a.className = 'on';
+    a.setAttribute('aria-current', 'page');
+  }
+  return a;
+}
+
+function renderStatusBar() {
+  const bar = $('statusbar');
+  if (!bar) return;
+  clear(bar);
+
+  const tasks = el('span', 'i');
+  const tasksLed = el('span', 'led idle');
+  tasksLed.id = 'sb-tasks-led';
+  tasks.appendChild(tasksLed);
+  tasks.appendChild(document.createTextNode('任务 '));
+  const tasksV = el('b', '', '0');
+  tasksV.id = 'sb-tasks';
+  tasksV.title = '本版本没有任务队列：0 表示没有运行中的后台任务，不是"任务表为空"';
+  tasks.appendChild(tasksV);
+  bar.appendChild(tasks);
+
+  const tools = el('span', 'i');
+  const toolsLed = el('span', 'led warn');
+  toolsLed.id = 'sb-tools-led';
+  tools.appendChild(toolsLed);
+  tools.appendChild(document.createTextNode('工具 '));
+  const toolsV = el('b', '', '—');
+  toolsV.id = 'sb-tools';
+  tools.appendChild(toolsV);
+  bar.appendChild(tools);
+
+  const scan = el('span', 'scan');
+  scan.appendChild(el('i'));
+  bar.appendChild(scan);
+
+  bar.appendChild(el('span', 'sp'));
+
+  const db = el('span', 'i');
+  db.appendChild(document.createTextNode('库 '));
+  const dbV = el('b', '', '—');
+  dbV.id = 'sb-db';
+  dbV.title = '本版本没有库大小 API：这一格不推测';
+  db.appendChild(dbV);
+  bar.appendChild(db);
+
+  const batch = el('span', 'i');
+  batch.appendChild(document.createTextNode('批次 '));
+  const batchV = el('b', '', '—');
+  batchV.id = 'sb-batch';
+  batch.appendChild(batchV);
+  bar.appendChild(batch);
+
+  const ver = el('span', 'i');
+  ver.appendChild(el('b', '', 'v0.1.0-m1'));
+  bar.appendChild(ver);
+}
+
+// renderScopeBar 把 /api/scope 的答案放进顶栏的两个下拉、授权胶囊与状态栏。
 function renderScopeBar(data) {
+  lastScope = data;
   const projectSelect = $('project-select');
   const batchSelect = $('batch-select');
   if (projectSelect) {
@@ -292,44 +507,50 @@ function renderScopeBar(data) {
       batchSelect.addEventListener('change', () => navigate('run', batchSelect.value));
     }
   }
+
   const authSlot = $('auth-slot');
   if (authSlot) {
     clear(authSlot);
     // 没有授权数据时**整块不渲染**：不显示"剩余 0 天"（那是一句断言，而事实是不知道）。
     if (data.authorization) {
       const days = data.authorization.days_left;
-      const pill = el('span', 'auth-pill');
+      const pill = el('span', 'auth');
       if (days < 0) {
-        pill.className = 'auth-pill is-expired';
-        pill.appendChild(el('span', '', '授权已于 ' + data.authorization.until + ' 到期'));
+        pill.className = 'auth is-expired';
+        pill.appendChild(el('span', 'd'));
+        pill.appendChild(document.createTextNode('授权已于 ' + data.authorization.until + ' 到期'));
       } else if (days <= 7) {
-        pill.className = 'auth-pill is-soon';
-        pill.appendChild(el('span', '', '授权剩 '));
-        pill.appendChild(el('span', 'auth-num', days));
-        pill.appendChild(el('span', '', ' 天'));
+        pill.className = 'auth is-soon';
+        pill.appendChild(el('span', 'd'));
+        pill.appendChild(document.createTextNode('授权剩 '));
+        pill.appendChild(el('b', '', days));
+        pill.appendChild(document.createTextNode(' 天'));
       } else {
-        pill.appendChild(el('span', '', '授权剩 '));
-        pill.appendChild(el('span', 'auth-num', days));
-        pill.appendChild(el('span', '', ' 天（至 ' + data.authorization.until + '）'));
+        pill.appendChild(el('span', 'd'));
+        pill.appendChild(document.createTextNode('授权剩 '));
+        pill.appendChild(el('b', '', days));
+        pill.appendChild(document.createTextNode(' 天（至 ' + data.authorization.until + '）'));
       }
+      pill.title = '来自 project.scope_json 的 authorized_until';
       authSlot.appendChild(pill);
     }
   }
-  const tabMeta = $('tab-meta');
-  if (tabMeta) {
-    const current = (data.batches || []).find((b) => b.run_id === data.current_run);
-    tabMeta.textContent = current
-      ? current.label + ' · ' + current.requests + ' 条请求'
-      : '这个项目还没有批次';
-  }
-  // 项目里的 scope_json 读不动时（坏数据），页面照常打开，但要把那句话显示出来。
+
+  // scope_json 读不动时（坏数据），页面照常打开，但要把那句话显示出来。
   const warnings = data.warnings || [];
-  if (warnings.length > 0) {
-    const box = $('scope-warnings');
-    if (box) {
-      clear(box);
-      for (const w of warnings) box.appendChild(el('div', 'notice is-warn', w));
-    }
+  const box = $('scope-warnings');
+  if (box) {
+    clear(box);
+    for (const w of warnings) box.appendChild(el('div', 'notice is-warn', w));
+  }
+
+  // 左栏项目计数 + 状态栏批次。
+  if (Array.isArray(data.projects)) setCount('projects', data.projects.length);
+  const current = (data.batches || []).find((b) => b.run_id === data.current_run);
+  if (current) {
+    setText('sb-batch', '#' + current.run_id + ' · ' + current.label);
+  } else {
+    setText('sb-batch', '—', '这个项目还没有批次');
   }
 }
 
@@ -351,198 +572,757 @@ function runQuery() {
   const run = queryParam('run');
   return run ? '?run=' + encodeURIComponent(run) : '';
 }
-// ------------------------------------------------------------------ 抽屉
-// ensureDrawer 造一个"请求详情"抽屉（两个页面共用：请求记录与漏洞发现）。
-//
-// 它由 JS 造而不是写在两张页面里，是因为抽屉的结构与填法必须只有一份：两处各写一遍，
-// 一处改了列名另一处不改，会得到"同一份证据在两页里显示不同"。
-function ensureDrawer() {
-  let drawer = $('drawer');
-  if (drawer) return drawer;
-  const overlay = el('div', 'overlay');
-  overlay.id = 'drawer-overlay';
-  overlay.addEventListener('click', closeDrawer);
-  document.body.appendChild(overlay);
 
-  drawer = el('aside', 'drawer');
-  drawer.id = 'drawer';
-  drawer.setAttribute('aria-hidden', 'true');
-  drawer.setAttribute('aria-label', '请求详情');
-
-  const head = el('div', 'drawer-head');
-  const title = el('span', 'drawer-title');
-  title.id = 'drawer-title';
-  head.appendChild(title);
-  head.appendChild(el('span', 'spacer'));
-  const close = el('button', 'btn', '关闭');
-  close.type = 'button';
-  close.addEventListener('click', closeDrawer);
-  head.appendChild(close);
-  drawer.appendChild(head);
-
-  const body = el('div', 'drawer-body');
-  body.id = 'drawer-body';
-  drawer.appendChild(body);
-
-  const foot = el('div', 'drawer-foot');
-  foot.id = 'drawer-foot';
-  drawer.appendChild(foot);
-  document.body.appendChild(drawer);
-  return drawer;
-}
-
-function closeDrawer() {
-  const drawer = $('drawer');
-  const overlay = $('drawer-overlay');
-  if (drawer) {
-    drawer.className = 'drawer';
-    drawer.setAttribute('aria-hidden', 'true');
-  }
-  if (overlay) overlay.className = 'overlay';
-  for (const row of document.querySelectorAll('tr.is-selected')) row.className = '';
-}
-
-function openDrawer(id) {
-  const drawer = ensureDrawer();
-  const overlay = $('drawer-overlay');
-  drawer.className = 'drawer is-open';
-  drawer.setAttribute('aria-hidden', 'false');
-  if (overlay) overlay.className = 'overlay is-open';
-  loadRequestDetail(id);
-}
-
-// section 是抽屉里的小节：一个标题 + 一个容器。
-function section(title) {
-  const wrap = el('div', 'drawer-section');
-  wrap.appendChild(el('h3', '', title));
-  return wrap;
-}
-
+// ---------------------------------------------------------------- 共用：报文块
 // messageBlock 渲染一段报文原文；值为 null 时写明"没有抓到"，不是留空。
 function messageBlock(value, note) {
   const wrap = el('div');
-  if (note) wrap.appendChild(el('p', 'message-note', note));
+  if (note) wrap.appendChild(el('p', 'msg-note', note));
   if (value === null || value === undefined) {
-    wrap.appendChild(el('pre', 'message is-empty', '（没有抓到：库里这一列是 NULL，不是空字符串）'));
+    wrap.appendChild(el('pre', 'msg is-empty', '（没有抓到：库里这一列是 NULL，不是空字符串）'));
     return wrap;
   }
   if (value === '') {
-    wrap.appendChild(el('pre', 'message is-empty', '（抓到了，内容是空的：0 字节）'));
+    wrap.appendChild(el('pre', 'msg is-empty', '（抓到了，内容是空的：0 字节）'));
     return wrap;
   }
-  wrap.appendChild(el('pre', 'message', value));
+  wrap.appendChild(el('pre', 'msg', value));
   return wrap;
 }
 
-// loadRequestDetail 取一条请求的全量证据并填进抽屉。
-async function loadRequestDetail(id) {
-  const body = $('drawer-body');
-  const title = $('drawer-title');
-  const foot = $('drawer-foot');
-  if (!body) return;
-  clear(body);
-  if (title) title.textContent = '请求 #' + id;
-  if (foot) foot.textContent = '加载中…';
-  let data;
-  try {
-    data = await getJSON('/api/requests/' + encodeURIComponent(id));
-  } catch (err) {
-    body.appendChild(el('div', 'notice is-error', '请求详情加载失败：' + err.message));
-    if (foot) foot.textContent = '';
-    return;
-  }
-  const req = data.request;
-  if (!req) {
-    body.appendChild(el('div', 'notice is-error', '服务端没有返回 request 对象'));
-    if (foot) foot.textContent = '';
-    return;
-  }
-  if (title) title.textContent = '请求 #' + req.id + ' · ' + req.method + ' ' + req.host_key + req.path;
+function bodyNote(label, bytes, isUTF8) {
+  if (bytes > 0) return label + '（' + bytes + ' 字节' + (isUTF8 ? '' : '，不是合法 UTF-8，按字节解码显示') + '）';
+  return label;
+}
 
-  const summary = section('概要');
-  const kv = el('dl', 'kv');
-  const pairs = [
-    ['主机', req.host_key],
-    ['方法', req.method],
-    ['路径', req.path],
-    ['来源', req.source],
-    ['命中次数', req.hit_count],
-    ['首次看到', req.first_seen_text],
-    ['最近看到', req.last_seen_text],
-    ['raw_ref', req.raw_ref]
-  ];
-  for (const pair of pairs) {
-    kv.appendChild(el('dt', '', pair[0]));
-    kv.appendChild(el('dd', '', pair[1]));
-  }
-  summary.appendChild(kv);
-  body.appendChild(summary);
+// ---------------------------------------------------------------- 共用：SVG
+const SVG_NS = 'http://www.w3.org/2000/svg';
 
-  const requestSection = section('请求');
-  requestSection.appendChild(messageBlock(req.request_line, '请求行（url_raw = ' + req.url_raw + '）'));
-  requestSection.appendChild(messageBlock(req.req_headers, '请求头'));
-  const reqBodyNote = req.req_body_bytes > 0
-    ? '请求体（' + req.req_body_bytes + ' 字节' + (req.req_body_is_utf8 ? '' : '，不是合法 UTF-8，按字节解码显示') + '）'
-    : '请求体';
-  requestSection.appendChild(messageBlock(req.req_body, reqBodyNote));
-  body.appendChild(requestSection);
-
-  const responseSection = section('响应');
-  const statusLine = req.resp_status === 0
-    ? '没有抓到响应（resp_status = 0 是"没抓到"的哨兵，不是状态码 0）'
-    : '状态 ' + req.resp_status_text;
-  responseSection.appendChild(el('p', 'message-note', statusLine));
-  responseSection.appendChild(messageBlock(req.resp_headers, '响应头'));
-  const respBodyNote = req.resp_body_bytes > 0
-    ? '响应体（' + req.resp_body_bytes + ' 字节' + (req.resp_body_is_utf8 ? '' : '，不是合法 UTF-8，按字节解码显示') + '）'
-    : '响应体';
-  responseSection.appendChild(messageBlock(req.resp_body, respBodyNote));
-  body.appendChild(responseSection);
-
-  const findingsSection = section('这条请求产生的结论');
-  const list = data.findings || [];
-  if (list.length === 0) {
-    findingsSection.appendChild(el('div', 'notice is-quiet',
-      '这条请求还没有任何结论：在「请求记录」页选一条请求、选一个分析器，点「分析」。'));
-  } else {
-    const table = el('table', 'grid');
-    const thead = el('thead');
-    const headRow = el('tr');
-    for (const h of ['ID', '严重度', '标题', '判定', '来源', '规则出处']) headRow.appendChild(el('th', '', h));
-    thead.appendChild(headRow);
-    table.appendChild(thead);
-    const tbody = el('tbody');
-    for (const f of list) {
-      const tr = el('tr');
-      tr.appendChild(el('td', 'num', '#' + f.id));
-      const sevCell = el('td');
-      sevCell.appendChild(severityBadge(f.severity, f.severity_label));
-      tr.appendChild(sevCell);
-      tr.appendChild(el('td', '', f.title));
-      // 判定这里是**真值**（库里 finding.verdict，本 build 恒为 suspected），照实显示成"疑似"。
-      // 发现列表里那一列换成了「来源」，原因写在那一处：一列恒定的值不该占着会变的位置。
-      tr.appendChild(el('td', '', f.verdict_label));
-      tr.appendChild(el('td', 'mono-cell', f.analyzer + ' · ' + f.confidence));
-      tr.appendChild(el('td', 'mono-cell', f.detail));
-      tbody.appendChild(tr);
+function svg(tag, attrs, text) {
+  const node = document.createElementNS(SVG_NS, tag);
+  if (attrs) {
+    for (const key in attrs) {
+      if (Object.prototype.hasOwnProperty.call(attrs, key)) node.setAttribute(key, attrs[key]);
     }
-    table.appendChild(tbody);
-    findingsSection.appendChild(table);
   }
-  body.appendChild(findingsSection);
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
 
-  if (foot) {
-    foot.textContent = '证据来自库里的 request 行（raw_ref=' + req.raw_ref
-      + '：本 build 不归档外部原始报文，所以这一格是常量，不是一条能翻到原文的路径）';
+function listOf(page, field) {
+  if (!page || page.error) return [];
+  const value = page[field || 'items'];
+  return Array.isArray(value) ? value : [];
+}
+
+function totalOf(page) {
+  if (!page || page.error) return null;
+  return typeof page.total === 'number' ? page.total : null;
+}
+
+// ---------------------------------------------------------------- 页面：项目概览
+async function bootOverview() {
+  const status = $('list-status');
+  setStatus(status, '加载中…', false);
+  const nav = await loadNavData();
+
+  const failures = [];
+  const reqTotal = totalOf(nav.requests);
+  const hostTotal = totalOf(nav.hosts);
+  const findTotal = totalOf(nav.findings);
+  if (reqTotal === null) failures.push('/api/requests：' + (nav.requests.error || '响应里没有 total'));
+  if (hostTotal === null) failures.push('/api/hosts：' + (nav.hosts.error || '响应里没有 total'));
+  if (findTotal === null) failures.push('/api/findings：' + (nav.findings.error || '响应里没有 total'));
+
+  const reqs = nav.requests.error ? [] : listOf(nav.requests);
+  const hosts = nav.hosts.error ? [] : listOf(nav.hosts);
+  const findings = nav.findings.error ? null : listOf(nav.findings);
+  const analyzers = (!nav.analyzers.error && Array.isArray(nav.analyzers.items)) ? nav.analyzers.items : null;
+
+  // 严重度分布只从"已经加载出来的行"里数；截断时把这件事说出来。
+  let high = 0;
+  let medium = 0;
+  let low = 0;
+  let info = 0;
+  let critical = 0;
+  for (const f of (findings || [])) {
+    const k = severityKey(f.severity);
+    if (k === 'critical') critical++;
+    else if (k === 'high') high++;
+    else if (k === 'medium') medium++;
+    else if (k === 'low') low++;
+    else info++;
+  }
+  const highPlus = critical + high;
+  const findingsTruncated = !nav.findings.error && nav.findings.truncated === true;
+
+  // 仪表：外环 = 高危占比，内环 = 有响应占比。
+  const responseCount = reqs.filter((r) => r.status !== 0).length;
+  const responseRatio = reqs.length > 0 ? responseCount / reqs.length : 0;
+  renderGauge(findTotal, highPlus, responseRatio, reqs.length, responseCount, findingsTruncated);
+
+  // 四块数据砖。
+  setText('tile-requests', reqTotal === null ? '—' : reqTotal,
+    reqTotal === null ? '请求数加载失败' : '本批次入库的 HTTP 事务');
+  setText('tile-requests-sub',
+    reqs.length === 0 ? '这个批次里还没有请求' : responseCount + ' 有响应 · ' + (reqs.length - responseCount) + ' 未捕获',
+    nav.requests.truncated ? '按已加载的 ' + reqs.length + ' 条统计；总数来自服务端 total' : null);
+
+  setText('tile-hosts', hostTotal === null ? '—' : hostTotal,
+    hostTotal === null ? '主机数加载失败' : '按 host_key 聚合');
+  const hostNames = hosts.map((h) => h.host_key);
+  const hostSub = hostNames.length === 0
+    ? '这个批次里还没有主机'
+    : hostNames.slice(0, 4).join(' · ') + (hostNames.length > 4 ? ' … +' + (hostNames.length - 4) : '');
+  setText('tile-hosts-sub', hostSub, hostNames.join('\n'));
+
+  setText('tile-findings', findTotal === null ? '—' : findTotal,
+    findTotal === null ? '发现数加载失败' : '分析器产出的结论');
+  setText('tile-findings-sub', findTotal === null ? '分析器产出的结论' : '高危 ' + high + ' · 中危 ' + medium,
+    findingsTruncated ? '按已加载的 ' + findings.length + ' 条统计；总数来自服务端 total' : null);
+
+  setText('tile-critical', findTotal === null ? '—' : highPlus,
+    findTotal === null ? '高危数加载失败' : '高危及以上（严重 + 高危）');
+  setText('tile-critical-sub', findTotal === null ? '—' : '严重 ' + critical + ' · 高危 ' + high,
+    findingsTruncated ? '按已加载的 ' + findings.length + ' 条统计' : null);
+
+  // 批次元信息。
+  if (lastScope) {
+    const b = (lastScope.batches || []).find((x) => x.run_id === lastScope.current_run);
+    if (b) {
+      setText('ov-batch-meta', 'BATCH-' + padRun(b.run_id) + ' · ' + (String(b.status).toLowerCase() === 'running' ? 'LIVE' : 'IDLE'));
+    }
+  }
+
+  renderTimeline(reqs, findings, nav.requests.error);
+  renderTopology(hosts, findings, reqTotal, reqs, nav.hosts.error);
+  renderMatrix(analyzers, hosts, findings, nav.hosts.error);
+  renderOverviewSide(analyzers, findings, findTotal, lastScope);
+
+  if (failures.length > 0) {
+    setStatus(status, '概览部分数据加载失败：' + failures.join('；'), true);
+  } else {
+    let line = '统计口径：批次 #' + nav.requests.run_id + ' · ' + reqTotal + ' 请求 / ' + hostTotal + ' 主机 / ' + findTotal + ' 发现';
+    if (findingsTruncated) line += '；发现列表被上限截断，高危数字来自已加载的 ' + findings.length + ' 条';
+    setStatus(status, line, false);
   }
 }
-// ------------------------------------------------------------------ 页面：请求记录
-// bootRequests 覆盖三件事：导入面板、请求列表（可按主机筛选）、以及每行的详情/分析。
+
+function padRun(run) {
+  return ('000' + String(run)).slice(-3);
+}
+
+function renderGauge(findTotal, highPlus, responseRatio, reqCount, responseCount, truncated) {
+  const value = $('gauge-value');
+  const sub = $('gauge-sub');
+  const ring = $('ring-findings');
+  if (findTotal === null) {
+    if (value) value.textContent = '—';
+    if (sub) sub.textContent = '发现数未加载';
+    if (ring) ring.setAttribute('stroke-dasharray', '0 502.65');
+  } else {
+    if (value) value.textContent = String(findTotal);
+    if (sub) {
+      const p = findTotal > 0 ? Math.round((highPlus / findTotal) * 100) : 0;
+      sub.textContent = '高危 ' + highPlus + (findTotal > 0 ? ' · ' + p + '%' : '');
+      if (truncated) sub.title = '高危数字来自已加载的行；发现总数 ' + findTotal + ' 条里有被截断的部分';
+    }
+    if (ring) {
+      const circ = 502.65;
+      const arc = 376.99 * (findTotal > 0 ? highPlus / findTotal : 0);
+      ring.setAttribute('stroke-dasharray', arc.toFixed(2) + ' ' + circ);
+    }
+  }
+
+  const ring2 = $('ring-response');
+  const gap = $('ring-gap');
+  if (ring2) {
+    const circ2 = 452.39;
+    const arc2 = 339.29 * responseRatio;
+    ring2.setAttribute('stroke-dasharray', arc2.toFixed(2) + ' ' + circ2);
+    if (gap) {
+      if (responseRatio > 0 && responseRatio < 1) {
+        const rad = (135 + 270 * responseRatio) * Math.PI / 180;
+        gap.setAttribute('x1', (100 + 72 * Math.cos(rad)).toFixed(1));
+        gap.setAttribute('y1', (100 + 72 * Math.sin(rad)).toFixed(1));
+        gap.setAttribute('x2', (100 + 64 * Math.cos(rad)).toFixed(1));
+        gap.setAttribute('y2', (100 + 64 * Math.sin(rad)).toFixed(1));
+        gap.setAttribute('opacity', '1');
+      } else {
+        gap.setAttribute('opacity', '0');
+      }
+    }
+  }
+  if (ring2) ring2.setAttribute('aria-label', '有响应 ' + responseCount + ' / ' + reqCount);
+}
+
+function renderTimeline(reqs, findings, error) {
+  const bars = $('tl-bars');
+  const foot = $('tl-foot');
+  const ruler = $('tl-ruler');
+  if (!bars || !foot) return;
+  clear(bars);
+  clear(foot);
+
+  if (error) {
+    bars.appendChild(el('div', 'msg-note', '请求列表加载失败：' + error + '——时间线没有坐标，不画空柱。'));
+    foot.appendChild(el('span', '', '—'));
+    return;
+  }
+
+  if (!Array.isArray(reqs) || reqs.length === 0) {
+    bars.appendChild(el('div', 'msg-note', '这个批次里还没有请求：时间线没有可画的点。'));
+    foot.appendChild(el('span', '', '—'));
+    return;
+  }
+
+  let start = null;
+  let startText = '—';
+  const stamps = [];
+  for (const r of reqs) {
+    const m = isoMinute(r.last_seen);
+    if (m === null) continue;
+    stamps.push(m);
+    if (start === null || m < start) {
+      start = m;
+      startText = localClock(r.last_seen_text);
+    }
+  }
+  if (start === null) {
+    bars.appendChild(el('div', 'msg-note', '请求的 last_seen 不是可解析的时间：时间线没有坐标。'));
+    foot.appendChild(el('span', '', '—'));
+    return;
+  }
+
+  let end = start;
+  for (const m of stamps) if (m > end) end = m;
+  const spanMinutes = Math.floor((end - start) / 60000);
+  const slots = spanMinutes + 1;
+  const buckets = Math.min(24, slots);
+  const size = Math.max(1, Math.ceil(slots / buckets));
+  const counts = new Array(buckets).fill(0);
+  const hot = new Array(buckets).fill(false);
+
+  // 一条请求只要产生了高危结论，它就属于"hot 分钟格"：柱子的红来自结论，不是猜的。
+  const hotReq = {};
+  for (const f of (Array.isArray(findings) ? findings : [])) {
+    const k = severityKey(f.severity);
+    if (k === 'critical' || k === 'high') hotReq[String(f.request_id)] = true;
+  }
+
+  for (const r of reqs) {
+    const m = isoMinute(r.last_seen);
+    if (m === null) continue;
+    let idx = Math.floor((m - start) / 60000 / size);
+    if (idx < 0) idx = 0;
+    if (idx >= buckets) idx = buckets - 1;
+    counts[idx] += 1;
+    if (hotReq[String(r.id)]) hot[idx] = true;
+  }
+
+  let max = 1;
+  for (const c of counts) if (c > max) max = c;
+  for (let i = 0; i < buckets; i++) {
+    const bar = el('div', 'tlbar' + (hot[i] ? ' hot' : ''));
+    bar.style.height = Math.max(3, Math.round((counts[i] / max) * 100)) + '%';
+    bar.title = hhmmAdd(startText, i * size) + ' · ' + counts[i] + ' 条请求' + (hot[i] ? ' · 含高危结论' : '');
+    bars.appendChild(bar);
+  }
+
+  if (ruler) ruler.style.backgroundSize = 'calc(100% / ' + buckets + ') 5px';
+  foot.appendChild(el('span', '', startText));
+  if (buckets > 2) foot.appendChild(el('span', '', hhmmAdd(startText, Math.floor(buckets / 2) * size)));
+  foot.appendChild(el('span', '', (size > 1 ? '每格 ' + size + ' 分钟 · ' : '') + '跨度 ' + spanMinutes + ' 分钟 · ' + reqs.length + ' 条'));
+}
+
+function renderTopology(hosts, findings, reqTotal, reqs, error) {
+  const node = $('topo');
+  const tel = $('topo-tel');
+  if (!node || !tel) return;
+  clear(node);
+  clear(tel);
+
+  if (error) {
+    node.appendChild(svg('text', { x: 430, y: 75, 'text-anchor': 'middle', class: 'nsub' }, '主机清单加载失败：' + error));
+    tel.appendChild(telItem('节点', '—'));
+    tel.appendChild(telItem('边', '—'));
+    return;
+  }
+
+  const rows = Array.isArray(hosts) ? hosts : [];
+  if (rows.length === 0) {
+    node.appendChild(svg('text', { x: 430, y: 75, 'text-anchor': 'middle', class: 'nsub' }, '这个批次里还没有主机：主机是从请求记录里推导出来的。'));
+    tel.appendChild(telItem('节点', '0'));
+    tel.appendChild(telItem('边', '0'));
+    return;
+  }
+
+  const byHost = {};
+  for (const f of (Array.isArray(findings) ? findings : [])) {
+    const key = f.host_key;
+    if (!byHost[key]) byHost[key] = { total: 0, high: 0 };
+    byHost[key].total += 1;
+    const s = severityKey(f.severity);
+    if (s === 'critical' || s === 'high') byHost[key].high += 1;
+  }
+
+  const lineRows = Math.ceil(rows.length / 2);
+  const height = Math.max(150, 56 + lineRows * 58);
+  node.setAttribute('viewBox', '0 0 860 ' + height);
+  const cx = 430;
+  const cy = Math.round(height / 2);
+  const positions = [];
+  for (let i = 0; i < rows.length; i++) {
+    const col = i % 2;
+    const line = Math.floor(i / 2);
+    positions.push({ x: col === 0 ? 210 : 650, y: 30 + line * 58 });
+  }
+
+  for (let i = 0; i < rows.length; i++) {
+    const p = positions[i];
+    const info = byHost[rows[i].host_key] || { total: 0, high: 0 };
+    node.appendChild(svg('line', {
+      x1: cx, y1: cy, x2: p.x, y2: p.y,
+      class: 'link' + (info.high > 0 ? ' hot' : '')
+    }));
+  }
+
+  node.appendChild(svg('circle', { cx: cx, cy: cy, r: 20, class: 'no mid' }));
+  node.appendChild(svg('text', { x: cx, y: cy - 1, 'text-anchor': 'middle', class: 'nn mid' }, reqTotal === null ? '—' : reqTotal));
+  node.appendChild(svg('text', { x: cx, y: cy + 11, 'text-anchor': 'middle', class: 'nsub' }, 'REQ'));
+  if (lastScope) {
+    const b = (lastScope.batches || []).find((x) => x.run_id === lastScope.current_run);
+    if (b) node.appendChild(svg('text', { x: cx, y: cy + 32, 'text-anchor': 'middle', class: 'nsub' }, b.label));
+  }
+
+  for (let i = 0; i < rows.length; i++) {
+    const h = rows[i];
+    const p = positions[i];
+    const info = byHost[h.host_key] || { total: 0, high: 0 };
+    const left = p.x < cx;
+    const tx = left ? p.x + 24 : p.x - 24;
+    const anchor = left ? 'start' : 'end';
+    node.appendChild(svg('circle', { cx: p.x, cy: p.y, r: 15, class: 'no' }));
+    node.appendChild(svg('text', { x: p.x, y: p.y + 4, 'text-anchor': 'middle', class: 'nn' }, h.requests));
+    node.appendChild(svg('text', { x: tx, y: p.y - 2, 'text-anchor': anchor, class: 'nh' }, h.host_key));
+    node.appendChild(svg('text', {
+      x: tx, y: p.y + 10, 'text-anchor': anchor,
+      class: 'nsub' + (info.high > 0 ? ' bad' : ' ok')
+    }, '高危 ' + info.high + ' · 请求 ' + h.requests));
+  }
+
+  let latest = '—';
+  let latestStamp = null;
+  for (const r of (Array.isArray(reqs) ? reqs : [])) {
+    const m = isoMinute(r.last_seen);
+    if (m === null) continue;
+    if (latestStamp === null || m > latestStamp) {
+      latestStamp = m;
+      latest = r.last_seen_text;
+    }
+  }
+  tel.appendChild(telItem('节点', rows.length + 1));
+  tel.appendChild(telItem('边', rows.length));
+  tel.appendChild(telItem('最大深度', '2'));
+  tel.appendChild(telItem('未覆盖主机', '0'));
+  tel.appendChild(telItem('更新', latest));
+}
+
+function renderMatrix(analyzers, hosts, findings, hostError) {
+  const head = $('matrix-head');
+  const body = $('matrix-rows');
+  if (!head || !body) return;
+  clear(head);
+  clear(body);
+
+  const rows = Array.isArray(hosts) ? hosts : [];
+  const allFindings = Array.isArray(findings) ? findings : [];
+  if (hostError) {
+    const tr = el('tr');
+    tr.appendChild(el('th', '', '分析器 / 主机'));
+    tr.appendChild(el('th', '', '—'));
+    head.appendChild(tr);
+    const empty = el('tr');
+    const td = el('td', 'empty-cell', '主机清单加载失败：' + hostError + '——矩阵没有列可画。');
+    td.colSpan = 2;
+    empty.appendChild(td);
+    body.appendChild(empty);
+    return;
+  }
+  if (rows.length === 0) {
+    const tr = el('tr');
+    tr.appendChild(el('th', '', '分析器 / 主机'));
+    const th = el('th', '', '—');
+    th.colSpan = 1;
+    tr.appendChild(th);
+    head.appendChild(tr);
+    const empty = el('tr');
+    const td = el('td', 'empty-cell', '这个批次里还没有主机：矩阵没有列可画。');
+    td.colSpan = 2;
+    empty.appendChild(td);
+    body.appendChild(empty);
+    return;
+  }
+
+  const hr = el('tr');
+  hr.appendChild(el('th', '', '分析器 / 主机'));
+  for (const h of rows) hr.appendChild(el('th', '', h.host_key));
+  const sth = el('th', 'st', '状态');
+  hr.appendChild(sth);
+  head.appendChild(hr);
+
+  const names = Array.isArray(analyzers) ? analyzers : [];
+  if (names.length === 0) {
+    const tr = el('tr');
+    const first = el('td');
+    first.appendChild(document.createTextNode('分析器'));
+    first.appendChild(el('span', 'ver', '  未注册或清单加载失败'));
+    tr.appendChild(first);
+    for (const h of rows) {
+      const td = el('td');
+      const cell = el('span', 'cellv na', '—');
+      cell.title = '不知道有哪些分析器：不能写成"没有发现"';
+      td.appendChild(cell);
+      tr.appendChild(td);
+    }
+    const st = el('td');
+    st.appendChild(el('span', 'tag bad', '无分析器'));
+    tr.appendChild(st);
+    body.appendChild(tr);
+  }
+  for (const name of names) {
+    const tr = el('tr');
+    const first = el('td');
+    first.appendChild(document.createTextNode(name));
+    first.appendChild(el('span', 'ver', '  内置'));
+    tr.appendChild(first);
+    for (const h of rows) {
+      const count = allFindings.filter((f) => f.analyzer === name && f.host_key === h.host_key).length;
+      const td = el('td');
+      td.appendChild(el('span', 'cellv ' + (count > 0 ? 'hi' : 'z'), count > 0 ? String(count) : '—'));
+      td.title = count > 0
+        ? name + ' 在 ' + h.host_key + ' 留下 ' + count + ' 条结论'
+        : name + ' 在 ' + h.host_key + ' 没有留下结论（本版本没有"已扫描"记录，不等于已覆盖）';
+      tr.appendChild(td);
+    }
+    const st = el('td');
+    st.appendChild(el('span', 'tag ok', '内置'));
+    tr.appendChild(st);
+    body.appendChild(tr);
+  }
+
+  // 外部工具适配器没有接入：显示"未检查"，绝不显示"没有发现"。
+  const ext = el('tr');
+  const extFirst = el('td');
+  extFirst.appendChild(document.createTextNode('外部工具'));
+  extFirst.appendChild(el('span', 'ver', '  未接入'));
+  ext.appendChild(extFirst);
+  for (const h of rows) {
+    const td = el('td');
+    const cell = el('span', 'cellv na', '未检查');
+    cell.title = '外部工具适配器未接入：不知道这一格有没有东西，不能写成"没有发现"';
+    td.appendChild(cell);
+    ext.appendChild(td);
+  }
+  const extSt = el('td');
+  extSt.appendChild(el('span', 'tag bad', '未接入'));
+  ext.appendChild(extSt);
+  body.appendChild(ext);
+}
+
+function renderOverviewSide(analyzers, findings, findTotal, scope) {
+  // 分析器就绪
+  const readyList = $('ready-list');
+  const readyCount = $('ready-count');
+  if (readyList) {
+    clear(readyList);
+    if (analyzers === null) {
+      readyList.appendChild(el('div', 'notice is-error', '分析器清单加载失败'));
+      if (readyCount) readyCount.textContent = '—';
+    } else if (analyzers.length === 0) {
+      readyList.appendChild(el('div', 'notice is-quiet', '服务端没有注册任何分析器。'));
+      if (readyCount) readyCount.textContent = '0 / 0';
+    } else {
+      for (const name of analyzers) {
+        const row = el('div', 'tool');
+        row.appendChild(el('span', 'led ok'));
+        row.appendChild(el('span', 'nm', name));
+        row.appendChild(el('span', 'vv', '内置'));
+        row.appendChild(el('span', 'st ok', 'READY'));
+        readyList.appendChild(row);
+      }
+      const ext = el('div', 'tool');
+      ext.appendChild(el('span', 'led warn'));
+      ext.appendChild(el('span', 'nm', '外部工具'));
+      ext.appendChild(el('span', 'vv', '—'));
+      ext.appendChild(el('span', 'st warn', '未接入'));
+      readyList.appendChild(ext);
+      readyList.appendChild(el('p', 'msg-note', '外部工具适配器未接入：未接入不等于"没有发现"，界面上不列出它们的条目。'));
+      if (readyCount) readyCount.textContent = analyzers.length + ' / ' + analyzers.length;
+    }
+  }
+
+  // 批次状态
+  const runBox = $('run-panel');
+  if (runBox) {
+    clear(runBox);
+    const batches = (scope && Array.isArray(scope.batches)) ? scope.batches : [];
+    const b = batches.find((x) => x.run_id === scope.current_run);
+    if (!b) {
+      runBox.appendChild(el('div', 'notice is-quiet', '这个项目还没有批次：导入一条请求之后才会有。'));
+    } else {
+      const running = String(b.status).toLowerCase() === 'running';
+      const task = el('div', 'task');
+      const r1 = el('div', 'r1');
+      r1.appendChild(el('span', running ? 'led run' : 'led ok'));
+      r1.appendChild(el('span', 'nm', b.label));
+      r1.appendChild(el('span', 'pct' + (running ? '' : ' done'), running ? '进行中' : '已结束'));
+      task.appendChild(r1);
+      task.appendChild(el('div', 'sub', b.requests + ' 条请求 · 批次 #' + b.run_id));
+      runBox.appendChild(task);
+      runBox.appendChild(el('p', 'msg-note', '本版本没有独立任务队列：这一行是批次状态，不是后台任务。'));
+    }
+  }
+
+  // 最近结论
+  const recent = $('recent-list');
+  const recentCount = $('recent-count');
+  if (recent) {
+    clear(recent);
+    if (!Array.isArray(findings)) {
+      recent.appendChild(el('div', 'notice is-error', '发现列表加载失败'));
+      if (recentCount) recentCount.textContent = '—';
+    } else if (findings.length === 0) {
+      recent.appendChild(el('div', 'notice is-quiet', '这个批次里还没有结论：在「请求记录」页选一条请求、选一个分析器，点「分析」。'));
+      if (recentCount) recentCount.textContent = '0';
+    } else {
+      for (const f of findings.slice(0, 5)) {
+        const task = el('div', 'task');
+        const r1 = el('div', 'r1');
+        r1.appendChild(el('span', 'led ' + sevLed(f.severity)));
+        r1.appendChild(el('span', 'nm', f.title));
+        const pct = el('span', 'pct' + (severityKey(f.severity) === 'critical' || severityKey(f.severity) === 'high' ? ' bad' : ''), f.severity_label || f.severity);
+        r1.appendChild(pct);
+        task.appendChild(r1);
+        const pos = positionOf(f.detail);
+        task.appendChild(el('div', 'sub', f.host_key + f.path + (pos ? ' · ' + pos : '')));
+        recent.appendChild(task);
+      }
+      if (recentCount) recentCount.textContent = findTotal === null ? findings.length : findTotal;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- 页面：目标范围
+async function bootScope() {
+  const status = $('list-status');
+  setStatus(status, '加载中…', false);
+  let data;
+  try {
+    data = await getJSON('/api/scope' + runQuery());
+  } catch (err) {
+    setStatus(status, '范围数据加载失败：' + err.message, true);
+    return;
+  }
+  renderScopePage(data);
+  setStatus(status, '项目 #' + data.current_project + ' · ' + data.batches.length + ' 个批次', false);
+}
+
+function renderScopePage(data) {
+  const auth = data.authorization;
+  setText('scope-until', auth ? auth.until : '—');
+  setText('scope-days', auth ? auth.days_left + ' 天' : '—');
+  setText('scope-source', auth ? 'project.scope_json → authorized_until' : 'project.scope_json 里没有 authorized_until');
+  const state = $('scope-state');
+  if (state) {
+    clear(state);
+    if (!auth) {
+      state.appendChild(el('span', 'tag warn', '未登记 authorized_until'));
+    } else if (auth.days_left < 0) {
+      state.appendChild(el('span', 'tag bad', '已过期'));
+    } else if (auth.days_left <= 7) {
+      state.appendChild(el('span', 'tag warn', '7 天内到期'));
+    } else {
+      state.appendChild(el('span', 'tag ok', '有效'));
+    }
+    if (auth) {
+      state.appendChild(document.createTextNode(' 顶部「授权剩 N 天」就是这一格：' + auth.until + ' · ' + auth.days_left + ' 天'));
+    } else {
+      state.appendChild(document.createTextNode(' 没有这个键时顶部整块不渲染：不知道，就不写"剩余 0 天"。'));
+    }
+  }
+
+  setText('scope-json', data.scope_json === '' ? '（空字符串）' : data.scope_json);
+
+  const side = $('scope-side-auth');
+  if (side) {
+    clear(side);
+    if (!auth) {
+      side.appendChild(el('div', 'notice is-quiet', 'scope_json 里没有 authorized_until：顶部不显示授权天数。不知道，就不写"剩余 0 天"。'));
+    } else {
+      side.appendChild(kvGrid([
+        ['until', auth.until],
+        ['days_left', auth.days_left],
+        ['state', auth.days_left < 0 ? '已过期' : (auth.days_left <= 7 ? '7 天内到期' : '有效')],
+        ['来源', 'project.scope_json']
+      ]));
+    }
+  }
+
+  const box = $('scope-entries');
+  if (!box) return;
+  clear(box);
+  let parsed = null;
+  let parseError = '';
+  try {
+    parsed = JSON.parse(data.scope_json === '' ? '{}' : data.scope_json);
+  } catch (err) {
+    parseError = err.message;
+  }
+  if (parseError) {
+    box.appendChild(el('div', 'notice is-error', 'scope_json 不是合法 JSON：' + parseError + '。页面照常打开，但范围条上的授权天数不会出现。'));
+    return;
+  }
+  if (!parsed || Object.keys(parsed).length === 0) {
+    box.appendChild(el('div', 'notice is-quiet', 'scope_json 还是空的（{}）：这一页没有条目可列。不是列表为空，而是还没有任何代码写过这个字段。'));
+    return;
+  }
+  const note = el('p', 'msg-note', '条目来自 project.scope_json 原样解析；本 build 只解释 authorized_until 一个键，其余键原样列出、不做语义判断。');
+  box.appendChild(note);
+  for (const key of Object.keys(parsed)) {
+    const value = parsed[key];
+    const row = el('div', 'tool');
+    row.appendChild(el('span', 'nm', key));
+    if (Array.isArray(value)) {
+      row.appendChild(el('span', 'vv', value.length + ' 项'));
+      row.appendChild(el('span', 'st ' + (key === 'authorized_until' ? 'ok' : 'warn'), key === 'authorized_until' ? '已解释' : '原样'));
+      box.appendChild(row);
+      for (const item of value) {
+        const sub = el('div', 'tool');
+        sub.appendChild(el('span', 'nm', '· ' + String(item)));
+        box.appendChild(sub);
+      }
+    } else {
+      row.appendChild(el('span', 'vv', String(value)));
+      row.appendChild(el('span', 'st ' + (key === 'authorized_until' ? 'ok' : 'warn'), key === 'authorized_until' ? '已解释' : '原样'));
+      box.appendChild(row);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- 页面：资产侦察
+async function bootRecon() {
+  const rows = $('rows');
+  const status = $('list-status');
+  setStatus(status, '加载中…', false);
+  const nav = await loadNavData();
+  if (nav.hosts.error) {
+    clear(rows);
+    emptyRow(rows, 5, '主机清单加载失败', nav.hosts.error);
+    setStatus(status, '主机清单加载失败：' + nav.hosts.error, true);
+    return;
+  }
+  if (!Array.isArray(nav.hosts.items)) {
+    clear(rows);
+    setStatus(status, '主机清单加载失败：响应里没有 items 数组', true);
+    return;
+  }
+  const hosts = nav.hosts.items;
+  const findingsKnown = !nav.findings.error && Array.isArray(nav.findings.items);
+  const findings = findingsKnown ? nav.findings.items : [];
+  const totalReq = nav.hosts.total;
+  const highByHost = {};
+  for (const f of findings) {
+    const k = severityKey(f.severity);
+    if (k === 'critical' || k === 'high') highByHost[f.host_key] = (highByHost[f.host_key] || 0) + 1;
+  }
+
+  clear(rows);
+  if (hosts.length === 0) {
+    emptyRow(rows, 5, '这个批次里还没有主机',
+      '主机是从请求记录里推导出来的：先导入请求，这里才会有行。');
+  }
+  let maxReq = 1;
+  for (const h of hosts) if (h.requests > maxReq) maxReq = h.requests;
+  const run = queryParam('run');
+  for (const h of hosts) {
+    const tr = el('tr');
+    tr.appendChild(el('td', 'host', h.host_key));
+    tr.appendChild(el('td', 'num', h.requests));
+    const highCell = el('td', 'num', findingsKnown ? (highByHost[h.host_key] || 0) : '—');
+    if (!findingsKnown) highCell.title = '发现列表加载失败：这一格不知道，不是 0';
+    tr.appendChild(highCell);
+    const barCell = el('td');
+    const bar = el('div', 'bar');
+    const fill = el('i');
+    fill.style.width = Math.max(4, Math.round((h.requests / maxReq) * 100)) + '%';
+    bar.appendChild(fill);
+    barCell.appendChild(bar);
+    tr.appendChild(barCell);
+    const actions = el('td');
+    const link = el('a', 'btn-link', '看这台的请求');
+    link.href = '/requests?host=' + encodeURIComponent(h.host_key) + (run ? '&run=' + encodeURIComponent(run) : '');
+    actions.appendChild(link);
+    tr.appendChild(actions);
+    rows.appendChild(tr);
+  }
+  setStatus(status, nav.hosts.run_id === 0
+    ? '这个项目里还没有任何批次。'
+    : '共 ' + hosts.length + ' 台主机 / ' + totalReq + ' 条请求（批次 ' + nav.hosts.run_id + '）'
+      + (findingsKnown ? '' : '；高危列加载失败，显示 — 而不是 0'), false);
+
+  // 右栏：主机分布 + 资产层级。
+  const dist = $('host-dist');
+  if (dist) {
+    clear(dist);
+    if (hosts.length === 0) {
+      dist.appendChild(el('div', 'notice is-quiet', '没有主机可列。'));
+    } else {
+      for (const h of hosts) {
+        const row = el('div', 'tool');
+        row.appendChild(el('span', 'led ok'));
+        row.appendChild(el('span', 'nm', h.host_key));
+        row.appendChild(el('span', 'vv', h.requests + ' 条'));
+        dist.appendChild(row);
+      }
+    }
+  }
+  const levels = $('asset-levels');
+  if (levels) {
+    clear(levels);
+    const rows2 = [
+      ['主机 host', '有（按 host_key 聚合）', 'ok'],
+      ['端点 endpoint', '没有表', 'warn'],
+      ['参数 param', '只有 query_keys 原列', 'warn'],
+      ['端口 / 指纹', '未实现（不主动发包）', 'warn']
+    ];
+    for (const item of rows2) {
+      const row = el('div', 'tool');
+      row.appendChild(el('span', 'nm', item[0]));
+      row.appendChild(el('span', 'vv', item[1]));
+      row.appendChild(el('span', 'st ' + item[2], item[2] === 'ok' ? '有' : '缺'));
+      levels.appendChild(row);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- 页面：请求记录
 async function bootRequests() {
   const rows = $('rows');
   const status = $('list-status');
   const analyzerSelect = $('analyzer');
-  const filterBox = $('filter-note');
+  const filterHost = $('filter-host');
+  const filterMethod = $('filter-method');
+  const filterStatus = $('filter-status');
+  const filterText = $('filter-text');
+  let all = [];
+  let meta = null;
+  let selectedId = 0;
+  let host = queryParam('host');
+
+  for (const btn of document.querySelectorAll('#detail-tabs .tab')) {
+    btn.addEventListener('click', () => selectTab(btn.getAttribute('data-tab')));
+  }
 
   // 分析器清单自己失败时要写在它自己那一行：列表加载紧接着会覆盖状态行。
   try {
@@ -563,15 +1343,152 @@ async function bootRequests() {
     analyzerSelect.disabled = true;
   }
 
-  // 主机筛选：资产侦察页跳过来时带 ?host=，这里是它的落点。
-  const host = queryParam('host');
-  if (filterBox && host) {
-    const note = el('div', 'notice');
-    note.appendChild(el('strong', '', '只看主机 ' + host));
-    const all = el('a', '', '显示全部请求');
-    all.href = '/requests' + (queryParam('run') ? '?run=' + encodeURIComponent(queryParam('run')) : '');
-    note.appendChild(all);
-    filterBox.appendChild(note);
+  // 主机筛选的选项来自 /api/hosts（真实出现过的 host_key，不是硬编码）。
+  const nav = await loadNavData();
+  if (!nav.hosts.error && Array.isArray(nav.hosts.items)) {
+    for (const h of nav.hosts.items) {
+      const option = el('option', '', h.host_key + '（' + h.requests + '）');
+      option.value = h.host_key;
+      filterHost.appendChild(option);
+    }
+  }
+  if (host) filterHost.value = host;
+
+  function selectTab(name) {
+    for (const btn of document.querySelectorAll('#detail-tabs .tab')) {
+      btn.setAttribute('aria-selected', btn.getAttribute('data-tab') === name ? 'true' : 'false');
+    }
+    for (const panel of document.querySelectorAll('#detail-body .tabpanel')) {
+      if (panel.getAttribute('data-panel') === name) panel.classList.add('on');
+      else panel.classList.remove('on');
+    }
+  }
+
+  function renderDetail(req, findings) {
+    const body = $('detail-body');
+    clear(body);
+    const head = $('detail-head');
+    clear(head);
+    head.appendChild(el('div', 'detail-title', req.method + ' ' + req.host_key + req.path));
+    head.appendChild(el('div', 'detail-sub', '#' + req.id + ' · ' + req.source + ' · 命中 ' + req.hit_count + ' · 最近 ' + req.last_seen_text));
+
+    const raw = el('div', 'tabpanel on');
+    raw.setAttribute('data-panel', 'raw');
+    raw.appendChild(messageBlock(req.request_line, '请求行（原样）'));
+    raw.appendChild(messageBlock(req.url_raw, 'url_raw = request-target 原文（不是重新拼出来的绝对 URL）'));
+    body.appendChild(raw);
+
+    const reqh = el('div', 'tabpanel');
+    reqh.setAttribute('data-panel', 'reqh');
+    reqh.appendChild(messageBlock(req.req_headers, '请求头（原样）'));
+    body.appendChild(reqh);
+
+    const reqb = el('div', 'tabpanel');
+    reqb.setAttribute('data-panel', 'reqb');
+    reqb.appendChild(messageBlock(req.req_body, bodyNote('请求体', req.req_body_bytes, req.req_body_is_utf8)));
+    body.appendChild(reqb);
+
+    const resph = el('div', 'tabpanel');
+    resph.setAttribute('data-panel', 'resph');
+    resph.appendChild(el('p', 'msg-note', req.resp_status === 0
+      ? '没有抓到响应（resp_status = 0 是"没抓到"的哨兵，不是状态码 0）'
+      : '状态 ' + req.resp_status_text));
+    resph.appendChild(messageBlock(req.resp_headers, '响应头（原样）'));
+    body.appendChild(resph);
+
+    const respb = el('div', 'tabpanel');
+    respb.setAttribute('data-panel', 'respb');
+    respb.appendChild(el('p', 'msg-note', req.resp_status === 0
+      ? '没有抓到响应（resp_status = 0 是"没抓到"的哨兵，不是状态码 0）'
+      : '状态 ' + req.resp_status_text));
+    respb.appendChild(messageBlock(req.resp_body, bodyNote('响应体', req.resp_body_bytes, req.resp_body_is_utf8)));
+    body.appendChild(respb);
+
+    const find = el('div', 'tabpanel');
+    find.setAttribute('data-panel', 'find');
+    const list = Array.isArray(findings) ? findings : [];
+    if (list.length === 0) {
+      find.appendChild(el('div', 'notice is-quiet',
+        '这条请求还没有任何结论：选一个分析器，点下面的「分析这条」。'));
+    } else {
+      const table = el('table', 'grid');
+      const thead = el('thead');
+      const hr = el('tr');
+      for (const h of ['ID', '严重度', '标题', '判定', '来源', '规则出处']) hr.appendChild(el('th', '', h));
+      thead.appendChild(hr);
+      table.appendChild(thead);
+      const tbody = el('tbody');
+      for (const f of list) {
+        const tr = el('tr');
+        tr.appendChild(el('td', 'num', '#' + f.id));
+        const sevCell = el('td');
+        sevCell.appendChild(severityBadge(f.severity, f.severity_label));
+        tr.appendChild(sevCell);
+        tr.appendChild(el('td', '', f.title));
+        // 判定这里是**真值**（库里 finding.verdict，本 build 恒为 suspected），照实显示成"疑似"。
+        // 发现列表里那一列换成了「来源」，原因写在那一处：一列恒定的值不该占着会变的位置。
+        tr.appendChild(el('td', '', f.verdict_label));
+        tr.appendChild(el('td', 'mono-cell', f.analyzer + ' · ' + f.confidence));
+        tr.appendChild(el('td', 'mono-cell', f.detail));
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      find.appendChild(table);
+    }
+    const analyzeRow = el('div', 'toolbar plain');
+    const analyzeBtn = el('button', 'btn btn-primary', '分析这条');
+    analyzeBtn.type = 'button';
+    analyzeBtn.addEventListener('click', () => analyzeRequest(req.id));
+    analyzeRow.appendChild(analyzeBtn);
+    analyzeRow.appendChild(el('span', 'msg-note', '分析器取上方工具条里的选择。'));
+    find.appendChild(analyzeRow);
+    body.appendChild(find);
+
+    const current = document.querySelector('#detail-tabs .tab[aria-selected="true"]');
+    selectTab(current ? current.getAttribute('data-tab') : 'raw');
+    const foot = $('detail-foot');
+    if (foot) {
+      foot.textContent = '证据来自库里的 request 行（raw_ref=' + req.raw_ref
+        + '：本 build 不归档外部原始报文，所以这一格是常量，不是一条能翻到原文的路径）。';
+    }
+  }
+
+  async function loadRequestDetail(id) {
+    const body = $('detail-body');
+    const detailId = $('detail-id');
+    if (detailId) detailId.textContent = '#' + id;
+    if (body) {
+      clear(body);
+      body.appendChild(el('div', 'detail-empty', '加载中…'));
+    }
+    let data;
+    try {
+      data = await getJSON('/api/requests/' + encodeURIComponent(id));
+    } catch (err) {
+      if (body) {
+        clear(body);
+        body.appendChild(el('div', 'notice is-error', '请求详情加载失败：' + err.message));
+      }
+      return;
+    }
+    const req = data.request;
+    if (!req) {
+      if (body) {
+        clear(body);
+        body.appendChild(el('div', 'notice is-error', '服务端没有返回 request 对象'));
+      }
+      return;
+    }
+    renderDetail(req, data.findings);
+  }
+
+  async function openDetail(id) {
+    selectedId = Number(id) || 0;
+    for (const tr of rows.querySelectorAll('tr')) {
+      if (tr.getAttribute('data-id') === String(selectedId)) tr.classList.add('is-selected');
+      else tr.classList.remove('is-selected');
+    }
+    await loadRequestDetail(selectedId);
   }
 
   // analyzeRequest 跑一个分析器，并把结果写在状态行上（load 之后再拼，免得被覆盖）。
@@ -596,34 +1513,33 @@ async function bootRequests() {
     }
     await load();
     setStatus(status, '分析完成：请求 #' + id + ' 产出 ' + count + ' 条结论；' + status.textContent, false);
+    if (selectedId === id) await loadRequestDetail(id);
   }
 
-  async function load() {
-    setStatus(status, '加载中…', false);
-    let data;
-    try {
-      const params = [];
-      if (queryParam('run')) params.push('run=' + encodeURIComponent(queryParam('run')));
-      if (host) params.push('host=' + encodeURIComponent(host));
-      data = await getJSON('/api/requests' + (params.length ? '?' + params.join('&') : ''));
-    } catch (err) {
-      clear(rows);
-      emptyRow(rows, 8, '请求列表加载失败', err.message);
-      setStatus(status, '请求列表加载失败：' + err.message, true);
-      return;
-    }
-    if (!Array.isArray(data.items)) {
-      clear(rows);
-      setStatus(status, '请求列表加载失败：响应里没有 items 数组', true);
-      return;
-    }
+  function renderRows() {
     clear(rows);
-    if (data.items.length === 0) {
+    const method = filterMethod.value;
+    const st = filterStatus.value;
+    const text = filterText.value.trim().toLowerCase();
+    const shown = [];
+    for (const it of all) {
+      if (method && String(it.method).toUpperCase() !== method) continue;
+      if (st === 'none' && it.status !== 0) continue;
+      if (st && st !== 'none') {
+        if (String(Math.floor(it.status / 100)) + 'xx' !== st) continue;
+      }
+      if (text && (String(it.host) + ' ' + String(it.path)).toLowerCase().indexOf(text) < 0) continue;
+      shown.push(it);
+    }
+    if (all.length === 0) {
       emptyRow(rows, 8, '这个批次里还没有请求',
         '把 Burp / Yakit 复制出来的原始请求，或一条 curl 命令，粘进上面的导入框。');
+    } else if (shown.length === 0) {
+      emptyRow(rows, 8, '当前筛选没有匹配的请求', '放宽主机 / 方法 / 状态 / 关键词，或点「重置」。');
     }
-    for (const it of data.items) {
-      const tr = el('tr', 'is-clickable');
+    for (const it of shown) {
+      const tr = el('tr', 'is-clickable' + (it.id === selectedId ? ' is-selected' : ''));
+      tr.setAttribute('data-id', String(it.id));
       tr.appendChild(el('td', 'num', it.id));
       tr.appendChild(el('td', 'mono-cell', it.method));
       tr.appendChild(el('td', 'mono-cell truncate', it.host));
@@ -639,26 +1555,66 @@ async function bootRequests() {
       detail.type = 'button';
       detail.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        openDrawer(it.id);
-      });
-      const analyze = el('button', 'btn-link', '分析');
-      analyze.type = 'button';
-      analyze.addEventListener('click', async (ev) => {
-        ev.stopPropagation();
-        await analyzeRequest(it.id);
+        openDetail(it.id);
       });
       actions.appendChild(detail);
-      const sep = el('span', '', ' · ');
-      actions.appendChild(sep);
-      actions.appendChild(analyze);
       tr.appendChild(actions);
-      tr.addEventListener('click', () => openDrawer(it.id));
+      tr.addEventListener('click', () => openDetail(it.id));
       rows.appendChild(tr);
     }
-    setStatus(status, describeList(data, '请求'), false);
+    setText('req-meta', 'BATCH-' + padRun(meta ? meta.run_id : 0) + ' · ' + (meta ? meta.total : all.length) + ' REQUESTS');
+    if (meta) {
+      let line = describeList(meta, '请求');
+      if (shown.length !== all.length) line += ' · 当前筛选显示 ' + shown.length + ' 条';
+      setStatus(status, line, false);
+    }
   }
 
+  async function load() {
+    setStatus(status, '加载中…', false);
+    const params = [];
+    if (queryParam('run')) params.push('run=' + encodeURIComponent(queryParam('run')));
+    if (host) params.push('host=' + encodeURIComponent(host));
+    let data;
+    try {
+      data = await getJSON('/api/requests' + (params.length ? '?' + params.join('&') : ''));
+    } catch (err) {
+      clear(rows);
+      emptyRow(rows, 8, '请求列表加载失败', err.message);
+      setStatus(status, '请求列表加载失败：' + err.message, true);
+      return;
+    }
+    if (!Array.isArray(data.items)) {
+      clear(rows);
+      setStatus(status, '请求列表加载失败：响应里没有 items 数组', true);
+      return;
+    }
+    meta = data;
+    all = data.items;
+    renderRows();
+  }
+
+  filterHost.addEventListener('change', () => {
+    host = filterHost.value;
+    load();
+  });
+  filterMethod.addEventListener('change', renderRows);
+  filterStatus.addEventListener('change', renderRows);
+  filterText.addEventListener('input', renderRows);
+  $('filter-reset').addEventListener('click', () => {
+    filterMethod.value = '';
+    filterStatus.value = '';
+    filterText.value = '';
+    if (host) {
+      host = '';
+      filterHost.value = '';
+      load();
+    } else {
+      renderRows();
+    }
+  });
   $('reload').addEventListener('click', load);
+
   $('import-go').addEventListener('click', async () => {
     const raw = $('import-raw').value;
     const out = $('import-out');
@@ -689,54 +1645,48 @@ async function bootRequests() {
   });
 
   await load();
+  const initial = queryParam('request');
+  if (initial) await openDetail(initial);
 }
-// ------------------------------------------------------------------ 页面：漏洞发现
+
+// ---------------------------------------------------------------- 页面：漏洞发现
 async function bootFindings() {
   const rows = $('rows');
   const status = $('list-status');
-  async function load() {
-    setStatus(status, '加载中…', false);
-    let data;
-    try {
-      data = await getJSON('/api/findings' + runQuery());
-    } catch (err) {
-      clear(rows);
-      emptyRow(rows, 7, '发现列表加载失败', err.message);
-      setStatus(status, '发现列表加载失败：' + err.message, true);
-      return;
-    }
-    if (!Array.isArray(data.items)) {
-      clear(rows);
-      setStatus(status, '发现列表加载失败：响应里没有 items 数组', true);
-      return;
-    }
+  const sevFilter = $('filter-severity');
+  const anaFilter = $('filter-analyzer');
+  const textFilter = $('filter-text');
+  let all = [];
+  let meta = null;
+
+  function renderRows() {
     clear(rows);
-    if (data.items.length === 0) {
-      emptyRow(rows, 7, '这个批次里还没有结论',
-        '结论是分析器产出的：在「请求记录」页选一条请求、选一个分析器，点「分析」。');
+    const sev = sevFilter.value;
+    const ana = anaFilter.value;
+    const text = textFilter.value.trim().toLowerCase();
+    const shown = [];
+    for (const it of all) {
+      if (sev && severityKey(it.severity) !== sev) continue;
+      if (ana && it.analyzer !== ana) continue;
+      if (text) {
+        const hay = (String(it.title) + ' ' + String(it.host_key) + String(it.path) + ' ' + String(it.detail)).toLowerCase();
+        if (hay.indexOf(text) < 0) continue;
+      }
+      shown.push(it);
     }
-    for (const it of data.items) {
-      const tr = el('tr', 'is-clickable');
-      tr.appendChild(el('td', 'num', it.id));
-      const reqCell = el('td', 'num');
-      const link = el('button', 'btn-link', '#' + it.request_id);
-      link.type = 'button';
-      link.title = '打开这条请求的证据抽屉';
-      link.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        openDrawer(it.request_id);
-      });
-      reqCell.appendChild(link);
-      tr.appendChild(reqCell);
+    if (all.length === 0) {
+      emptyRow(rows, 6, '这个批次里还没有结论',
+        '结论是分析器产出的：在「请求记录」页选一条请求、选一个分析器，点「分析」。');
+    } else if (shown.length === 0) {
+      emptyRow(rows, 6, '当前筛选没有匹配的结论', '放宽严重度 / 分析器 / 关键词，或点「重置」。');
+    }
+    for (const it of shown) {
+      const tr = el('tr');
       const sevCell = el('td');
       sevCell.appendChild(severityBadge(it.severity, it.severity_label));
       tr.appendChild(sevCell);
       tr.appendChild(el('td', 'truncate', it.title));
-      // 来源：分析器 + 置信度合成一列。
-      //
-      // 上一版这里是「判定」列，五行全是 suspected——一列从来不会变的值占着位置，只会让人以为
-      // 它能变（判定链 finding_event 在本 build 里没有写入者）。判定状态等有写路径时再回来，
-      // 现在这一列换成每行都真的不同的东西：谁报的、多确定。
+      // 来源：分析器 + 置信度合成一列。每一行都真的不同：谁报的、多确定。
       const srcCell = el('td', 'mono-cell');
       srcCell.appendChild(el('span', '', it.analyzer));
       srcCell.appendChild(el('span', 'src-sep', ' · '));
@@ -747,106 +1697,125 @@ async function bootFindings() {
       // 所以这一格是"能翻到哪段代码"的线索，不是一条点得开的链接。
       tr.appendChild(el('td', 'mono-cell truncate', it.detail));
       tr.appendChild(el('td', 'mono-cell truncate', it.host_key + it.path));
-      tr.addEventListener('click', () => openDrawer(it.request_id));
+      const reqCell = el('td');
+      const link = el('a', 'btn-link', '#' + it.request_id);
+      const runID = meta ? meta.run_id : 0;
+      link.href = '/requests?run=' + encodeURIComponent(String(runID)) + '&request=' + encodeURIComponent(String(it.request_id));
+      link.title = '打开这条请求的证据面板';
+      reqCell.appendChild(link);
+      tr.appendChild(reqCell);
       rows.appendChild(tr);
     }
-    setStatus(status, describeList(data, '发现'), false);
+    if (meta) {
+      let line = describeList(meta, '发现');
+      if (shown.length !== all.length) line += ' · 当前筛选显示 ' + shown.length + ' 条';
+      setStatus(status, line, false);
+    }
   }
+
+  function fillAnalyzerFilter() {
+    const seen = {};
+    for (const it of all) seen[it.analyzer] = true;
+    clear(anaFilter);
+    const allOpt = el('option', '', '全部');
+    allOpt.value = '';
+    anaFilter.appendChild(allOpt);
+    for (const name of Object.keys(seen).sort()) {
+      const opt = el('option', '', name);
+      opt.value = name;
+      anaFilter.appendChild(opt);
+    }
+  }
+
+  async function load() {
+    setStatus(status, '加载中…', false);
+    let data;
+    try {
+      data = await getJSON('/api/findings' + runQuery());
+    } catch (err) {
+      clear(rows);
+      emptyRow(rows, 6, '发现列表加载失败', err.message);
+      setStatus(status, '发现列表加载失败：' + err.message, true);
+      return;
+    }
+    if (!Array.isArray(data.items)) {
+      clear(rows);
+      setStatus(status, '发现列表加载失败：响应里没有 items 数组', true);
+      return;
+    }
+    meta = data;
+    all = data.items;
+    fillAnalyzerFilter();
+    setText('find-meta', 'BATCH-' + padRun(data.run_id) + ' · ' + data.total + ' FINDINGS');
+    renderRows();
+    renderFindingsSide(all, data);
+  }
+
+  sevFilter.addEventListener('change', renderRows);
+  anaFilter.addEventListener('change', renderRows);
+  textFilter.addEventListener('input', renderRows);
+  $('filter-reset').addEventListener('click', () => {
+    sevFilter.value = '';
+    anaFilter.value = '';
+    textFilter.value = '';
+    renderRows();
+  });
   $('reload').addEventListener('click', load);
+
   await load();
 }
 
-// ------------------------------------------------------------------ 页面：资产侦察
-async function bootRecon() {
-  const rows = $('rows');
-  const status = $('list-status');
-  setStatus(status, '加载中…', false);
-  let data;
-  try {
-    data = await getJSON('/api/hosts' + runQuery());
-  } catch (err) {
-    clear(rows);
-    emptyRow(rows, 3, '主机清单加载失败', err.message);
-    setStatus(status, '主机清单加载失败：' + err.message, true);
-    return;
+function renderFindingsSide(items, data) {
+  const sevBox = $('sev-stats');
+  if (sevBox) {
+    clear(sevBox);
+    const order = ['critical', 'high', 'medium', 'low', 'info', 'unknown'];
+    const labels = { critical: '严重', high: '高危', medium: '中危', low: '低危', info: '信息', unknown: '未知' };
+    const counts = {};
+    for (const it of items) {
+      const k = severityKey(it.severity);
+      counts[k] = (counts[k] || 0) + 1;
+    }
+    let any = false;
+    for (const k of order) {
+      if (!counts[k]) continue;
+      any = true;
+      const row = el('div', 'tool');
+      row.appendChild(el('span', 'led ' + sevLed(k)));
+      row.appendChild(el('span', 'nm', labels[k]));
+      row.appendChild(el('span', 'vv', k));
+      row.appendChild(el('span', 'num', counts[k]));
+      sevBox.appendChild(row);
+    }
+    if (!any) sevBox.appendChild(el('div', 'notice is-quiet', '这个批次里还没有结论。'));
+    if (data && data.truncated) {
+      sevBox.appendChild(el('p', 'msg-note', '按已加载的 ' + items.length + ' 条统计；本批共 ' + data.total + ' 条，列表被上限截断。'));
+    }
   }
-  if (!Array.isArray(data.items)) {
-    clear(rows);
-    setStatus(status, '主机清单加载失败：响应里没有 items 数组', true);
-    return;
+  const anaBox = $('ana-stats');
+  if (anaBox) {
+    clear(anaBox);
+    const counts = {};
+    for (const it of items) counts[it.analyzer] = (counts[it.analyzer] || 0) + 1;
+    const names = Object.keys(counts).sort();
+    if (names.length === 0) {
+      anaBox.appendChild(el('div', 'notice is-quiet', '没有分析器留下结论。'));
+    } else {
+      for (const name of names) {
+        const row = el('div', 'tool');
+        row.appendChild(el('span', 'nm', name));
+        row.appendChild(el('span', 'vv', '内置'));
+        row.appendChild(el('span', 'num', counts[name] + ' 条'));
+        anaBox.appendChild(row);
+      }
+    }
   }
-  clear(rows);
-  let totalRequests = 0;
-  for (const it of data.items) totalRequests += it.requests;
-  if (data.items.length === 0) {
-    emptyRow(rows, 3, '这个批次里还没有主机',
-      '主机是从请求记录里推导出来的：先导入请求，这里才会有行。');
-  }
-  for (const it of data.items) {
-    const tr = el('tr');
-    tr.appendChild(el('td', 'mono-cell', it.host_key));
-    tr.appendChild(el('td', 'num', it.requests));
-    const actions = el('td');
-    const link = el('a', '', '看这台的请求');
-    const run = queryParam('run');
-    link.href = '/requests?host=' + encodeURIComponent(it.host_key) + (run ? '&run=' + encodeURIComponent(run) : '');
-    actions.appendChild(link);
-    tr.appendChild(actions);
-    rows.appendChild(tr);
-  }
-  setStatus(status, data.run_id === 0
-    ? '这个项目里还没有任何批次。'
-    : '共 ' + data.items.length + ' 台主机 / ' + totalRequests + ' 条请求（批次 ' + data.run_id + '）', false);
 }
 
-// ------------------------------------------------------------------ 页面：项目概览
-async function bootOverview() {
-  const stats = $('stats');
-  const status = $('list-status');
-  setStatus(status, '加载中…', false);
-  const load = async (url) => {
-    try {
-      return await getJSON(url);
-    } catch (err) {
-      throw new Error(url + '：' + err.message);
-    }
-  };
-  let requests, hosts, findings;
-  try {
-    requests = await load('/api/requests' + runQuery());
-    hosts = await load('/api/hosts' + runQuery());
-    findings = await load('/api/findings' + runQuery());
-  } catch (err) {
-    clear(stats);
-    stats.appendChild(el('div', 'notice is-error', '概览数据加载失败：' + err.message));
-    setStatus(status, '概览数据加载失败：' + err.message, true);
-    return;
-  }
-  const critical = findings.items.filter((f) => String(f.severity).toLowerCase() === 'critical').length;
-  const high = findings.items.filter((f) => String(f.severity).toLowerCase() === 'high').length;
-  const cards = [
-    ['请求', requests.total, '这个批次里入库的 HTTP 事务'],
-    ['主机', hosts.total, '按 host_key 聚合'],
-    ['发现', findings.total, '分析器产出的结论'],
-    ['高危及以上', critical + high, '已加载的 ' + findings.items.length + ' 条里数出来的']
-  ];
-  clear(stats);
-  for (const card of cards) {
-    const box = el('div', 'stat');
-    box.appendChild(el('div', 'stat-label', card[0]));
-    box.appendChild(el('div', 'stat-value', card[1]));
-    box.appendChild(el('div', 'stat-note', card[2]));
-    stats.appendChild(box);
-  }
-  const truncated = requests.truncated || findings.truncated;
-  setStatus(status, '统计口径：批次 ' + requests.run_id
-    + (truncated ? '；列表被上限截断，前两张卡片的数字是总数（来自服务端的 total）' : ''), false);
-}
-// ------------------------------------------------------------------ 页面：报告导出
+// ---------------------------------------------------------------- 页面：报告导出
 async function bootReport() {
   const frame = $('preview');
   const status = $('report-status');
-  const mcpBox = $('mcp');
   const download = $('download');
   const note = $('time-note');
   if (download) download.href = '/api/report.md' + runQuery();
@@ -859,9 +1828,6 @@ async function bootReport() {
   }
   // 预览是一份完整的 HTML 文档（带自己的样式），塞进 sandbox="" 的 iframe：报告正文里每一个字
   // 都可能来自被扫目标，所以它既不能拼进本页 DOM，也不能在 iframe 里执行脚本。
-  //
-  // 这里不直接 `frame.srcdoc = data.html`：字段缺失时那样会把字符串 "undefined" 渲染出来，
-  // 而它会显示成一个没有样式的衬线文本页——看起来像"报告没有样式"，其实是"响应里没有 html"。
   if (frame) {
     if (typeof data.html === 'string' && data.html !== '') {
       frame.srcdoc = data.html;
@@ -872,26 +1838,29 @@ async function bootReport() {
   }
   setStatus(status, '已渲染批次 ' + data.run_id + ' 的报告（Markdown ' + data.markdown.length + ' 字符）', false);
   if (note) note.textContent = data.time_note;
+  setText('report-run', '#' + data.run_id);
+  setText('report-md', data.markdown.length + ' 字符');
+  setText('report-range', lastScope ? '项目 #' + lastScope.current_project : '—');
+
+  const mcpBox = $('mcp');
   if (mcpBox) {
     clear(mcpBox);
-    const grid = el('div', 'mcp-grid');
-    grid.appendChild(el('div', 'mcp-key', '启动命令'));
-    const cmd = el('div');
+    const kv = el('dl', 'kv');
+    kv.appendChild(el('dt', '', '启动命令'));
+    const cmd = el('dd');
     cmd.appendChild(el('code', '', data.mcp.command));
-    grid.appendChild(cmd);
-    grid.appendChild(el('div', 'mcp-key', '传输'));
-    grid.appendChild(el('div', '', data.mcp.transport + '（标准输入/输出，不开端口）'));
-    grid.appendChild(el('div', 'mcp-key', '工具'));
-    const tools = el('div', 'tool-list');
-    for (const name of data.mcp.tools) tools.appendChild(el('code', '', name));
-    grid.appendChild(tools);
-    mcpBox.appendChild(grid);
-    mcpBox.appendChild(el('p', 'message-note',
+    kv.appendChild(cmd);
+    kv.appendChild(el('dt', '', '传输'));
+    kv.appendChild(el('dd', '', data.mcp.transport + '（标准输入/输出，不开端口）'));
+    kv.appendChild(el('dt', '', '工具'));
+    kv.appendChild(el('dd', '', data.mcp.tools.join(' · ')));
+    mcpBox.appendChild(kv);
+    mcpBox.appendChild(el('p', 'msg-note',
       '客户端里把 ' + data.mcp.command + ' 配成 stdio 服务即可；协议帧走 stdout，诊断走 stderr。'));
   }
 }
 
-// ------------------------------------------------------------------ 页面：项目管理 / 插件管理 / 目标范围
+// ---------------------------------------------------------------- 页面：项目管理
 async function bootProjects() {
   const rows = $('rows');
   const status = $('list-status');
@@ -901,7 +1870,7 @@ async function bootProjects() {
     data = await getJSON('/api/scope');
   } catch (err) {
     clear(rows);
-    emptyRow(rows, 5, '项目清单加载失败', err.message);
+    emptyRow(rows, 6, '项目清单加载失败', err.message);
     setStatus(status, '项目清单加载失败：' + err.message, true);
     return;
   }
@@ -913,15 +1882,37 @@ async function bootProjects() {
     tr.appendChild(el('td', 'mono-cell', p.status));
     tr.appendChild(el('td', 'num', p.batches));
     tr.appendChild(el('td', 'mono-cell', p.created_at_text));
+    tr.appendChild(el('td', 'truncate', p.notes === '' ? '—' : p.notes));
     rows.appendChild(tr);
   }
   if (data.projects.length === 0) {
-    emptyRow(rows, 5, '库里一个项目都没有',
+    emptyRow(rows, 6, '库里一个项目都没有',
       '正常启动时 migrate 会建出「默认项目」；这个库可能被外部改过。');
   }
   setStatus(status, '共 ' + data.projects.length + ' 个项目', false);
+
+  const fields = $('project-fields');
+  if (fields) {
+    clear(fields);
+    const p = data.projects[0];
+    if (!p) {
+      fields.appendChild(el('div', 'notice is-quiet', '没有项目可展示。'));
+    } else {
+      fields.appendChild(kvGrid([
+        ['id', p.id],
+        ['name', p.name],
+        ['status', p.status],
+        ['created_at', p.created_at_text],
+        ['notes', p.notes === '' ? '—' : p.notes],
+        ['batches', p.batches],
+        ['scope_json', data.scope_json === '' ? '（空字符串）' : data.scope_json]
+      ]));
+      fields.appendChild(el('p', 'msg-note', '这些是库里真实的行；本页没有新建 / 重命名按钮，因为还没有写接口。'));
+    }
+  }
 }
 
+// ---------------------------------------------------------------- 页面：插件管理
 async function bootPlugins() {
   const box = $('analyzer-list');
   const status = $('list-status');
@@ -932,15 +1923,42 @@ async function bootPlugins() {
     if (!Array.isArray(data.items) || data.items.length === 0) {
       box.appendChild(el('div', 'notice', '服务端现在没有注册任何分析器。'));
       setStatus(status, '已注册 0 个分析器', false);
-      return;
+      setText('plugin-count', '0 个');
+    } else {
+      for (const name of data.items) {
+        const row = el('div', 'tool');
+        row.appendChild(el('span', 'led ok'));
+        row.appendChild(el('span', 'nm', name));
+        row.appendChild(el('span', 'vv', '内置 · Go 代码实现'));
+        row.appendChild(el('span', 'st ok', 'READY'));
+        box.appendChild(row);
+      }
+      setStatus(status, '已注册 ' + data.items.length + ' 个分析器（全部内置）', false);
+      setText('plugin-count', data.items.length + ' 个');
     }
-    for (const name of data.items) {
-      const row = el('div', 'notice is-quiet');
-      row.appendChild(el('code', '', name));
-      row.appendChild(document.createTextNode(' —— 内置，Go 代码实现（internal/analyzer），不是 YAML 声明。'));
-      box.appendChild(row);
+    const ext = $('adapter-list');
+    if (ext) {
+      clear(ext);
+      ext.appendChild(el('div', 'notice is-quiet',
+        '外部工具适配器：0 个已接入。没有 YAML 解析、没有 upstream 表、没有工具探测——所以这里没有条目，而不是"有一条空记录"。'));
+      const row = el('div', 'tool');
+      row.appendChild(el('span', 'led warn'));
+      row.appendChild(el('span', 'nm', '外部工具'));
+      row.appendChild(el('span', 'vv', '—'));
+      row.appendChild(el('span', 'st warn', '未接入'));
+      ext.appendChild(row);
+      ext.appendChild(el('p', 'msg-note', '缺工具时界面写"未检查"，绝不写"没有发现"：这两件事不是一回事。'));
     }
-    setStatus(status, '已注册 ' + data.items.length + ' 个分析器', false);
+    const stats = $('plugin-stats');
+    if (stats) {
+      clear(stats);
+      stats.appendChild(kvGrid([
+        ['内置', data.items.length + ' 个'],
+        ['未接入', '0 个'],
+        ['格式', 'Go 代码（不是 YAML）'],
+        ['写入通道', '无']
+      ]));
+    }
   } catch (err) {
     clear(box);
     box.appendChild(el('div', 'notice is-error', '分析器清单加载失败：' + err.message));
@@ -948,33 +1966,23 @@ async function bootPlugins() {
   }
 }
 
-async function bootScope() {
-  const raw = $('scope-json');
-  const authBox = $('scope-auth');
-  const status = $('list-status');
-  setStatus(status, '加载中…', false);
-  let data;
-  try {
-    data = await getJSON('/api/scope' + runQuery());
-  } catch (err) {
-    setStatus(status, '范围数据加载失败：' + err.message, true);
-    return;
-  }
-  if (raw) raw.textContent = data.scope_json === '' ? '（空字符串）' : data.scope_json;
-  if (authBox) {
-    clear(authBox);
-    if (data.authorization) {
-      authBox.appendChild(el('p', '', '授权截止日：' + data.authorization.until
-        + '（从今天算起还有 ' + data.authorization.days_left + ' 天）'));
-    } else {
-      authBox.appendChild(el('p', '',
-        '这个项目的 scope_json 里没有 authorized_until，所以范围条上不显示「授权剩 N 天」。'));
-    }
-  }
-  setStatus(status, '项目 #' + data.current_project + ' · ' + data.batches.length + ' 个批次', false);
+// ---------------------------------------------------------------- 页面：模型管理（诚实空态）
+function bootModels() {
+  // 本产品不内置模型：这一页没有任何数据可读，页面内容全部是静态说明。
+  // 这里只补一条"AI 从哪里接进来"的入口（MCP 在报告导出页列出）。
 }
 
-// ------------------------------------------------------------------ 启动
+// ---------------------------------------------------------------- 页面：知识中心（诚实空态）
+function bootKb() {
+  // 知识库四张表在当前 schema 里一张都没有：这一页没有数据可读，内容全部是静态说明。
+}
+
+// ---------------------------------------------------------------- 页面：为什么文本框不是逐字节保真
+function bootWhy() {
+  // 说明页，无数据。
+}
+
+// ---------------------------------------------------------------- 启动
 // boot 按 data-page 派发。页面自己不带一行脚本：所有逻辑在这里，按页面名分派。
 const PAGES = {
   requests: bootRequests,
@@ -984,7 +1992,10 @@ const PAGES = {
   report: bootReport,
   projects: bootProjects,
   plugins: bootPlugins,
-  scope: bootScope
+  scope: bootScope,
+  models: bootModels,
+  kb: bootKb,
+  why: bootWhy
 };
 
 async function boot() {
@@ -994,16 +2005,22 @@ async function boot() {
     await loadScope();
   } catch (err) {
     const slot = $('auth-slot');
-    if (slot) slot.appendChild(el('span', 'auth-pill is-expired', '范围条加载失败：' + err.message));
+    if (slot) {
+      const pill = el('span', 'auth is-expired');
+      pill.appendChild(el('span', 'd'));
+      pill.appendChild(document.createTextNode('范围条加载失败：' + err.message));
+      slot.appendChild(pill);
+    }
   }
+  // 左栏计数 / 状态栏工具数：四个端点各自失败都只影响自己的那一格。
+  await loadNavData();
   const page = document.body.getAttribute('data-page');
   const run = PAGES[page];
-  if (run) {
-    try {
-      await run();
-    } catch (err) {
-      setStatus($('list-status'), '页面初始化失败：' + err.message, true);
-    }
+  if (!run) return;
+  try {
+    await run();
+  } catch (err) {
+    setStatus($('list-status'), '页面初始化失败：' + err.message, true);
   }
 }
 

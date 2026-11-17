@@ -7,48 +7,74 @@
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body data-page="requests">
-<div id="chrome"></div>
+<div class="shell">
+<header class="top" id="chrome"></header>
+<div class="body">
+<aside class="rail" id="rail" aria-label="主导航"></aside>
 <main class="main">
-<div class="container">
-  <div id="scope-warnings"></div>
-  <div class="page-head">
-    <h1>请求记录</h1>
-    <span class="sub">本批次入库的 HTTP 事务；点任意一行打开证据抽屉。</span>
-  </div>
-  <div id="filter-note"></div>
+<h1 class="sr-only">请求记录</h1>
 
-  <details class="panel">
-    <summary>导入原始包 / curl</summary>
-    <div class="panel-body">
-      <label class="mono" for="import-raw">原始请求（Burp / Yakit 复制出来的报文，或一条只用 -X / -H / -d 的 curl 命令）</label>
-      <textarea class="input" id="import-raw" rows="8" placeholder="GET /a HTTP/1.1&#10;Host: example.com"></textarea>
-      <p class="message-note">
-        两种形态都收；导入之后会显示用的是哪个解析器。这个文本框只收 UTF-8 文本——抓到的非 UTF-8
-        字节在这里会被改写成 U+FFFD，要逐字节保真请用 API 的 <code>resp_body_b64</code> 字段。
-        <a href="/why/utf8">为什么</a>
-      </p>
-      <div class="toolbar">
-        <label for="import-status">响应状态码（可选）</label>
-        <input class="input" id="import-status" type="number" min="0" max="999" size="4">
-        <label for="import-body">响应体（可选，落库并被分析器扫描）</label>
-      </div>
-      <textarea class="input" id="import-body" rows="4"></textarea>
-      <div class="toolbar">
-        <button class="btn btn-primary" id="import-go" type="button">导入</button>
-        <span class="message-note">导入写进本批次的同一个 run（范围条上的那一批）。</span>
-      </div>
-      <pre class="message" id="import-out">等待导入…</pre>
-    </div>
-  </details>
-
+<section>
+  <div class="sec-h"><span class="n">请求记录 · REQUEST LOG</span><span class="l"></span><span class="r" id="req-meta">—</span></div>
   <div class="toolbar">
+    <label for="filter-host">主机</label>
+    <select class="input" id="filter-host"><option value="">全部</option></select>
+    <label for="filter-method">方法</label>
+    <select class="input" id="filter-method">
+      <option value="">全部</option>
+      <option>GET</option>
+      <option>POST</option>
+      <option>PUT</option>
+      <option>PATCH</option>
+      <option>DELETE</option>
+      <option>HEAD</option>
+      <option>OPTIONS</option>
+    </select>
+    <label for="filter-status">状态</label>
+    <select class="input" id="filter-status">
+      <option value="">全部</option>
+      <option value="2xx">2xx</option>
+      <option value="3xx">3xx</option>
+      <option value="4xx">4xx</option>
+      <option value="5xx">5xx</option>
+      <option value="none">未捕获</option>
+    </select>
+    <label for="filter-text">关键词</label>
+    <input class="input w-search" id="filter-text" type="search" placeholder="路径 / 主机">
+    <button class="btn" id="filter-reset" type="button">重置</button>
+    <span class="spacer"></span>
     <label for="analyzer">分析器</label>
     <select class="input" id="analyzer"></select>
-    <span class="message-note" id="analyzer-note">选一条请求，点行尾的「分析」。</span>
-    <span class="spacer"></span>
     <button class="btn" id="reload" type="button">刷新</button>
   </div>
+  <p class="msg-note" id="analyzer-note">选一条请求，在右侧「结论」页签里点「分析这条」。</p>
+</section>
 
+<details class="panel corner" id="import-panel">
+  <summary>导入原始包 / curl</summary>
+  <div class="panel-body">
+    <label class="fl" for="import-raw">原始请求（Burp / Yakit 复制出来的报文，或一条只用 -X / -H / -d 的 curl 命令）</label>
+    <textarea class="input" id="import-raw" rows="6" placeholder="GET /a HTTP/1.1&#10;Host: example.com"></textarea>
+    <p class="msg-note">
+      两种形态都收；导入之后会显示用的是哪个解析器。这个文本框只收 UTF-8 文本——抓到的非 UTF-8
+      字节在这里会被改写成 U+FFFD，要逐字节保真请用 API 的 <code>resp_body_b64</code> 字段。
+      <a href="/why/utf8">为什么</a>
+    </p>
+    <div class="toolbar plain">
+      <label for="import-status">响应状态码（可选）</label>
+      <input class="input w-num" id="import-status" type="number" min="0" max="999">
+      <label for="import-body">响应体（可选，落库并被分析器扫描）</label>
+    </div>
+    <textarea class="input" id="import-body" rows="4"></textarea>
+    <div class="toolbar plain">
+      <button class="btn btn-primary" id="import-go" type="button">导入</button>
+      <span class="msg-note">导入写进本批次的同一个 run（范围条上的那一批）。</span>
+    </div>
+    <pre class="msg" id="import-out">等待导入…</pre>
+  </div>
+</details>
+
+<div class="tablewrap fill">
   <table class="grid">
     <thead>
       <tr>
@@ -57,9 +83,30 @@
     </thead>
     <tbody id="rows"></tbody>
   </table>
-  <p class="statusline" id="list-status">加载中…</p>
 </div>
+<p class="statusline" id="list-status">加载中…</p>
 </main>
+<aside class="side" aria-label="请求详情">
+  <section class="panel fill corner" aria-label="请求详情">
+    <div class="h">请求详情<span class="r" id="detail-id">未选择</span></div>
+    <div id="detail-head"></div>
+    <div class="tabs" id="detail-tabs" role="tablist" aria-label="请求详情页签">
+      <button class="tab" type="button" role="tab" aria-selected="true" data-tab="raw">原文</button>
+      <button class="tab" type="button" role="tab" aria-selected="false" data-tab="reqh">请求头</button>
+      <button class="tab" type="button" role="tab" aria-selected="false" data-tab="reqb">请求体</button>
+      <button class="tab" type="button" role="tab" aria-selected="false" data-tab="resph">响应头</button>
+      <button class="tab" type="button" role="tab" aria-selected="false" data-tab="respb">响应体</button>
+      <button class="tab" type="button" role="tab" aria-selected="false" data-tab="find">结论</button>
+    </div>
+    <div class="c scroll" id="detail-body">
+      <div class="detail-empty"><div><div class="big">⇄</div>从左侧列表选一条请求：<br>这里常驻显示它的六组证据。</div></div>
+    </div>
+    <div class="detail-foot" id="detail-foot">证据来自库里的 request 行；raw_ref 是常量 inline，本 build 不归档外部原始报文。</div>
+  </section>
+</aside>
+</div>
+<footer class="status" id="statusbar"></footer>
+</div>
 <script src="/static/app.js" defer></script>
 </body>
 </html>

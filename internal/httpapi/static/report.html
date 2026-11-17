@@ -7,54 +7,57 @@
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body data-page="report">
-<div id="chrome"></div>
+<div class="shell">
+<header class="top" id="chrome"></header>
+<div class="body">
+<aside class="rail" id="rail" aria-label="主导航"></aside>
 <main class="main">
-<div class="container">
-  <div id="scope-warnings"></div>
-  <div class="page-head">
-    <h1>报告导出</h1>
-    <span class="sub">下面渲染的是这一批的交付物本身，不是 Markdown 源码。</span>
-    <span class="spacer"></span>
+<h1 class="sr-only">报告导出</h1>
+
+<section>
+  <div class="sec-h"><span class="n">报告导出 · REPORT</span><span class="l"></span><span class="r" id="report-range">—</span></div>
+  <div class="toolbar">
     <a class="btn btn-primary" id="download" href="/api/report.md" download>下载 Markdown</a>
+    <span class="msg-note">下载的是同一批的 Markdown；预览是把它渲染出来的结果，两者读同一个 run。</span>
+    <span class="spacer"></span>
+    <span class="msg-note">sandbox="" · 报告正文不进本页 DOM</span>
   </div>
-
   <p class="statusline" id="report-status">加载中…</p>
-  <p class="message-note" id="time-note"></p>
+  <p class="msg-note" id="time-note"></p>
+</section>
 
-  <div class="panel">
-    <div class="panel-head">渲染预览<span class="hint">（sandbox iframe：报告里的文本不进本页 DOM）</span></div>
-    <div class="panel-body tight">
-      <iframe class="report-frame" id="preview" sandbox="" title="报告预览"></iframe>
-    </div>
-  </div>
-
-  <div class="panel">
-    <div class="panel-head">MCP 连接信息<span class="hint">（AI 侧能调的五个工具，与界面是同一份实现）</span></div>
-    <div class="panel-body">
-      <div id="mcp">加载中…</div>
-    </div>
-  </div>
-
-  <div class="answers">
-    <section class="answer">
-      <h2>报告里现在有什么</h2>
-      <p>头部五项都是<b>算出来的</b>（请求数、主机数、发现数、时间范围、严重度分布），外加资产概览
-         （主机 + 请求数）与发现清单（严重度 / 标题 / 结论 / 分析器 / 置信度 / 位置 / 详情）。
-         正文只有库里已有的记录，没有"已清理 / 无残留 / 风险评分"这类工具没有观测到的东西。</p>
-    </section>
-    <section class="answer">
-      <h2>还没有的章节</h2>
-      <p>证据章节（请求/响应原文）与参数、知识库的覆盖情况。前者缺的是原始报文归档（<code>raw_ref</code>
-         现在是常量 <code>inline</code>），后者缺的是那些表本身。</p>
-    </section>
-    <section class="answer">
-      <h2>下载与预览的关系</h2>
-      <p>下载按钮给的是<b>同一批</b>的 Markdown（<code>/api/report.md?run=N</code>），预览是把它渲染出来的结果。
-         两者读同一个 run、同一个 renderer，所以不会出现"预览里有、下载的文件里没有"。</p>
-    </section>
-  </div>
+<div class="report-shell corner">
+  <div class="h">渲染预览<span class="r">SANDBOXED IFRAME</span></div>
+  <div class="b"><iframe class="report-frame" id="preview" sandbox="" title="报告预览"></iframe></div>
 </div>
 </main>
+<aside class="side" aria-label="上下文面板">
+  <div class="panel corner">
+    <div class="h">报告范围<span class="r">SCOPE</span></div>
+    <div class="c">
+      <dl class="kv">
+        <dt>batch</dt><dd id="report-run">—</dd>
+        <dt>markdown</dt><dd id="report-md">—</dd>
+        <dt>预览</dt><dd>sandbox iframe</dd>
+        <dt>时间</dt><dd>正文 UTC · 列表本地</dd>
+      </dl>
+    </div>
+  </div>
+  <div class="panel corner">
+    <div class="h">MCP 连接信息<span class="r">stdio</span></div>
+    <div class="c" id="mcp"><div class="msg-note">加载中…</div></div>
+  </div>
+  <div class="panel corner">
+    <div class="h">报告里有什么<span class="r">M1</span></div>
+    <div class="c">
+      <p class="msg-note">头部五项都是<b>算出来的</b>（请求数、主机数、发现数、时间范围、严重度分布），外加资产概览（主机 + 请求数）与发现清单（严重度 / 标题 / 结论 / 分析器 / 置信度 / 位置 / 详情）。</p>
+      <p class="msg-note">正文只有库里已有的记录，没有"已清理 / 无残留 / 风险评分"这类工具没有观测到的东西。证据章节与参数、知识库的覆盖情况还没有——前者缺原始报文归档，后者缺那些表本身。</p>
+    </div>
+  </div>
+</aside>
+</div>
+<footer class="status" id="statusbar"></footer>
+</div>
 <script src="/static/app.js" defer></script>
 </body>
 </html>
