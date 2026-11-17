@@ -965,3 +965,59 @@ func TestPurgeBoundaryNoteMatchesWhatHappened(t *testing.T) {
 		t.Fatalf("the committed path claims it deleted nothing:\n%s", doneOut)
 	}
 }
+
+// TestFreedVerdictNamesTheDifferenceItTolerates 钉住三件事：
+//
+//  1. 两个数完全相等 → "agree"（不多话）；
+//  2. 两个数不相等但落在容差内 → 必须印出差值与容差，**不许只印 "agree"**。
+//     这一条是真实观察到的缺陷：一次实测里清空自报 4152、独立测量 0，输出却是
+//     "purge reported 4152, before-after sizes say 0: agree"——读者会以为两个数相等；
+//  3. 超出容差 → 走 DISAGREEMENT，且措辞与其它判据一致。
+//
+// 判据本身仍只有两种，这里不引入"大概"这类第三种说法；改的只是"一致"要不要带上差值。
+func TestFreedVerdictNamesTheDifferenceItTolerates(t *testing.T) {
+	cases := []struct {
+		name     string
+		reported int64
+		measured int64
+		agrees   bool
+		want     []string
+		notWant  []string
+	}{
+		{
+			name: "exactly equal", reported: 4096, measured: 4096, agrees: true,
+			want:    []string{"agree"},
+			notWant: []string{"tolerance"},
+		},
+		{
+			name: "within tolerance but different (the observed case)", reported: 4152, measured: 0, agrees: true,
+			want:    []string{"agree within tolerance", "differ by 4152", fmt.Sprintf("tolerance %d", store.FreedTolerance)},
+			notWant: nil,
+		},
+		{
+			name: "within tolerance, measured larger", reported: 0, measured: 1024, agrees: true,
+			want:    []string{"differ by 1024"},
+			notWant: nil,
+		},
+		{
+			name: "beyond tolerance", reported: 100000, measured: 0, agrees: false,
+			want:    []string{"DISAGREEMENT"},
+			notWant: []string{"agree within tolerance"},
+		},
+	}
+	for _, c := range cases {
+		got := freedVerdict(c.reported, c.measured, c.agrees)
+		for _, w := range c.want {
+			if !strings.Contains(got, w) {
+				t.Errorf("%s: freedVerdict(%d, %d, %v) = %q, want it to contain %q",
+					c.name, c.reported, c.measured, c.agrees, got, w)
+			}
+		}
+		for _, nw := range c.notWant {
+			if strings.Contains(got, nw) {
+				t.Errorf("%s: freedVerdict(%d, %d, %v) = %q, must NOT contain %q",
+					c.name, c.reported, c.measured, c.agrees, got, nw)
+			}
+		}
+	}
+}

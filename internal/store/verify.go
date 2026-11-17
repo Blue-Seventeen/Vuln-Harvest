@@ -130,7 +130,7 @@ func PurgeScope(db *sql.DB, sc Scope) (PurgeReport, error) {
 // 来自"打开库本身产生的一个 WAL 帧"——实测 4152 字节（WAL 头 + 一帧）。8 KiB 是它的两倍，
 // 足够，又比"几乎什么都放过"的 64 KiB 小得多。以前 64 KiB 恰好是那条口径偏差的两倍，于是
 // 一次口径错误被容差掩盖了。
-const freedTolerance = 8 << 10
+const FreedTolerance = 8 << 10
 
 // PurgeBaseline 是清空**之前**的两次计数加文件尺寸：范围内有多少、整库有多少、磁盘上多大。
 //
@@ -294,7 +294,7 @@ func VerifyPurge(dbPath, dataDir string, sc Scope, before PurgeBaseline, rep Pur
 		ver.FreedMeasured = beforeTotal - afterTotal
 		ver.FreedChecked = true
 		diff := ver.FreedReported - ver.FreedMeasured
-		ver.FreedAgrees = diff <= freedTolerance && diff >= -freedTolerance
+		ver.FreedAgrees = diff <= FreedTolerance && diff >= -FreedTolerance
 	}
 	return ver, nil
 }

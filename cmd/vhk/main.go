@@ -736,7 +736,7 @@ func printVerification(w io.Writer, ver store.VerifyReport, dbPath, rawDir strin
 		agreeText(ver.DeletedMatchesPlan), agreeText(ver.MetaSurvived))
 	if ver.FreedChecked {
 		fmt.Fprintf(w, "freed bytes cross-check (db+wal on both sides): purge reported %d, before-after sizes say %d: %s\n",
-			ver.FreedReported, ver.FreedMeasured, agreeText(ver.FreedAgrees))
+			ver.FreedReported, ver.FreedMeasured, freedVerdict(ver.FreedReported, ver.FreedMeasured, ver.FreedAgrees))
 	} else {
 		fmt.Fprintln(w, "freed bytes cross-check: skipped, the purge could not measure the database after deleting")
 	}
@@ -749,6 +749,27 @@ func agreeText(ok bool) string {
 		return "agree"
 	}
 	return "DISAGREEMENT (both numbers printed as they are)"
+}
+
+// freedVerdict 说明"清空自报的释放量"与"独立测量到的差值"是否一致。
+//
+// 与 agreeText 的差别只在**两个数字不相等但落在容差内**的情形：此时回声一句 "agree"，读者
+// 会以为两个数相等（实测差 4152 字节也照样印 "agree"）。所以这里把差值与容差一并说出来。
+// 判据仍然只有"一致 / 不一致"两种，不引入"大概""应该"这类第三种说法——只是不让一个
+// "agree" 盖住两个不同的数字。
+func freedVerdict(reported, measured int64, agrees bool) string {
+	if !agrees {
+		return agreeText(false)
+	}
+	if reported == measured {
+		return "agree"
+	}
+	diff := reported - measured
+	if diff < 0 {
+		diff = -diff
+	}
+	return fmt.Sprintf("agree within tolerance (the two numbers differ by %d, tolerance %d)",
+		diff, store.FreedTolerance)
 }
 
 // sortedTables 让打印顺序稳定（map 的遍历顺序是随机的）。
