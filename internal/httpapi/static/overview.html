@@ -18,7 +18,7 @@
   <div class="sec-h"><span class="n">批次态势</span><span class="l"></span><span class="r" id="ov-batch-meta">—</span></div>
   <div class="hero">
     <div class="gaugebox corner">
-      <svg width="200" height="200" viewBox="0 0 200 200" role="img" aria-label="发现数与严重度构成">
+      <svg width="180" height="180" viewBox="0 0 200 200" role="img" aria-label="发现数与严重度构成">
         <circle class="ring-base" cx="100" cy="100" r="88"></circle>
         <circle class="ring-ticks" cx="100" cy="100" r="88"></circle>
         <circle class="ring-inner" cx="100" cy="100" r="64"></circle>
@@ -58,7 +58,7 @@
 </section>
 
 <section>
-  <div class="sec-h"><span class="n">采集密度</span><span class="l"></span><span class="r">每格按批次跨度合并 · 来自 request.last_seen</span></div>
+  <div class="sec-h"><span class="n">采集密度</span><span class="l"></span><span class="r" id="tl-meta">—</span></div>
   <div class="tl corner">
     <div class="ruler" id="tl-ruler"></div>
     <div class="tlbars" id="tl-bars"><div class="msg-note">加载中…</div></div>
@@ -86,10 +86,19 @@
 
 <section>
   <div class="sec-h"><span class="n">这一页的边界</span><span class="l"></span><span class="r">诚实说明</span></div>
-  <div class="notice is-quiet">
-    <p><strong>这一页将来放什么</strong>：多批次趋势、资产规模变化、每批新增的结论、以及「这一轮做了什么」的摘要。</p>
-    <p><strong>现在为什么只有这一批</strong>：M1 的批次概念只有"最近一批"（导入总是写进包里最新那一批）。同一份数据画一条趋势线，线上一共一个点，那不是趋势而是装饰。</p>
-    <p><strong>缺什么才能有</strong>：多批次管理（新建 / 切换 / 命名）、参数视图与知识视图的读模型、主动探测面（端口与指纹只有发包才能知道，而 M1 不主动发包）。</p>
+  <div class="boundary">
+    <div class="notice is-quiet">
+      <strong>这一页将来放什么</strong>
+      <p>多批次趋势、资产规模变化、每批新增的结论、以及「这一轮做了什么」的摘要。</p>
+    </div>
+    <div class="notice is-quiet">
+      <strong>现在为什么只有这一批</strong>
+      <p>M1 的批次概念只有“最近一批”（导入总是写进包里最新那一批）。同一份数据画一条趋势线，线上一共一个点，那不是趋势而是装饰。</p>
+    </div>
+    <div class="notice is-quiet">
+      <strong>缺什么才能有</strong>
+      <p>多批次管理（新建 / 切换 / 命名）、参数视图与知识视图的读模型、主动探测面（端口与指纹只有发包才能知道，而 M1 不主动发包）。</p>
+    </div>
   </div>
 </section>
 

@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>没有这一页 · Vuln-Harvest</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body data-page="notfound">
+<div class="shell">
+<header class="top" id="chrome"></header>
+<div class="body">
+<aside class="rail" id="rail" aria-label="主导航"></aside>
+<main class="main">
+<h1 class="sr-only">没有这一页</h1>
+
+<section>
+  <div class="sec-h"><span class="n">没有这一页</span><span class="l"></span><span class="r">404</span></div>
+  <div class="notice is-quiet">
+    <strong>没有这一页</strong>
+    <p>地址 <code id="nf-path">—</code> 不在这台工作台上。可能是链接拼错了，或者这个页面属于另一个版本。</p>
+    <p class="msg-note">左栏的十个入口是这份二进制里唯一的页面清单；下面也列了一份，点一下就能回去。</p>
+  </div>
+</section>
+
+<section>
+  <div class="sec-h"><span class="n">回到工作台</span><span class="l"></span><span class="r">十个真实导航项</span></div>
+  <div class="notfound-nav">
+    <a href="/projects"><span>项目管理</span><span class="p">/projects</span></a>
+    <a href="/plugins"><span>插件管理</span><span class="p">/plugins</span></a>
+    <a href="/models"><span>模型管理</span><span class="p">/models</span></a>
+    <a href="/kb"><span>知识中心</span><span class="p">/kb</span></a>
+    <a href="/overview"><span>项目概览</span><span class="p">/overview</span></a>
+    <a href="/scope"><span>目标范围</span><span class="p">/scope</span></a>
+    <a href="/recon"><span>资产侦察</span><span class="p">/recon</span></a>
+    <a href="/requests"><span>请求记录</span><span class="p">/requests</span></a>
+    <a href="/findings"><span>漏洞发现</span><span class="p">/findings</span></a>
+    <a href="/report"><span>报告导出</span><span class="p">/report</span></a>
+  </div>
+</section>
+
+<p class="statusline" id="list-status">这一页没有数据；左栏和上面的入口都能继续用。</p>
+</main>
+<aside class="side" aria-label="上下文面板">
+  <div class="panel corner">
+    <div class="h">为什么看到这个<span class="r">404</span></div>
+    <div class="c">
+      <p class="msg">页面路由只认 pageFiles 里的地址：十条导航页（首页就是请求记录）与 why/utf8。一个走错的地址不会落到某个“最近的页面”上——那会让人以为自己打开的是对的。</p>
+      <p class="msg-note">API 的 404 仍然是 JSON；这里是页面路由，所以给的是能点回去的 HTML。</p>
+    </div>
+  </div>
+  <div class="panel corner">
+    <div class="h">检查一下<span class="r">TIP</span></div>
+    <div class="c">
+      <p class="msg-note">如果是旧书签：页面可能已经改名。十个入口见左栏；首页就是请求记录。</p>
+    </div>
+  </div>
+</aside>
+</div>
+<footer class="status" id="statusbar"></footer>
+</div>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

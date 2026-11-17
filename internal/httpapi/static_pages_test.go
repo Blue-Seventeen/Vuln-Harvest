@@ -22,13 +22,14 @@ import (
 //
 // 这些都不假装是浏览器测试：真正渲染出来的行为仍要人打开页面看一次（截图见交付报告）。
 
-// pageSources 读出全部内嵌页面（以 pages.go 的 pageFiles 为准）与两份共用资源。
+// pageSources 读出全部内嵌页面（以 pages.go 的 pageFiles 为准）、404 兜底页与两份共用资源。
 //
 // 输入是**生产代码的那张表**，不是测试里手抄的文件名列表：上一版手抄了三个文件名，于是加
-// 第四页时这条守卫静静地少看了一页。
+// 第四页时这条守卫静静地少看了一页。404.html 不在 pageFiles 里（/404 不是路由，是所有未命中
+// 页面的响应），但仍然是一张会出现在浏览器里的页面，所以也要过 innerHTML / 外链这些检查。
 func pageSources(t *testing.T) map[string]string {
 	t.Helper()
-	out := make(map[string]string, len(pageFiles)+2)
+	out := make(map[string]string, len(pageFiles)+3)
 	for path, name := range pageFiles {
 		b, err := staticFS.ReadFile("static/" + name)
 		if err != nil {
@@ -39,7 +40,7 @@ func pageSources(t *testing.T) map[string]string {
 		}
 		out[name] = string(b)
 	}
-	for _, name := range []string{"app.css", "app.js"} {
+	for _, name := range []string{"app.css", "app.js", "404.html"} {
 		b, err := staticFS.ReadFile("static/" + name)
 		if err != nil {
 			t.Fatalf("read embedded asset %s: %v", name, err)

@@ -190,7 +190,7 @@ body::before {
   font-size: 9.5px;
   letter-spacing: .14em;
   text-transform: uppercase;
-  color: var(--ink-4);
+  color: var(--ink-3);
   white-space: nowrap;
 }
 
@@ -326,7 +326,7 @@ body::before {
   font-size: 9px;
   letter-spacing: .18em;
   text-transform: uppercase;
-  color: var(--ink-4);
+  color: var(--ink-3);
 }
 
 .rail a {
@@ -392,10 +392,10 @@ body::before {
 .main {
   overflow: auto;
   min-height: 0;
-  padding: 14px 16px 16px;
+  padding: 12px 16px 10px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
 }
 
 /* 区标题：细线 + 等宽小字 */
@@ -403,7 +403,7 @@ body::before {
   display: flex;
   align-items: center;
   gap: 10px;
-  margin: 0 0 8px;
+  margin: 0 0 6px;
   flex: 0 0 auto;
 }
 
@@ -426,7 +426,7 @@ body::before {
   font-family: var(--mono);
   font-size: 9.5px;
   letter-spacing: .08em;
-  color: var(--ink-4);
+  color: var(--ink-3);
   white-space: nowrap;
 }
 
@@ -437,7 +437,7 @@ body::before {
 .hero {
   display: grid;
   grid-template-columns: 238px minmax(0, 1fr);
-  gap: 14px;
+  gap: 12px;
   align-items: stretch;
 }
 
@@ -446,11 +446,11 @@ body::before {
   display: grid;
   place-items: center;
   overflow: hidden;
-  padding: 10px;
+  padding: 8px;
   border: 1px solid var(--line);
   border-radius: 2px;
   background: var(--panel);
-  min-height: 200px;
+  min-height: 180px;
 }
 
 .gaugebox svg { display: block; }
@@ -539,7 +539,7 @@ body::before {
   border: 1px solid var(--line);
   border-radius: 2px;
   background: var(--tile);
-  min-height: 95px;
+  min-height: 92px;
 }
 
 .tile .lb {
@@ -570,7 +570,7 @@ body::before {
   margin-top: 5px;
   font-family: var(--mono);
   font-size: 9.5px;
-  color: var(--ink-4);
+  color: var(--ink-3);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -587,7 +587,7 @@ body::before {
 /* ---------- 采集密度时间线 ---------- */
 .tl {
   position: relative;
-  padding: 10px 12px 8px;
+  padding: 8px 12px 6px;
   border: 1px solid var(--line);
   border-radius: 2px;
   background: var(--panel);
@@ -607,8 +607,19 @@ body::before {
   display: flex;
   align-items: flex-end;
   gap: 2px;
-  height: 40px;
-  padding-top: 4px;
+  height: 32px;
+  padding-top: 3px;
+}
+
+/* 少于 4 个桶时不要把柱子拉满整宽：固定 24px、左对齐，旁边用文字补“1 个时间点”。 */
+.tlbars.sparse {
+  justify-content: flex-start;
+}
+
+.tlbars.sparse .tlbar {
+  flex: 0 0 24px;
+  width: 24px;
+  min-width: 24px;
 }
 
 .tlbar {
@@ -626,17 +637,17 @@ body::before {
 .tlfoot {
   display: flex;
   justify-content: space-between;
-  margin-top: 6px;
+  margin-top: 4px;
   font-family: var(--mono);
   font-size: 9px;
   letter-spacing: .06em;
-  color: var(--ink-4);
+  color: var(--ink-3);
 }
 
 /* ---------- 资产拓扑 ---------- */
 .net {
   position: relative;
-  padding: 8px 12px 0;
+  padding: 6px 12px 0;
   border: 1px solid var(--line);
   border-radius: 2px;
   background: var(--panel);
@@ -695,7 +706,7 @@ body::before {
 .net .nsub {
   font-family: var(--mono);
   font-size: 9px;
-  fill: var(--ink-4);
+  fill: var(--ink-3);
 }
 
 .net .nsub.bad { fill: var(--red); }
@@ -704,12 +715,12 @@ body::before {
 .net .tel {
   display: flex;
   gap: 16px;
-  padding: 7px 0 8px;
+  padding: 5px 0 6px;
   border-top: 1px solid var(--line);
   font-family: var(--mono);
   font-size: 9px;
   letter-spacing: .06em;
-  color: var(--ink-4);
+  color: var(--ink-3);
   overflow: hidden;
   white-space: nowrap;
 }
@@ -735,7 +746,7 @@ body::before {
 }
 
 .matrix thead th {
-  padding: 7px 8px;
+  padding: 6px 8px;
   text-align: center;
   font-size: 8.5px;
   letter-spacing: .12em;
@@ -748,7 +759,7 @@ body::before {
 }
 
 .matrix tbody td {
-  padding: 4px 8px;
+  padding: 3px 8px;
   text-align: center;
   border-bottom: 1px solid rgba(34, 26, 58, .7);
 }
@@ -762,13 +773,13 @@ body::before {
 
 .matrix tbody tr:last-child td { border-bottom: none; }
 
-.matrix .ver { color: var(--ink-4); }
+.matrix .ver { color: var(--ink-3); }
 
 .cellv {
   display: inline-grid;
   place-items: center;
   min-width: 34px;
-  height: 20px;
+  height: 18px;
   border: 1px solid var(--line-2);
   border-radius: 2px;
   background: #0c0817;
@@ -838,7 +849,7 @@ body::before {
 
 .panel > .h .r {
   margin-left: auto;
-  color: var(--ink-4);
+  color: var(--ink-3);
   letter-spacing: .04em;
 }
 
@@ -877,7 +888,7 @@ body::before {
 .tool .vv {
   font-family: var(--mono);
   font-size: 9.5px;
-  color: var(--ink-4);
+  color: var(--ink-3);
 }
 
 .tool .st {
@@ -987,12 +998,14 @@ body::before {
   white-space: nowrap;
   font-family: var(--mono);
   font-size: 9.5px;
-  color: var(--ink-4);
+  color: var(--ink-3);
 }
 
 /* ---------- 通用表格 ---------- */
 .grid {
   width: 100%;
+  /* 按内容分配列宽：关键列（标题/路径/位置/规则出处）不设百分比、不设 fixed。 */
+  table-layout: auto;
   border-collapse: collapse;
   font-size: 12px;
 }
@@ -1009,7 +1022,7 @@ body::before {
   font-size: 9px;
   letter-spacing: .14em;
   text-transform: uppercase;
-  color: var(--ink-4);
+  color: var(--ink-3);
   white-space: nowrap;
 }
 
@@ -1050,11 +1063,19 @@ body::before {
   color: var(--teal);
 }
 
-.truncate {
-  max-width: 0;
+/* 关键列（标题 / 路径 / 位置 / 规则出处）不截断：完整显示，表格宁可横向滚动。 */
+.nowrap {
+  white-space: nowrap;
+}
+
+/* 只给“可以缩”的列（主机名、备注）用省略号；调用方必须同时给 title。 */
+.ellipsis {
+  display: inline-block;
+  max-width: 180px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  vertical-align: bottom;
 }
 
 .status-absent { color: var(--ink-4); }
@@ -1288,12 +1309,73 @@ textarea.input {
   background: rgba(255, 77, 125, .07);
 }
 
+/* 概览页底部的三张诚实卡片：并排比三行省高度，首屏能露出标题。 */
+.boundary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.boundary .notice {
+  padding: 9px 11px;
+}
+
+.boundary .notice strong {
+  display: block;
+  margin-bottom: 4px;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: .06em;
+}
+
+.boundary .notice p {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+/* 404 页：十个真实导航项，静态也可见（JS 挂了也能点回去）。 */
+.notfound-nav {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 10px;
+}
+
+.notfound-nav a {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  color: var(--ink);
+  text-decoration: none;
+  font-size: 12px;
+}
+
+.notfound-nav a .p {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--ink-3);
+}
+
+.notfound-nav a:hover {
+  border-color: var(--line-2);
+  color: var(--teal);
+}
+
+@media (max-width: 1000px) {
+  .boundary { grid-template-columns: 1fr; }
+  .notfound-nav { grid-template-columns: 1fr; }
+}
+
 .statusline {
   margin: 0;
   font-family: var(--mono);
   font-size: 9.5px;
   letter-spacing: .05em;
-  color: var(--ink-4);
+  color: var(--ink-3);
   min-height: 14px;
 }
 
@@ -1362,7 +1444,7 @@ textarea.input {
 }
 
 .kv dt {
-  color: var(--ink-4);
+  color: var(--ink-3);
   font-family: var(--mono);
   font-size: 9.5px;
   letter-spacing: .06em;
@@ -1409,7 +1491,7 @@ textarea.input {
   font-family: var(--mono);
   font-size: 9.5px;
   line-height: 1.5;
-  color: var(--ink-4);
+  color: var(--ink-3);
 }
 
 /* ---------- 请求详情：六个页签 ---------- */
@@ -1491,7 +1573,7 @@ textarea.input {
   font-family: var(--mono);
   font-size: 9px;
   line-height: 1.5;
-  color: var(--ink-4);
+  color: var(--ink-3);
 }
 
 /* ---------- 空态 ---------- */
@@ -1509,7 +1591,7 @@ textarea.input {
 
 .empty-body {
   font-size: 11px;
-  color: var(--ink-4);
+  color: var(--ink-3);
   max-width: 520px;
   margin: 0 auto;
 }
@@ -1593,7 +1675,7 @@ textarea.input {
 
 .report-shell > .h .r {
   margin-left: auto;
-  color: var(--ink-4);
+  color: var(--ink-3);
   letter-spacing: .04em;
 }
 
@@ -1614,7 +1696,7 @@ textarea.input {
   font-family: var(--mono);
   font-size: 9.5px;
   letter-spacing: .08em;
-  color: var(--ink-4);
+  color: var(--ink-3);
   overflow: hidden;
   white-space: nowrap;
 }

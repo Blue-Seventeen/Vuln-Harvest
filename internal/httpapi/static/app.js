@@ -763,16 +763,19 @@ function renderTimeline(reqs, findings, error) {
   if (!bars || !foot) return;
   clear(bars);
   clear(foot);
+  bars.className = 'tlbars';
 
   if (error) {
     bars.appendChild(el('div', 'msg-note', '请求列表加载失败：' + error + '——时间线没有坐标，不画空柱。'));
     foot.appendChild(el('span', '', '—'));
+    setText('tl-meta', '加载失败');
     return;
   }
 
   if (!Array.isArray(reqs) || reqs.length === 0) {
     bars.appendChild(el('div', 'msg-note', '这个批次里还没有请求：时间线没有可画的点。'));
     foot.appendChild(el('span', '', '—'));
+    setText('tl-meta', '0 个时间点 · 0 条请求');
     return;
   }
 
@@ -800,6 +803,9 @@ function renderTimeline(reqs, findings, error) {
   const slots = spanMinutes + 1;
   const buckets = Math.min(24, slots);
   const size = Math.max(1, Math.ceil(slots / buckets));
+  // 少于 4 个桶时不要把柱子 flex:1 拉满整宽——那会看起来像告警横幅，不像图表。
+  bars.className = 'tlbars' + (buckets < 4 ? ' sparse' : '');
+  setText('tl-meta', buckets + (buckets < 4 ? ' 个时间点' : ' 个时间格') + ' · ' + reqs.length + ' 条请求');
   const counts = new Array(buckets).fill(0);
   const hot = new Array(buckets).fill(false);
 
@@ -843,7 +849,8 @@ function renderTopology(hosts, findings, reqTotal, reqs, error) {
   clear(tel);
 
   if (error) {
-    node.appendChild(svg('text', { x: 430, y: 75, 'text-anchor': 'middle', class: 'nsub' }, '主机清单加载失败：' + error));
+    node.setAttribute('viewBox', '0 0 860 128');
+    node.appendChild(svg('text', { x: 430, y: 64, 'text-anchor': 'middle', class: 'nsub' }, '主机清单加载失败：' + error));
     tel.appendChild(telItem('节点', '—'));
     tel.appendChild(telItem('边', '—'));
     return;
@@ -851,7 +858,8 @@ function renderTopology(hosts, findings, reqTotal, reqs, error) {
 
   const rows = Array.isArray(hosts) ? hosts : [];
   if (rows.length === 0) {
-    node.appendChild(svg('text', { x: 430, y: 75, 'text-anchor': 'middle', class: 'nsub' }, '这个批次里还没有主机：主机是从请求记录里推导出来的。'));
+    node.setAttribute('viewBox', '0 0 860 128');
+    node.appendChild(svg('text', { x: 430, y: 64, 'text-anchor': 'middle', class: 'nsub' }, '这个批次里还没有主机：主机是从请求记录里推导出来的。'));
     tel.appendChild(telItem('节点', '0'));
     tel.appendChild(telItem('边', '0'));
     return;
@@ -867,7 +875,7 @@ function renderTopology(hosts, findings, reqTotal, reqs, error) {
   }
 
   const lineRows = Math.ceil(rows.length / 2);
-  const height = Math.max(150, 56 + lineRows * 58);
+  const height = Math.max(128, 36 + lineRows * 50);
   node.setAttribute('viewBox', '0 0 860 ' + height);
   const cx = 430;
   const cy = Math.round(height / 2);
@@ -875,7 +883,7 @@ function renderTopology(hosts, findings, reqTotal, reqs, error) {
   for (let i = 0; i < rows.length; i++) {
     const col = i % 2;
     const line = Math.floor(i / 2);
-    positions.push({ x: col === 0 ? 210 : 650, y: 30 + line * 58 });
+    positions.push({ x: col === 0 ? 210 : 650, y: 24 + line * 50 });
   }
 
   for (let i = 0; i < rows.length; i++) {
@@ -1542,8 +1550,13 @@ async function bootRequests() {
       tr.setAttribute('data-id', String(it.id));
       tr.appendChild(el('td', 'num', it.id));
       tr.appendChild(el('td', 'mono-cell', it.method));
-      tr.appendChild(el('td', 'mono-cell truncate', it.host));
-      tr.appendChild(el('td', 'mono-cell truncate', it.path));
+      // 主机可以省略，但必须带 title；路径是证据的一部分，完整显示，表格宁可横向滚动。
+      const hostCell = el('td', 'mono-cell');
+      const hostText = el('span', 'ellipsis', it.host);
+      hostText.title = it.host;
+      hostCell.appendChild(hostText);
+      tr.appendChild(hostCell);
+      tr.appendChild(el('td', 'mono-cell nowrap', it.path));
       // 状态列用服务端给的显示形态：没抓到响应是 "—"，不是 0。
       const statusCell = el('td', 'num');
       statusCell.appendChild(el('span', it.status === 0 ? 'status-absent' : '', it.status_text));
@@ -1685,7 +1698,7 @@ async function bootFindings() {
       const sevCell = el('td');
       sevCell.appendChild(severityBadge(it.severity, it.severity_label));
       tr.appendChild(sevCell);
-      tr.appendChild(el('td', 'truncate', it.title));
+      tr.appendChild(el('td', 'nowrap', it.title));
       // 来源：分析器 + 置信度合成一列。每一行都真的不同：谁报的、多确定。
       const srcCell = el('td', 'mono-cell');
       srcCell.appendChild(el('span', '', it.analyzer));
@@ -1695,8 +1708,8 @@ async function bootFindings() {
       tr.appendChild(srcCell);
       // 规则出处：Detail 里的规则名与位置。规则本身写在 Go 代码里（还没有 YAML 规则库），
       // 所以这一格是"能翻到哪段代码"的线索，不是一条点得开的链接。
-      tr.appendChild(el('td', 'mono-cell truncate', it.detail));
-      tr.appendChild(el('td', 'mono-cell truncate', it.host_key + it.path));
+      tr.appendChild(el('td', 'mono-cell nowrap', it.detail));
+      tr.appendChild(el('td', 'mono-cell nowrap', it.host_key + it.path));
       const reqCell = el('td');
       const link = el('a', 'btn-link', '#' + it.request_id);
       const runID = meta ? meta.run_id : 0;
@@ -1882,7 +1895,11 @@ async function bootProjects() {
     tr.appendChild(el('td', 'mono-cell', p.status));
     tr.appendChild(el('td', 'num', p.batches));
     tr.appendChild(el('td', 'mono-cell', p.created_at_text));
-    tr.appendChild(el('td', 'truncate', p.notes === '' ? '—' : p.notes));
+    const notesCell = el('td');
+    const notes = el('span', 'ellipsis', p.notes === '' ? '—' : p.notes);
+    notes.title = p.notes === '' ? '没有备注' : p.notes;
+    notesCell.appendChild(notes);
+    tr.appendChild(notesCell);
     rows.appendChild(tr);
   }
   if (data.projects.length === 0) {
@@ -1982,6 +1999,13 @@ function bootWhy() {
   // 说明页，无数据。
 }
 
+// ---------------------------------------------------------------- 页面：404
+// 页面 404 由 Go 返回套壳 HTML；这里只把地址栏里那个走错的路径填进正文。
+function bootNotFound() {
+  const p = $('nf-path');
+  if (p) p.textContent = location.pathname;
+}
+
 // ---------------------------------------------------------------- 启动
 // boot 按 data-page 派发。页面自己不带一行脚本：所有逻辑在这里，按页面名分派。
 const PAGES = {
@@ -1995,7 +2019,8 @@ const PAGES = {
   scope: bootScope,
   models: bootModels,
   kb: bootKb,
-  why: bootWhy
+  why: bootWhy,
+  notfound: bootNotFound
 };
 
 async function boot() {

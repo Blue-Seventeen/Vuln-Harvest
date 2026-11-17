@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"net/http"
 	"regexp"
 	"strings"
 	"testing"
@@ -247,4 +248,251 @@ func TestHUDPageLabelsAreTheUsersFourCharacterNames(t *testing.T) {
 			t.Errorf("app.js lost the nav label %q", label)
 		}
 	}
+}
+
+// TestTablesRenderCompleteKeyColumns 钉住 P0：关键列不截断。
+//
+// 缺陷的根因是 .truncate{max-width:0} 被压在标题、路径、规则出处、位置上：表格只用了
+// 一半宽度，却把有限的宽度全用来显示省略号。对证据工具来说，"响应或请求中…" 这种同一句
+// 截断等于五条发现看起来一模一样。
+//
+// 判据分两层：
+//   - 渲染契约：关键列用 .nowrap（white-space:nowrap），不再用 .truncate；表格 table-layout:auto，
+//     容器 overflow:auto，宁可横向滚动也不截字；主机/备注允许 .ellipsis，但必须带 title。
+//   - 数据侧由 TestTablesCarryTheFullPathFromTheAPI 钉住：页面拿到的就是完整路径。
+func TestTablesRenderCompleteKeyColumns(t *testing.T) {
+	js := pageSources(t)["app.js"]
+	css := pageSources(t)["app.css"]
+
+	for _, want := range []string{
+		"'mono-cell nowrap', it.path",
+		"'nowrap', it.title",
+		"'mono-cell nowrap', it.detail",
+		"'mono-cell nowrap', it.host_key + it.path",
+		"hostText.title = it.host",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js is missing %q: key columns must render the complete string", want)
+		}
+	}
+	for _, bad := range []string{
+		"'mono-cell truncate', it.path",
+		"'truncate', it.title",
+		"'mono-cell truncate', it.detail",
+		"'mono-cell truncate', it.host_key + it.path",
+	} {
+		if strings.Contains(js, bad) {
+			t.Errorf("app.js still truncates a key column with %q: paths/titles/locations are evidence", bad)
+		}
+	}
+
+	for _, want := range []string{
+		"table-layout: auto",
+		".nowrap {",
+		".ellipsis {",
+		"max-width: 180px",
+		".tablewrap {",
+		"overflow: auto;",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("app.css is missing %q: the table must size by content and scroll instead of truncating", want)
+		}
+	}
+	if strings.Contains(css, "max-width: 0") {
+		t.Error("app.css reintroduced max-width:0: that is the truncation bug, not a table layout")
+	}
+}
+
+// TestTablesCarryTheFullPathFromTheAPI 钉住页面拿到的路径没有被服务端截过。
+//
+// 页面是客户端渲染的，所以"渲染结果里有完整路径"不能只看 CSS：这里用真实服务造一条
+// /v1/admin/secrets 的请求并跑出结论，确认 /api/requests 与 /api/findings 的 JSON 里
+// 都是完整字符串。DOM 冒烟（.superpowers/sdd/tmp/dom_smoke.js）再断言渲染后的 #rows 文本
+// 里出现同一串——两层合起来才是"表格里真的看得见完整路径"。
+func TestTablesCarryTheFullPathFromTheAPI(t *testing.T) {
+	srv, _ := newTestServer(t)
+	imp := mustImport(t, srv, map[string]any{
+		"raw":         "GET /v1/admin/secrets HTTP/1.1\r\nHost: api.acme.example\r\n\r\n",
+		"resp_status": 200,
+		"resp_body":   "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n",
+	})
+
+	requests := getPath(t, srv, "/api/requests")
+	if requests.Code != http.StatusOK {
+		t.Fatalf("GET /api/requests = %d, body = %s", requests.Code, requests.Body.String())
+	}
+	if !strings.Contains(requests.Body.String(), `"path":"/v1/admin/secrets"`) {
+		t.Fatalf("request list did not carry the full path; body = %s", requests.Body.String())
+	}
+
+	analyze := postJSON(t, srv, "/api/analyze", map[string]any{
+		"request_id": imp.RequestID,
+		"analyzer":   "secret",
+	})
+	if analyze.Code != http.StatusOK {
+		t.Fatalf("analyze = %d, body = %s", analyze.Code, analyze.Body.String())
+	}
+	findings := getPath(t, srv, "/api/findings")
+	if findings.Code != http.StatusOK {
+		t.Fatalf("GET /api/findings = %d, body = %s", findings.Code, findings.Body.String())
+	}
+	if !strings.Contains(findings.Body.String(), `"path":"/v1/admin/secrets"`) {
+		t.Fatalf("finding list did not carry the full path; body = %s", findings.Body.String())
+	}
+}
+
+// TestUnknownPageReturnsTheHUDErrorPage 钉住页面 404 是套壳 HTML，不是 JSON。
+//
+// 用户在地址栏里敲错一个页面时，看到的应该是一个能点回工作台的页面；返回 JSON 等于
+// 给浏览器一屏白底乱字。API 的 404 仍由 TestUnknownAPIEndpointStaysJSON 钉住。
+func TestUnknownPageReturnsTheHUDErrorPage(t *testing.T) {
+	srv, _ := newTestServer(t)
+	rec := getPath(t, srv, "/nope")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /nope = %d, want 404", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("GET /nope Content-Type = %q, want text/html", ct)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"没有这一页",
+		`id="chrome"`,
+		`id="rail"`,
+		`id="statusbar"`,
+		`data-page="notfound"`,
+		`href="/static/app.css"`,
+		`src="/static/app.js"`,
+		`id="nf-path"`,
+		"项目管理", "插件管理", "模型管理", "知识中心",
+		"项目概览", "目标范围", "资产侦察", "请求记录", "漏洞发现", "报告导出",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("404 page is missing %q: it must be the HUD shell plus the ten real nav entries", want)
+		}
+	}
+	if strings.Contains(body, `"error"`) || strings.Contains(body, "no such page") {
+		t.Errorf("404 page still carries the JSON error shape: %s", body)
+	}
+}
+
+// TestUnknownAPIEndpointStaysJSON 钉住 API 与页面的 404 分流。
+func TestUnknownAPIEndpointStaysJSON(t *testing.T) {
+	srv, _ := newTestServer(t)
+	for _, path := range []string{"/api", "/api/nope"} {
+		rec := getPath(t, srv, path)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", path, rec.Code)
+			continue
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			t.Errorf("GET %s Content-Type = %q, want application/json", path, ct)
+			continue
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, `"error"`) || !strings.Contains(body, "no such endpoint") {
+			t.Errorf("API 404 body for %s = %s, want a JSON error", path, body)
+		}
+		if strings.Contains(body, "<html") {
+			t.Errorf("API 404 for %s returned HTML: %s", path, body)
+		}
+	}
+}
+
+// TestHUDSparseTimelineKeepsBarsNarrow 钉住 P1：少于 4 个桶时柱子固定 24px、左对齐。
+//
+// 10 条请求都在同一分钟时，flex:1 会把唯一一根柱子拉成整宽的红色横幅——那看起来像告警，
+// 不像图表。数据少就老实显示少，旁边用 #tl-meta 写“1 个时间点 · 10 条请求”。
+func TestHUDSparseTimelineKeepsBarsNarrow(t *testing.T) {
+	js := pageSources(t)["app.js"]
+	css := pageSources(t)["app.css"]
+	for _, want := range []string{
+		"buckets < 4",
+		"'tlbars' + (buckets < 4 ? ' sparse' : '')",
+		"个时间点",
+		"个时间格",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js is missing %q: sparse timelines must keep narrow bars and say how few points there are", want)
+		}
+	}
+	for _, want := range []string{
+		".tlbars.sparse .tlbar {",
+		"flex: 0 0 24px",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("app.css is missing %q: a sparse bar must not stretch to the full width", want)
+		}
+	}
+	if !strings.Contains(pageSources(t)["overview.html"], `id="tl-meta"`) {
+		t.Error("overview.html has no #tl-meta: the sparse timeline would have no right-side explanation")
+	}
+}
+
+// TestHUDSmallLabelsUseBrighterInk 钉住 P3：小字不再用最暗的 --ink-4。
+//
+// 拓扑子标签、面板右上角英文、图表脚注都是 9px 左右；在紫色底上 --ink-4 几乎读不出来。
+// 这里逐条检查它们的规则里用的是 --ink-3（或更亮）。
+func TestHUDSmallLabelsUseBrighterInk(t *testing.T) {
+	css := pageSources(t)["app.css"]
+	for _, selector := range []string{
+		".net .nsub",
+		".panel > .h .r",
+		".sec-h .r",
+		".tool .vv",
+		".task .sub",
+		".tile .sub",
+		".tlfoot",
+		".grid thead th",
+	} {
+		rule := cssRule(css, selector)
+		if rule == "" {
+			t.Errorf("app.css has no rule for %s: cannot verify its contrast", selector)
+			continue
+		}
+		if !strings.Contains(rule, "var(--ink-3)") {
+			t.Errorf("%s does not use --ink-3: 9px text on the violet panel is too dark with --ink-4", selector)
+		}
+	}
+}
+
+// TestHUDOverviewBoundaryCardsAreCompressed 钉住 P2 的结构：三张卡并排 + 仪表/间距收紧。
+//
+// 真正的“首屏可见”只能靠截图；这里钉住的是防止回退的结构：三张卡在一行（不是三段竖排），
+// 仪表缩到 180、时间线/矩阵/中列间距按这一轮的值收紧。
+func TestHUDOverviewBoundaryCardsAreCompressed(t *testing.T) {
+	src := pageSources(t)["overview.html"]
+	css := pageSources(t)["app.css"]
+	for _, want := range []string{`class="boundary"`, `width="180"`, `id="tl-meta"`} {
+		if !strings.Contains(src, want) {
+			t.Errorf("overview.html is missing %q: the boundary cards must be visible on the first screen", want)
+		}
+	}
+	if strings.Count(src, `class="notice is-quiet"`) < 3 {
+		t.Error("overview.html no longer has three boundary cards")
+	}
+	for _, want := range []string{
+		".boundary {",
+		"grid-template-columns: repeat(3, minmax(0, 1fr))",
+		"min-height: 180px",
+		"gap: 12px",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("app.css is missing %q: the overview must stay compressed enough for the boundary cards", want)
+		}
+	}
+}
+
+// cssRule 取一个简单选择器的规则块（到第一个 } 为止）。只用于本文件的对比度断言：
+// 这些规则都是单层、没有嵌套，所以不需要一个真正的 CSS 解析器。
+func cssRule(css, selector string) string {
+	at := strings.Index(css, selector+" {")
+	if at < 0 {
+		return ""
+	}
+	end := strings.Index(css[at:], "}")
+	if end < 0 {
+		return ""
+	}
+	return css[at : at+end+1]
 }

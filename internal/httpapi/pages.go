@@ -12,6 +12,8 @@
 package httpapi
 
 import (
+	"html"
+	"io"
 	"net/http"
 	"strings"
 )
@@ -55,7 +57,13 @@ func (s *Server) handlePage(w http.ResponseWriter, r *http.Request) {
 		name, ok = pageFiles["/"], true
 	}
 	if !ok {
-		writeErr(w, http.StatusNotFound, "no such page: "+r.URL.Path)
+		// 两种读者：/api/* 拿 JSON，页面拿套同一套 HUD 壳的 HTML。
+		// 地址栏里敲错一个页面时，用户看到的是一个能点回去的页面，而不是一坨 JSON。
+		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
+			writeErr(w, http.StatusNotFound, "no such endpoint: "+r.URL.Path)
+			return
+		}
+		writeNotFoundPage(w, r)
 		return
 	}
 	body, err := staticFS.ReadFile("static/" + name)
@@ -67,5 +75,25 @@ func (s *Server) handlePage(w http.ResponseWriter, r *http.Request) {
 	// 页面本身不含证据，但它是这份二进制的产物：升级之后必须拿新的，不能拿缓存的旧界面
 	// 去对着新 API 说话（那会显示成"页面报错"而不是"版本变了"）。
 	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = w.Write(body) // 响应已开始写，失败无处可报，显式丢弃
+}
+
+// writeNotFoundPage 写出 static/404.html，状态码 404。
+//
+// /404 不是 pageFiles 里的一条路由：它不是一个"页面"，而是所有未命中页面的响应。
+// 页面里的十个导航项是静态写死的兜底——即使 app.js 没跑起来，用户也能点回工作台。
+func writeNotFoundPage(w http.ResponseWriter, r *http.Request) {
+	body, err := staticFS.ReadFile("static/404.html")
+	if err != nil {
+		// 兜底也必须是 HTML：让用户在地址栏里看到 JSON 正是这条要修的东西。
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>没有这一页</title><p>没有这一页：`+html.EscapeString(r.URL.Path)+`</p></html>`)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusNotFound)
 	_, _ = w.Write(body) // 响应已开始写，失败无处可报，显式丢弃
 }
