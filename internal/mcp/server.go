@@ -20,9 +20,10 @@
 //     这正是这条注释曾经写过头的地方。
 //
 //     扫描面是**可达集合**而不是本目录：`go list -deps ./internal/mcp` 里的 os 是从
-//     internal/store 进来的，所以 store 与 report 的源码也在扫描范围内（规则略宽：它们必须
-//     用 os，禁的是 fmt.Print*/print/println 与任何 os.Stdout 引用）。只扫四个文件时，
-//     store 读路径里一个 stray Println 会让每个客户端错位，而守卫是绿的。
+//     internal/store 进来的、internal/httpreq 又挂在 store 下面，所以这两个包与 report 的源码
+//     也在扫描范围内（规则略宽：它们必须用 os，禁的是 fmt.Print*/print/println 与任何
+//     os.Stdout 引用）。只扫本目录的两个文件时，store 读路径里一个 stray Println 会让每个
+//     客户端错位，而守卫是绿的。
 //
 //  3. 三个工具只读。M1 不提供 ingest/analyze 类工具：把能改变取证库的动作挂到 AI 的自动
 //     调用上，需要审计与范围闸门（spec §9 的 scope.check），那是 M2 的活。

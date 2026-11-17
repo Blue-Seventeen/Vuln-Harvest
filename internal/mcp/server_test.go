@@ -549,22 +549,28 @@ func TestToolPanicAtTheWireKeepsTheSessionAlive(t *testing.T) {
 	}
 }
 
-// scannedPackages 是"一次工具调用真的会执行到"的三个包。
+// scannedPackages 是"一次工具调用真的会执行到"的四个包。
 //
-// `go list -deps ./internal/mcp` 里有 os、net、log——它们是**经 internal/store 进来的**
-// （store 直接用 os 做文件系统动作）。只扫 internal/mcp 自己的四个文件，等于对这条路径视而
-// 不见：store 的读路径里一个 fmt.Println 会让每个客户端的帧流错位，而守卫是绿的。
+// `go list -deps ./internal/mcp` 里有 os、net、log——它们是**经 internal/store 与
+// internal/httpreq 进来的**（store 直接用 os 做文件系统动作，httpreq 是 store 的依赖）。
+// 只扫 internal/mcp 自己的两个文件，等于对这条路径视而不见：store 的读路径里一个
+// fmt.Println 会让每个客户端的帧流错位，而守卫是绿的。
 //
-// 三个包的规则不一样，因为它们的职责不一样：
+// 四个包的规则不一样，因为它们的职责不一样：
 //   - mcp：最严。不 import os / log / net，且任何 fmt.Fprint* 都不许有（协议输出只走
 //     Serve 收到的 io.Writer）；
-//   - store / report：它们**必须**用 os（store 要 stat、量尺寸），所以不禁 import；禁的是
-//     "不需要 writer 就会往 stdout 写"的形态（fmt.Print*、内建 print/println）以及任何对
-//     os.Stdout 的引用。report 的 fmt.Fprintf(&sb, ...) 是写进 strings.Builder，不是 stdout。
+//   - store / report / httpreq：它们**必须**用 os（store 要 stat 与复制、httpreq 没有用到但
+//     同属可达集合），所以不禁 import；禁的是"不需要 writer 就会往 stdout 写"的形态
+//     （fmt.Print*、内建 print/println）以及任何对 os.Stdout 的引用。report 的
+//     fmt.Fprintf(&sb, ...) 是写进 strings.Builder，不是 stdout。
+//
+// 文件数：mcp 2、store 4、report 1、httpreq 4（production files）。下限按这个数写死，
+// 少了任何一个包都会红。
 var scannedPackages = []struct{ name, dir string }{
 	{"mcp", "."},
 	{"store", filepath.Join("..", "store")},
 	{"report", filepath.Join("..", "report")},
+	{"httpreq", filepath.Join("..", "httpreq")},
 }
 
 // TestPackageCannotWriteToStdoutOrOpenPorts 是两条结构性要求的机械守卫。
@@ -620,10 +626,11 @@ func TestPackageCannotWriteToStdoutOrOpenPorts(t *testing.T) {
 			}
 		}
 	}
-	// 下限：扫到的文件数必须真的覆盖那三个包（mcp 2 个、store 6 个、report 1 个，随实现增长）。
-	if scanned < 5 {
-		t.Fatalf("scanned only %d files across %d packages: the guard is no longer looking at the reachable set",
-			scanned, len(scannedPackages))
+	// 下限：扫到的文件数必须真的覆盖那四个包（mcp 2、store 4、report 1、httpreq 4）。
+	const wantFiles = 11
+	if scanned != wantFiles {
+		t.Fatalf("scanned %d production files across %d packages, want %d: the guard must cover the "+
+			"whole reachable set (mcp 2 + store 4 + report 1 + httpreq 4)", scanned, len(scannedPackages), wantFiles)
 	}
 }
 

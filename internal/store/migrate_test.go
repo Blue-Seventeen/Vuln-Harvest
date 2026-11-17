@@ -275,6 +275,59 @@ CREATE TABLE request (
     raw_ref         TEXT NOT NULL DEFAULT ''
 );`
 
+// TestTheMissingRequestTableIsTheOneClassNameGatesDifferOn 钉住 I-1 的第三类形状，也就是
+// "两道闸门同一判定"这句话**刻意不成立**的那一类。
+//
+// 形状：meta 在（版本 1）、request 表整个不存在。Migrate 会把它补出来（CREATE TABLE IF NOT
+// EXISTS 对缺失的表真的有效），所以它接受并修复；RequireSchemaAt 从不写库，只能报告"跑一次
+// vhk serve 就能补上"——而这句话在这个形状上确实管用（这正是它与"delete the data directory"
+// 的区别）。
+//
+// 以前两种形状（表不存在、表存在但缺列）都说成 "predates schema v1 → 删掉数据目录"，于是对
+// 一个**可修复**的库给出了破坏性的建议；而注释里又写着两边"逐字同一条消息"。这条用例把真实
+// 分工钉下来：可修复的那一类两边不同，且各自的补救都是能执行的那一句。
+func TestTheMissingRequestTableIsTheOneClassNameGatesDifferOn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vh.db")
+	writer, err := Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	// meta 在、版本对，但没有任何数据表。
+	if _, err := writer.Exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		INSERT INTO meta(key, value) VALUES('schema_version', '1');`); err != nil {
+		writer.Close()
+		t.Fatalf("create the fixture: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	// 两个闸门的判定确实不同——这是刻意的那一类。
+	gateErr := RequireSchemaAt(path)
+	if gateErr == nil {
+		t.Fatal("RequireSchemaAt accepted a database with no request table")
+	}
+	if !strings.Contains(gateErr.Error(), "has no request table") {
+		t.Fatalf("the probe must say the table is missing rather than that the database predates v1, got %v", gateErr)
+	}
+	if !strings.Contains(gateErr.Error(), "run `vhk serve` once") {
+		t.Fatalf("the remedy must be the one that works here (vhk serve creates the table), got %v", gateErr)
+	}
+	if strings.Contains(gateErr.Error(), "delete the data directory") {
+		t.Fatalf("a repairable database must not be told to delete its data directory: %v", gateErr)
+	}
+
+	// Migrate 会修复它，并且修复之后两个闸门都接受。
+	db := mustOpenForTest(t, path)
+	if err := Migrate(db); err != nil {
+		t.Fatalf("Migrate must repair a database whose tables are missing: %v", err)
+	}
+	assertSchema(t, db)
+	if err := RequireSchemaAt(path); err != nil {
+		t.Fatalf("after the repair both gates must accept the database: %v", err)
+	}
+}
+
 // TestBothGatesRefuseARequestTableWithoutDedupKey 是 C1.2 的第一个反例被修好的证据。
 //
 // 以前 requiredRequestColumns 只列"后加的"五列，于是同一个库：RequireSchemaAt 接受
@@ -345,6 +398,11 @@ func TestBothGatesRefuseAnUnknownSchemaVersion(t *testing.T) {
 	gateErr := RequireSchemaAt(path)
 	if migrateErr == nil || gateErr == nil {
 		t.Fatalf("both gates must refuse schema_version=\"0\": Migrate=%v RequireSchemaAt=%v", migrateErr, gateErr)
+	}
+	// 版本这一类也是"逐字同一条消息"：两个闸门共用 versionMismatch（以前两处各写一份，措辞不同）。
+	if migrateErr.Error() != gateErr.Error() {
+		t.Fatalf("the two gates word the same version mismatch differently:\n  Migrate:         %v\n  RequireSchemaAt: %v",
+			migrateErr, gateErr)
 	}
 	for name, err := range map[string]error{"Migrate": migrateErr, "RequireSchemaAt": gateErr} {
 		if !strings.Contains(err.Error(), `"0"`) {

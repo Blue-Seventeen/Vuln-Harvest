@@ -130,7 +130,12 @@ func TestSeedCorpusMustParse(t *testing.T) {
 //
 //	这一列这次没东西要说  => 一个字节都不许变（包括 NULL 与空 BLOB 的区别）
 //	这一列这次有东西要说  => 存下来的必须就是它
-//	raw_ref              => 有任何一列真的刷新才算贡献，否则不许动
+//	raw_ref              => 有任何一列"有东西要说"就算贡献，否则不许动
+//
+// 最后一条判据是"有没有话要说"，**不是"值有没有变"**：一条再次报出同一个状态的观测也算
+// 贡献，raw_ref 照样换成它的引用（见 TestRawRefMovesEvenWhenTheNewValueEqualsTheOld）。
+// 以前这里写的是"真的刷新了"，而实现与测试判的都是"有东西要说"——那两个说法在"值相同"
+// 这一格上正好相反。
 //
 // 属性比"期望值表"更耐改：加一种观测形状只需要加一行，规则不用重写。
 func TestMergePropertyNeverLosesCapturedEvidence(t *testing.T) {

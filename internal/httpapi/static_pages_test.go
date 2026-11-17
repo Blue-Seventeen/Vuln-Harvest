@@ -8,12 +8,61 @@ import (
 // 本文件是 A4 的机械守卫：三张内嵌页面必须能把"空"与"失败"说成两句不同的话。
 //
 // 它们是纯 HTML + 极少的 JS（spec C7：零构建、无框架），所以这里没有可以在 Go 里跑的单元
-// 测试——能机械检查的是**源码形状**：每一次 fetch 都在 try/catch 里、每一次响应都先看
-// res.ok、每一条失败分支都有话说、列表页报告它**真的收到**了多少条。这比"肉眼看一遍"
-// 强得多：它会在有人把 data.items || [] 写回来的时候变红。
+// 测试——能机械检查的是**源码形状**：每一个 fetch **调用点**都在 try/catch 里、每一次响应
+// 都先看 res.ok、每一条失败分支都有话说、列表页报告它**真的收到**了多少条。这比"肉眼看一遍"
+// 强得多：它会在有人加第二个没包 try 的 fetch、或者把缺失的 items 折成空列表的时候变红。
 //
 // 它不是浏览器测试，也不假装是：真正渲染出来的行为仍要人打开页面看一次（见报告里的
 // "未验证路径"）。
+
+// unguardedFetches 返回所有**没有被 try/catch 包住**的 fetch 调用点（字节下标）。
+//
+// 判据是逐个调用点，而不是"文件里出现过 try 与 catch"：后者对一个页面里**第二个**没被包住的
+// fetch 一无所知，而那正是这一层要防的形态。做法是给每个调用点找三样东西：
+//   - 它之前最近的 "try {"（prevTry）与最近的函数边界（prevFunc）；
+//   - 它之后最近的 "} catch"（nextCatch）与最近的函数边界（nextFunc）。
+//
+// 只有 prevTry 晚于 prevFunc、且 nextCatch 在 nextFunc 之前出现，这个调用点才算被包住。
+func unguardedFetches(src string) []int {
+	boundaries := []string{"async function", "function ", "=> {"}
+	lastBoundary := func(s string) int {
+		best := -1
+		for _, b := range boundaries {
+			if i := strings.LastIndex(s, b); i > best {
+				best = i
+			}
+		}
+		return best
+	}
+	firstBoundary := func(s string) int {
+		best := -1
+		for _, b := range boundaries {
+			if i := strings.Index(s, b); i >= 0 && (best < 0 || i < best) {
+				best = i
+			}
+		}
+		return best
+	}
+
+	var bad []int
+	for i := 0; ; {
+		j := strings.Index(src[i:], "fetch(")
+		if j < 0 {
+			break
+		}
+		at := i + j
+		i = at + len("fetch(")
+		prevTry := strings.LastIndex(src[:at], "try {")
+		prevFunc := lastBoundary(src[:at])
+		nextCatch := strings.Index(src[at:], "} catch")
+		nextFunc := firstBoundary(src[at:])
+		guarded := prevTry > prevFunc && nextCatch >= 0 && (nextFunc < 0 || nextCatch < nextFunc)
+		if !guarded {
+			bad = append(bad, at)
+		}
+	}
+	return bad
+}
 
 // pageSources 读出三张内嵌页面的源码，并要求"扫到了东西"，否则这个守卫什么都不证明。
 func pageSources(t *testing.T) map[string]string {
@@ -40,14 +89,28 @@ func pageSources(t *testing.T) map[string]string {
 func TestPagesDoNotTurnFailuresIntoEmptyResults(t *testing.T) {
 	pages := pageSources(t)
 
-	// 每张页面都必须把 fetch 包在 try/catch 里，并且都有一句"失败"用的话：
-	// 一个没被 catch 的 fetch 会让页面停在上一句话上，"连接断了"与"没有数据"从此同形。
+	// 每一个 fetch **调用点**都必须包在 try/catch 里：一个没被 catch 的 fetch 会让页面停在
+	// 上一句话上，"连接断了"与"没有数据"从此同形。
 	for name, src := range pages {
-		for _, want := range []string{"try {", "catch", "fetch("} {
-			if !strings.Contains(src, want) {
-				t.Errorf("%s: missing %q (every fetch must be caught and every branch must speak)", name, want)
-			}
+		if !strings.Contains(src, "fetch(") {
+			t.Errorf("%s: no fetch call at all, so there is nothing to guard (and this check is vacuous)", name)
+			continue
 		}
+		for _, at := range unguardedFetches(src) {
+			line := 1 + strings.Count(src[:at], "\n")
+			t.Errorf("%s:%d has a fetch that is not inside try/catch: an unguarded fetch leaves the page "+
+				"frozen on the previous message", name, line)
+		}
+	}
+
+	// 探测器自己的下限：一段"第二个 fetch 没包 try"的源码必须被抓到，否则上面那句"全部包住了"
+	// 只说明探测器瞎了。
+	const sample = `async function a() {
+  try { await fetch('/x'); } catch (e) { report(e); }
+  await fetch('/y');
+}`
+	if got := unguardedFetches(sample); len(got) != 1 {
+		t.Fatalf("the fetch guard found %d unguarded call sites in a sample with exactly one: %v", len(got), got)
 	}
 
 	// 列表页：读状态码、区分"空"与"失败"、报告实际收到的条数。
@@ -80,6 +143,44 @@ func TestPagesDoNotTurnFailuresIntoEmptyResults(t *testing.T) {
 	// 文本通道的有损性必须写在用户看得见的地方，而不是只写在 Go 注释里。
 	if !strings.Contains(index, "resp_body_b64") {
 		t.Error("index.html does not mention resp_body_b64: the page still implies the text box is byte-faithful")
+	}
+}
+
+// TestListPageMessagesSurviveARefresh 钉住一个真实的交互缺陷（复盘 item 11）。
+//
+// 两个消息互相覆盖：分析器列表加载失败被写进 #out，紧接着 load() 把自己的"加载中…/已加载 N 条"
+// 写进同一个元素，于是那条失败消息通常一闪而过，留下的只是一个空下拉框；而分析完成的消息
+// 也被 analyze() 末尾的 load() 覆盖，用户永远看不到"分析出了几条"。
+//
+// 判据只能到源码形状这一层（没有 JS 运行时）：
+//   - 分析器列表的失败必须有自己的落点（#anerr），不写 #out；
+//   - 分析结果必须在 load() 之后拼上去，而不是之前；
+//   - 没有可选分析器时不要发那个注定 400 的请求。
+func TestListPageMessagesSurviveARefresh(t *testing.T) {
+	src := pageSources(t)["requests.html"]
+
+	if !strings.Contains(src, `id="anerr"`) || !strings.Contains(src, "$('anerr').textContent") {
+		t.Error("requests.html: the analyzer-list failure needs its own sink (#anerr); writing it to #out " +
+			"means load() overwrites it in the same tick")
+	}
+	if strings.Contains(src, "$('out').textContent = '分析器列表加载失败") {
+		t.Error("requests.html still writes the analyzer-list failure into #out, which load() overwrites")
+	}
+	if !strings.Contains(src, "if (analyzer === '')") {
+		t.Error("requests.html posts analyzer: \"\" when the dropdown is empty, which produces an unrelated 400")
+	}
+
+	resultAt := strings.Index(src, "const resultMsg")
+	loadAt := strings.Index(src, "await load();")
+	composeAt := strings.Index(src, "resultMsg + ")
+	if resultAt < 0 || loadAt < 0 || composeAt < 0 {
+		t.Fatalf("requests.html no longer builds/refreshes/composes the analyze result (resultMsg=%d load=%d compose=%d)",
+			resultAt, loadAt, composeAt)
+	}
+	if !(resultAt < loadAt && loadAt < composeAt) {
+		t.Errorf("the analyze result must be composed **after** load() refreshes the list; otherwise "+
+			"load() overwrites it and the user never sees the outcome (resultMsg=%d, await load=%d, compose=%d)",
+			resultAt, loadAt, composeAt)
 	}
 }
 

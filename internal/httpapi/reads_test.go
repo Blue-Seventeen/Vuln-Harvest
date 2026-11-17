@@ -1,0 +1,123 @@
+package httpapi
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+// 本文件给 lists.go 的"这里没有任何状态变更"配一条机械守卫（I-2）。
+//
+// 上一版注释写的是"这件事是被**结构保证**的"，而当时没有任何东西在保证它：没有守卫、没有
+// 覆盖这个文件的测试，只有报告端点那一条被钉住。同一类缺陷（把"我刚修好"写成"结构上不可能"）
+// 在上一轮已经出现过一次，所以这里补的是保证本身，而不是再改一次措辞。
+//
+// 判据走 **AST** 而不是源码文本：注释里出现 "DELETE FROM" 这几个字不该让守卫红（本文件的
+// 注释就写着它），而真正危险的东西是**字符串字面量里的写 SQL**、`.Exec(` 调用、以及会建
+// 批次/插请求的 store 入口——这三样都能从语法树里精确认出来。
+
+// sqlWriteRe 匹配 SQL 写语句的关键字组合，只对字符串字面量使用。
+var sqlWriteRe = regexp.MustCompile(`(?is)\b(?:insert\s+(?:or\s+\w+\s+)?into|update\s+\w+\s+set|delete\s+from|replace\s+into)\b`)
+
+// storeWriters 是会写库（或建库）的 store 入口：读侧一个都不许用。
+var storeWriters = map[string]bool{
+	"Open":                 true,
+	"OpenExisting":         true,
+	"OpenBare":             true,
+	"EnsureRun":            true,
+	"InsertOrMergeRequest": true,
+	"PurgeRun":             true,
+	"PurgeAll":             true,
+	"Migrate":              true,
+}
+
+// scanForWrites 解析一段 Go 源码，返回所有"会写数据库"的迹象（人类可读的描述）。
+// 解析失败是测试失败（不是"没有迹象"）：扫不动一个文件不等于这个文件是干净的。
+func scanForWrites(t *testing.T, name, src string) []string {
+	t.Helper()
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, name, src, 0) // 不带注释：注释不是代码
+	if err != nil {
+		t.Fatalf("parse %s: %v", name, err)
+	}
+	var hits []string
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch v := n.(type) {
+		case *ast.CallExpr:
+			if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
+				switch sel.Sel.Name {
+				case "Exec", "ExecContext":
+					hits = append(hits, fset.Position(v.Pos()).String()+" calls "+sel.Sel.Name)
+				}
+			}
+		case *ast.SelectorExpr:
+			// store.Xxx(...) / store.Xxx(...) 只在 X 是标识符 store 时成立。
+			if x, ok := v.X.(*ast.Ident); ok && x.Name == "store" && storeWriters[v.Sel.Name] {
+				hits = append(hits, fset.Position(v.Pos()).String()+" uses store."+v.Sel.Name)
+			}
+		case *ast.BasicLit:
+			if v.Kind == token.STRING && sqlWriteRe.MatchString(v.Value) {
+				hits = append(hits, fset.Position(v.Pos()).String()+" contains a write statement: "+v.Value)
+			}
+		}
+		return true
+	})
+	return hits
+}
+
+func TestReadSideCannotWriteToTheDatabase(t *testing.T) {
+	src, err := os.ReadFile("lists.go")
+	if err != nil {
+		t.Fatalf("read lists.go: %v", err)
+	}
+	text := string(src)
+
+	// 下限一：真的读到了那个文件，而且它确实有读路径（否则这条守卫可能在看一个空文件或
+	// 别的文件）。
+	for _, want := range []string{
+		"func (s *Server) handleReportMarkdown",
+		"store.LatestRunID",
+		"db.Query(",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("lists.go no longer contains %q: the guard is looking at the wrong file", want)
+		}
+	}
+
+	// 下限二：探测器对一段**已知会写库**的样本必须把三类迹象都认出来，否则"lists.go 干净"
+	// 只说明探测器瞎了。
+	const sample = `package x
+
+func f(db *sql.DB) {
+	db.Exec("DELETE FROM run")
+	store.EnsureRun(db, "session", "")
+	_, _ = db.Exec(` + "`INSERT INTO run(seed_kind) VALUES('x')`" + `)
+}
+`
+	hits := scanForWrites(t, "sample.go", sample)
+	var sawExec, sawStore, sawSQL bool
+	for _, h := range hits {
+		switch {
+		case strings.Contains(h, "calls Exec"):
+			sawExec = true
+		case strings.Contains(h, "uses store."):
+			sawStore = true
+		case strings.Contains(h, "contains a write statement"):
+			sawSQL = true
+		}
+	}
+	if !sawExec || !sawStore || !sawSQL {
+		t.Fatalf("the write detector missed a class in a sample that has all three (Exec=%v store=%v SQL=%v): %v\n"+
+			"the guard cannot be trusted if it cannot see these", sawExec, sawStore, sawSQL, hits)
+	}
+
+	// 主角：lists.go 一处都不许有。
+	if hits := scanForWrites(t, "lists.go", text); len(hits) > 0 {
+		t.Fatalf("lists.go writes to the database (%d site(s)): the read side must not create or modify "+
+			"anything, not even a run for a report.\n%s", len(hits), strings.Join(hits, "\n"))
+	}
+}

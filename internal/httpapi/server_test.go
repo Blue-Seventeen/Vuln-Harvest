@@ -312,8 +312,9 @@ func TestImportAppliesResponseEvidence(t *testing.T) {
 }
 
 // 报告的入口：v0.1 的验收标准是"能导出一份 Markdown 报告"，所以必须有一个 URL 拿得到它。
-// 这里同时钉住导出的是**本进程的 session run**：导入的那条请求与分析出的结论都在正文里，
-// 而不是一篇空报告。
+// 这里同时钉住导出的是**最近一批**（store.LatestRunID 的 MAX(id)）：导入的那条请求与分析出的
+// 结论都在正文里，而不是一篇空报告。注意它不再"等于本进程的 session run"——导出是只读的，
+// 不以本进程是否建过批次为前提（这条曾经是 sessionRun，wave 2 的 A2 改掉了）。
 func TestReportMarkdownEndpointExportsSessionRun(t *testing.T) {
 	srv, _ := newTestServer(t)
 	imp := mustImport(t, srv, map[string]any{

@@ -221,7 +221,7 @@ func ParseCurl(cmd string) (Record, error) {
 			return Record{}, fmt.Errorf("curl: unsupported flag %q; only -X, -H and -d are supported", f)
 		}
 		if i+1 >= len(fields) {
-			return Record{}, fmt.Errorf("curl: %s needs a value", f)
+			return Record{}, fmt.Errorf("curl: %q needs a value", f)
 		}
 		i++
 		v := fields[i]
@@ -239,7 +239,7 @@ func ParseCurl(cmd string) (Record, error) {
 			headerLines = append(headerLines, v) // 原样，不 TrimSpace：那会把用户写的空格改掉
 		case "-d", "--data", "--data-raw", "--data-binary":
 			if strings.HasPrefix(v, "@") {
-				return Record{}, fmt.Errorf("curl: %s %s reads the body from a file; inline the body instead", f, v)
+				return Record{}, fmt.Errorf("curl: %q %q reads the body from a file; inline the body instead", f, v)
 			}
 			if len(dataParts) > 0 {
 				bodyLen++ // 拼接用的 "&"

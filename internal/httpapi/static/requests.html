@@ -8,12 +8,14 @@ a{color:#06c}
 table{border-collapse:collapse;width:100%}
 td,th{border-bottom:1px solid #ddd;padding:6px;text-align:left}
 pre{background:#f6f6f6;padding:8px;white-space:pre-wrap}
+.err{color:#a00;font-size:12px;margin:2px 0 6px}
 </style>
 </head>
 <body>
 <h1>请求</h1>
 <nav><a href="/">首页</a> · <a href="/static/requests.html">请求</a> · <a href="/static/findings.html">发现</a> · <a href="/api/report.md" target="_blank">导出 Markdown 报告</a></nav>
 <p>分析器 <select id="analyzer"></select> <button id="reload">刷新</button></p>
+<p id="anerr" class="err"></p>
 <table>
 <thead><tr><th>ID</th><th>方法</th><th>主机</th><th>路径</th><th>状态</th><th>命中</th><th>最近</th><th>操作</th></tr></thead>
 <tbody id="rows"></tbody>
@@ -50,16 +52,19 @@ async function getJSON(url) {
   }
   return data;
 }
+// 分析器列表的失败写在**它自己那一行**（#anerr），不写在 #out：load() 紧接着就会用加载状态
+// 覆盖 #out，于是那条消息会在一瞬间消失，留下的只是一个莫名其妙的下拉框。
 async function loadAnalyzers() {
+  $('anerr').textContent = '';
   let data;
   try {
     data = await getJSON('/api/analyzers');
   } catch (err) {
-    $('out').textContent = '分析器列表加载失败：' + err.message;
+    $('anerr').textContent = '分析器列表加载失败：' + err.message;
     return;
   }
   if (!Array.isArray(data.items)) {
-    $('out').textContent = '分析器列表加载失败：响应里没有 items 数组';
+    $('anerr').textContent = '分析器列表加载失败：响应里没有 items 数组';
     return;
   }
   for (const name of data.items) {
@@ -67,6 +72,9 @@ async function loadAnalyzers() {
     opt.value = name;
     opt.textContent = name;
     $('analyzer').appendChild(opt);
+  }
+  if (data.items.length === 0) {
+    $('anerr').textContent = '服务端没有注册任何分析器：按“分析”会被服务端以 400 拒绝。';
   }
 }
 async function load() {
@@ -102,13 +110,20 @@ async function load() {
     (data.items.length === 0 ? '（这个数据库里还没有请求）' : '');
 }
 async function analyze(id) {
+  const analyzer = $('analyzer').value;
+  if (analyzer === '') {
+    // 没有分析器就不要发请求：发出去只会得到一个与服务端状态有关的 400，
+    // 而真正的原因（列表没加载出来）写在上面那一行里。
+    $('out').textContent = '无法分析请求 ' + id + '：没有可用的分析器（见上方提示）。';
+    return;
+  }
   $('out').textContent = '分析请求 ' + id + ' 中…';
   let res, data = null;
   try {
     res = await fetch('/api/analyze', {
       method: 'POST',
       headers: {'content-type': 'application/json'},
-      body: JSON.stringify({request_id: id, analyzer: $('analyzer').value})
+      body: JSON.stringify({request_id: id, analyzer: analyzer})
     });
   } catch (err) {
     $('out').textContent = '分析失败（请求没有发出去）：' + err;
@@ -124,10 +139,13 @@ async function analyze(id) {
       ((data && data.error) ? data.error : '服务端返回的不是 JSON，没有给出原因');
     return;
   }
-  $('out').textContent = '分析完成：' + ((data && typeof data.count === 'number') ? data.count + ' 条结论' : '响应里没有 count');
-  load();
+  const resultMsg = '分析完成：' + ((data && typeof data.count === 'number') ? data.count + ' 条结论' : '响应里没有 count');
+  // load() 会把"已加载 N 条"写进 #out，所以先让它写，再把这次分析的结果补在前面：
+  // 先写后加载会让分析结果在同一帧里被覆盖掉，等于什么都没显示。
+  await load();
+  $('out').textContent = resultMsg + '；' + $('out').textContent;
 }
-$('reload').onclick = load;
+$('reload').onclick = () => { loadAnalyzers(); load(); };
 loadAnalyzers();
 load();
 </script>

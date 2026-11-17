@@ -24,7 +24,7 @@ pre{background:#f6f6f6;padding:8px;white-space:pre-wrap}
 <input id="resp_status" type="number" min="0" max="999" size="4">
 <label for="resp_body">响应体（可选，落库并被分析器扫描）</label>
 <textarea id="resp_body" rows="6"></textarea>
-<p class="hint">这个文本框只能传 UTF-8 文本：非 UTF-8 的原始响应（GBK/GB18030、二进制）在这里会被浏览器换成 U+FFFD 之后再落库，存下来的字节就不是抓到的字节了。要逐字节保真，请用 API 的 resp_body_b64 字段（标准 base64）。</p>
+<p class="hint">这个文本框只能传 UTF-8 文本：抓到的非 UTF-8 响应（GBK/GB18030、二进制）在**JSON 解码**这一步就已经被改写成 U+FFFD（浏览器序列化时一次、服务端 encoding/json 反序列化时再一次；只有非法 UTF-8 的原始字节会被换成 U+FFFD，<code>\ufffe</code> 这种转义不会），所以存下来的字节不是抓到的字节。要逐字节保真，请用 API 的 resp_body_b64 字段（标准 base64，补不补 = 都接受）。</p>
 <button id="go">导入</button>
 <pre id="out">等待导入…</pre>
 <script>

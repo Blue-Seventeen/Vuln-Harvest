@@ -137,10 +137,10 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 	// 证据是**这块缓冲区的切片**；文本那条的缓冲区是 JSON 解码出来的字符串，两者形状相同、
 	// 保真度不同。
 	//
-	// 文本通道是有损的，而这一点在 httpreq/evidence.go 的类型说明里写着（那里说"JSON 解码
-	// 不是抓包"），却在**缺陷真正发生的地方**看不见——本函数就是那个地方。所以这里显式指向
-	// 它：那些字节已经不是抓到的字节，只是 JSON 能承载的那个版本。
-	// 见 internal/httpreq/evidence.go:26-30（"已知的、非切片来源"那一段）。
+	// 文本通道是有损的，而这一点在 httpreq/evidence.go 的类型说明里写着（"这个保证有多强，
+	// 以及它管不到哪里"那一节说"JSON 解码不是抓包"），却在**缺陷真正发生的地方**看不见——
+	// 本函数就是那个地方。所以这里显式指向它：那些字节已经不是抓到的字节，只是 JSON 能承载
+	// 的那个版本。引用按小节名而不是行号：行号在下一个提交里就会漂。
 	if in.RespStatus != nil {
 		rec.RespStatus = *in.RespStatus
 	}
@@ -218,8 +218,12 @@ func parseImportInput(raw string) (httpreq.Record, string, error) {
 
 // unreadableInputHint 是"读不懂这段输入"时唯一敢说的那句话。
 //
-// 输入的第一个词只有在它是 HTTP 方法或 curl 程序名时才被说出来（两者都是"这段输入是什么
-// 类型"的陈述）；其余情况一律只说"认不出类型"，不回显任何一个字节。
+// 输入的第一个词只有在它是 HTTP 方法时才被说出来（那是"这段输入是什么类型"的陈述）；其余
+// 情况一律只说"认不出类型"，不回显任何一个字节。
+//
+// 这里刻意**不**再判一次"是不是 curl"：本函数唯一的调用方在 CurlProgram 已经返回 false
+// 之后才走到这里，所以"看起来像 curl"这条分支永远不可达。留一段不可达的代码比不留更糟——
+// 它会让人以为这条路径能说出程序名。
 func unreadableInputHint(raw string) string {
 	fields := strings.Fields(raw)
 	if len(fields) == 0 {
@@ -228,9 +232,6 @@ func unreadableInputHint(raw string) string {
 	if method := strings.ToUpper(fields[0]); knownHTTPMethods[method] {
 		return fmt.Sprintf("the input starts with the HTTP method %q but could not be read as a raw HTTP "+
 			"request (check the request line and the header block)", method)
-	}
-	if prog, ok := httpreq.CurlProgram(raw); ok {
-		return fmt.Sprintf("the input starts with %q but could not be read as a curl command", prog)
 	}
 	return "the input is neither a raw HTTP request nor a curl command this tool recognises"
 }

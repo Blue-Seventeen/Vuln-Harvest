@@ -72,9 +72,12 @@ func guard(r *http.Request) error {
 
 // hasSchemePrefix 报告一个 request-target 是否以 `scheme://` 开头（absolute-form）。
 //
-// 判据照 RFC 3986 的 scheme 写法（ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )），而不是找
-// "://" 或者第一个 ':'：origin-form 的路径里完全可能出现 `://`（`/redirect?to=https://x`
-// 是合法路径），把那种请求拒掉会误伤正常的取证数据。空 target、相对路径、`*` 都不算。
+// 它确实先用 `strings.Index(target, "://")` 找一个候选位置——那只是定位，不是判据：
+//   - 没找到 `://` → 一定不是 absolute-form（origin-form 的路径里可以有 `://`，但它前面
+//     那一段不以合法 scheme 开头）；
+//   - 找到了 → 还要按 RFC 3986 的 scheme 语法（ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )）
+//     校验冒号**之前**那一段。所以 `/redirect?to=https://x` 这种 origin-form 路径不会被误伤，
+//     而 `1http://h/p`、`:://h/p` 也不会被当成 scheme。
 func hasSchemePrefix(target string) bool {
 	i := strings.Index(target, "://")
 	if i <= 0 {

@@ -342,10 +342,13 @@ const purgeBoundaryDeleted = "boundary: this command deleted the rows reported a
 //	boundary: this command deleted rows from the database above …
 //
 // 那段输出是操作者事后唯一的凭据（这个代码库自己这么说），而它在同一个屏幕里既说"没删"又说
-// "删了"。措辞必须跟着实际发生的事走：没删的那几条路径说的是"这一行数字描述的是库里现在
-// 有什么"，而不是"我删了什么"。
+// "删了"。措辞必须跟着实际发生的事走：没删的那几条路径说的是"这一行数字描述的是**这个范围**
+// 现在有什么"，而不是"我删了什么"。
+//
+// 用 "this scope" 而不是 "the database"：--run 计划里那几行数的是那个 run 的行数，不是整库
+// 的行数（整库计数只用于核对），说成"the database holds"就把范围说过头了。
 const purgeBoundaryNothingDeleted = "boundary: this command deleted no rows and no files: the numbers " +
-	"above describe what the database holds right now. " + purgeBoundaryOutside
+	"above describe what this scope holds right now. " + purgeBoundaryOutside
 
 // purgeScope 是这次清空的范围：整库，还是单个 run。
 type purgeScope struct {
@@ -648,16 +651,19 @@ func printPurgeReport(w io.Writer, rep store.PurgeReport, before store.DBSizes, 
 		fmt.Fprintln(w, "compaction: ok (wal_checkpoint(TRUNCATE) + VACUUM + wal_checkpoint(TRUNCATE), outside any transaction)")
 		return
 	}
-	// 压缩失败**不是**"空间没回收"这么轻的一句话。实测的形状：另一个连接持着读快照时，
-	// 删除只存在于 WAL 里，主库文件里那串抓到的标记字符串还在（TestPurgeAllReportsCompactionFailure
-	// 走的就是这条路径）。此时说"行没了、只是空间没回收"，等于告诉操作者"数据已经不在了"——
-	// 而 spec §14 的删除契约要求的是"删除区域已被覆写"，这一条并没有做到。
+	// 压缩失败**不是**"空间没回收"这么轻的一句话。实测的形状（TestPurgeAllReportsCompactionFailure
+	// 一边持着读快照、一边清空，并把标记字符串在文件里的位置打出来）：删除提交了，行数读到 0，
+	// 而抓到的标记字符串仍然在**磁盘上**——那次实测里它在 -wal 里（db=false wal=true：主库文件
+	// 还没被它覆盖，因为那次写入先落在 WAL，而 WAL 正是压缩没能截断的那一份）。此时说"行没了、
+	// 只是空间没回收"，等于告诉操作者"数据已经不在了"——而 spec §14 的删除契约要求的是
+	// "删除区域已被覆写"，这一条并没有做到。
 	// 所以这里说三件真事：行没了、字节可能还在文件里、这是一次失败的销毁（退出码非零）。
 	fmt.Fprintln(w, "compaction: FAILED - the deletions committed, but this is a FAILED destruction, not a completed one.")
-	fmt.Fprintf(w, "  the rows are gone from the database, but the captured bytes may still be present in the database file: %s\n",
-		rep.CompactErr)
-	fmt.Fprintln(w, "  an uncheckpointed WAL or pages this run could not reclaim still hold them, so the deletion "+
-		"contract (\"the deleted area has been overwritten\") is NOT met.")
+	fmt.Fprintf(w, "  the rows are gone from the database, but the captured bytes may still be present in the "+
+		"database files: %s\n", rep.CompactErr)
+	fmt.Fprintln(w, "  an uncheckpointed -wal or pages this run could not reclaim still hold them (measured: "+
+		"the marker string is still on disk), so the deletion contract "+
+		"(\"the deleted area has been overwritten\") is NOT met.")
 }
 
 // printReadBack 打印独立核对，并回报"自报数与重读结果是否一致"。

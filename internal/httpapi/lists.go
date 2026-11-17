@@ -1,10 +1,15 @@
 // 本文件是 httpapi 的读侧：列表端点、内嵌首页与 JSON 响应写出。
 //
-// 与 server.go 分开只为让两边都读得完。这里没有任何状态变更，而且这件事是被结构保证的、
-// 不是被约定保证的：每个端点要么发 SELECT，要么走 report 的只读 loader；报告端点在库里
-// 没有批次时渲染 report.EmptyMarkdown，而不是像以前那样顺手 INSERT 一条 run（一次跨站 GET
-// 就能触发的写入口，详见 handleReportMarkdown）。guard 之外的策略仍然一条也没有
-// （每个 handler 的第一行还是 allow，见 guard.go）。
+// 这里没有任何状态变更。这是**被一条守卫钉住的约定**，不是被类型保证的：
+// TestReadSideCannotWriteToTheDatabase 扫这个文件的源码，拒绝 SQL 写语句（INSERT / UPDATE …
+// SET / DELETE FROM / REPLACE INTO）、任何 `.Exec(`，以及会建批次或插请求的 store 入口。
+// （上一版注释写的是"被结构保证"，而当时没有任何东西在保证它——同一类"把修复写成更强保证"
+// 的缺陷，所以这次补的是守卫本身。）
+//
+// 每个端点各自的方式：首页与 /api/analyzers 根本不查库；两个列表端点只发 SELECT；报告端点
+// 用 store.LatestRunID + report 的只读 loader，库里没有批次时渲染 report.EmptyMarkdown，
+// 而不是像以前那样顺手 INSERT 一条 run（一次跨站 GET 就能触发的写入口，见
+// handleReportMarkdown）。guard 之外的策略仍然一条也没有（每个 handler 的第一行还是 allow）。
 package httpapi
 
 import (

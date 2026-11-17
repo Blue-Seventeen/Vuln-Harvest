@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -491,6 +492,16 @@ func TestPurgeAllRolledBackDeletesAreNotReported(t *testing.T) {
 	}
 }
 
+// markerInFile 报告 marker 是否出现在 path 的字节里（读不到就失败：读不到 ≠ 不在）。
+func markerInFile(t *testing.T, path, marker string) bool {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return bytes.Contains(b, []byte(marker))
+}
+
 // TestPurgeAllReportsCompactionFailure 覆盖 Compacted=false 这一支：纠正 4 要求
 // "压缩不成要如实记录原因、并且照样返回行数"，但此前每个测试都断言 Compacted=true。
 //
@@ -506,6 +517,11 @@ func TestPurgeAllReportsCompactionFailure(t *testing.T) {
 		t.Fatalf("ensure run: %v", err)
 	}
 	seedRun(t, db, runID, "/busy")
+	// 一条独特的标记字符串放进请求体，用来回答"行删了，字节还在不在文件里"。
+	const marker = "CAPTURED-MARKER-4f0a9c"
+	if _, err := db.Exec(`UPDATE request SET req_body=? WHERE run_id=?`, []byte(marker), runID); err != nil {
+		t.Fatalf("seed the marker: %v", err)
+	}
 
 	// 第二个连接：打开一个读事务并真的读一次，持有快照不放。
 	reader, err := sql.Open("sqlite", dbPath)
@@ -545,6 +561,21 @@ func TestPurgeAllReportsCompactionFailure(t *testing.T) {
 	}
 	if got := rep.DeletedRows["request"]; got != 1 {
 		t.Fatalf("rows must still be reported when compaction fails: DeletedRows = %v", rep.DeletedRows)
+	}
+
+	// 行删了，字节呢？**这正是"压缩失败"与"删除完成"必须分开说的理由**，所以这里把它量出来，
+	// 而不是在注释里断言。判据不是"标记必须在主库里"（checkpoint 之后它也会被覆盖），而是
+	// "标记仍能在 db 或 -wal 里找到"——压缩没做成时，至少有一处还留着它。
+	inDB := markerInFile(t, dbPath, marker)
+	inWAL := markerInFile(t, dbPath+"-wal", marker)
+	t.Logf("after a failed compaction the marker is in db=%v wal=%v", inDB, inWAL)
+	if !inDB && !inWAL {
+		t.Fatalf("the marker is in neither %s nor %s: if compaction really failed, the bytes cannot all "+
+			"be gone from the files", dbPath, dbPath+"-wal")
+	}
+	// 行本身确实没了（用本连接读，与文件里的字节无关）。
+	if n := countRows(t, db, "request"); n != 0 {
+		t.Fatalf("request rows = %d after the purge, want 0", n)
 	}
 }
 

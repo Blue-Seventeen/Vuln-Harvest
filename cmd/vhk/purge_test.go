@@ -169,7 +169,7 @@ func TestPurgeReportsAFailedCompactionAsAFailedDestruction(t *testing.T) {
 	}
 	for _, want := range []string{
 		"FAILED destruction",
-		"the rows are gone from the database, but the captured bytes may still be present in the database file",
+		"the rows are gone from the database, but the captured bytes may still be present in the database files",
 		`the deletion contract ("the deleted area has been overwritten") is NOT met`,
 	} {
 		if !strings.Contains(stdout, want) {

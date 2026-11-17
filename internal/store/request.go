@@ -39,10 +39,12 @@ func EnsureRun(db *sql.DB, seedKind, seedValue string) (int64, error) {
 
 // LatestRunID 返回最近一个采集批次的 id；库里一个批次都没有时返回 0。
 //
-// "没有"不是错误：怎么把这件事说给调用方听是调用方的判断（HTTP 界面会顺手建一个批次，
-// MCP 必须说"先导入点什么"）。这里只回答"有没有、是哪一批"。
+// "没有"不是错误：怎么把这件事说给调用方听是调用方的判断。两个读入口现在都不写库——
+// HTTP 界面在库里没有批次时渲染一份说清"没有"的报告（它以前会顺手 INSERT 一条 run，那正是
+// wave 2 修掉的跨站 GET 写入口），MCP 则必须说"先导入点什么"。这里只回答"有没有、是哪一批"。
 //
-// 读侧只经这一条路径：MCP 省略 run_id 时的默认范围就是它，所以"默认读哪一批"只有一处定义。
+// 读侧只经这一条路径：MCP 省略 run_id 时的默认范围与 HTTP 报告导出的默认批次都是它，
+// 所以"默认读哪一批"只有一处定义。
 func LatestRunID(db *sql.DB) (int64, error) {
 	var id int64
 	if err := db.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM run`).Scan(&id); err != nil {
