@@ -163,7 +163,7 @@ func TestPurgeRunRemovesOnlyThatRun(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("close before inspect: %v", err)
 	}
-	insp, err := Inspect(dbPath, dir)
+	insp, err := Inspect(dbPath, dir, AllScope())
 	if err != nil {
 		t.Fatalf("inspect: %v", err)
 	}
@@ -230,7 +230,7 @@ func TestPurgeAllEmptiesDataAndKeepsSchemaVersion(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("close before inspect: %v", err)
 	}
-	insp, err := Inspect(dbPath, dir)
+	insp, err := Inspect(dbPath, dir, AllScope())
 	if err != nil {
 		t.Fatalf("inspect: %v", err)
 	}
@@ -297,7 +297,7 @@ func TestPurgeAllReclaimsFileSpace(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("close before inspect: %v", err)
 	}
-	insp, err := Inspect(dbPath, dir)
+	insp, err := Inspect(dbPath, dir, AllScope())
 	if err != nil {
 		t.Fatalf("inspect: %v", err)
 	}
@@ -440,7 +440,7 @@ func TestPurgeAllReportsCommittedRowsWhenMeasurementFails(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	insp, err := Inspect(dbPath, dir)
+	insp, err := Inspect(dbPath, dir, AllScope())
 	if err != nil {
 		t.Fatalf("inspect: %v", err)
 	}
@@ -682,7 +682,7 @@ func TestInspectAfterPurgeReportsZerosAndRealSizes(t *testing.T) {
 		t.Fatalf("sizes: %v", err)
 	}
 
-	insp, err := Inspect(dbPath, dir)
+	insp, err := Inspect(dbPath, dir, AllScope())
 	if err != nil {
 		t.Fatalf("inspect: %v", err)
 	}
@@ -728,7 +728,7 @@ func TestInspectReportsLiveWALSize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sizes: %v", err)
 	}
-	insp, err := Inspect(dbPath, dir)
+	insp, err := Inspect(dbPath, dir, AllScope())
 	if err != nil {
 		t.Fatalf("inspect: %v", err)
 	}
@@ -781,7 +781,7 @@ func TestInspectDoesNotChangeJournalMode(t *testing.T) {
 		t.Fatalf("fixture must not be WAL, got %q", before)
 	}
 
-	insp, err := Inspect(dbPath, dir)
+	insp, err := Inspect(dbPath, dir, AllScope())
 	if err != nil {
 		t.Fatalf("inspect: %v", err)
 	}
@@ -813,7 +813,7 @@ func TestInspectRefusesToCreateMissingDatabase(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "vh.db")
 
-	rep, err := Inspect(dbPath, dir)
+	rep, err := Inspect(dbPath, dir, AllScope())
 	if err == nil {
 		t.Fatalf("Inspect on a missing database must fail, got %+v", rep)
 	}
@@ -871,7 +871,7 @@ func TestPurgeAllLeavesFilesItDoesNotOwn(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	insp, err := Inspect(dbPath, dir)
+	insp, err := Inspect(dbPath, dir, AllScope())
 	if err != nil {
 		t.Fatalf("inspect: %v", err)
 	}

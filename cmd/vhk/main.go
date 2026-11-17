@@ -363,51 +363,34 @@ const purgeBoundaryDeleted = "boundary: this command deleted the rows reported a
 const purgeBoundaryNothingDeleted = "boundary: this command deleted no rows and no files: the numbers " +
 	"above describe what this scope holds right now. " + purgeBoundaryOutside
 
-// purgeScope 是这次清空的范围：整库，还是单个 run。
-type purgeScope struct {
-	all   bool
-	runID int64
-}
-
-func (s purgeScope) String() string {
-	if s.all {
+// scopeLabel 是这次清空的范围怎么说给操作者听。
+//
+// 范围本身（store.Scope）与"数什么、删什么"都在 internal/store：这里只负责把它翻译成一行字。
+// 以前这个类型带着 count/purge 两个方法住在本文件里，于是范围的定义有两个入口；现在它只是
+// 一个参数。
+func scopeLabel(sc store.Scope) string {
+	if sc.IsAll() {
 		return "whole database (run + request + finding + finding_event)"
 	}
-	return fmt.Sprintf("run %d only (its requests, findings, finding_events, and the run row)", s.runID)
+	return fmt.Sprintf("run %d only (its requests, findings, finding_events, and the run row)", sc.RunID)
 }
 
-// count 与 purge 走 store 里同一份范围定义（CountRun/CountAll 与 PurgeRun/PurgeAll 共用
-// scopeWhere），所以"计划里说要删的"与"实际删掉的"不可能是两个范围。
-func (s purgeScope) count(db *sql.DB) (map[string]int64, error) {
-	if s.all {
-		return store.CountAll(db)
-	}
-	return store.CountRun(db, s.runID)
-}
-
-func (s purgeScope) purge(db *sql.DB) (store.PurgeReport, error) {
-	if s.all {
-		return store.PurgeAll(db)
-	}
-	return store.PurgeRun(db, s.runID)
-}
-
-// purgeFn 执行一次清空，生产环境就是 scope.purge。
+// purgeFn 执行一次清空，生产环境就是 store.PurgeScope。
 //
 // 留成变量是为了让 CLI 测试能制造"删除已提交、随后测量失败"的情形：行已经没了、不可撤销，
 // 而报告一旦被错误吞掉，操作者就失去了唯一的凭据——这条路径必须由测试驱动，而不是靠读代码。
 // store 内部的尺寸测量在这条包边界之外注入不进来，所以钩子放在这里。
 // 测试不能并行跑（会共享这个变量）。
-var purgeFn = func(db *sql.DB, scope purgeScope) (store.PurgeReport, error) {
-	return scope.purge(db)
-}
+var purgeFn = store.PurgeScope
 
 // runPurge 实现 `vhk purge`：解析范围 → 解析数据目录 → 探测这个库是不是我们的 → 开库 →
 // 报计划 →（-yes 时）删除 → 关库 → 另开连接核对 → 打印。
 //
-// 这个文件里没有一条 SQL：删除与压缩归 internal/store/purge.go，独立核对归 inspect.go，
-// 这里只做 flag 解析、先后顺序和打印。破坏性命令的入口是 CLI 子命令而不是 HTTP 路由：
-// 一个能把取证库清空的动作不该是一个页面能发出来的 URL。
+// 这个文件里没有一条 SQL，**也没有一条验收判据**：删除与压缩归 internal/store/purge.go，
+// 独立核对与"这次清空对不对"归 internal/store/verify.go（容差、"删后这个范围必须为空"、
+// "范围外的行数不许变"、"schema_version 必须活下来"都在那里）。CLI 只做：解析路径、调用、
+// 打印、设退出码。破坏性命令的入口是 CLI 子命令而不是 HTTP 路由：一个能把取证库清空的动作
+// 不该是一个页面能发出来的 URL。
 func runPurge(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("purge", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -452,7 +435,12 @@ func runPurge(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "purge: %v\n", err)
 		return 1
 	}
-	return purgeDataDir(dataDir, purgeScope{all: *all, runID: *runID}, *yes, stdout, stderr)
+	// 上面已经保证 --all 与 --run 恰好给了一个：给了 --run 就是那个批次，否则是整库。
+	sc := store.AllScope()
+	if runSet {
+		sc = store.RunScope(*runID)
+	}
+	return purgeDataDir(dataDir, sc, *yes, stdout, stderr)
 }
 
 // purgeDataDir 是 purge 的序列本身。退出码约定：
@@ -477,7 +465,7 @@ func runPurge(args []string, stdout, stderr io.Writer) int {
 //  4. 打开原件：--yes 走 store.Open（删除需要 secure_delete 等 PRAGMA），计划路径走
 //     store.OpenBare（**不下发任何 PRAGMA**，所以不会改文件头）。走到这里说明库是我们的，
 //     本来就该被打开/清空。
-func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.Writer) int {
+func purgeDataDir(dataDir string, scope store.Scope, yes bool, stdout, stderr io.Writer) int {
 	dbPath := filepath.Join(dataDir, "vh.db")
 	rawDir := filepath.Join(dataDir, "raw")
 	fmt.Fprintf(stdout, "data dir: %s\n", dataDir)
@@ -530,22 +518,21 @@ func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.
 		return 1
 	}
 
-	fmt.Fprintf(stdout, "scope: %s\n", scope)
-	before, err := scope.count(db)
+	fmt.Fprintf(stdout, "scope: %s\n", scopeLabel(scope))
+	before, err := store.CountScope(db, scope)
 	if err != nil {
 		db.Close()
 		fmt.Fprintf(stderr, "purge: %v\n", err)
 		return 1
 	}
-	// 整库基线：核对读的是整库的行数（Inspect 不知道范围），所以"删前 - 删除"里的
-	// "删前"必须是整库的。按 run 清空时，范围内的计数与整库计数根本不是一个数。
-	total := before
-	if !scope.all {
-		if total, err = store.CountAll(db); err != nil {
-			db.Close()
-			fmt.Fprintf(stderr, "purge: %v\n", err)
-			return 1
-		}
+	// 整库基线：独立核对要比的是"范围外的行数有没有变"，所以计划路径与删除路径都要整库数。
+	// 按 run 清空时，范围内的计数与整库计数根本不是一个数（见 store.VerifyReport 的
+	// ComplementUnchanged）。
+	total, err := store.CountScope(db, store.AllScope())
+	if err != nil {
+		db.Close()
+		fmt.Fprintf(stderr, "purge: %v\n", err)
+		return 1
 	}
 	printPlan(stdout, before, sizes, dbPath, rawDir)
 
@@ -553,10 +540,10 @@ func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.
 	//
 	// 以前 `purge --run 999 --yes` 会打一句 "deletions: committed (irreversible)"、一个
 	// "freed bytes" 数字，然后 exit 0——一个脚本没法把它与一次真正的清空区分开。库层面
-	// 仍然是空操作（四张表各删 0 行，见 store.PurgeRun），变的是**呈现与退出码**：
+	// 仍然是空操作（四张表各删 0 行，见 store.PurgeScope），变的是**呈现与退出码**：
 	// 说清不存在，并返回非零。计划路径同样要说，否则"计划里的 0"会被读成"范围是空的"。
-	if !scope.all {
-		exists, err := store.RunExists(db, scope.runID)
+	if !scope.IsAll() {
+		exists, err := store.RunExists(db, scope.RunID)
 		if err != nil {
 			db.Close()
 			fmt.Fprintf(stderr, "purge: %v\n", err)
@@ -564,7 +551,7 @@ func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.
 		}
 		if !exists {
 			closeErr := db.Close()
-			fmt.Fprintf(stdout, "no run with id %d exists in %s: nothing was deleted.\n", scope.runID, dbPath)
+			fmt.Fprintf(stdout, "no run with id %d exists in %s: nothing was deleted.\n", scope.RunID, dbPath)
 			fmt.Fprintln(stdout, purgeBoundaryNothingDeleted)
 			if closeErr != nil {
 				fmt.Fprintf(stderr, "purge: close %s: %v\n", dbPath, closeErr)
@@ -611,24 +598,26 @@ func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.
 		fmt.Fprintf(stderr, "purge: close %s: %v\n", dbPath, closeErr)
 	}
 
-	insp, inspErr := store.Inspect(dbPath, dataDir)
-	if inspErr != nil {
-		// 核对失败也要把已经拿到的部分打出来：Inspect 会带回半份报告，
+	// 判据全在 store.VerifyPurge 里：容差、"删后这个范围必须为空"、"范围外的行数不许变"、
+	// "schema_version 必须活下来"。这里只负责打印与退出码。
+	ver, verErr := store.VerifyPurge(dbPath, dataDir, scope,
+		store.PurgeBaseline{Scope: before, Total: total, Sizes: sizes, FreedMeasured: purgeErr == nil}, rep)
+	if verErr != nil {
+		// 核对失败也要把已经拿到的部分打出来：VerifyPurge 会带回半份报告，
 		// 丢掉它只会让操作者连"删了多少行"都看不见。
-		fmt.Fprintf(stderr, "purge: verification failed: %v\n", inspErr)
-		fmt.Fprintf(stdout, "independent read-back: INCOMPLETE (%v)\n", inspErr)
-		for _, table := range sortedTables(insp.Rows) {
-			fmt.Fprintf(stdout, "  %-14s %d\n", table, insp.Rows[table])
+		fmt.Fprintf(stderr, "purge: verification failed: %v\n", verErr)
+		fmt.Fprintf(stdout, "independent read-back: INCOMPLETE (%v)\n", verErr)
+		for _, tv := range ver.Tables {
+			fmt.Fprintf(stdout, "  %-14s %d\n", tv.Table, tv.TotalNow)
 		}
 		fmt.Fprintln(stdout, purgeBoundaryDeleted)
 		return 1
 	}
 
-	rowsAgree := printReadBack(stdout, insp, total, rep.DeletedRows, dbPath, rawDir)
-	freedAgree := printFreedCrossCheck(stdout, rep, sizes, insp, purgeErr == nil)
+	printVerification(stdout, ver, dbPath, rawDir)
 	fmt.Fprintln(stdout, purgeBoundaryDeleted)
 
-	if purgeErr != nil || closeErr != nil || !rowsAgree || !freedAgree || !rep.Compacted {
+	if purgeErr != nil || closeErr != nil || !ver.OK() {
 		return 1
 	}
 	return 0
@@ -685,82 +674,68 @@ func printPurgeReport(w io.Writer, rep store.PurgeReport, before store.DBSizes, 
 		"(\"the deleted area has been overwritten\") is NOT met.")
 }
 
-// printReadBack 打印独立核对，并回报"自报数与重读结果是否一致"。
+// printVerification 打印 store.VerifyPurge 的结论。
 //
-// 一致性判据是 before - deleted == now：这三个数来自两个不同的观察者（清空进程自报的删除数、
-// 另一个连接重读的行数），对不上就说明其中一个在说谎或者中间有人动了数据。
-// 对不上时把两边的数字都打出来，不做任何"合并"或"修正"。
+// 它只做打印：每一条判据的名字、涉及的数字与结论都来自 VerifyReport 的字段。以前这里自己算
+// before-deleted==now、自己拿 8 KiB 容差比字节数、自己判"meta 不许空"——判定与呈现混在一起，
+// 于是"这次清空到底按什么算数"只能从打印格式里读出来，另一个调用方也无从复用（spec §14 的
+// 「可验证」因此只是 CLI 的一个属性）。现在判据在 internal/store/verify.go，这里只念结果。
 //
-// meta 不在删除范围里，但它必须活着：清空之后 meta 为 0 意味着 schema_version 没了，
-// 下一次 serve 打开的就是一个没有版本的库。这不是"没删 meta"这一句话能盖过去的事，
-// 所以 meta 为 0 直接判核对失败——只管"删掉的表都归零了"而放过它，等于把最贵的一条约束
-// 交给测试去守。
-func printReadBack(w io.Writer, insp store.InspectReport, before, deleted map[string]int64, dbPath, rawDir string) bool {
-	agree := true
+// 两个判据必须分开念（store.VerifyReport 上写着为什么）：这个范围是不是空了、以及范围之外
+// 的行数有没有变。只念前者的话，"删了同样行数的另一个 run"与"删对了"在屏幕上完全一样。
+func printVerification(w io.Writer, ver store.VerifyReport, dbPath, rawDir string) {
 	fmt.Fprintln(w, "independent read-back (a fresh connection opened by path, not the purge handle):")
-	for _, table := range sortedTables(insp.Rows) {
-		was, purged := deleted[table]
-		now := insp.Rows[table]
-		if !purged {
-			if now == 0 && table == "meta" {
-				agree = false
-				fmt.Fprintf(w, "  %-14s now %-7d but meta must never be empty: schema_version is gone: "+
-					"DISAGREEMENT (a later serve would open an unversioned database)\n", table, now)
-				continue
+	for _, tv := range ver.Tables {
+		if !tv.Purged {
+			// meta 是唯一不在删除范围内、却必须活下来的表。
+			switch {
+			case ver.MetaSurvived:
+				fmt.Fprintf(w, "  %-13s now %-6d (never purged), schema_version %q: survived\n",
+					tv.Table, tv.TotalNow, ver.SchemaVersion)
+			case tv.TotalNow == 0:
+				fmt.Fprintf(w, "  %-13s now 0 but meta must never be empty: schema_version is gone: "+
+					"DISAGREEMENT (a later serve would open an unversioned database)\n", tv.Table)
+			default:
+				fmt.Fprintf(w, "  %-13s schema_version reads %q, which is not the version this build writes: "+
+					"DISAGREEMENT (a later serve would refuse this database)\n", tv.Table, ver.SchemaVersion)
 			}
-			fmt.Fprintf(w, "  %-14s now %-7d (never purged)\n", table, now)
 			continue
 		}
-		if want := before[table] - was; want == now {
-			fmt.Fprintf(w, "  %-14s now %-7d = before %d - deleted %d: agree\n", table, now, before[table], was)
-			continue
-		}
-		agree = false
-		fmt.Fprintf(w, "  %-14s now %-7d but before %d - deleted %d = %d: DISAGREEMENT (both numbers printed as they are)\n",
-			table, now, before[table], was, before[table]-was)
+		fmt.Fprintf(w, "  %-13s scope now %-6d = before %d - deleted %d: %s\n", tv.Table, tv.ScopeNow,
+			tv.ScopeBefore, tv.Deleted, agreeText(tv.ScopeNow == 0 && tv.Deleted == tv.ScopeBefore))
+		fmt.Fprintf(w, "  %-13s   outside the scope: before %d, now %d: %s\n", "", tv.ComplementBefore,
+			tv.ComplementNow, agreeText(tv.ComplementBefore == tv.ComplementNow))
 	}
 	fmt.Fprintf(w, "  files: db %d bytes, wal %d bytes, shm %d bytes (stat of %s before this read opened it)\n",
-		insp.DBBytes, insp.WALBytes, insp.SHMBytes, dbPath)
+		ver.DBBytes, ver.WALBytes, ver.SHMBytes, dbPath)
 	switch {
-	case insp.Leftovers == nil:
+	case ver.Leftovers == nil:
 		fmt.Fprintf(w, "  leftovers under %s: none (the directory does not exist)\n", rawDir)
-	case len(insp.Leftovers) == 0:
+	case len(ver.Leftovers) == 0:
 		fmt.Fprintf(w, "  leftovers under %s: none (the directory exists and is empty)\n", rawDir)
 	default:
 		fmt.Fprintf(w, "  leftovers under %s: %s (this command does not delete them)\n",
-			rawDir, strings.Join(insp.Leftovers, ", "))
+			rawDir, strings.Join(ver.Leftovers, ", "))
 	}
-	return agree
+	fmt.Fprintf(w, "verification: this scope is empty: %s; the complement is unchanged: %s; "+
+		"the deleted rows match the plan: %s; schema_version survived: %s\n",
+		agreeText(ver.ScopeEmpty), agreeText(ver.ComplementUnchanged),
+		agreeText(ver.DeletedMatchesPlan), agreeText(ver.MetaSurvived))
+	if ver.FreedChecked {
+		fmt.Fprintf(w, "freed bytes cross-check (db+wal on both sides): purge reported %d, before-after sizes say %d: %s\n",
+			ver.FreedReported, ver.FreedMeasured, agreeText(ver.FreedAgrees))
+	} else {
+		fmt.Fprintln(w, "freed bytes cross-check: skipped, the purge could not measure the database after deleting")
+	}
 }
 
-// printFreedCrossCheck 用两次独立测量（清空前的 os.Stat 与核对时的 os.Stat）算一遍释放量，
-// 与清空进程自报的 FreedBytes 对照。
-//
-// 两边数的是**同一组文件**：db + -wal，不含 -shm。理由是 -shm 只在有连接打开时存在
-// （清空进程量"之后"时它在，核对量的时候库已干净关闭、它已被删），把它算进来会让自报数
-// 天生比核对数多约 32 KiB——那正是上一轮"容差 64 KiB 恰好是偏差的两倍"的来源。
-// 换成同一口径之后，剩下的偏差只可能来自"打开库本身产生的一个 WAL 帧"（实测 4152 字节：
-// WAL 头 + 一帧），所以容差取 8 KiB 就够了，而不是 64 KiB。
-//
-// measured 为 false（清空进程没量到尺寸）时不做对照：0 不是"释放了 0"，
-// 拿它去比只会伪造一个一致或不一致出来。
-func printFreedCrossCheck(w io.Writer, rep store.PurgeReport, before store.DBSizes, insp store.InspectReport, measured bool) bool {
-	if !measured {
-		fmt.Fprintln(w, "freed bytes cross-check: skipped, the purge could not measure the database after deleting")
-		return true
+// agreeText 是判据的两种说法。刻意不用 "OK"/"FAIL" 之外的第三种词：一段核对输出里出现
+// "大概""应该"这类措辞，就等于把判据交回给读的人去猜。
+func agreeText(ok bool) string {
+	if ok {
+		return "agree"
 	}
-	beforeTotal := before.DB + before.WAL
-	afterTotal := insp.DBBytes + insp.WALBytes
-	measuredBytes := beforeTotal - afterTotal
-	fmt.Fprintf(w, "freed bytes cross-check (db+wal on both sides): purge reported %d, before-after sizes say %d "+
-		"(before %d, after %d)\n", rep.FreedBytes, measuredBytes, beforeTotal, afterTotal)
-	const tolerance = 8 << 10
-	if diff := rep.FreedBytes - measuredBytes; diff > tolerance || diff < -tolerance {
-		fmt.Fprintf(w, "  DISAGREEMENT: the two measurements differ by %d bytes, more than the %d byte tolerance "+
-			"for the one WAL frame that opening the database can add\n", diff, tolerance)
-		return false
-	}
-	return true
+	return "DISAGREEMENT (both numbers printed as they are)"
 }
 
 // sortedTables 让打印顺序稳定（map 的遍历顺序是随机的）。

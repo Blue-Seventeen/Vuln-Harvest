@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -71,11 +72,19 @@ func statSize(path string) (int64, error) {
 // 既不读 PurgeReport，也不共享清空期间留下的任何状态。清空进程自报的计数
 // 无论多么自洽，都不能代替这个第二个观察者。
 type InspectReport struct {
-	Rows      map[string]int64
-	DBBytes   int64
-	WALBytes  int64
-	SHMBytes  int64
-	Leftovers []string // <data>/raw 下的直接条目：nil 表示该目录不存在，空切片表示存在但为空
+	// Rows 是整库的行数，每张表一行。
+	Rows map[string]int64
+	// ScopeRows 是**这次清空的范围**内的行数：整库清空时等于 Rows；按 run 清空时只是那个
+	// run 的行。它存在的理由就是"删后的这一半"——只看整库行数的话，"删了同样行数的错误
+	// run"与"删对了"完全同形（见 VerifyReport 里 ScopeEmpty 的注释）。
+	ScopeRows map[string]int64
+	// SchemaVersion 是核对时读回来的 meta.schema_version；空串表示读不到（没有这一行或
+	// 读失败）。它让"schema_version 必须活下来"成为一条可核对的判据，而不是一句注释。
+	SchemaVersion string
+	DBBytes       int64
+	WALBytes      int64
+	SHMBytes      int64
+	Leftovers     []string // <data>/raw 下的直接条目：nil 表示该目录不存在，空切片表示存在但为空
 }
 
 // inspectTables 是要数行的表：四张数据表 + meta。
@@ -84,7 +93,8 @@ type InspectReport struct {
 // "保留"这件事才有独立证据，而不只是靠 PurgeAll 的注释保证。
 var inspectTables = []string{"request", "finding", "finding_event", "run", "meta"}
 
-// Inspect 按路径自己打开数据库，数每张表的行、量三个文件的字节数、列出 <data>/raw 的条目。
+// Inspect 按路径自己打开数据库，数每张表的行（整库与这个范围各一份）、读回 schema_version、
+// 量三个文件的字节数、列出 <data>/raw 的条目。
 //
 // 顺序上的三个要点：
 //   - 先 stat 再打开。SQLite 打开一个不存在的路径会**创建**它，而核对动作不许有副作用：
@@ -93,6 +103,9 @@ var inspectTables = []string{"request", "finding", "finding_event", "run", "meta
 //     脚印"，而不是清空动作留下的那个状态。报出来的数字要描述被核对的对象，不是核对者。
 //   - 行数在打开之后数（那是唯一的读法）。于是报告里"文件多大"与"有多少行"来自同一次
 //     短窗口内的两次观察——它们属于同一个瞬间，不会出现"文件是清空前的、行是清空后的"。
+//
+// sc 只影响 ScopeRows：整库清空时它是 Rows 的副本（范围就是整库），按 run 清空时它是那个
+// run 的四张表行数。范围映射与删除共用 scopeWhere，所以"数的是不是删的那个范围"不需要再论证。
 //
 // 连接用 openWithoutPragmas：不带任何连接级 PRAGMA，所以核对不会把老库的日志模式改掉。
 //
@@ -103,7 +116,10 @@ var inspectTables = []string{"request", "finding", "finding_event", "run", "meta
 //
 // 出错时返回一份已经填好的报告加错误：调用方可以把已经拿到的行数打出来，
 // 不必因为"残留列不出来"就丢掉"行数是多少"这个已经获得的证据。
-func Inspect(dbPath, dataDir string) (InspectReport, error) {
+func Inspect(dbPath, dataDir string, sc Scope) (InspectReport, error) {
+	if err := sc.validate(); err != nil {
+		return InspectReport{}, fmt.Errorf("inspect: %w", err)
+	}
 	info, err := os.Stat(dbPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -127,10 +143,11 @@ func Inspect(dbPath, dataDir string) (InspectReport, error) {
 	defer db.Close()
 
 	rep := InspectReport{
-		Rows:     make(map[string]int64, len(inspectTables)),
-		DBBytes:  sizes.DB,
-		WALBytes: sizes.WAL,
-		SHMBytes: sizes.SHM,
+		Rows:      make(map[string]int64, len(inspectTables)),
+		ScopeRows: make(map[string]int64, len(purgeTableOrder)),
+		DBBytes:   sizes.DB,
+		WALBytes:  sizes.WAL,
+		SHMBytes:  sizes.SHM,
 	}
 	for _, table := range inspectTables {
 		var n int64
@@ -138,6 +155,24 @@ func Inspect(dbPath, dataDir string) (InspectReport, error) {
 			return rep, fmt.Errorf("inspect: count %s: %w", table, err)
 		}
 		rep.Rows[table] = n
+	}
+	// 范围内的行数走与删除同一份范围定义（scopeWhere）；meta 没有范围，不在其中。
+	for _, table := range purgeTableOrder {
+		where, args := scopeWhere(table, sc.RunID)
+		var n int64
+		if err := db.QueryRow("SELECT COUNT(*) FROM "+table+where, args...).Scan(&n); err != nil {
+			return rep, fmt.Errorf("inspect: count %s in scope: %w", table, err)
+		}
+		rep.ScopeRows[table] = n
+	}
+	var version sql.NullString
+	if err := db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return rep, fmt.Errorf("inspect: read schema_version: %w", err)
+		}
+		// 没有这一行不是读失败：正是"schema_version 不见了"，由 VerifyPurge 判为失败。
+	} else if version.Valid {
+		rep.SchemaVersion = version.String
 	}
 
 	leftovers, err := rawLeftovers(dataDir)

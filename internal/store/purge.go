@@ -50,6 +50,9 @@ func durableBytes(s DBSizes) int64 { return s.DB + s.WAL }
 
 // PurgeRun 删除某个 run 及其全部下级数据：finding_event → finding → request → run。
 //
+// 它是 PurgeScope(RunScope(id)) 的具名形式（供"范围已经是这个 run"的调用方用）。范围定义的
+// 唯一实现是 scopeWhere，本函数与 PurgeScope 都在它上面。
+//
 // runID 不存在时不算错误：四张表都删 0 行，报告如实写 0。这是**库层面**的决定：清空命令要能
 // 被重复执行，而"这个 id 已经没有数据可删"与"这次删除失败"是两件事。
 //
@@ -61,7 +64,7 @@ func PurgeRun(db *sql.DB, runID int64) (PurgeReport, error) {
 	if runID <= 0 {
 		return PurgeReport{}, fmt.Errorf("purge run: run id must be positive, got %d", runID)
 	}
-	return purge(db, runID)
+	return PurgeScope(db, RunScope(runID))
 }
 
 // PurgeAll 清空四张数据表，保留 meta（见 purgeTableOrder）。
@@ -74,7 +77,7 @@ func PurgeRun(db *sql.DB, runID int64) (PurgeReport, error) {
 // 留着它的后果是清空之后 id 继续往前走，而不是从 1 重新发号。这比"顺手清掉它"更安全：
 // 复用旧的 run id 会让旧报告里的 run_id 指向一个完全不同的批次。
 func PurgeAll(db *sql.DB) (PurgeReport, error) {
-	return purge(db, 0)
+	return PurgeScope(db, AllScope())
 }
 
 // CountRun 数出某个 run 范围下四张表各有多少行，不动任何数据。
@@ -83,11 +86,11 @@ func CountRun(db *sql.DB, runID int64) (map[string]int64, error) {
 	if runID <= 0 {
 		return nil, fmt.Errorf("count run: run id must be positive, got %d", runID)
 	}
-	return countScoped(db, runID)
+	return CountScope(db, RunScope(runID))
 }
 
 // CountAll 数出整库四张表的行数，不动任何数据。
-func CountAll(db *sql.DB) (map[string]int64, error) { return countScoped(db, 0) }
+func CountAll(db *sql.DB) (map[string]int64, error) { return CountScope(db, AllScope()) }
 
 // measureFiles 量出主库文件与两个伴生文件的尺寸（PRAGMA database_list → FileSizes）。
 //

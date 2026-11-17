@@ -89,9 +89,12 @@ func runPurgeCLI(t *testing.T, args ...string) (code int, stdout, stderr string)
 }
 
 // inspectRows 用 store 的独立核对读一遍当前库，供断言"数据到底还在不在"。
+//
+// 范围用整库：这些用例断言的是"库里还剩几行"，那是整库的问题（范围只是核对的一个维度，
+// 见 store.VerifyReport 的 ScopeEmpty）。
 func inspectRows(t *testing.T, dir string) store.InspectReport {
 	t.Helper()
-	rep, err := store.Inspect(filepath.Join(dir, "vh.db"), dir)
+	rep, err := store.Inspect(filepath.Join(dir, "vh.db"), dir, store.AllScope())
 	if err != nil {
 		t.Fatalf("inspect: %v", err)
 	}
@@ -149,8 +152,8 @@ func TestPurgeReportsAFailedCompactionAsAFailedDestruction(t *testing.T) {
 	seedCLIDB(t, dir, 2)
 
 	orig := purgeFn
-	purgeFn = func(db *sql.DB, scope purgeScope) (store.PurgeReport, error) {
-		rep, err := scope.purge(db)
+	purgeFn = func(db *sql.DB, scope store.Scope) (store.PurgeReport, error) {
+		rep, err := store.PurgeScope(db, scope)
 		if err != nil {
 			return rep, err
 		}
@@ -315,6 +318,62 @@ func TestPurgeRunScopeDeletesOnlyThatRun(t *testing.T) {
 	}
 }
 
+// TestPurgeVerificationSeparatesScopeEmptyFromComplement 钉住"核对说了两件不同的事"。
+//
+// 一次正确的 --run 清空，两件都必须 agree：这个范围空了、范围之外的行数没变。
+//
+// 第二半是重点：注入一次**删错 run** 的清空（计划说 run 1、实际删了 run 2，两批行数相同，
+// 所以"删了多少行"照样对得上），核对必须以两句话分别指出问题——而且退出码非零。一个只有
+// "before - deleted == now" 的判据在这里会打出一份成功形状的输出。
+func TestPurgeVerificationSeparatesScopeEmptyFromComplement(t *testing.T) {
+	// 1) 正确的范围：两句话都 agree。
+	dir := t.TempDir()
+	withDataDir(t, dir)
+	seedCLIDB(t, dir, 2)
+	code, stdout, stderr := runPurgeCLI(t, "--run", "1", "--yes")
+	if code != 0 {
+		t.Fatalf("purge --run 1 --yes exit = %d (stdout %q, stderr %q)", code, stdout, stderr)
+	}
+	for _, want := range []string{
+		"this scope is empty: agree",
+		"the complement is unchanged: agree",
+		"the deleted rows match the plan: agree",
+		"schema_version survived: agree",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("the verification does not say %q:\n%s", want, stdout)
+		}
+	}
+
+	// 2) 删错范围、行数却一样：两句都要 DISAGREEMENT，退出码非零。
+	wrongDir := t.TempDir()
+	withDataDir(t, wrongDir)
+	seedCLIDB(t, wrongDir, 2)
+	orig := purgeFn
+	purgeFn = func(db *sql.DB, scope store.Scope) (store.PurgeReport, error) {
+		// 注入：不管调用方说的是哪个范围，删另一个（行数相同的那一批）。
+		return store.PurgeScope(db, store.RunScope(scope.RunID+1))
+	}
+	t.Cleanup(func() { purgeFn = orig })
+
+	code, wrongOut, _ := runPurgeCLI(t, "--run", "1", "--yes")
+	if code == 0 {
+		t.Fatalf("a purge of the wrong run was confirmed:\n%s", wrongOut)
+	}
+	for _, want := range []string{
+		"this scope is empty: DISAGREEMENT",
+		"the complement is unchanged: DISAGREEMENT",
+	} {
+		if !strings.Contains(wrongOut, want) {
+			t.Fatalf("the verification does not say %q after the wrong run was purged:\n%s", want, wrongOut)
+		}
+	}
+	// 计划里的行数没有被改写："删了 1 行"仍然成立，错的是那一行属于谁。
+	if !strings.Contains(wrongOut, "the deleted rows match the plan: agree") {
+		t.Fatalf("the injected purge deleted the same number of rows, so that criterion must still agree:\n%s", wrongOut)
+	}
+}
+
 // TestPurgeOutputMakesNoUnrecoverabilityClaim 是措辞的机械守卫：
 // 设计与全局约束都禁止"彻底/不可恢复/无残留"这类承诺——本产品没有能力为操作系统层面的
 // 副本（卷影、USN、杀软隔离区、页面文件、SSD 磨损均衡）作任何保证。
@@ -381,8 +440,8 @@ func TestPurgePrintsCommittedCountsWhenPurgeFailsAfterCommit(t *testing.T) {
 	seedCLIDB(t, dir, 3)
 
 	orig := purgeFn
-	purgeFn = func(db *sql.DB, scope purgeScope) (store.PurgeReport, error) {
-		rep, err := scope.purge(db)
+	purgeFn = func(db *sql.DB, scope store.Scope) (store.PurgeReport, error) {
+		rep, err := store.PurgeScope(db, scope)
 		if err != nil {
 			return rep, err
 		}
@@ -517,8 +576,8 @@ func TestPurgeVerificationFailsWhenSchemaVersionDisappearsDuringThePurge(t *test
 	seedCLIDB(t, dir, 1)
 
 	orig := purgeFn
-	purgeFn = func(db *sql.DB, scope purgeScope) (store.PurgeReport, error) {
-		rep, err := scope.purge(db)
+	purgeFn = func(db *sql.DB, scope store.Scope) (store.PurgeReport, error) {
+		rep, err := store.PurgeScope(db, scope)
 		if err != nil {
 			return rep, err
 		}
