@@ -330,7 +330,14 @@ func TestRequireSchemaAt(t *testing.T) {
 	}
 
 	// 反例二：有表，但不是我们的（别人的 sqlite 库）。
+	//
+	// 文件先凭空建出来：openWithoutPragmas 的 DSN 是 file:…?mode=rw，它按契约**不创建**库，
+	// 所以夹具必须自己把文件放好（一个 0 字节文件会被 SQLite 当成空白库，随后的 CREATE TABLE
+	// 把它写成真正的库）。
 	foreignPath := filepath.Join(t.TempDir(), "foreign.db")
+	if err := os.WriteFile(foreignPath, nil, 0o600); err != nil {
+		t.Fatalf("materialise the foreign database: %v", err)
+	}
 	foreignDB, err := openWithoutPragmas(foreignPath)
 	if err != nil {
 		t.Fatalf("open foreign: %v", err)
@@ -382,7 +389,11 @@ func TestRequireSchemaAt(t *testing.T) {
 // 而不是"读回来的日志模式还是 delete"——后者只能证明某一条连接看到了什么。
 func TestRequireSchemaAtLeavesTheDatabaseAlone(t *testing.T) {
 	// 回滚日志模式的"别人的库"：最容易被顺手改成 WAL 的那一种。
+	// 文件先凭空建出来（openWithoutPragmas 的 mode=rw 不创建库）。
 	foreignPath := filepath.Join(t.TempDir(), "theirs.db")
+	if err := os.WriteFile(foreignPath, nil, 0o600); err != nil {
+		t.Fatalf("materialise the foreign database: %v", err)
+	}
 	foreignDB, err := openWithoutPragmas(foreignPath)
 	if err != nil {
 		t.Fatalf("open: %v", err)
@@ -620,14 +631,14 @@ func TestImmutableDSNWouldReadAStaleDatabase(t *testing.T) {
 // 下面三条把"快路只在没有伴生文件时成立"从注释变成测试。它们看的不只是结论，还有**结论是怎么
 // 得出的**：给 probeRoute 装一个记录器，断言这次探测实际走了哪条路。
 
-// routeRecorder 装上 probeRoute / probeAfterRead 钩子，测试结束时（t.Cleanup）恢复成 nil，
-// 所以别的用例不会被这两个钩子影响。
+// routeRecorder 装上 probeRoute / probeAfterRead / probeBetweenCopies 钩子，测试结束时
+// （t.Cleanup）恢复成 nil，所以别的用例不会被这些钩子影响。
 func routeRecorder(t *testing.T) *[]string {
 	t.Helper()
 	routes := new([]string)
-	oldRoute, oldAfter := probeRoute, probeAfterRead
+	oldRoute, oldAfter, oldBetween := probeRoute, probeAfterRead, probeBetweenCopies
 	probeRoute = func(route string) { *routes = append(*routes, route) }
-	t.Cleanup(func() { probeRoute, probeAfterRead = oldRoute, oldAfter })
+	t.Cleanup(func() { probeRoute, probeAfterRead, probeBetweenCopies = oldRoute, oldAfter, oldBetween })
 	return routes
 }
 
@@ -862,5 +873,172 @@ func assertNoSidecars(t *testing.T, dbPath string) {
 			t.Errorf("%s exists after the probe (stat error: %v); a read-only-intent probe must not create files",
 				dbPath+suffix, err)
 		}
+	}
+}
+
+// checkpointInPlace 在**被探测的那个文件**上跑一次 wal_checkpoint(TRUNCATE)，并且**保持那条
+// 连接打开**。
+//
+// 这是评审把 85–145 ms 的窗口填满时的那种写者：checkpoint 把 -wal 里的页折回主库（主库内容
+// 变了），而连接还开着时 -wal 留在磁盘上、被截成 0 字节。于是"复制主库"发生在 checkpoint 之前、
+// "复制伴生文件"发生在之后，副本 = 旧主库 + 一个空的 -wal —— 既不是 before 也不是 after。
+func checkpointInPlace(t *testing.T, dbPath string) *sql.DB {
+	t.Helper()
+	conn, err := Open(dbPath)
+	if err != nil {
+		t.Errorf("the intruder connection could not open: %v", err)
+		return nil
+	}
+	var busy, log, done int64
+	if err := conn.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &log, &done); err != nil {
+		t.Errorf("the intruder could not checkpoint: %v", err)
+	}
+	if busy != 0 {
+		t.Errorf("the fixture could not checkpoint (busy=%d log=%d done=%d)", busy, log, done)
+	}
+	return conn
+}
+
+// TestProbeSchemaCopyRefusesAMixedState 是"副本必须对应一个状态"的判据。
+//
+// 手法：复制主库之后、复制伴生文件之前（probeBetweenCopies 钩子），在被探测的文件上落一次
+// wal_checkpoint(TRUNCATE)。副本于是变成"主库是 checkpoint 之前的、伴生文件是之后的"——
+// 一份**既不是 before 也不是 after** 的数据库：形状 D（主库 v1、-wal 里 version=0）在它上面
+// 读到 v1 并被**接受**，而真状态是拒绝。
+//
+// 判据：探测必须给出**真状态**的判决（拒绝，并点名版本 0），而不是那份混合副本的判决。
+//
+// 变异（把 probeOneCopy 里"再快照一次 + 比较"那一段删掉，即"复制完就探测"）：第一次尝试的
+// 混合副本会被接受，本用例红。
+func TestProbeSchemaCopyRefusesAMixedState(t *testing.T) {
+	routes := routeRecorder(t)
+	dbPath := filepath.Join(t.TempDir(), "vh.db")
+	buildShapeD(t, dbPath) // 主库 v1，-wal 里是一条尚未 checkpoint 的 version=0
+	if _, err := os.Stat(dbPath + "-wal"); err != nil {
+		t.Fatalf("fixture: the pending -wal is missing (%v)", err)
+	}
+
+	injected := 0
+	var intruder *sql.DB
+	probeBetweenCopies = func() {
+		injected++
+		if injected == 1 {
+			intruder = checkpointInPlace(t, dbPath)
+		}
+	}
+	t.Cleanup(func() {
+		if intruder != nil {
+			intruder.Close()
+		}
+	})
+
+	err := ProbeSchemaWithoutWriting(dbPath)
+	if err == nil {
+		t.Fatalf("the probe accepted a verdict taken from a copy that never corresponded to one " +
+			"state: the file's real state is schema_version 0, which this build must refuse")
+	}
+	if !strings.Contains(err.Error(), `"0"`) {
+		t.Fatalf("the refusal must come from the settled state (version 0), got %v", err)
+	}
+	if injected < 2 {
+		t.Fatalf("the mixed copy was not abandoned: the probe made %d copy attempt(s)", injected)
+	}
+	if want := []string{"copy"}; len(*routes) != 1 || (*routes)[0] != want[0] {
+		t.Fatalf("routes = %v, want %v", *routes, want)
+	}
+	// 改了文件的是夹具自己；探测本身仍然不写。这里只断言探测没有额外留下伴生文件之外的东西。
+	if _, err := os.Stat(dbPath); err != nil {
+		t.Fatalf("the database file disappeared: %v", err)
+	}
+}
+
+// TestConditionalProbeNoticesAWriteThatLeavesNoSidecar 是快路复查的判据（Condition 1 的第二半）。
+//
+// 以前复查只看"有没有伴生文件"。一个**开→写→关**在窗口内完成的写者留下的不是 -wal 而是
+// "没有 -wal"：SQLite 在最后一条连接关闭时把 WAL 折回主库并删掉 -wal/-shm。于是那次过期的
+// 判决被留下来——主库已经变成 version=0，而判决还是"接受"。
+//
+// 判据：复查比的是主库与三个伴生文件的尺寸/mtime/身份，所以这次写必须让快路的判决作废，
+// 改在副本上重做，最终结论是拒绝。
+//
+// 变异（把复查改回 sidecars(dbPath) 的"有没有伴生文件"）：写完之后旁边什么都没有，快路的
+// "接受"被原样返回，本用例红。
+func TestConditionalProbeNoticesAWriteThatLeavesNoSidecar(t *testing.T) {
+	routes := routeRecorder(t)
+
+	dbPath := filepath.Join(t.TempDir(), "vh.db")
+	copyMainOnly(t, newCleanDB(t), dbPath) // 合法的 v1、干净关闭、旁边没有伴生文件
+	if present, err := sidecars(dbPath); err != nil || len(present) != 0 {
+		t.Fatalf("the fixture must start with no sidecars (present=%v err=%v)", present, err)
+	}
+
+	probeAfterRead = func() {
+		conn, err := Open(dbPath)
+		if err != nil {
+			t.Errorf("the intruder connection could not open: %v", err)
+			return
+		}
+		if _, err := conn.Exec(`UPDATE meta SET value='0' WHERE key='schema_version'`); err != nil {
+			t.Errorf("the intruder could not downgrade the version: %v", err)
+		}
+		// 关库：WAL 被折回主库，-wal/-shm 被删掉。复查时一个伴生文件都看不到。
+		if err := conn.Close(); err != nil {
+			t.Errorf("the intruder could not close: %v", err)
+		}
+	}
+	t.Cleanup(func() { probeAfterRead = nil })
+
+	err := ProbeSchemaWithoutWriting(dbPath)
+	if err == nil {
+		t.Fatal("the verdict formed before a complete open-write-close must be discarded: the committed " +
+			"schema_version is now 0, so the answer is a refusal")
+	}
+	if !strings.Contains(err.Error(), `"0"`) {
+		t.Fatalf("the final refusal must come from the settled state and quote version 0, got %v", err)
+	}
+	want := []string{"immutable", "copy after an immutable read"}
+	if len(*routes) != len(want) || (*routes)[0] != want[0] || (*routes)[1] != want[1] {
+		t.Fatalf("expected the probe to abandon the immutable verdict and redo the check on a copy, "+
+			"routes = %v", *routes)
+	}
+}
+
+// TestConditionalProbeResolvesSymlinksBeforeLookingForSidecars 钉住"伴生文件按名字找"的另一半。
+//
+// 一个名字是指向 vh.db 的符号链接时，它旁边并没有 link.db-wal：同一份文件因此在两个名字下
+// 走两条不同的探测路（真名走复制、链接名走 immutable 快路），而两条路对同一个状态的判决可以
+// 相反——形状 D 下真名拒绝、链接名接受。现在两个名字都先解析成真实路径，所以都走复制、都拒绝。
+//
+// 变异（去掉 resolveProbeTarget）：链接名走 immutable、读到主库里的 v1 并接受，本用例红。
+func TestConditionalProbeResolvesSymlinksBeforeLookingForSidecars(t *testing.T) {
+	routes := routeRecorder(t)
+	dir := t.TempDir()
+	realPath := filepath.Join(dir, "vh.db")
+	buildShapeD(t, realPath) // 主库 v1，-wal 里 version=0：真状态是拒绝
+
+	linkPath := filepath.Join(dir, "link.db")
+	if err := os.Symlink(realPath, linkPath); err != nil {
+		t.Skipf("this machine cannot create a symlink (%v); the sidecar-name rule stays unproved here", err)
+	}
+
+	for _, path := range []string{realPath, linkPath} {
+		err := ProbeSchemaWithoutWriting(path)
+		if err == nil {
+			t.Fatalf("%s: accepted a database whose committed schema_version is 0 (the -wal says so); "+
+				"a symlink must not send the probe down the fast path", path)
+		}
+		if !strings.Contains(err.Error(), `"0"`) {
+			t.Fatalf("%s: the refusal must quote version 0, got %v", path, err)
+		}
+	}
+	// 两个名字都必须走复制：链接背后那份文件的 -wal 只有解析之后才看得见。
+	for i, route := range *routes {
+		if route != "copy" {
+			t.Fatalf("probe %d took the %q route; with a -wal present both names must copy, routes = %v",
+				i, route, *routes)
+		}
+	}
+	if len(*routes) != 2 {
+		t.Fatalf("routes = %v, want two copy probes (one per name)", *routes)
 	}
 }

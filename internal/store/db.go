@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"database/sql"
 	_ "embed"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -187,15 +189,25 @@ func RequireSchemaAt(dbPath string) error {
 //     SQLite 把 immutable=1 当作"这个文件不会变"：不加锁、不做日志/WAL 恢复、不写主库，
 //     也不写伴生文件。没有伴生文件时，主库文件就是已提交状态的全部，所以这条路读到的就是
 //     真状态；而一旦有 -wal，它就是**过期**的读法（见下面的表格）。
-//  2. **慢路**（有伴生文件、或 stat 出错、或快路之后又冒出了伴生文件）：ProbeSchemaOnCopy，
+//  2. **慢路**（有伴生文件、或 stat 出错、或快路读过之后这个库变了）：ProbeSchemaOnCopy，
 //     把库与伴生文件复制到临时目录再探测。它读得到 WAL，也不碰原件。
+//
+// 两条路都会先解析符号链接（见 resolveProbeTarget）：伴生文件是按名字找的，一个指向 vh.db
+// 的链接旁边并没有 link.db-wal，不解析就会让同一份文件在两个名字下走两条不同的路。
 //
 // # 判决要做两次，而且第二次必须赢
 //
-// 快路的正确性依赖"探测期间没有人写"。SQLite 的写者会先建 -wal，所以"探测之后再看一眼
-// 伴生文件"就是那段窗口的观察点。只要第二次 stat 看到任何伴生文件（或它本身报错），
-// **第一次的判决整体作废**：不合并、不"大体相信"，而是在副本上重做一次，并且只采用副本的
-// 结论。在变化的文件上得出的结论不是结论。
+// 快路的正确性依赖"探测期间没有人写"。写者不一定留下伴生文件：一个"开→写→关"在窗口内
+// 完成时，SQLite 会在关库时把 WAL 折回主库并删掉 -wal/-shm，于是复查时旁边一个伴生文件都
+// 没有——只看"有没有伴生文件"的判据会把那次过期的判决留下来。所以复查比的是主库与三个
+// 伴生文件的**尺寸、mtime、身份（os.SameFile）与头部的 100 个字节**（见 probeFileState：
+// 实测发现 mtime 在这里根本不动，头部里的 change counter 才是承重的那个信号）。任何一项
+// 变了（或读不出来），**第一次的判决整体作废**：不合并、不"大体相信"，而是在副本上重做一次，
+// 并且只采用副本的结论。在变化的文件上得出的结论不是结论。
+//
+// 这条判据的边界：它比较的是文件元数据与头部，不是全文。一个写者若只改了正文深处、而头部
+// 的计数器与元数据都没动（非 SQLite 的改写就是这样），这里看不出来。要关掉那个洞需要数据库
+// 级的锁或快照，M1 不做，也不声称做了。
 //
 // 于是同一个库在同一条命令里可能被探测两次（先 immutable、再复制）。这是刻意的，也是这条
 // 路径唯一的额外开销；目的就是"快"永远不参与最终判决。
@@ -216,33 +228,209 @@ func RequireSchemaAt(dbPath string) error {
 // **复制整库 464 ms**。所以快路把常见情形从 464 ms 降到 2.5 ms，而这笔省下来的钱由上面的
 // 两次判决守着。
 func ProbeSchemaWithoutWriting(dbPath string) error {
-	present, err := sidecars(dbPath)
-	if err != nil || len(present) > 0 {
-		// 不确定，或者已知有伴生文件：走向慢而确定的那一边。
-		reportProbeRoute("copy")
-		return ProbeSchemaOnCopy(dbPath)
+	target, err := resolveProbeTarget(dbPath)
+	if err != nil {
+		return err
 	}
 
-	fastErr := requireSchemaImmutable(dbPath)
+	// 快路的判决要能作废，就必须知道"读之前它长什么样"，所以这份快照先取。
+	before, err := snapshotProbeFiles(target)
+	if err != nil || before.anySidecar() {
+		// 不确定，或者已知有伴生文件：走向慢而确定的那一边。
+		reportProbeRoute("copy")
+		return ProbeSchemaOnCopy(target)
+	}
+
+	fastErr := requireSchemaImmutable(target)
 	reportProbeRoute("immutable")
 	if probeAfterRead != nil {
 		probeAfterRead()
 	}
-	after, err := sidecars(dbPath)
-	if err != nil || len(after) > 0 {
-		// 快路读过之后才冒出来的伴生文件：那次判决作废，重来一次（这次在副本上）。
+	after, err := snapshotProbeFiles(target)
+	if err != nil || !before.sameAs(after) {
+		// 快路读过之后这个库变了（或读不出状态）：那次判决作废，重来一次（这次在副本上）。
 		// 同一个库因此在同一条命令里被探测两次——刻意如此，见上面"判决要做两次"。
 		reportProbeRoute("copy after an immutable read")
-		return ProbeSchemaOnCopy(dbPath)
+		return ProbeSchemaOnCopy(target)
 	}
 	return fastErr
+}
+
+// resolveProbeTarget 把符号链接解析成真实路径，供一切按**名字**找文件的地方使用。
+//
+// 伴生文件的名字是 `<db>-wal` / `<db>-shm` / `<db>-journal`。一个名字是 vh.db 的符号链接
+// 旁边并没有 `link-wal`，于是同一份文件在两个名字下会走两条不同的探测路（真名走复制、链接名
+// 走 immutable 快路），而两条路对同一个状态的判决可以相反（形状 D：主库 v1、-wal 里
+// version=0 → 真名拒绝、链接名接受）。实测过这个形状。
+//
+// 解析之后两个名字看同一组文件。**剩下的边界：硬链接解析不出来**——两个硬链接名在文件系统
+// 里彼此无关，EvalSymlinks 对它们原样返回；被硬链接过的库仍可能因为"从哪个名字问"而得到不同
+// 的判决。要关掉它得靠文件身份反查目录（Windows 上没有便宜的做法），M1 不做，也不声称做了。
+//
+// 错误消息里点名的是解析后的真实路径：那是操作者能照着处理的那个文件。
+func resolveProbeTarget(dbPath string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(dbPath)
+	if err != nil {
+		return "", fmt.Errorf("probe %s: resolve the real path (symlinks are followed before the "+
+			"sidecar files are looked up): %w", dbPath, err)
+	}
+	return resolved, nil
+}
+
+// probeFileSuffixes 是探测要看的那组文件：主库 + 三个伴生文件。伴生文件的清单只有这一份，
+// sidecars 也从它派生。
+var probeFileSuffixes = []string{"", "-wal", "-shm", "-journal"}
+
+// probeFileState 是一个文件在某一刻的样子：存在与否、尺寸、mtime、身份，以及**头部的字节**。
+//
+// 四样都要比，而且第五样（头部）不是锦上添花：
+//
+//   - 只看"在不在"会漏掉"开→写→关"——关库时 SQLite 把 WAL 折回主库**并删掉** -wal/-shm，
+//     复查时旁边一个伴生文件都没有，而主库已经换了内容；
+//   - 只看尺寸会漏掉同尺寸改写（实测：53248 字节的库改一行，尺寸不变）；
+//   - 不看身份会让"被换成另一个文件"看起来像一次修改（os.SameFile 比卷号 + 文件索引）；
+//   - **只看 mtime 在本平台上不够**：实测一个开着→写→关的写者把 WAL 折回主库之后，文件内容
+//     的 sha256 变了、-wal/-shm 消失了，而 os.Stat 读到的 LastWriteTime 与写入前**完全一样**
+//     （2 秒后再看仍然一样）。NTFS 的 LastWriteTime 由缓存管理器延迟更新，GetFileAttributesEx
+//     读到的是旧值。所以判据里必须有内容层面的东西。
+//
+// 头部那 100 字节就是那个"内容层面的东西"，它廉价且够用：SQLite 的头部里 offset 24 是
+// file change counter（每次把改动写进主库时递增），offset 92 是 version-valid-for。一次提交
+// 只要落了主库，这两个计数器就变；而**只看主库**（快路）本来就是这条判据的语境。它不是哈希：
+// 一次不碰头部的、非 SQLite 的改写看不出来——这条边界写在 ProbeSchemaWithoutWriting 上。
+type probeFileState struct {
+	present bool
+	size    int64
+	mod     time.Time
+	info    os.FileInfo
+	head    []byte
+}
+
+// probeHeadBytes 是进入状态比较的头部字节数。SQLite 的头部是 100 字节，计数器都在里面。
+const probeHeadBytes = 100
+
+// sameAs 报告两个状态是不是同一个文件的同一个版本。
+func (s probeFileState) sameAs(o probeFileState) bool {
+	if s.present != o.present {
+		return false
+	}
+	if !s.present {
+		return true
+	}
+	return s.size == o.size && s.mod.Equal(o.mod) && bytes.Equal(s.head, o.head) && os.SameFile(s.info, o.info)
+}
+
+// probeSnapshot 是这组文件在同一瞬间的四个状态，顺序与 probeFileSuffixes 一一对应。
+type probeSnapshot []probeFileState
+
+// snapshotProbeFiles 依次读取主库与三个伴生文件的状态；不存在的记成 present=false。
+// 任何 stat/读取错误都返回它，由调用方当作"不确定"处理（走向复制）。
+func snapshotProbeFiles(target string) (probeSnapshot, error) {
+	snap := make(probeSnapshot, 0, len(probeFileSuffixes))
+	for _, suffix := range probeFileSuffixes {
+		path := target + suffix
+		info, err := os.Stat(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				snap = append(snap, probeFileState{})
+				continue
+			}
+			return nil, fmt.Errorf("stat %s: %w", path, err)
+		}
+		// 目录（例如有人把 vh.db-wal 做成了一个目录）只记元数据，不去读头部：读它必然失败，
+		// 而那条失败会盖掉真正有用的那条错误——"复制不出来，因此拒绝打开原件"。目录会在
+		// 复制那一步以一个明确的错误被拒绝。
+		var head []byte
+		if info.Mode().IsRegular() {
+			head, err = readHead(path)
+			if err != nil {
+				return nil, fmt.Errorf("read the first %d bytes of %s: %w", probeHeadBytes, path, err)
+			}
+		}
+		snap = append(snap, probeFileState{
+			present: true, size: info.Size(), mod: info.ModTime(), info: info, head: head,
+		})
+	}
+	return snap, nil
+}
+
+// readHead 读一个文件的前 probeHeadBytes 个字节（不足就返回全部）。它不是"打开数据库"：
+// 只是一次普通文件读，不经过 SQLite。
+func readHead(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, probeHeadBytes)
+	n, err := f.ReadAt(buf, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	return buf[:n], nil
+}
+
+// anySidecar 报告三个伴生文件里有没有任何一个存在。
+func (s probeSnapshot) anySidecar() bool {
+	for i := 1; i < len(s); i++ {
+		if s[i].present {
+			return true
+		}
+	}
+	return false
+}
+
+// sameAs 报告两份快照是不是同一个状态。
+func (s probeSnapshot) sameAs(o probeSnapshot) bool {
+	if len(s) != len(o) {
+		return false
+	}
+	for i := range s {
+		if !s[i].sameAs(o[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// difference 说出两份快照差在哪一项（相同时返回空串）。它只报文件名后缀与数字，不报路径：
+// 调用方已经在那条消息里点名了库。
+func (s probeSnapshot) difference(o probeSnapshot) string {
+	if len(s) != len(o) {
+		return "the set of files around the database changed"
+	}
+	for i, suffix := range probeFileSuffixes {
+		name := "vh.db" + suffix
+		a, b := s[i], o[i]
+		switch {
+		case a.present && !b.present:
+			return name + " went away"
+		case !a.present && b.present:
+			return name + " appeared"
+		case a.present && b.present:
+			if a.size != b.size {
+				return fmt.Sprintf("%s changed size (%d -> %d bytes)", name, a.size, b.size)
+			}
+			if !bytes.Equal(a.head, b.head) {
+				return name + " changed content (its first bytes differ)"
+			}
+			if !a.mod.Equal(b.mod) {
+				return fmt.Sprintf("%s was modified (%s -> %s)", name,
+					a.mod.UTC().Format(time.RFC3339Nano), b.mod.UTC().Format(time.RFC3339Nano))
+			}
+			if !os.SameFile(a.info, b.info) {
+				return name + " was replaced by a different file"
+			}
+		}
+	}
+	return ""
 }
 
 // sidecars 报告 <db> 旁边存在哪些伴生文件。任何 stat 错误都返回它，由调用方当作"不确定"
 // 处理（走向复制，而不是快路）。
 func sidecars(dbPath string) ([]string, error) {
 	var present []string
-	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+	for _, suffix := range probeFileSuffixes[1:] {
 		p := dbPath + suffix
 		switch _, err := os.Stat(p); {
 		case err == nil:
@@ -255,11 +443,15 @@ func sidecars(dbPath string) ([]string, error) {
 	return present, nil
 }
 
-// 两个只在测试里赋值的钩子；生产路径上它们是 nil，代价是两次 nil 判断。
+// 三个只在测试里赋值的钩子；生产路径上它们是 nil，代价是三次 nil 判断。
 var (
-	// probeAfterRead 在 immutable 读完、第二次 stat 之前调用一次：测试用它在那段窗口里
-	// 制造"有人在写"，从而逼出"判决作废、重来一次"。
+	// probeAfterRead 在 immutable 读完、第二次快照之前调用一次：测试用它在那段窗口里制造
+	// "有人在写"，从而逼出"判决作废、重来一次"。
 	probeAfterRead func()
+	// probeBetweenCopies 在复制主库之后、复制伴生文件之前调用一次：测试用它把一次
+	// `wal_checkpoint(TRUNCATE)` 塞进那段窗口，造出一份"主库是 checkpoint 之前的、伴生文件
+	// 是 checkpoint 之后的"副本——既不是 before 也不是 after。
+	probeBetweenCopies func()
 	// probeRoute 记录这次探测实际走过的路（"immutable" / "copy" /
 	// "copy after an immutable read"）：测试用它断言判决来自哪条路，而不只是断言判决本身。
 	probeRoute func(route string)
@@ -301,9 +493,10 @@ func immutableNote(err error, dbPath string) error {
 		"or WAL recovery, no writes)", err, dbPath)
 }
 
-// ProbeSchemaOnCopy 与 RequireSchemaAt 回答同一个问题，但**保证不打开被探测的文件**：
-// 它先把 <db>（以及存在时的 -wal / -shm / -journal）复制进一个临时目录，在副本上跑同一个
-// 探测，然后删掉副本。原件从来没被这个进程打开过，所以"没有改动它"由构造保证，不靠参数挑选。
+// ProbeSchemaOnCopy 与 RequireSchemaAt 回答同一个问题，但从不**以数据库方式**打开被探测的
+// 文件：它先把 <db>（以及存在时的 -wal / -shm / -journal）逐字节复制进一个临时目录，在副本上
+// 跑同一个探测，然后删掉副本。原件这个进程只 stat 过、读取复制过，没有被任何 SQLite 连接
+// 打开过——所以"没有改动它"由构造保证，不靠参数挑选。
 //
 // 它是 ProbeSchemaWithoutWriting 的**慢路**：有伴生文件时走这里，因为只有副本能同时做到
 // "读得到 WAL"与"不碰原件"。没有伴生文件时那条路径走 immutable 快路（测量与理由在
@@ -325,39 +518,135 @@ func immutableNote(err error, dbPath string) error {
 //
 // 复制失败（磁盘满、权限、原件本身不可读）时**显式报错，不回退到探测原件**：回退会把
 // "没改过它"重新变成一句要看运气的话。
+//
+// # 副本必须对应一个状态，否则重做
+//
+// 一次复制不是原子的：主库与伴生文件是两次读。实测过的窗口（33 MB 库，85–145 ms）：复制主库
+// 与复制伴生文件之间落一次 `wal_checkpoint(TRUNCATE)`，副本就变成"主库是 checkpoint 之前的、
+// 伴生文件是之后的"——一份既不是 before 也不是 after 的数据库。形状 D 在那份副本上读到主库
+// 里的 v1 并被**接受**，而同一个库的真状态是拒绝；接受方向最贵，它会让随后的
+// `vhk purge --yes` 去删一个本 build 声称清不掉的库。
+//
+// 所以每次复制都夹在两次快照（尺寸 + mtime + 文件身份，见 probeSnapshot）之间，任何一项变了
+// 就**整份作废、重做**；最多 probeCopyAttempts 次，仍然不稳就显式拒绝并说明"这个库在被探测
+// 期间一直在变"。判决只在"副本与某个单一状态对应"时才采用。
+//
+// 这条判据的边界要说准：它比的是文件元数据，不是内容。一个写者若在两次快照之间把内容改成
+// 另一个字节序列、并且让尺寸与 mtime 都退回原值（也没有换掉文件），这里看不出来；要关掉那个
+// 洞需要数据库级的锁或快照，M1 不做。
 func ProbeSchemaOnCopy(dbPath string) error {
+	target, err := resolveProbeTarget(dbPath)
+	if err != nil {
+		return err
+	}
+	var last error
+	for attempt := 1; attempt <= probeCopyAttempts; attempt++ {
+		err := probeOneCopy(target)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, errProbeSourceChanged) {
+			return err
+		}
+		last = err
+	}
+	return fmt.Errorf("probe %s: refusing to answer: the files around this database were still "+
+		"changing after %d copies, so no copy of it corresponds to a single consistent state "+
+		"(last observation: %v). Nothing was opened: stop whatever is writing to this database and "+
+		"run this again", target, probeCopyAttempts, last)
+}
+
+// probeCopyAttempts 是"拿到一份前后一致的副本"最多试几次。
+//
+// 3 是刻意的上界：一次一致状态就能得出判决，而一个持续被写的库（例如还在跑的服务）永远拿不到
+// 一致状态——那种情况下正确的答案是拒绝，不是再试一百次。
+const probeCopyAttempts = 3
+
+// errProbeSourceChanged 标记"复制期间源文件变了"，它是唯一会被重试的失败。别的失败（复制读
+// 不动、副本不一致以外的错误）立刻上交：重试一次读不动的文件不会有第二个结果。
+var errProbeSourceChanged = errors.New("the database changed while it was being copied")
+
+// probeOneCopy 复制一次，并且**只在副本与源文件的一个状态对应时**采用它的判决。
+//
+//  1. 快照主库与三个伴生文件（尺寸 + mtime + 身份）；
+//  2. 复制主库；
+//  3. 复制伴生文件（按第 1 步看到的存在性）；
+//  4. 再快照一次：任何一项变了就交回 errProbeSourceChanged，由 ProbeSchemaOnCopy 重做；
+//  5. 副本的尺寸必须等于第 1 步记下的尺寸（源文件在复制途中变大时，io.Copy 会把多出来的
+//     字节一起搬进来，而第 4 步看到的可能是"已经稳定下来"的状态）；
+//  6. 只有到这一步才在副本上跑探测。
+func probeOneCopy(target string) error {
+	before, err := snapshotProbeFiles(target)
+	if err != nil {
+		return fmt.Errorf("probe %s: %w", target, err)
+	}
+
 	dir, err := os.MkdirTemp("", "vhk-schema-probe-")
 	if err != nil {
 		return fmt.Errorf("probe %s: cannot create a temporary directory: %w (refusing to open the "+
-			"original: opening a database with a pending -wal checkpoints into it)", dbPath, err)
+			"original: opening a database with a pending -wal checkpoints into it)", target, err)
 	}
 	defer os.RemoveAll(dir)
 
-	probePath := filepath.Join(dir, filepath.Base(dbPath))
-	if err := copyFile(dbPath, probePath); err != nil {
+	probePath := filepath.Join(dir, filepath.Base(target))
+	if err := copyFile(target, probePath); err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("%w: vh.db went away", errProbeSourceChanged)
+		}
 		return fmt.Errorf("probe %s: copying it to %s failed: %w (refusing to open the original: "+
-			"opening a database with a pending -wal checkpoints into it)", dbPath, probePath, err)
+			"opening a database with a pending -wal checkpoints into it)", target, probePath, err)
 	}
+
+	// 测试用的窗口：主库已经复制、伴生文件还没复制。生产路径上这个钩子是 nil。
+	if probeBetweenCopies != nil {
+		probeBetweenCopies()
+	}
+
 	// 伴生文件决定副本是不是"同一个状态"：少了 -wal，副本就是一份更旧的快照；少了 -journal，
-	// 一个热日志库的副本看起来像干净的。所以三个都按存在与否原样带走。
-	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-		src := dbPath + suffix
-		if _, err := os.Stat(src); err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return fmt.Errorf("probe %s: stat %s: %w", dbPath, src, err)
+	// 一个热日志库的副本看起来像干净的。所以三个都按第 1 步看到的存在性原样带走。
+	for i, suffix := range probeFileSuffixes {
+		if suffix == "" || !before[i].present {
+			continue
 		}
+		src := target + suffix
 		if err := copyFile(src, probePath+suffix); err != nil {
+			if os.IsNotExist(err) {
+				return fmt.Errorf("%w: vh.db%s went away", errProbeSourceChanged, suffix)
+			}
 			return fmt.Errorf("probe %s: copying %s failed: %w (refusing to open the original: a copy "+
-				"that is missing a sidecar is not the same database)", dbPath, src, err)
+				"that is missing a sidecar is not the same database)", target, src, err)
 		}
 	}
+
+	after, err := snapshotProbeFiles(target)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errProbeSourceChanged, err)
+	}
+	if !before.sameAs(after) {
+		return fmt.Errorf("%w: %s", errProbeSourceChanged, before.difference(after))
+	}
+
+	// 副本自身的尺寸必须与第 1 步记下的一致：源文件在复制途中变大时，io.Copy 会把多出来的
+	// 字节一起搬进来，而第 4 步看到的可能是"已经稳定下来"的状态。
+	for i, suffix := range probeFileSuffixes {
+		if !before[i].present {
+			continue
+		}
+		copied, err := os.Stat(probePath + suffix)
+		if err != nil {
+			return fmt.Errorf("probe %s: the copy of vh.db%s is missing: %w", target, suffix, err)
+		}
+		if copied.Size() != before[i].size {
+			return fmt.Errorf("%w: the copy of vh.db%s is %d bytes, the file was %d bytes",
+				errProbeSourceChanged, suffix, copied.Size(), before[i].size)
+		}
+	}
+
 	if err := RequireSchemaAt(probePath); err != nil {
 		// 错误里可能出现的是**副本**路径（`open sqlite <tmp>`）：用户没法对一个临时目录做
 		// 任何事，所以先把路径换回真实的那一个，再补一句说明原件确实没被打开。
-		msg := strings.ReplaceAll(err.Error(), probePath, dbPath)
-		return errors.New(msg + " (the schema check ran on a temporary copy, so " + dbPath +
+		msg := strings.ReplaceAll(err.Error(), probePath, target)
+		return errors.New(msg + " (the schema check ran on a temporary copy, so " + target +
 			" itself was never opened)")
 	}
 	return nil
