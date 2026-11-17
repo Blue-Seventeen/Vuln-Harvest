@@ -427,6 +427,76 @@ func TestRequireSchemaAtLeavesTheDatabaseAlone(t *testing.T) {
 	assertNoSidecars(t, ownPath)
 }
 
+// TestProbeSchemaOnCopyLeavesTheDatabaseAlone 是 C-1 在 store 层的对应物。
+//
+// 夹具是三种外来库里最贵的一种：WAL 模式、-wal 里还有未 checkpoint 的帧（写者死了）。直接
+// 探测（RequireSchemaAt）会打开它，SQLite 在最后一条连接关闭时把 WAL 折回主库并删掉
+// -wal/-shm——实测主库从 4096 字节变成 8192 字节、哈希改变。拒绝路径要同时说出"这不是我们
+// 的库"和"没有动过它"，只有 ProbeSchemaOnCopy（在副本上探测）能让第二句为真。
+func TestProbeSchemaOnCopyLeavesTheDatabaseAlone(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "vh.db")
+
+	// 造一个外来 WAL 库，并在连接还开着的时候把三个文件复制走（于是副本带着未 checkpoint 的 -wal）。
+	src := filepath.Join(t.TempDir(), "vh.db")
+	live, err := sql.Open("sqlite", src)
+	if err != nil {
+		t.Fatalf("open foreign db: %v", err)
+	}
+	live.SetMaxOpenConns(1)
+	var mode string
+	if err := live.QueryRow(`PRAGMA journal_mode=WAL`).Scan(&mode); err != nil {
+		live.Close()
+		t.Fatalf("switch to WAL: %v", err)
+	}
+	if _, err := live.Exec(`CREATE TABLE theirs(x TEXT)`); err != nil {
+		live.Close()
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := live.Exec(`INSERT INTO theirs(x) VALUES('evidence')`); err != nil {
+		live.Close()
+		t.Fatalf("insert: %v", err)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		b, err := os.ReadFile(src + suffix)
+		if err != nil {
+			live.Close()
+			t.Fatalf("read %s: %v", src+suffix, err)
+		}
+		if err := os.WriteFile(dbPath+suffix, b, 0o600); err != nil {
+			live.Close()
+			t.Fatalf("write %s: %v", dbPath+suffix, err)
+		}
+	}
+	if err := live.Close(); err != nil {
+		t.Fatalf("close fixture writer: %v", err)
+	}
+	if _, err := os.Stat(dbPath + "-wal"); err != nil {
+		t.Fatalf("fixture: the pending -wal is missing (%v)", err)
+	}
+
+	before := []string{
+		fileFingerprint(t, dbPath),
+		fileFingerprint(t, dbPath+"-wal"),
+		fileFingerprint(t, dbPath+"-shm"),
+	}
+	if err := ProbeSchemaOnCopy(dbPath); err == nil {
+		t.Fatal("ProbeSchemaOnCopy accepted a database with no meta table")
+	} else if !strings.Contains(err.Error(), "no schema of ours") {
+		t.Fatalf("the refusal must say this database is not ours, got %v", err)
+	}
+	after := []string{
+		fileFingerprint(t, dbPath),
+		fileFingerprint(t, dbPath+"-wal"),
+		fileFingerprint(t, dbPath+"-shm"),
+	}
+	for i, name := range []string{"vh.db", "vh.db-wal", "vh.db-shm"} {
+		if before[i] != after[i] {
+			t.Fatalf("%s changed while probing a copy: %s -> %s", name, before[i], after[i])
+		}
+	}
+}
+
 // fileFingerprint 是"这个文件没被改过"的判据：尺寸 + 内容哈希。
 func fileFingerprint(t *testing.T, path string) string {
 	t.Helper()

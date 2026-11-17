@@ -5,7 +5,9 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -144,33 +146,22 @@ func open(dbPath, dataSource string) (*sql.DB, error) {
 	return db, nil
 }
 
-// RequireSchemaAt 在一条**既不创建文件、也不下发 PRAGMA** 的连接上探测 schema 版本，
+// RequireSchemaAt 在一条**不下发任何 PRAGMA、也不创建文件**的连接上探测 schema 与列集合，
 // 用来回答"这个库是不是我们的"。
 //
 // DSN 是 `file:<路径>?mode=rw`：mode=rw 保证缺失的文件不会被建出来（裸路径 DSN 会建），
-// 而不下发 _journal_mode=WAL 保证我们不会把一个**要拒绝**的库改成 WAL——切 WAL 是对文件头的
-// 持久变更（inspect.go 因为同样的理由不用 Open）。探测发生在"是否接受这个库"之前，
-// 所以它一个字节都不能改，否则就成了"拒绝一个库的同时又改了它"。
+// 也不下发 _journal_mode=WAL，所以它不会把一个回滚日志模式的库改成 WAL（inspect.go 因为
+// 同样的理由不用 Open）。
 //
-// 实测（pinned 驱动）：mode=rw 且无 PRAGMA 的连接读回滚日志库与 WAL 库都不新建 -wal/-shm、
-// 也不改文件头；而 mode=ro 的 URI 反而会在 WAL 库上留下 -shm/-wal，所以刻意不用它。
+// **但它仍然会打开那个文件，而打开/关闭一个 WAL 库本身就是一次写。** SQLite 在最后一条连接
+// 干净关闭时做一次 checkpoint：把 -wal 折回主库，并删掉 -wal/-shm。实测三种外来库：
+//   - 回滚日志：不变；
+//   - WAL、干净关闭（没有 -wal）：主库内容不变、无伴生文件；
+//   - WAL、有尚未 checkpoint 的 -wal（写者死了，例如另一个工具的取证库）：**主库哈希改变，
+//     -wal 与 -shm 被删除**。
 //
-// 两道启动闸门（本函数与 Migrate）对同一个库必须给同一个**判定**，而且拒绝时逐字同一条
-// 消息。做到这一点靠三件事，三件都缺一不可：
-//
-//  1. 列核对与 Migrate 共用同一段代码（requireColumns）与同一份列清单
-//     （requiredRequestColumns），并且 Migrate 在**写入之前**先跑一遍——版本号停在 "1" 上的
-//     旧库会被两边一起拒，且两边说的完全一样；
-//  2. 列清单是 request 表的**全部**列，不是"后加的"那几列。只列后加的那几列时，一个缺
-//     dedup_key 的库会被本函数**接受**（它不查那列），而 Migrate 在建唯一索引时以
-//     "no such column: dedup_key" 失败——两条入口，两个答案；
-//  3. Migrate 写完版本要**读回来核对**。INSERT OR IGNORE 不会覆盖已有的 schema_version，
-//     所以一个写着 "0" 的库以前会被 Migrate 放行（它以为自己写了 1），而被本函数拒绝，
-//     且给的补救（"run vhk serve once to migrate it"）永远做不到。
-//
-// 只比版本号的后果另有一层：`vhk mcp` 会接受一个 `vhk serve` 会拒绝的库，然后在第一次读
-// request 时以 "no such column: request_line" 的形式炸在运行期——两条入口，两种说法，
-// 还都不在启动时。
+// 所以"探测"与"探测时一个字节都不许改"是两件事。要求后者（拒绝路径）的调用方必须用
+// ProbeSchemaOnCopy：在副本上探测。本函数只适合"探测完反正要打开原件"的路径。
 func RequireSchemaAt(dbPath string) error {
 	dataSource, err := fileURI(dbPath, "mode=rw")
 	if err != nil {
@@ -187,7 +178,82 @@ func RequireSchemaAt(dbPath string) error {
 	return requireRequestColumns(db)
 }
 
+// ProbeSchemaOnCopy 与 RequireSchemaAt 回答同一个问题，但**保证不打开被探测的文件**：
+// 它先把 <db>（以及存在时的 -wal / -shm / -journal）复制进一个临时目录，在副本上跑同一个
+// 探测，然后删掉副本。原件从来没被这个进程打开过，所以"没有改动它"由构造保证，不靠参数挑选。
+//
+// 为什么只能靠复制：见 RequireSchemaAt 的实测——打开一个带未 checkpoint -wal 的库，关闭时
+// 就会把它折回主库并删掉伴生文件。那是打开动作本身的行为，与 PRAGMA 无关，因此不存在"一组
+// 通常不改文件的连接参数"这种解法；上一轮"不下发 PRAGMA 所以只读"的说法正是被这三条实测
+// 推翻的。
+//
+// 复制失败（磁盘满、权限、原件本身不可读）时**显式报错，不回退到探测原件**：回退会把
+// "没改过它"重新变成一句要看运气的话。
+//
+// 代价是一次完整复制。M1 的库量级下这是 MB 级，而且只发生在启动闸门与拒绝路径上。
+func ProbeSchemaOnCopy(dbPath string) error {
+	dir, err := os.MkdirTemp("", "vhk-schema-probe-")
+	if err != nil {
+		return fmt.Errorf("probe %s: cannot create a temporary directory: %w (refusing to open the "+
+			"original: opening a database with a pending -wal checkpoints into it)", dbPath, err)
+	}
+	defer os.RemoveAll(dir)
+
+	probePath := filepath.Join(dir, filepath.Base(dbPath))
+	if err := copyFile(dbPath, probePath); err != nil {
+		return fmt.Errorf("probe %s: copying it to %s failed: %w (refusing to open the original: "+
+			"opening a database with a pending -wal checkpoints into it)", dbPath, probePath, err)
+	}
+	// 伴生文件决定副本是不是"同一个状态"：少了 -wal，副本就是一份更旧的快照；少了 -journal，
+	// 一个热日志库的副本看起来像干净的。所以三个都按存在与否原样带走。
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		src := dbPath + suffix
+		if _, err := os.Stat(src); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("probe %s: stat %s: %w", dbPath, src, err)
+		}
+		if err := copyFile(src, probePath+suffix); err != nil {
+			return fmt.Errorf("probe %s: copying %s failed: %w", dbPath, src, err)
+		}
+	}
+	err = RequireSchemaAt(probePath)
+	if err != nil {
+		return fmt.Errorf("%w (the schema probe ran on a temporary copy of %s, which this command does "+
+			"not modify)", err, dbPath)
+	}
+	return nil
+}
+
+// copyFile 逐字节复制一个文件；目标以 0600 创建（探测副本里有取证数据）。
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
 // requireSchema 是 RequireSchemaAt 的探测本体，单独拆出来是为了让"读什么"与"怎么打开"分开。
+//
+// 它与 Migrate 的分工，也就是"两道启动闸门"的全部内容，说得准一点是这样：
+//   - 两边必须对同一个库给同一个**判定**，而且拒绝时逐字同一条消息——对**列缺失**与**版本
+//     不符**这两类成立：列核对是同一段代码 + 同一份清单（Migrate 在写入之前先跑），版本文本
+//     由 versionMismatch 统一生成。
+//   - 有一类刻意不同：request 表**根本不存在**时，Migrate 会把它补出来（CREATE TABLE IF NOT
+//     EXISTS 对缺失的表确实有效），所以它接受并修复；本函数只报告"跑一次 vhk serve 就能补上"。
+//     差别不是遗漏：本函数从不写库，它的补救只能是"让另一个入口去修"，而那句话在这个形状上
+//     确实管用（这正是它与"delete the data directory"的区别）。
 func requireSchema(db *sql.DB) error {
 	var version string
 	err := db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version)
@@ -203,15 +269,23 @@ func requireSchema(db *sql.DB) error {
 		return fmt.Errorf("probe the database schema (run `vhk serve` once if this file is not ours): %w", err)
 	}
 	if version != schemaVersion {
-		// 补救办法必须是真的能做到的那一个：Migrate 用的是 INSERT OR IGNORE，它**不会**改写
-		// 一个已经存在的版本行，所以"run vhk serve once to migrate it"对这个库永远不成立
-		// （这正是把这句话写准的理由）。能做的只有换一个干净的库。
-		return fmt.Errorf("this database records schema version %q but this build writes %q, and "+
-			"`vhk serve` cannot rewrite an existing version row (INSERT OR IGNORE leaves it alone): "+
-			"delete the data directory and run `vhk serve` once to create a fresh database",
-			version, schemaVersion)
+		return versionMismatch(version)
 	}
 	return nil
+}
+
+// versionMismatch 是**唯一**一条"版本不对"的拒绝文本，两个闸门共用它。
+//
+// 以前 requireSchema 与 requireVersion 各写一份措辞不同的文本，而注释里写着"拒绝时逐字同一
+// 条消息"——那句话只在列缺失那一类上成立。文本收在一处之后，声明才对得上实现。
+//
+// 补救办法必须是真的能做到的那一个：Migrate 用的是 INSERT OR IGNORE，它**不会**改写一个
+// 已经存在的版本行，所以"run vhk serve once to migrate it"对这个库永远不成立。
+func versionMismatch(found string) error {
+	return fmt.Errorf("this database records schema version %q and this build writes %q; a version row "+
+		"is never rewritten (INSERT OR IGNORE leaves an existing one alone), so `vhk serve` cannot "+
+		"upgrade it either: delete the data directory and run `vhk serve` once to create a fresh database",
+		found, schemaVersion)
 }
 
 // Migrate 建表并记录 schema 版本。可重复调用：DDL 全是 IF NOT EXISTS，
@@ -231,7 +305,8 @@ func requireSchema(db *sql.DB) error {
 // 为什么要有 pre-flight：CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，所以一个更早的库
 // 会"迁移成功"却在第一次 INSERT 才报 no such column；更糟的是它可能在建唯一索引时就以一句
 // "no such column: dedup_key" 失败——那是 schema 应用的错误，与 RequireSchemaAt 说的那句话
-// 不是同一条消息。pre-flight 让**两个闸门在同一个库上说同一句话**（见 RequireSchemaAt）。
+// 不是同一条消息。pre-flight 让**两个闸门在同一个库上说同一句话**（见 requireSchema 里对
+// 两类例外的说明：表根本不存在时两边刻意不同，因为 Migrate 会把它补出来）。
 //
 // 事务之后的核对保留着：它是"写完之后这个库确实可用"的最后一道自检，代价只有一次
 // pragma_table_info。版本也在这里读回来核对——INSERT OR IGNORE 不会覆盖已有的版本行。
@@ -241,7 +316,8 @@ func requireSchema(db *sql.DB) error {
 // store.Open 的 DSN 会在连接建立时把 `_journal_mode=WAL` 应用到文件头，一个回滚日志模式的
 // 老库在我们开始这个事务之前就已经被切成 WAL 了。那是**服务路径的已知副作用**（Open 需要
 // WAL：单连接快照、清空的 checkpoint 都依赖它），不是这个函数造成的，也不能靠把核对挪进
-// 事务里避免——想"探测一个库而不改它"的调用方必须走 RequireSchemaAt 那条无 PRAGMA 的连接。
+// 事务里避免——想"探测一个库而不动它"的调用方必须走 ProbeSchemaOnCopy：在本函数这条路径上，
+// "打开"已经发生了。
 func Migrate(db *sql.DB) error {
 	return migrateSchema(db, schemaV1, requiredRequestColumns)
 }
@@ -302,9 +378,7 @@ func requireVersion(q queryRower) error {
 		return fmt.Errorf("read back schema_version: %w", err)
 	}
 	if version != schemaVersion {
-		return fmt.Errorf("this database records schema version %q and CREATE/INSERT OR IGNORE cannot "+
-			"rewrite it to %q: delete the data directory and run `vhk serve` once to create a fresh database",
-			version, schemaVersion)
+		return versionMismatch(version)
 	}
 	return nil
 }
@@ -395,6 +469,15 @@ func requireColumns(q rowsQuerier, table string, wanted []string) error {
 	}
 	// 先关闭再返回：连接池只有一条连接，别把游标留给下一条语句。
 	rows.Close()
+
+	// 一张表都没有 = **表不存在**，不是"表存在但列不对"。这两种形状的补救不一样：表不存在
+	// 时 `vhk serve` 的 CREATE TABLE IF NOT EXISTS 真的会把它建出来（Migrate 因此会修复它），
+	// 而列不对时那句建议是无效的（建表语句不会改已存在的表）。以前两种都说成"predates schema
+	// v1 → 删掉数据目录"，于是对一个**可修复**的库给出了破坏性的建议。
+	if len(have) == 0 {
+		return fmt.Errorf("this database has no %s table of ours (the table does not exist): "+
+			"run `vhk serve` once and `CREATE TABLE IF NOT EXISTS` will create it", table)
+	}
 
 	for _, name := range wanted {
 		if !have[name] {

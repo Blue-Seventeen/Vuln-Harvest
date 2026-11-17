@@ -49,7 +49,8 @@ const usageText = `usage:
                           A --run id that does not exist is an error: purge says so, deletes
                           nothing and exits non-zero (a typo must not look like a successful
                           purge to a script). A database this build does not recognise is
-                          refused before anything is opened for writing.
+                          refused without being opened: the schema probe runs on a temporary
+                          copy, so the original file and its -wal are left exactly as they were.
                           Stop 'vhk serve' first: a running server holds its session
                           run id in memory, so after a purge its next import fails on
                           the foreign key.
@@ -240,9 +241,14 @@ func isLoopbackAddr(addr string) bool {
 //     所以这不是"先 stat 再 Open"的竞争判断，而是驱动自己的保证）；
 //   - 文件是 0 字节：在**打开之前**就按尺寸拒绝。打开一个 0 字节文件会让驱动把它写成
 //     4096 字节的"空库"——拒绝一个库的同时又改了它，是最不该做的事；
-//   - 文件在、表不在（别人的 sqlite 库、手工放进去的空库）：store.RequireSchemaAt 用一条
-//     **无 PRAGMA** 的只读意图连接探测 meta.schema_version。这一步刻意不用 OpenExisting：
-//     那条 DSN 会切 WAL，而切 WAL 是对文件头的持久变更。
+//   - 文件在、表不在（别人的 sqlite 库、手工放进去的空库）：store.ProbeSchemaOnCopy 把库
+//     （连同 -wal/-shm/-journal）复制到临时目录，在副本上核对 meta.schema_version 与列集合。
+//     为什么不能直接在原件上探：**无 PRAGMA 不等于只读**——打开一个带未 checkpoint -wal 的
+//     WAL 库、关闭时 SQLite 会把它折回主库并删掉 -wal/-shm（实测三种形状，见
+//     store.RequireSchemaAt）。副本失败（磁盘满、无权限）时直接报错，不回退到探原件。
+//
+// 代价是每次启动复制一次库（M1 量级 MB 级）。换来的是"拒绝一个库"与"没有动过它"这两句话
+// 可以同时为真——在此之前，第二条对"写者死掉的 WAL 库"是假的。
 //
 // 少了后两道，`vhk mcp` 会起在一个"有表没数据"或"连表都没有"的服务上，对任何查询都答
 // "没有"或"No such table"。空库是最坏的一种错误信息：它看不出自己被骗了。
@@ -270,10 +276,11 @@ func runMCP(stdin io.Reader, stdout, stderr io.Writer) int {
 			dbPath)
 		return 1
 	}
-	// schema 探测必须在**打开之前**，而且必须走一条无 PRAGMA 的连接：OpenExisting 的 DSN 会
-	// 下发 _journal_mode=WAL，那是文件头上的持久变更。一个我们要拒绝的库，一个字节都不该改
-	// （inspect.go 出于同样的理由不用 Open）。探测通过之后才真正打开来服务。
-	if err := store.RequireSchemaAt(dbPath); err != nil {
+	// schema 探测必须在**打开之前**，而且必须在**副本上**做：OpenExisting 的 DSN 会下发
+	// _journal_mode=WAL（文件头持久变更），而即便是无 PRAGMA 的 mode=rw 连接，打开一个带未
+	// checkpoint -wal 的库也会在关闭时把它折回主库并删掉 -wal/-shm。一个我们要拒绝的库，
+	// 一个字节都不该改——所以它根本不被这个阶段打开。探测通过之后才真正打开来服务。
+	if err := store.ProbeSchemaOnCopy(dbPath); err != nil {
 		fmt.Fprintf(stderr, "mcp: %s: %v\n", dbPath, err)
 		return 1
 	}
@@ -440,16 +447,17 @@ func runPurge(args []string, stdout, stderr io.Writer) int {
 //
 // 核对没通过也返回 1：报告照实打印，但退出码要能让脚本知道"这次清理没有得到确认"。
 //
-// 顺序是承重的，而且是这次修复的重点：**先探测、再打开**。
+// 顺序是承重的，而且是这次修复的重点：**先探测（在副本上）、再打开原件**。
 //  1. stat：库不存在就直接拒绝（Open 会创建它，而 purge 不该在磁盘上留下空库）；
-//  2. RequireSchemaAt：一条**无 PRAGMA、mode=rw** 的连接，只读 schema_version 与列集合。
-//     它在任何 store.Open 之前回答"这个库是不是我们的"，所以一个别人的库在被拒绝时
-//     一个字节都没变。以前 purge 直接 store.Open（DSN 带 _journal_mode=WAL），于是一个
-//     回滚日志模式的外来库会被**改成 WAL 再被拒绝**——`vhk mcp` 的同一个缺陷在 4bafe1f
-//     修过，purge 当时漏了（实测：sha256 变了、journal_mode 读成 wal）；
+//  2. ProbeSchemaOnCopy：把 <db> 与它现有的 -wal/-shm/-journal 复制进临时目录，在副本上跑
+//     RequireSchemaAt 的同一套核对，然后删掉副本。原件在这个阶段**从未被打开**——这一点是有
+//     代价换来的：一条"无 PRAGMA、mode=rw"的连接并不等于只读，打开一个带未 checkpoint -wal
+//     的库、关闭时就会把 WAL 折回主库并删掉 -wal/-shm（实测三种形状，见 store.RequireSchemaAt）。
+//     所以"拒绝一个库的同时又改了它"这件事只能靠**不打开它**来排除；
 //  3. FileSizes：尺寸必须在任何打开之前量，否则量到的是探针自己的脚印（-wal/-shm）；
-//  4. 打开：--yes 走 store.Open（删除需要 secure_delete 等 PRAGMA），计划路径走
-//     store.OpenBare（**不下发任何 PRAGMA**，所以不会改文件头）。
+//  4. 打开原件：--yes 走 store.Open（删除需要 secure_delete 等 PRAGMA），计划路径走
+//     store.OpenBare（**不下发任何 PRAGMA**，所以不会改文件头）。走到这里说明库是我们的，
+//     本来就该被打开/清空。
 func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.Writer) int {
 	dbPath := filepath.Join(dataDir, "vh.db")
 	rawDir := filepath.Join(dataDir, "raw")
@@ -466,17 +474,22 @@ func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.
 		fmt.Fprintf(stderr, "purge: %v\n", err)
 		return 1
 	}
-	// 我们是不是这个库的主人？这一问必须在任何会写文件头的打开之前回答。
-	if err := store.RequireSchemaAt(dbPath); err != nil {
+	// 我们是不是这个库的主人？这一问必须在**任何形式的打开**之前回答，而且探针自己也不许
+	// 打开原件：打开一个带未 checkpoint -wal 的库，关闭时就会把 WAL 折回主库并删掉 -wal/-shm
+	// （实测见 store.RequireSchemaAt 的注释）。所以拒绝路径上探测的是**副本**：原件从未被本
+	// 进程打开，"没有改动它"由构造保证，而不是由参数挑选保证。
+	if err := store.ProbeSchemaOnCopy(dbPath); err != nil {
 		fmt.Fprintf(stderr, "purge: refusing to touch %s: %v\n", dbPath, err)
 		fmt.Fprintln(stdout, "nothing was deleted: this database is not one this build can purge, "+
-			"and it was not modified (the probe uses a connection with no PRAGMAs).")
+			"and it was not modified (the schema probe ran on a temporary copy, so this command never "+
+			"opened the original file).")
 		return 1
 	}
-	// 尺寸必须在**打开之前**量。store.Open 会给每条连接下发 _journal_mode=WAL：对回滚日志
-	// 模式的老库那是一次持久变更，而且打开本身会立刻建出 -wal/-shm（≈32 KiB）。
-	// "你将要毁掉的东西"这一栏里的数字必须是对象的状态，不能是探针自己的脚印——
-	// Inspect 也是先量后开（见 inspect.go 的注释），两条路径同一个口径。
+	// 尺寸必须在**任何带 PRAGMA 的打开之前**量（探测是在副本上做的，原件此时还没被打开）。
+	// store.Open 会给每条连接下发 _journal_mode=WAL：对回滚日志模式的老库那是一次持久变更，
+	// 而且打开本身会立刻建出 -wal/-shm（≈32 KiB）。"你将要毁掉的东西"这一栏里的数字必须是
+	// 对象的状态，不能是探针自己的脚印——Inspect 也是先量后开（见 inspect.go 的注释），
+	// 两条路径同一个口径。
 	sizes, err := store.FileSizes(dbPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "purge: %v\n", err)

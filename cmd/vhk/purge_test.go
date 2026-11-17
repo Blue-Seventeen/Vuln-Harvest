@@ -583,6 +583,194 @@ func TestPurgeMissingRunIsRefused(t *testing.T) {
 	}
 }
 
+// 下面是 C-1 的夹具：三种"外来库"的形状。以前只造了回滚日志那一种，而真正会被探针改写的
+// 是第三种——WAL 模式、且 -wal 里还有没 checkpoint 的帧（写者死了，例如另一个工具的取证库）。
+//
+// 关键在于**我们的进程从不打开原件**：ProbeSchemaOnCopy 把 db + -wal + (-shm) 复制进临时
+// 目录再探测，所以原件的字节与伴生文件不该有任何变化。这三条测试比较指纹（尺寸 + sha256）
+// 与伴生文件的存在性/内容。
+
+// foreignDBShape 描述一种外来库的形状。
+type foreignDBShape struct {
+	name      string
+	rollback  bool // true：回滚日志模式；false：WAL
+	pendingWA bool // 仅 WAL 有意义：复制时 -wal 里还有未 checkpoint 的帧
+}
+
+// makeForeignDB 在 dir 里造出指定形状的外来库（没有 meta 表，不是我们的），返回库路径。
+func makeForeignDB(t *testing.T, dir string, shape foreignDBShape) string {
+	t.Helper()
+	src := filepath.Join(t.TempDir(), "vh.db")
+	db, err := sql.Open("sqlite", src) // 裸 DSN：与本产品的 DSN 无关
+	if err != nil {
+		t.Fatalf("open foreign db: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	var mode string
+	if shape.rollback {
+		if err := db.QueryRow(`PRAGMA journal_mode=DELETE`).Scan(&mode); err != nil {
+			db.Close()
+			t.Fatalf("switch to rollback journal: %v", err)
+		}
+	} else {
+		if err := db.QueryRow(`PRAGMA journal_mode=WAL`).Scan(&mode); err != nil {
+			db.Close()
+			t.Fatalf("switch to WAL: %v", err)
+		}
+	}
+	if _, err := db.Exec(`CREATE TABLE theirs(x TEXT)`); err != nil {
+		db.Close()
+		t.Fatalf("create a foreign table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO theirs(x) VALUES('another tool''s evidence')`); err != nil {
+		db.Close()
+		t.Fatalf("insert: %v", err)
+	}
+
+	dst := filepath.Join(dir, "vh.db")
+	copyNow := func() {
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			in, err := os.ReadFile(src + suffix)
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				t.Fatalf("read %s: %v", src+suffix, err)
+			}
+			if err := os.WriteFile(dst+suffix, in, 0o600); err != nil {
+				t.Fatalf("write %s: %v", dst+suffix, err)
+			}
+		}
+	}
+	if shape.pendingWA {
+		// 连接还开着就复制：副本拿到的是一份"写者死了"的状态（-wal 里有帧）。
+		copyNow()
+	} else {
+		if err := db.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		copyNow()
+	}
+	if shape.pendingWA {
+		if err := db.Close(); err != nil { // 原件只是夹具，关掉即可
+			t.Fatalf("close: %v", err)
+		}
+	}
+	return dst
+}
+
+// fileState 是一次指纹快照：主库与伴生文件的尺寸/哈希，以及哪些伴生文件根本不存在。
+type fileState struct {
+	db, wal, shm, journal string // 空串 = 文件不存在
+}
+
+// snapshot 记下三个文件的指纹（不存在记空串）。
+func snapshot(t *testing.T, dbPath string) fileState {
+	t.Helper()
+	one := func(path string) string {
+		if _, err := os.Stat(path); err != nil {
+			if os.IsNotExist(err) {
+				return ""
+			}
+			t.Fatalf("stat %s: %v", path, err)
+		}
+		return fingerprint(t, path)
+	}
+	return fileState{
+		db:      one(dbPath),
+		wal:     one(dbPath + "-wal"),
+		shm:     one(dbPath + "-shm"),
+		journal: one(dbPath + "-journal"),
+	}
+}
+
+// assertUnchanged 断言两次快照逐项相同，并把每一项实际值打出来。
+func assertUnchanged(t *testing.T, label string, before, after fileState) {
+	t.Helper()
+	for _, c := range []struct{ name, was, now string }{
+		{"vh.db", before.db, after.db},
+		{"vh.db-wal", before.wal, after.wal},
+		{"vh.db-shm", before.shm, after.shm},
+		{"vh.db-journal", before.journal, after.journal},
+	} {
+		if c.was != c.now {
+			t.Fatalf("%s: %s changed (%q -> %q)", label, c.name, c.was, c.now)
+		}
+	}
+}
+
+// TestPurgeLeavesEveryForeignShapeUntouched 是 C-1 的核心用例：三种外来库都必须被拒绝，
+// 而且**一个字节都不变**（含伴生文件）。
+//
+// 第三种形状是以前漏掉的那一种：WAL 模式、-wal 里还有未 checkpoint 的帧。探针只要打开原件，
+// 关闭时就会把 WAL 折回主库并删掉 -wal/-shm——于是"拒绝它"与"没有动过它"不能同时为真。
+// 现在探针在副本上做，这条用例把三件事一起断言：拒绝、主库不变、伴生文件还在且不变。
+func TestPurgeLeavesEveryForeignShapeUntouched(t *testing.T) {
+	shapes := []foreignDBShape{
+		{name: "rollback journal"},
+		{name: "wal, closed cleanly"},
+		{name: "wal, pending -wal (writer died)", pendingWA: true},
+	}
+	for _, shape := range shapes {
+		shape := shape
+		t.Run(shape.name, func(t *testing.T) {
+			dir := t.TempDir()
+			withDataDir(t, dir)
+			dbPath := makeForeignDB(t, dir, shape)
+			if shape.pendingWA {
+				if _, err := os.Stat(dbPath + "-wal"); err != nil {
+					t.Fatalf("fixture: the pending -wal is missing (%v)", err)
+				}
+			}
+			before := snapshot(t, dbPath)
+
+			code, stdout, stderr := runPurgeCLI(t, "--all", "--yes")
+			if code == 0 {
+				t.Fatalf("a foreign database must be refused, got exit 0 (stdout %q)", stdout)
+			}
+			if !strings.Contains(stderr, "refusing to touch") {
+				t.Fatalf("stderr must say the database was refused, got %q", stderr)
+			}
+			if !strings.Contains(stdout, "never opened the original file") {
+				t.Fatalf("stdout must say the original was never opened:\n%s", stdout)
+			}
+			assertUnchanged(t, shape.name, before, snapshot(t, dbPath))
+
+			// 计划路径同样不许留下脚印（它连 --yes 都没有）。
+			codePlan, _, _ := runPurgeCLI(t, "--all")
+			if codePlan == 0 {
+				t.Fatalf("the plan path must also refuse a foreign database")
+			}
+			assertUnchanged(t, shape.name+" (plan path)", before, snapshot(t, dbPath))
+		})
+	}
+}
+
+// TestPurgeRefusesWhenItCannotCopyTheDatabase 是 C-1 的失败路径：副本都做不出来时，必须
+// **显式报错**，不许回退到探测原件。
+//
+// 夹具：<data>/vh.db 是一个目录。stat 成功、复制失败，正是"原件读不了"的形状。此时若代码
+// 回退到"直接打开原件探测"，它就会去 open 一个目录并以另一句话失败——两种结局必须分得开。
+func TestPurgeRefusesWhenItCannotCopyTheDatabase(t *testing.T) {
+	dir := t.TempDir()
+	withDataDir(t, dir)
+	dbPath := filepath.Join(dir, "vh.db")
+	if err := os.Mkdir(dbPath, 0o755); err != nil {
+		t.Fatalf("make vh.db a directory: %v", err)
+	}
+
+	code, stdout, stderr := runPurgeCLI(t, "--all", "--yes")
+	if code == 0 {
+		t.Fatalf("purge must fail when it cannot copy the database, got exit 0 (stdout %q)", stdout)
+	}
+	if !strings.Contains(stderr, "refusing to open the original") {
+		t.Fatalf("stderr must say it refused instead of probing the original, got %q", stderr)
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		t.Fatalf("the refused path changed on disk: %v", err)
+	}
+}
+
 // TestPurgeRefusesAForeignDatabaseWithoutTouchingIt 是 B1 的回归点，也是本轮最锋利的一条。
 //
 // purgeDataDir 以前在发现"这个库不是我们的"之前就调了 store.Open——而 Open 的 DSN 带

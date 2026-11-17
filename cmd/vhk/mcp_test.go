@@ -221,6 +221,34 @@ func TestRunMCPRefusesAForeignDatabase(t *testing.T) {
 	}
 }
 
+// TestRunMCPRefusesAPendingWALDatabaseWithoutTouchingIt 是 C-1 在 mcp 那一侧的对应用例。
+//
+// `vhk mcp` 的拒绝路径有与 purge 完全相同的缺陷：RequireSchemaAt 用 mode=rw 打开原件，而
+// 打开一个带未 checkpoint -wal 的 WAL 库、关闭时 SQLite 会把它折回主库并删掉 -wal/-shm。
+// 于是"拒绝一个不是我们的库"与"没有动过它"不能同时为真。
+//
+// 判定：拒绝（exit 1、stdout 为空、诊断走 stderr），并且主库与 -wal/-shm 的指纹逐项不变。
+// 选的是**两条启动闸门都改用副本探测**，而不是只改 purge：同一个缺陷、同一段代码，留着一边
+// 等于把"另一条入口会改写别人的库"留在产品里。
+func TestRunMCPRefusesAPendingWALDatabaseWithoutTouchingIt(t *testing.T) {
+	dir := t.TempDir()
+	stubDataDir(t, dir)
+	dbPath := makeForeignDB(t, dir, foreignDBShape{name: "wal, pending", pendingWA: true})
+	before := snapshot(t, dbPath)
+
+	var stdout, stderr bytes.Buffer
+	if code := runMCP(strings.NewReader(""), &stdout, &stderr); code != 1 {
+		t.Fatalf("runMCP = %d, want 1 for a database that is not ours (stderr %q)", code, stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("a startup failure must write nothing to stdout, got %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "vhk serve") {
+		t.Errorf("the refusal must name the remedy, got %q", stderr.String())
+	}
+	assertUnchanged(t, "mcp refusal", before, snapshot(t, dbPath))
+}
+
 // fingerprint 是"这个文件没被改过"的判据：尺寸 + 内容哈希。
 func fingerprint(t *testing.T, path string) string {
 	t.Helper()
