@@ -35,6 +35,13 @@ CREATE TABLE IF NOT EXISTS request (
     req_headers     TEXT NOT NULL DEFAULT '',
     req_body        BLOB,
     resp_status     INTEGER NOT NULL DEFAULT 0,
+    -- resp_headers 与 resp_body 的"空值语义"**刻意不对称**，别照着一个改另一个：
+    --   resp_body  NULL = 这次没抓到响应体；零长 BLOB = 抓到了、就是空的（两种都表达得出来，
+    --              所以合并时可以按 IS NOT NULL 判定"这次有没有东西要说"）。
+    --   resp_headers 只有 ''：'抓到一个空头部块'与'这次没抓到头部'在这里是同一个值，所以合并
+    --              只能把 '' 当成"没东西要说"，一条没有头的观测会保留上一包的头部块。
+    -- 要对称就得把它改成可空（NULL vs ''），那是一次需要重建表的 schema 变更，M1 不做；
+    -- 这条不对称写在 upsertRequestSQL 的文档里，两处说法必须一致。
     resp_headers    TEXT NOT NULL DEFAULT '',
     resp_body       BLOB,
     dedup_key       TEXT NOT NULL,
@@ -74,17 +81,27 @@ CREATE TABLE IF NOT EXISTS finding_event (
     at          TEXT NOT NULL
 );
 
--- 一条后到的观测永远不许把它没抓到的响应证据抹掉：三列同时被清成 0/''/NULL 就是
--- "从'抓到过响应'退回'没抓到过响应'"，那不是更新，是销毁证据（不变式 I3）。
+-- 一条后到的观测永远不许把它没抓到的响应证据抹掉：任何一列从"有"退回"没有"都是销毁证据
+-- （不变式 I3），三列**各自独立**判定。
 --
--- 这是第五次复发的那个缺陷的机械守卫：应用层的 CASE 守卫（见 store.InsertOrMergeRequest）
--- 每个列各带一个"我有没有东西要说"的谓词，正常情况下根本不会走到这条触发器上；它存在的
--- 意义是当有人把那四个 CASE 合并回一个组谓词、或干脆写成无条件刷新时，SQLite 自己报错，
--- 而不是让一条 UPDATE 安静地把证据抹掉。写成 BEFORE UPDATE + RAISE(ABORT) 而不是
--- AFTER：AFTER 触发器要靠回滚去抵消已经发出的写入，而这里一句都不许写进去。
+-- 判据按列写，不按"三列同时归零"写。以前只有三列全零才 abort，于是一条**状态还在、头和体被
+-- 清空**的 UPDATE（正是发现 3 的原始形状：{status:200, headers:'', body:NULL}）会被安静放行——
+-- 证据没了，触发器一声不响。现在这三条各自成立就 abort：
+--   resp_status  非 0  -> 0
+--   resp_headers 非空 -> 空
+--   resp_body    非 NULL -> NULL
+--
+-- "任何一列退化就 abort"不等于"禁止刷新响应"。应用层的分列谓词（见 upsertRequestSQL）本来就
+-- 不会让一列退化：一条合法合并（包括 204/HEAD 这种新响应本来就没有体的情况）写进去的
+-- new 值就是旧值，够不到这条 WHEN。这条触发器只拦"真的把证据抹掉"的那一类 UPDATE——
+-- 无论是有人把四个 CASE 合并回一个组谓词、写成无条件刷新，还是绕过应用层直接 UPDATE。
+--
+-- 写成 BEFORE UPDATE + RAISE(ABORT) 而不是 AFTER：AFTER 要靠回滚去抵消已经发出的写入，
+-- 而这里一个字节都不许写进去。
 CREATE TRIGGER IF NOT EXISTS request_evidence_never_cleared
 BEFORE UPDATE ON request
-WHEN (old.resp_status <> 0 OR old.resp_headers <> '' OR old.resp_body IS NOT NULL)
- AND new.resp_status = 0 AND new.resp_headers = '' AND new.resp_body IS NULL
+WHEN (old.resp_status <> 0 AND new.resp_status = 0)
+  OR (old.resp_headers <> '' AND new.resp_headers = '')
+  OR (old.resp_body IS NOT NULL AND new.resp_body IS NULL)
 BEGIN SELECT RAISE(ABORT, 'refusing to blank captured response evidence'); END;
 

@@ -80,21 +80,35 @@ func RunExists(db *sql.DB, runID int64) (bool, error) {
 //     "没抓到体"与"没有体"从此不可区分——那是把证据抹掉，不是更新。
 //     分列谓词之后，一条后到的观测只会替换它真的带来的东西，其余原样保留。
 //   - raw_ref 跟着"这一列有东西要说"走：三列里有任何一列真的刷新了，raw_ref 才换成这次
-//     观测的包引用。于是 raw_ref 永远指向携带**当前**响应证据的那个包（存储的响应证据与
-//     它的 raw_ref 来自同一次观测，读的人不会拿到"status 来自 A、raw_ref 指向 B"的错配）。
+//     观测的包引用。
+//
+// **raw_ref 与三列并不保证出自同一个包。** 分列谓词之后，一行里的响应证据可以是多次观测的
+// 并集（状态来自 B、响应头与响应体来自 A），而 raw_ref 只有一个，它指向**最近一次贡献了响应
+// 证据的观测**。这是"不销毁没被替换的证据"与"一行只有一个包引用"这两条一起带来的结果，不是
+// 疏漏：读的人要说清"当前状态是哪一包抓的"时，raw_ref 是最近的那一包；要说清"这段体是哪一包
+// 抓的"时，按 raw_ref 找到的包可能比体更新。要逐列溯源就得给每列各存一个包引用（M2/M3 的
+// 话题），M1 不做。
 //
 // resp_body 的 NULL 与空 BLOB 是两种意思，判据依赖这个区别：nil 表示"这次没抓到响应体"
 // （不构成一条响应证据），[]byte{} 表示"抓到了，就是空的"（构成）。已实测 pinned 驱动
 // 把 nil []byte 绑成 NULL、把空 []byte 绑成零长 BLOB；httpreq.Raw 的零值与空切片正好对应
-// 这两者（见 httpreq/evidence.go）。
+// 这两者（见 httpreq/evidence.go）。由此得出**空体也算一次替换**：一条明确报告"体是空的"
+// 的观测会把库里的体换成零长 BLOB 并把 raw_ref 指过来；只有"压根没提到体"（NULL/零值 Raw）
+// 才保留旧值。导入端点的 `"resp_body": ""` 走的就是前一条——它是有信息的，不是"没说"。
+//
+// resp_headers **没有**这个区分：列是 `TEXT NOT NULL DEFAULT ”`，"抓到了一个空头部块"与
+// "这次没抓到头部"都是 ”，于是分列判据只能把 ” 当成"没东西要说"，一条没有头的观测会让库里
+// 保留上一包的头部块。这条不对称是已知的（响应体靠 NULL 与空 BLOB 天然可区分，头部列没有
+// NULL 可用），写在 schema_v1.sql 的 resp_headers 列旁边；要对称就得把该列改成可空，那是一次
+// 需要重建表的 schema 变更，M1 不做。
 //
 // raw_ref 那个 CASE 在 SQL 里写了三遍（SQL 没有局部变量可用），所以改一处必须改三处；
 // CASE 的 ELSE 分支用不带前缀的列名——在 upsert 的 DO UPDATE 里它指**原行**，
 // 而 excluded. 前缀指"这次想插入的那一行"。
 //
 // 这套分列谓词之外还有一道机械守卫：schema_v1.sql 里的 request_evidence_never_cleared
-// 触发器。它的存在意义是当有人（包括将来的我）把这四个 CASE 合并回一个组谓词、或写成
-// 无条件刷新时，SQLite 自己报错而不是安静地抹掉证据。
+// 触发器。它按列判定（任何一列从"有"退回"没有"就 ABORT），所以当有人把这四个 CASE 合并回
+// 一个组谓词、或干脆写成无条件刷新时，SQLite 会在写入前报错而不是安静地抹掉证据。
 const upsertRequestSQL = `INSERT INTO request(run_id, source, method, scheme, scheme_captured,
         host_key, path, query_keys, url_raw, request_line, req_headers, req_body,
         resp_status, resp_headers, resp_body, dedup_key, hit_count, first_seen, last_seen, raw_ref)

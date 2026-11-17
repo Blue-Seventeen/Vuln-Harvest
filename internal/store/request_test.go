@@ -419,6 +419,120 @@ func TestInsertOrMergeRequestBodyOnlyRefreshesBodyOnly(t *testing.T) {
 	}
 }
 
+// TestInsertOrMergeRequestEmptyBodyReplacesWhileAbsentBodyDoesNot 钉住 M1 的规则：
+//
+// 一条观测"明确报告体是空的"（捕获到的空切片 ≠ 零值 Raw）**算一次替换**——库里已有的体被换成
+// 零长 BLOB，raw_ref 也指过来。理由：NULL 与零长 BLOB 的区分是承重的，如果"抓到了一个空体"
+// 不能覆盖旧值，这个区分在合并路径上就等于不存在；而"没抓到体"（零值 Raw / NULL）那条路已经
+// 由上一个测试守住（保留旧值）。两端都可表达，规则才是完备的。
+//
+// 代价要说清：一个总是把 resp_body 写成 "" 的调用方会把库里的体换成空——所以导入端点的契约
+// 明写"要表达没抓到就必须省略字段"（见 internal/httpapi/server.go 的 importInput 注释）。
+func TestInsertOrMergeRequestEmptyBodyReplacesWhileAbsentBodyDoesNot(t *testing.T) {
+	t.Run("a captured empty body replaces the stored one", func(t *testing.T) {
+		db := openTestDB(t)
+		runID, err := EnsureRun(db, "url", "http://example.com")
+		if err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		first := responseFixture(t)
+		second := first
+		second.RespStatus = 0
+		second.RespHeaders = httpreq.Raw{}
+		second.RespBody = rawText("") // 抓到了、就是空的
+
+		id, _, err := InsertOrMergeRequest(db, runID, "import", first, "raw/1")
+		if err != nil {
+			t.Fatalf("insert first: %v", err)
+		}
+		if _, _, err := InsertOrMergeRequest(db, runID, "import", second, "raw/2"); err != nil {
+			t.Fatalf("merge an empty body: %v", err)
+		}
+		status, headers, body, rawRef := readResponseEvidence(t, db, id)
+		if !body.Valid || body.String != "" {
+			t.Fatalf("resp_body = %v, want a captured (zero-length) body: an explicit empty body is a replacement", body)
+		}
+		if status != 200 || headers != "Content-Type: text/plain\n" {
+			t.Fatalf("other columns moved: status=%d headers=%q", status, headers)
+		}
+		if rawRef != "raw/2" {
+			t.Fatalf("raw_ref = %q, want \"raw/2\" (this observation contributed the body)", rawRef)
+		}
+	})
+
+	t.Run("an absent body leaves the stored one alone", func(t *testing.T) {
+		db := openTestDB(t)
+		runID, err := EnsureRun(db, "url", "http://example.com")
+		if err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		first := responseFixture(t)
+		second := first
+		second.RespStatus = 0
+		second.RespHeaders = httpreq.Raw{}
+		second.RespBody = httpreq.Raw{} // 没抓到体
+
+		id, _, err := InsertOrMergeRequest(db, runID, "import", first, "raw/1")
+		if err != nil {
+			t.Fatalf("insert first: %v", err)
+		}
+		if _, _, err := InsertOrMergeRequest(db, runID, "import", second, "raw/2"); err != nil {
+			t.Fatalf("merge without a body: %v", err)
+		}
+		status, headers, body, rawRef := readResponseEvidence(t, db, id)
+		if !body.Valid || body.String != "ok" {
+			t.Fatalf("resp_body = %v, want the earlier body (an absent body is not a replacement)", body)
+		}
+		if status != 200 || headers != "Content-Type: text/plain\n" {
+			t.Fatalf("other columns moved: status=%d headers=%q", status, headers)
+		}
+		if rawRef != "raw/1" {
+			t.Fatalf("raw_ref = %q, want \"raw/1\" (nothing refreshed)", rawRef)
+		}
+	})
+}
+
+// TestHeaderlessObservationInheritsTheStoredHeaderBlock 钉住 M2 的**已知不对称**，写得这么显眼
+// 是为了让下次有人"顺手改成对称"时先看到它。
+//
+// resp_body 有 NULL 与零长 BLOB 两个空值，resp_headers 只有 ”：于是"这次没抓到头部"与"抓到了
+// 一个空头部块"不可区分，合并只能把 ” 当成"没东西要说"。后果：一条只带状态、不带头部的观测
+// 刷新了状态，却让库里的头部块**保持在上一包的值**——同一行的状态与头部可能来自不同的包
+// （与 raw_ref 的说明一致）。要消除它得把该列改成可空（重建表），M1 不做。
+func TestHeaderlessObservationInheritsTheStoredHeaderBlock(t *testing.T) {
+	db := openTestDB(t)
+	runID, err := EnsureRun(db, "url", "http://example.com")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	first := responseFixture(t) // 200 + Content-Type + "ok"
+	second := first
+	second.RespStatus = 500
+	second.RespHeaders = httpreq.Raw{} // 没抓到头部（'抓到一个空块'在这里不可表达）
+	second.RespBody = httpreq.Raw{}
+
+	id, _, err := InsertOrMergeRequest(db, runID, "import", first, "raw/1")
+	if err != nil {
+		t.Fatalf("insert first: %v", err)
+	}
+	if _, _, err := InsertOrMergeRequest(db, runID, "import", second, "raw/2"); err != nil {
+		t.Fatalf("merge: %v", err)
+	}
+	status, headers, body, rawRef := readResponseEvidence(t, db, id)
+	if status != 500 {
+		t.Fatalf("resp_status = %d, want 500 (the observation did carry a status)", status)
+	}
+	if headers != "Content-Type: text/plain\n" {
+		t.Fatalf("resp_headers = %q, want the block inherited from the earlier packet (documented asymmetry)", headers)
+	}
+	if !body.Valid || body.String != "ok" {
+		t.Fatalf("resp_body = %v, want the earlier body", body)
+	}
+	if rawRef != "raw/2" {
+		t.Fatalf("raw_ref = %q, want \"raw/2\" (it follows the newest contributing observation)", rawRef)
+	}
+}
+
 // readResponseEvidence 读回一行的响应证据四列，压缩掉每个用例里重复的 Scan。
 func readResponseEvidence(t *testing.T, db *sql.DB, id int64) (status int, headers string, body sql.NullString, rawRef string) {
 	t.Helper()

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -95,6 +96,188 @@ func TestEvidenceRoundTrip(t *testing.T) {
 		t.Run(shortName(seed), func(t *testing.T) {
 			assertEvidenceRoundTrip(t, seed, openTestDB(t))
 		})
+	}
+}
+
+// TestSeedCorpusMustParse 是 fuzz 守卫的**下限**，补的是"解析错误被跳过"这个盲区。
+//
+// fuzz 目标里，一条解析失败的输入会被 t.Skip 掉——那是对的（错误路径不产生证据），但它意味着
+// "把 ParseRaw 改成拒绝一切"能让 fuzz 与 TestEvidenceRoundTrip **同时变绿**：跳过不是失败。
+// 本轮 fuzz 抓到的三个缺陷又恰好都是靠"多拒绝一点"修的，所以这条盲区必须由一条显式的
+// 断言堵住：语料里的每一条**必须**仍然能解析，且语料条数不得减少。
+//
+// 如果你确实要让某条种子变成"应当被拒绝"的输入，那就把它从语料里删掉、在
+// TestParseRawRejectsTargetsItCannotExpress 里加一行——而不是让它在这里被跳过。
+func TestSeedCorpusMustParse(t *testing.T) {
+	const minSeeds = 10
+	if len(evidenceSeeds) < minSeeds {
+		t.Fatalf("the fuzz seed corpus shrank to %d entries (want at least %d): coverage would silently drop",
+			len(evidenceSeeds), minSeeds)
+	}
+	for _, seed := range evidenceSeeds {
+		if _, err := httpreq.ParseRaw(seed); err != nil {
+			t.Errorf("seed %q must still parse: %v\n"+
+				"(the fuzz target skips unparseable inputs, so a regression that refuses more would otherwise be invisible)",
+				shortName(seed), err)
+		}
+	}
+}
+
+// TestMergePropertyNeverLosesCapturedEvidence 把**合并路径**（发现 3 本身）变成一条属性（I6.2）。
+//
+// 以前合并只有一个"带响应 / 不带响应"的用例对，而发现 3 的缺陷恰好活在两者之间：一条只带了
+// 一部分响应的观测。这里对每一种"第二部分"形状断言同一组属性，逐列独立：
+//
+//	这一列这次没东西要说  => 一个字节都不许变（包括 NULL 与空 BLOB 的区别）
+//	这一列这次有东西要说  => 存下来的必须就是它
+//	raw_ref              => 有任何一列真的刷新才算贡献，否则不许动
+//
+// 属性比"期望值表"更耐改：加一种观测形状只需要加一行，规则不用重写。
+func TestMergePropertyNeverLosesCapturedEvidence(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  int         // 0 = 没抓到状态
+		headers string      // "" = 没抓到头部
+		body    httpreq.Raw // 零值 = 没抓到体
+	}{
+		{"nothing at all", 0, "", httpreq.Raw{}},
+		{"status only", 500, "", httpreq.Raw{}},
+		{"headers only", 0, "X-Debug: 1\n", httpreq.Raw{}},
+		{"body only", 0, "", rawText("v2")},
+		{"captured empty body", 0, "", rawText("")},
+		{"status and headers", 204, "Content-Length: 0\n", httpreq.Raw{}},
+		{"everything", 404, "X-Err: e\n", rawText("nope")},
+	}
+	for _, c := range cases {
+		c := c
+		t.Run(c.name, func(t *testing.T) {
+			db := openTestDB(t)
+			runID, err := EnsureRun(db, "url", "http://example.com")
+			if err != nil {
+				t.Fatalf("run: %v", err)
+			}
+			first := responseFixture(t)
+			id, _, err := InsertOrMergeRequest(db, runID, "import", first, "raw/1")
+			if err != nil {
+				t.Fatalf("insert first: %v", err)
+			}
+			beforeStatus, beforeHeaders, beforeBody, beforeRef := readResponseEvidence(t, db, id)
+
+			second := first
+			second.RespStatus = c.status
+			if c.headers == "" {
+				second.RespHeaders = httpreq.Raw{}
+			} else {
+				second.RespHeaders = rawText(c.headers)
+			}
+			second.RespBody = c.body
+
+			id2, merged, err := InsertOrMergeRequest(db, runID, "import", second, "raw/2")
+			if err != nil {
+				t.Fatalf("merge: %v", err)
+			}
+			if !merged || id2 != id {
+				t.Fatalf("the observation must merge into id %d (got %d, merged=%v)", id, id2, merged)
+			}
+			afterStatus, afterHeaders, afterBody, afterRef := readResponseEvidence(t, db, id)
+			contributed := 0
+
+			if c.status != 0 {
+				contributed++
+				if afterStatus != c.status {
+					t.Errorf("status: observation carried %d, stored %d", c.status, afterStatus)
+				}
+			} else if afterStatus != beforeStatus {
+				t.Errorf("status: the observation said nothing but the stored value changed %d -> %d", beforeStatus, afterStatus)
+			}
+
+			if c.headers != "" {
+				contributed++
+				if afterHeaders != c.headers {
+					t.Errorf("headers: observation carried %q, stored %q", c.headers, afterHeaders)
+				}
+			} else if afterHeaders != beforeHeaders {
+				t.Errorf("headers: the observation said nothing but the stored block changed %q -> %q", beforeHeaders, afterHeaders)
+			}
+
+			if !c.body.IsAbsent() {
+				contributed++
+				if !afterBody.Valid || afterBody.String != c.body.String() {
+					t.Errorf("body: observation carried %q (absent=%v), stored %v",
+						c.body.String(), c.body.IsAbsent(), afterBody)
+				}
+			} else if afterBody.Valid != beforeBody.Valid || afterBody.String != beforeBody.String {
+				t.Errorf("body: the observation said nothing but the stored value changed %v -> %v", beforeBody, afterBody)
+			}
+
+			wantRef := beforeRef
+			if contributed > 0 {
+				wantRef = "raw/2"
+			}
+			if afterRef != wantRef {
+				t.Errorf("raw_ref = %q, want %q (contributed columns: %d)", afterRef, wantRef, contributed)
+			}
+			if hits := readCount(t, db, `SELECT hit_count FROM request WHERE id=?`, id); hits != 2 {
+				t.Errorf("hit_count = %d, want 2", hits)
+			}
+			if n := readCount(t, db, `SELECT COUNT(*) FROM request WHERE run_id=?`, runID); n != 1 {
+				t.Errorf("rows = %d, want 1 (a merge must not add a row)", n)
+			}
+		})
+	}
+}
+
+// TestResponseEvidenceRoundTrip 补上"resp_* 从来没有被比对过"这个缺口（I6.4）。
+//
+// 请求侧的往返由 TestEvidenceRoundTrip 管；响应侧以前只有"列值对不对"的断言，没有任何东西
+// 证明**存进去的字节与交进去的字节相同**。这里拿一段带 CRLF 的头部块和一段**非 UTF-8** 的
+// 体部（0xff 0xfe 0x00）过一遍写路径，再逐字节读回来：store 对证据是字节透明的，任何一次
+// 编码转换都会在这里露馅（对比 internal/httpapi 的 JSON 解码路径，见 httpreq/evidence.go 的说明）。
+func TestResponseEvidenceRoundTrip(t *testing.T) {
+	db := openTestDB(t)
+	runID, err := EnsureRun(db, "url", "http://example.com")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	headers := []byte("Set-Cookie: a=1\r\nContent-Type: text/plain\r\n")
+	body := []byte{0xff, 0xfe, 0x00, 'A', '\r', '\n', 0x80}
+
+	rec := rawRequest(t, "/resp")
+	rec.RespStatus = 418
+	rec.RespHeaders = httpreq.Slice(headers, 0, len(headers))
+	rec.RespBody = httpreq.Slice(body, 0, len(body))
+
+	id, _, err := InsertOrMergeRequest(db, runID, "import", rec, "raw/1")
+	if err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	var gotHeaders string
+	var gotBody []byte
+	var status int
+	if err := db.QueryRow(`SELECT resp_status, resp_headers, resp_body FROM request WHERE id=?`, id).
+		Scan(&status, &gotHeaders, &gotBody); err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if status != 418 {
+		t.Errorf("resp_status = %d, want 418", status)
+	}
+	if gotHeaders != string(headers) {
+		t.Errorf("resp_headers = %q, want the captured bytes %q", gotHeaders, string(headers))
+	}
+	if !bytes.Equal(gotBody, body) {
+		t.Errorf("resp_body = %v, want the captured bytes %v", gotBody, body)
+	}
+
+	// 另一端：没抓到响应体时列必须是 NULL，而不是空 BLOB。
+	bare := rawRequest(t, "/bare")
+	idBare, _, err := InsertOrMergeRequest(db, runID, "import", bare, "raw/2")
+	if err != nil {
+		t.Fatalf("insert bare: %v", err)
+	}
+	_, _, gotNullBody, _ := readResponseEvidence(t, db, idBare)
+	if gotNullBody.Valid {
+		t.Errorf("resp_body = %q, want NULL for an observation that captured no body", gotNullBody.String)
 	}
 }
 

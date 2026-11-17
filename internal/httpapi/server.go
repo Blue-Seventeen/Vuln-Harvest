@@ -70,6 +70,15 @@ func New(db *sql.DB, reg *analyzer.Registry) *Server {
 // importInput 是 POST /api/import 的输入。响应证据用指针而不是 string：store 靠 nil 与
 // []byte{} 区分"这次没抓到响应体"和"抓到了、就是空的"；用 string 的话"字段没出现"与
 // "字段是空串"都是 ""，一次只贴了请求的导入会把已有响应证据清空。
+//
+// 端点契约（三种写法各有不同后果，改之前先读 store.upsertRequestSQL 的合并语义）：
+//   - 字段**不出现**（指针为 nil）：这次观测没抓到那一列 → 库里已有值原样保留，raw_ref 不动；
+//   - "resp_body": ""（指针非 nil、值为空串）：**明确报告"体是空的"** → 库里已有的体被换成
+//     零长 BLOB，raw_ref 指到这一包。这是有信息的陈述（服务器确实回了一个空体），不是"没说"，
+//     所以它算一次替换；调用方要表达"没抓到"就必须省略这个字段，不能发空串；
+//   - "resp_headers": ""：与上一条相反，**不构成替换**——resp_headers 只有 ” 一个空值，
+//     "抓到一个空头部块"与"没抓到"在这里不可区分，合并只能把 ” 当成"没东西要说"
+//     （不对称的原因见 schema_v1.sql 里 resp_headers 列的注释）。
 type importInput struct {
 	Raw         string  `json:"raw"`
 	Source      string  `json:"source"`

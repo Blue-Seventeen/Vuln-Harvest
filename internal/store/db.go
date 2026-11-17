@@ -101,7 +101,7 @@ func openExistingDSN(dbPath string) string {
 //     是同一个文件（它们的 DSN 不带 `file:` 前缀，不按 URI 解析）。
 //
 // 五种形状（普通盘符、带空格、带 `#`、带 `%`、UNC 含 `\\localhost\share`）各有测试：
-// TestFileURIIsAuthorityFree / TestOpenExistingResolvesTheIntendedFile / TestOpenExistingUNC.
+// TestFileURIIsAuthorityFree / TestOpenExistingResolvesTheIntendedFile / TestOpenExistingHandlesUNCPaths.
 func fileURI(dbPath, query string) string {
 	p := filepath.ToSlash(dbPath)
 	if !strings.HasPrefix(p, "/") {
@@ -138,13 +138,21 @@ func open(dbPath, dataSource string) (*sql.DB, error) {
 //
 // 实测（pinned 驱动）：mode=rw 且无 PRAGMA 的连接读回滚日志库与 WAL 库都不新建 -wal/-shm、
 // 也不改文件头；而 mode=ro 的 URI 反而会在 WAL 库上留下 -shm/-wal，所以刻意不用它。
+//
+// 两道启动闸门必须对同一个库给同一个答案，所以这里除了版本，还做与 Migrate 完全相同的
+// 列核对（同一段代码，同一条消息）：版本号停在 "1" 上的旧库会被两边一起拒。只比版本号的
+// 后果是 `vhk mcp` 接受一个 `vhk serve` 会拒绝的库，然后在第一次读 request 时以
+// "no such column: request_line" 的形式炸在运行期——两条入口，两种说法，还都不在启动时。
 func RequireSchemaAt(dbPath string) error {
 	db, err := open(dbPath, fileURI(dbPath, "mode=rw"))
 	if err != nil {
 		return fmt.Errorf("%w (run `vhk serve` once if this file is not ours)", err)
 	}
 	defer db.Close()
-	return requireSchema(db)
+	if err := requireSchema(db); err != nil {
+		return err
+	}
+	return requireRequestColumns(db)
 }
 
 // requireSchema 是 RequireSchemaAt 的探测本体，单独拆出来是为了让"读什么"与"怎么打开"分开。
@@ -182,19 +190,20 @@ func requireSchema(db *sql.DB) error {
 // 会顺着文件一路执行完，含触发器体）；事务让"失败"等于"什么都没发生"。
 //
 // 迁移之后还有一步核对（requireRequestColumns）：CREATE TABLE IF NOT EXISTS 不会给已存在的
-// 表补列，所以一个更早的库会"迁移成功"却在第一次 INSERT 才报 no such column。核对是只读的，
-// 放在事务之后：失败时已经没有什么可回滚的，那句话本身就是处置建议。
+// 表补列，所以一个更早的库会"迁移成功"却在第一次 INSERT 才报 no such column。核对必须
+// **在事务里、Commit 之前**：否则一个被拒绝的库已经被写过了（触发器、索引、schema_version
+// 全都落了盘），而这个代码库别处都写着"绝不修改一个自己拒绝的库"。现在拒绝等于什么都没发生。
 func Migrate(db *sql.DB) error {
-	if err := migrateSchema(db, schemaV1); err != nil {
-		return err
-	}
-	return requireRequestColumns(db)
+	return migrateSchema(db, schemaV1, requiredRequestColumns)
 }
 
-// migrateSchema 是 Migrate 的"应用 schema + 写版本"那一半，schema 参数是给测试用的接缝：
-// 测试注入一份**故意写坏的** schema，证明失败时库还是空的（见 TestMigrateRollsBackOnBrokenSchema）。
-// 生产路径只传内嵌的 schemaV1。
-func migrateSchema(db *sql.DB, schema string) error {
+// migrateSchema 应用一份 schema、写版本、核对必须存在的列，三步在同一个事务里。
+//
+// 两个参数都是给测试用的接缝：测试注入一份**故意写坏的** schema，证明失败时库还是空的
+// （TestMigrateRollsBackOnBrokenSchema）；注入一份自造的 schema 时 requiredColumns 传 nil，
+// 表示"这份夹具没有 request 表，不需要核对"（TestMigrateAcceptsSemicolonsInLiteralsAndComments）。
+// 生产路径只有 Migrate 一个调用方，参数是内嵌的 schemaV1 与 requiredRequestColumns。
+func migrateSchema(db *sql.DB, schema string, requiredColumns []string) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin schema migration: %w", err)
@@ -207,6 +216,9 @@ func migrateSchema(db *sql.DB, schema string) error {
 	}
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)`, schemaVersion); err != nil {
 		return fmt.Errorf("record schema_version: %w", err)
+	}
+	if err := requireColumns(tx, "request", requiredColumns); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit schema migration: %w", err)
@@ -222,35 +234,55 @@ func migrateSchema(db *sql.DB, schema string) error {
 //
 // M1 尚未发布、没有任何需要保留的数据，所以处置就是删掉数据目录重建；但这句话必须在启动时
 // 说，而不是等到用户导入了半天才出现。
+//
+// 版本号因此不需要动：两条闸门（Migrate 与 RequireSchemaAt）都跑这段核对，一个停在 "1" 上的
+// 旧库会被两边以同一条消息拒绝。把版本号改成 "2" 更糟——旧库的 schema_version 还是 "1"，
+// 而 Migrate 的 INSERT OR IGNORE 不会把它改成 2，于是"run vhk serve once to migrate it"的
+// 建议永远做不到（正是发现 4 里被批评的那类建议）。
 var requiredRequestColumns = []string{"url_raw", "request_line", "scheme_captured", "req_headers", "resp_headers"}
 
-// requireRequestColumns 核对 request 表真的有这些列。
-func requireRequestColumns(db *sql.DB) error {
-	rows, err := db.Query(`SELECT name FROM pragma_table_info('request')`)
+// rowsQuerier 是 *sql.DB 与 *sql.Tx 共有的那一条读方法：列核对既要在迁移事务里跑（Migrate），
+// 也要在只读探测里跑（RequireSchemaAt），而这两处拿到的句柄类型不同。
+type rowsQuerier interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+}
+
+// requireRequestColumns 用生产 schema 的列集合核对 request 表。
+func requireRequestColumns(q rowsQuerier) error {
+	return requireColumns(q, "request", requiredRequestColumns)
+}
+
+// requireColumns 核对 table 真的有 wanted 里的每一列；wanted 为空表示这份 schema 不归这里管
+// （测试夹具），直接通过。
+func requireColumns(q rowsQuerier, table string, wanted []string) error {
+	if len(wanted) == 0 {
+		return nil
+	}
+	rows, err := q.Query(`SELECT name FROM pragma_table_info('` + table + `')`)
 	if err != nil {
-		return fmt.Errorf("read request columns: %w", err)
+		return fmt.Errorf("read %s columns: %w", table, err)
 	}
 	have := map[string]bool{}
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
 			rows.Close()
-			return fmt.Errorf("read request columns: %w", err)
+			return fmt.Errorf("read %s columns: %w", table, err)
 		}
 		have[name] = true
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return fmt.Errorf("read request columns: %w", err)
+		return fmt.Errorf("read %s columns: %w", table, err)
 	}
 	// 先关闭再返回：连接池只有一条连接，别把游标留给下一条语句。
 	rows.Close()
 
-	for _, name := range requiredRequestColumns {
+	for _, name := range wanted {
 		if !have[name] {
 			return fmt.Errorf("this database predates schema v1 (%s.%s is missing; "+
 				"CREATE TABLE IF NOT EXISTS cannot add columns to an existing table): "+
-				"delete the data directory and run `vhk serve` once to create a fresh database", "request", name)
+				"delete the data directory and run `vhk serve` once to create a fresh database", table, name)
 		}
 	}
 	return nil

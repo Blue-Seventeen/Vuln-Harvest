@@ -40,7 +40,8 @@ func newTestDBWithRun(t *testing.T) *sql.DB {
 }
 
 // insertRawRequest 直接写一条 request 行。host/path 里要带表格字符时不能走 store：
-// 它先用 url.Parse 校验 URLRaw，恶意 host 会先撞在解析器上，测不到报告这一层。
+// store 的写路径会校验证据形状（url_raw 必须是抓到的 target、scheme/host_key 必须已派生），
+// 恶意 host 在 store 入口就会被拒，测不到报告这一层。
 // 报告只读这几列（run_id、host_key、path），所以直写是诚实的构造方式。
 func insertRawRequest(t *testing.T, db *sql.DB, host, path string) int64 {
 	t.Helper()

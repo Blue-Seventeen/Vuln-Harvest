@@ -485,6 +485,74 @@ func TestValidScheme(t *testing.T) {
 	}
 }
 
+// TestParseCurlEvidenceObeysTheStatedFraming 是 curl 这条缓冲合成路径的 oracle（I6.3 + M4）。
+//
+// 一条 curl 命令里没有"报文"可切片：url_raw 是那条 URL 参数原文，头部块只能是 -H 的值拼起来
+// 的。所以这里的期望值**不是**"抓到的一段字节"，而是"证据 + 明写的框架规则"：
+//
+//	url_raw    == URL 参数原文（逐字节）
+//	req_headers == strings.Join(各 -H 的值, "\n") + "\n"
+//
+// 其中两个 "\n" 是本包自己加的框架（行分隔符、末尾换行），命令里没有它们——规则写在
+// headerBlock 的文档里，两边必须一致。下面同时断言每个 -H 的值**原样**出现在命令里，所以
+// "框架对、证据被改过"也会红。
+func TestParseCurlEvidenceObeysTheStatedFraming(t *testing.T) {
+	cases := []struct {
+		name      string
+		cmd       string
+		wantURL   string
+		wantLines []string // -H 的值，按书写顺序，原样
+	}{
+		{
+			name:    "no headers",
+			cmd:     `curl 'https://h.example/a?b=1'`,
+			wantURL: "https://h.example/a?b=1",
+		},
+		{
+			name:      "written order, spacing preserved",
+			cmd:       `curl 'https://h.example/a' -H 'X-Beta: b' -H 'X-Alpha:   1'`,
+			wantURL:   "https://h.example/a",
+			wantLines: []string{"X-Beta: b", "X-Alpha:   1"},
+		},
+		{
+			name:      "a colon inside the value is not a separator",
+			cmd:       `curl 'https://h.example/a' -H 'X-Url: http://x/y'`,
+			wantURL:   "https://h.example/a",
+			wantLines: []string{"X-Url: http://x/y"},
+		},
+		{
+			name:      "a URL whose u.String() would re-encode it",
+			cmd:       `curl 'https://h.example/a b?q=1 2'`,
+			wantURL:   "https://h.example/a b?q=1 2",
+			wantLines: nil,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rec, err := ParseCurl(c.cmd)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if got := rec.URLRaw.String(); got != c.wantURL {
+				t.Errorf("url_raw = %q, want the URL argument as written %q", got, c.wantURL)
+			}
+			wantHeaders := ""
+			if len(c.wantLines) > 0 {
+				wantHeaders = strings.Join(c.wantLines, "\n") + "\n" // 框架：行分隔 + 末尾换行
+			}
+			if got := rec.ReqHeaders.String(); got != wantHeaders {
+				t.Errorf("req_headers = %q, want %q (evidence = the -H values, framing = the newlines)", got, wantHeaders)
+			}
+			// 证据本身：每个 -H 的值都逐字节出现在命令里，没被冲洗、没被重排。
+			for _, line := range c.wantLines {
+				if !strings.Contains(c.cmd, line) {
+					t.Errorf("%q is not in the command verbatim", line)
+				}
+			}
+		})
+	}
+}
+
 func TestParseCurlRejectsUserAgentFlag(t *testing.T) {
 	_, err := ParseCurl(`curl -A 'Mozilla/5.0 (X11; Linux x86_64)' https://example.com/`)
 	if err == nil {

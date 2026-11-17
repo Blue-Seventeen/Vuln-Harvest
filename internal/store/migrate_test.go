@@ -29,7 +29,7 @@ func TestMigrateRollsBackOnBrokenSchema(t *testing.T) {
 );
 CREATE TABLE IF NOT EXISTS half_migrated (id INTEGER PRIMARY KEY);
 CREATE TABLE oops (;`
-	err = migrateSchema(db, broken)
+	err = migrateSchema(db, broken, nil)
 	if err == nil {
 		t.Fatal("a schema with a syntax error migrated successfully")
 	}
@@ -83,7 +83,7 @@ CREATE TRIGGER IF NOT EXISTS proof_trigger
 BEFORE UPDATE ON proof
 WHEN new.note = ''
 BEGIN SELECT RAISE(ABORT, 'no note; refusing'); END;`
-	if err := migrateSchema(db, schema); err != nil {
+	if err := migrateSchema(db, schema, nil); err != nil {
 		t.Fatalf("a schema with semicolons in a literal, a comment and a trigger body must apply: %v", err)
 	}
 
@@ -105,21 +105,22 @@ BEGIN SELECT RAISE(ABORT, 'no note; refusing'); END;`
 	}
 }
 
-// TestMigrateRefusesADatabaseFromBeforeTheNewColumns 覆盖"CREATE TABLE IF NOT EXISTS 不会补列"
-// 这个坑：一个早于本次 schema 的库会一路"迁移成功"（版本还是 1、表都在），直到第一次 INSERT
-// 才报一句 no such column。Migrate 在版本写入之后显式核对列，把问题说在启动路径上。
-func TestMigrateRefusesADatabaseFromBeforeTheNewColumns(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "vh.db")
-	db, err := Open(path)
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-
-	// 手工造一张"旧版"request 表：除了这次新加的 request_line / scheme_captured，别的都在。
-	const oldRequest = `CREATE TABLE request (
+// preWave1Schema 是本次改动之前的 v1 schema（提交 4bafe1f），故意留在这里当夹具：
+// 没有 request_line / scheme_captured，也没有 request_evidence_never_cleared 触发器。
+// 它代表"一个真实存在过的旧数据目录"，而不是随手造的一张缺列的表。
+const preWave1Schema = `CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta(key, value) VALUES('schema_version', '1');
+CREATE TABLE run (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    seed_kind  TEXT NOT NULL,
+    seed_value TEXT NOT NULL,
+    scope_json TEXT NOT NULL DEFAULT '{}',
+    started_at TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'running'
+);
+CREATE TABLE request (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id       INTEGER NOT NULL,
+    run_id       INTEGER NOT NULL REFERENCES run(id) ON DELETE CASCADE,
     source       TEXT NOT NULL,
     method       TEXT NOT NULL,
     scheme       TEXT NOT NULL DEFAULT '',
@@ -137,20 +138,106 @@ func TestMigrateRefusesADatabaseFromBeforeTheNewColumns(t *testing.T) {
     first_seen   TEXT NOT NULL,
     last_seen    TEXT NOT NULL,
     raw_ref      TEXT NOT NULL DEFAULT ''
-)`
-	if _, err := db.Exec(oldRequest); err != nil {
-		t.Fatalf("create the old request table: %v", err)
-	}
+);
+CREATE UNIQUE INDEX ux_request_dedup ON request(run_id, dedup_key);
+CREATE INDEX ix_request_host ON request(host_key);`
 
-	err = Migrate(db)
+// writePreWave1Database 在 path 上落一个"旧数据目录"形态的库，并返回它的打开句柄。
+func writePreWave1Database(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.Exec(preWave1Schema); err != nil {
+		t.Fatalf("create the pre-wave-1 schema: %v", err)
+	}
+	return db
+}
+
+// TestMigrateRefusesAnOldDatabaseWithoutTouchingIt 是 I3 的核心：**绝不修改一个自己拒绝的库**。
+//
+// 以前列核对排在 Commit 之后，于是一个被拒绝的旧库已经被写过了（触发器、索引、版本号都落了盘）。
+// 现在核对在事务里、Commit 之前，拒绝等于什么都没发生——这个测试逐项对比迁移前后的结构。
+func TestMigrateRefusesAnOldDatabaseWithoutTouchingIt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vh.db")
+	db := writePreWave1Database(t, path)
+
+	err := Migrate(db)
 	if err == nil {
 		t.Fatal("Migrate accepted a database whose request table predates the current schema")
 	}
-	for _, want := range []string{"request.request_line", "delete the data directory", "vhk serve"} {
+	for _, want := range []string{"request.request_line is missing", "delete the data directory", "vhk serve"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal %q must mention %q", err, want)
 		}
 	}
+
+	// 拒绝之后，这个库必须和拒绝之前一模一样。
+	if got := readSmallText(t, db, `SELECT value FROM meta WHERE key='schema_version'`); got != "1" {
+		t.Fatalf("schema_version = %q, want the original \"1\" (a refused migration must not write)", got)
+	}
+	if n := readCount(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'`); n != 0 {
+		t.Fatalf("a refused migration created %d trigger(s); the schema must not be applied at all", n)
+	}
+	for _, name := range []string{"request_line", "scheme_captured"} {
+		if n := readCount(t, db, `SELECT COUNT(*) FROM pragma_table_info('request') WHERE name=?`, name); n != 0 {
+			t.Fatalf("a refused migration added request.%s", name)
+		}
+	}
+	// 事务回滚之后表集合也不许变多：旧库本来只有 meta/run/request。
+	if got := tableNames(t, db); len(got) != 3 {
+		t.Fatalf("tables after a refused migration = %v, want the three the old database had", got)
+	}
+}
+
+// TestBothStartupGatesAgreeOnAnOldDatabase 是 I4：两条入口必须对同一个库给同一个答案。
+//
+// 版本号停在 "1" 上的旧库以前会被 `vhk mcp`（RequireSchemaAt 只比版本）**接受**，然后第一次读
+// request 才炸 "no such column: request_line"；而 `vhk serve`（Migrate）会拒绝同一个库。
+// 现在两边跑同一段列核对，因此拒绝理由逐字相同；新库则两边都通过。
+func TestBothStartupGatesAgreeOnAnOldDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	writePreWave1Database(t, path)
+
+	migrateErr := Migrate(mustOpenForTest(t, path))
+	gateErr := RequireSchemaAt(path)
+	if migrateErr == nil || gateErr == nil {
+		t.Fatalf("both gates must refuse an old database: Migrate=%v RequireSchemaAt=%v", migrateErr, gateErr)
+	}
+	if migrateErr.Error() != gateErr.Error() {
+		t.Fatalf("the two gates disagree about the same database:\n  Migrate:        %v\n  RequireSchemaAt: %v",
+			migrateErr, gateErr)
+	}
+
+	// 新库：两条闸门都通过，且 RequireSchemaAt 不留痕迹（沿用 TestRequireSchemaAtLeavesTheDatabaseAlone 的判据）。
+	fresh := filepath.Join(t.TempDir(), "vh.db")
+	created, err := Open(fresh)
+	if err != nil {
+		t.Fatalf("open fresh: %v", err)
+	}
+	if err := Migrate(created); err != nil {
+		created.Close()
+		t.Fatalf("migrate fresh: %v", err)
+	}
+	if err := created.Close(); err != nil {
+		t.Fatalf("close fresh: %v", err)
+	}
+	if err := RequireSchemaAt(fresh); err != nil {
+		t.Fatalf("RequireSchemaAt rejected a fresh database: %v", err)
+	}
+}
+
+// mustOpenForTest 打开一个已存在的库，失败即终止测试。
+func mustOpenForTest(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("open %q: %v", path, err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
 }
 
 // countTables 数当前库里用户表的数量。

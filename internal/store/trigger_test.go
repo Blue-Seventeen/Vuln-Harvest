@@ -93,8 +93,113 @@ func TestTriggerRefusesBlankedResponseEvidence(t *testing.T) {
 	}
 }
 
+// TestTriggerRefusesAPartialBlankOfCapturedEvidence 钉住"触发器按列判定"这一半。
+//
+// 评审实测的漏洞：旧触发器只在**三列同时**归零时 abort，于是发现 3 的原始形状作为一条直接
+// UPDATE（状态保留、头和体被清空）会被安静接受——证据没了，触发器一声不响。下面每一条都只让
+// **一列**退化，其余列保持原值；任何一条被放行都说明判据又退回"三列同时"了。
+func TestTriggerRefusesAPartialBlankOfCapturedEvidence(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  int
+		headers string
+		body    any // nil 绑成 NULL
+	}{
+		{
+			// 评审实测的那一条：status 保留 200，头与体被清空。
+			name:   "status kept, headers and body blanked",
+			status: 200, headers: "", body: nil,
+		},
+		{
+			name:   "only the headers blanked",
+			status: 200, headers: "", body: "ok",
+		},
+		{
+			name:   "only the body blanked",
+			status: 200, headers: "Content-Type: text/plain\n", body: nil,
+		},
+		{
+			name:   "only the status zeroed",
+			status: 0, headers: "Content-Type: text/plain\n", body: "ok",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			db := openTestDB(t)
+			runID, err := EnsureRun(db, "url", "http://example.com")
+			if err != nil {
+				t.Fatalf("run: %v", err)
+			}
+			id, _, err := InsertOrMergeRequest(db, runID, "import", responseFixture(t), "raw/1")
+			if err != nil {
+				t.Fatalf("insert with response: %v", err)
+			}
+
+			_, err = db.Exec(`UPDATE request SET resp_status=?, resp_headers=?, resp_body=? WHERE id=?`,
+				c.status, c.headers, c.body, id)
+			if err == nil {
+				t.Fatal("the UPDATE blanked captured response evidence and was accepted")
+			}
+			if !strings.Contains(err.Error(), "refusing to blank captured response evidence") {
+				t.Fatalf("the refusal must come from the trigger, got: %v", err)
+			}
+
+			// BEFORE UPDATE + RAISE：一个字节都不许留下。
+			status, headers, body, rawRef := readResponseEvidence(t, db, id)
+			if status != 200 || headers != "Content-Type: text/plain\n" || !body.Valid || body.String != "ok" || rawRef != "raw/1" {
+				t.Fatalf("a rejected update changed the row: status=%d headers=%q body=%v raw_ref=%q",
+					status, headers, body, rawRef)
+			}
+		})
+	}
+}
+
+// TestMergeAllowsALegitimateNoBodyRefresh 钉住触发器的另一侧：一条**真的**没有响应体的新响应
+// （204 / HEAD）必须能合并进来，不许被触发器拦下。
+//
+// 合并的语义是"证据的并集"，不是"整体替换"：新观测带来了状态与响应头，于是这两列刷新；
+// 它没有体，于是旧的体原样留着（发现 3 的规则：不许销毁没被替换的证据）。触发器看到的
+// new.resp_body 就是旧值，所以够不到 abort。这一条与上一条互为反面：把触发器的 WHEN 写成
+// "任何 UPDATE 都不许碰 resp_*" 会让它变红。
+func TestMergeAllowsALegitimateNoBodyRefresh(t *testing.T) {
+	db := openTestDB(t)
+	runID, err := EnsureRun(db, "url", "http://example.com")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	first := responseFixture(t)
+	second := first
+	second.RespStatus = 204
+	second.RespHeaders = rawText("Content-Length: 0\n")
+	second.RespBody = httpreq.Raw{} // 204 本来就没有体：这一列"没东西要说"
+
+	id, _, err := InsertOrMergeRequest(db, runID, "import", first, "raw/1")
+	if err != nil {
+		t.Fatalf("insert first: %v", err)
+	}
+	if _, merged, err := InsertOrMergeRequest(db, runID, "import", second, "raw/2"); err != nil {
+		t.Fatalf("a legitimate 204 refresh must be allowed, got: %v", err)
+	} else if !merged {
+		t.Fatal("expected the observation to merge")
+	}
+
+	status, headers, body, rawRef := readResponseEvidence(t, db, id)
+	if status != 204 {
+		t.Fatalf("resp_status = %d, want 204 (the new response's status)", status)
+	}
+	if headers != "Content-Length: 0\n" {
+		t.Fatalf("resp_headers = %q, want the new block", headers)
+	}
+	if !body.Valid || body.String != "ok" {
+		t.Fatalf("resp_body = %v, want the earlier captured body (a 204 observation has no body to say)", body)
+	}
+	if rawRef != "raw/2" {
+		t.Fatalf("raw_ref = %q, want \"raw/2\" (the newest observation that contributed response evidence)", rawRef)
+	}
+}
+
 // TestTriggerExists 在 schema 层面也钉一次：删掉触发器（无论是有意还是被一次糟糕的迁移丢掉），
-// 上面那条行为测试会红，这一条会先给出"触发器不见了"这个更直接的原因。
+// 上面那些行为测试会红，这一条会先给出"触发器不见了"这个更直接的原因。
 func TestTriggerExists(t *testing.T) {
 	db := openTestDB(t)
 	var name string
