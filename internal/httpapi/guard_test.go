@@ -238,7 +238,66 @@ func TestJSONContentTypeWithCharsetIsAccepted(t *testing.T) {
 	}
 }
 
-// ServeMux 自己合成的响应（301 补斜杠、301 路径清理、404、400）根本不进 handler，
+// TestCrossSiteRequestsAreRejected 钉住 guard 的第三层：浏览器说这是跨站请求就拒绝。
+//
+// 被拦的具体形状是 <img src="http://127.0.0.1:PORT/api/report.md"> 与一次
+// fetch(..., {mode:'no-cors'})：两者都不触发预检、不需要 CORS 许可，Host 还是回环的，
+// 而 Content-Type 那道锁管不到 GET。Sec-Fetch-Site 由浏览器填、页面脚本改不了它
+// （头名在 forbidden header name 名单里），所以它是这一层唯一可信的输入。
+//
+// 反向对照同样重要：没有这个头的请求（curl、脚本、不支持它的旧浏览器）必须照常放行——
+// 这一层拦的是浏览器里的第三方页面，不是本机进程，把它写成"必须带这个头"会让整个 M1 的
+// 命令行用法一夜之间失效。
+func TestCrossSiteRequestsAreRejected(t *testing.T) {
+	srv, db := newTestServer(t)
+	for _, target := range []struct{ method, path string }{
+		{http.MethodGet, "/api/report.md"},
+		{http.MethodGet, "/api/requests"},
+		{http.MethodGet, "/api/findings"},
+		{http.MethodGet, "/"},
+		{http.MethodPost, "/api/import"},
+	} {
+		req := httptest.NewRequest(target.method, target.path, strings.NewReader(rawImportBody))
+		req.Host = testHost
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		if target.method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s %s with Sec-Fetch-Site: cross-site -> %d, want 403; body = %s",
+				target.method, target.path, rec.Code, rec.Body.String())
+		}
+		if msg := errorMessage(t, rec); !strings.Contains(msg, "cross-site") {
+			t.Fatalf("%s %s: the refusal must name the reason, got %q", target.method, target.path, msg)
+		}
+	}
+	// 一次跨站导出不被允许，也就不可能在库里留下任何东西（A2 的另一半：导出本身也不写）。
+	var runs int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM run`).Scan(&runs); err != nil {
+		t.Fatalf("count run rows: %v", err)
+	}
+	if runs != 0 {
+		t.Fatalf("rejected cross-site requests left %d run row(s) behind", runs)
+	}
+
+	// 反向对照：同源、同站、浏览器明确说"不是导航来的"，以及完全没有这个头（curl）。
+	for _, site := range []string{"same-origin", "same-site", "none", ""} {
+		req := httptest.NewRequest(http.MethodGet, "/api/requests", nil)
+		req.Host = testHost
+		if site != "" {
+			req.Header.Set("Sec-Fetch-Site", site)
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("Sec-Fetch-Site %q -> %d, want 200; body = %s", site, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// TestMuxSynthesizedResponsesAreGuarded ServeMux 自己合成的响应（301 补斜杠、301 路径清理、404、400）根本不进 handler，
 // 所以边界必须在外层：allowed(mux) 让它们同样先过 Host 校验。否则"该拦的都拦了"就退化成
 // 一张需要人工维护的清单，下一个新路由忘了写 allow 就是静默放行。
 func TestMuxSynthesizedResponsesAreGuarded(t *testing.T) {

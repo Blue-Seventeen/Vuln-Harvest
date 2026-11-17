@@ -18,7 +18,7 @@ pre{background:#f6f6f6;padding:8px;white-space:pre-wrap}
 <thead><tr><th>ID</th><th>方法</th><th>主机</th><th>路径</th><th>状态</th><th>命中</th><th>最近</th><th>操作</th></tr></thead>
 <tbody id="rows"></tbody>
 </table>
-<pre id="out">等待操作…</pre>
+<pre id="out">等待加载…</pre>
 <script>
 const $ = (id) => document.getElementById(id);
 const cell = (tr, text) => {
@@ -26,10 +26,43 @@ const cell = (tr, text) => {
   td.textContent = String(text);
   tr.appendChild(td);
 };
+// getJSON 发一次 GET 并**区分三种结局**：网络没通（throw）、服务端拒绝（非 2xx）、成功但
+// 形状不对。三种都会把话说出来；没有任何一种会退化成"空列表"。列表页最坏的失败模式就是
+// 把自己的失败显示成"0 条"——读的人会以为这个库是空的，而事实是请求根本没成功。
+async function getJSON(url) {
+  let res;
+  try {
+    res = await fetch(url);
+  } catch (err) {
+    throw new Error('请求没有发出去：' + err);
+  }
+  let data = null;
+  try {
+    data = await res.json();
+  } catch (err) {
+    data = null;
+  }
+  if (!res.ok) {
+    throw new Error(res.status + ' ' + ((data && data.error) ? data.error : '服务端返回的不是 JSON，没有给出原因'));
+  }
+  if (!data) {
+    throw new Error(res.status + ' 的响应不是 JSON');
+  }
+  return data;
+}
 async function loadAnalyzers() {
-  const res = await fetch('/api/analyzers');
-  const data = await res.json();
-  for (const name of data.items || []) {
+  let data;
+  try {
+    data = await getJSON('/api/analyzers');
+  } catch (err) {
+    $('out').textContent = '分析器列表加载失败：' + err.message;
+    return;
+  }
+  if (!Array.isArray(data.items)) {
+    $('out').textContent = '分析器列表加载失败：响应里没有 items 数组';
+    return;
+  }
+  for (const name of data.items) {
     const opt = document.createElement('option');
     opt.value = name;
     opt.textContent = name;
@@ -37,11 +70,23 @@ async function loadAnalyzers() {
   }
 }
 async function load() {
-  const res = await fetch('/api/requests');
-  const data = await res.json();
+  $('out').textContent = '加载中…';
+  let data;
+  try {
+    data = await getJSON('/api/requests');
+  } catch (err) {
+    $('rows').textContent = '';
+    $('out').textContent = '请求列表加载失败：' + err.message;
+    return;
+  }
+  if (!Array.isArray(data.items)) {
+    $('rows').textContent = '';
+    $('out').textContent = '请求列表加载失败：响应里没有 items 数组';
+    return;
+  }
   const rows = $('rows');
   rows.textContent = '';
-  for (const it of data.items || []) {
+  for (const it of data.items) {
     const tr = document.createElement('tr');
     cell(tr, it.id); cell(tr, it.method); cell(tr, it.host); cell(tr, it.path);
     cell(tr, it.status); cell(tr, it.hits); cell(tr, it.last_seen);
@@ -53,15 +98,34 @@ async function load() {
     tr.appendChild(td);
     rows.appendChild(tr);
   }
+  $('out').textContent = '已加载 ' + data.items.length + ' 条请求' +
+    (data.items.length === 0 ? '（这个数据库里还没有请求）' : '');
 }
 async function analyze(id) {
-  const res = await fetch('/api/analyze', {
-    method: 'POST',
-    headers: {'content-type': 'application/json'},
-    body: JSON.stringify({request_id: id, analyzer: $('analyzer').value})
-  });
-  $('out').textContent = res.status + ' ' + await res.text();
-  if (res.ok) load();
+  $('out').textContent = '分析请求 ' + id + ' 中…';
+  let res, data = null;
+  try {
+    res = await fetch('/api/analyze', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({request_id: id, analyzer: $('analyzer').value})
+    });
+  } catch (err) {
+    $('out').textContent = '分析失败（请求没有发出去）：' + err;
+    return;
+  }
+  try {
+    data = await res.json();
+  } catch (err) {
+    data = null;
+  }
+  if (!res.ok) {
+    $('out').textContent = '分析失败 ' + res.status + '：' +
+      ((data && data.error) ? data.error : '服务端返回的不是 JSON，没有给出原因');
+    return;
+  }
+  $('out').textContent = '分析完成：' + ((data && typeof data.count === 'number') ? data.count + ' 条结论' : '响应里没有 count');
+  load();
 }
 $('reload').onclick = load;
 loadAnalyzers();

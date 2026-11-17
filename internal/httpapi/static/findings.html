@@ -26,18 +26,46 @@ const cell = (tr, text) => {
   td.textContent = String(text);
   tr.appendChild(td);
 };
+// "加载失败"与"没有发现"必须是两句不同的话。以前这里把缺失的 items 折成空列表再打印
+// 长度，于是一次 500 会显示成 "500 0 条"——正是这个代码库自己说最糟的那种失败：把故障
+// 说成"确实没有"。现在的每一支都把原因说出来，一个都不吞。
 async function load() {
-  const res = await fetch('/api/findings');
-  const data = await res.json();
+  $('out').textContent = '加载中…';
+  let res;
+  try {
+    res = await fetch('/api/findings');
+  } catch (err) {
+    $('rows').textContent = '';
+    $('out').textContent = '发现列表加载失败（请求没有发出去）：' + err;
+    return;
+  }
+  let data = null;
+  try {
+    data = await res.json();
+  } catch (err) {
+    data = null;
+  }
+  if (!res.ok) {
+    $('rows').textContent = '';
+    $('out').textContent = '发现列表加载失败 ' + res.status + '：' +
+      ((data && data.error) ? data.error : '服务端返回的不是 JSON，没有给出原因');
+    return;
+  }
+  if (!data || !Array.isArray(data.items)) {
+    $('rows').textContent = '';
+    $('out').textContent = '发现列表加载失败：' + res.status + ' 的响应里没有 items 数组';
+    return;
+  }
   const rows = $('rows');
   rows.textContent = '';
-  for (const it of data.items || []) {
+  for (const it of data.items) {
     const tr = document.createElement('tr');
     cell(tr, it.id); cell(tr, it.request_id); cell(tr, it.analyzer); cell(tr, it.title);
     cell(tr, it.severity); cell(tr, it.verdict); cell(tr, it.confidence);
     rows.appendChild(tr);
   }
-  $('out').textContent = res.status + ' ' + ((data.items || []).length) + ' 条';
+  $('out').textContent = '已加载 ' + data.items.length + ' 条发现' +
+    (data.items.length === 0 ? '（这个数据库里还没有发现）' : '');
 }
 $('reload').onclick = load;
 load();

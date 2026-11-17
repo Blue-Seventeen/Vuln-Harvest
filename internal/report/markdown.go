@@ -265,6 +265,31 @@ func LoadFindings(db *sql.DB, runID int64) ([]FindingRow, error) {
 	return out, nil
 }
 
+// EmptyMarkdown 是一份"库里一个采集批次都没有"时的报告。
+//
+// 它存在，是因为导出的调用方（HTTP 的 GET /api/report.md、MCP 的 report.export）在库里没有
+// 批次时必须能**说出这件事**，而不是 404、也不是一篇假装成"这个批次是空的"的报告。写它的人
+// 不能顺手先把批次建出来：一次导出不是一次采集，它不该在取证库里留下任何一行（更糟的后果是
+// 一个空白批次被记住成"本进程的批次"，之后每次导入都挂到它下面，报告从此永远说"未指定"）。
+//
+// 每一格都写"没有"而不是留空：空格子读起来像"报告忘了"，而事实是"没有可导出的批次"。
+func EmptyMarkdown() string {
+	var sb strings.Builder
+	sb.WriteString("# 渗透测试报告\n\n")
+	sb.WriteString("- 批次 ID：无（这个数据库里还没有任何采集批次）\n")
+	sb.WriteString("- 批次开始时间（UTC）：未知（没有批次）\n")
+	sb.WriteString("- 种子类型：无\n")
+	sb.WriteString("- 种子值：无\n")
+	sb.WriteString("- 批次状态：无\n")
+	sb.WriteString("\n## 资产概览\n\n")
+	sb.WriteString("本批次未采集到请求。\n")
+	sb.WriteString("\n## 发现清单\n\n")
+	sb.WriteString("本批次未产出发现。\n")
+	sb.WriteString("\n> 这份报告是在库里没有任何批次时导出的；导出动作本身不会创建批次。" +
+		"导入一条请求之后再导出，这里才会有内容。\n")
+	return sb.String()
+}
+
 // render 把已读出的数据拼成 Markdown。纯函数：不碰库、不看时钟，所以两次调用的输出必然相同。
 func render(run runRow, hosts []HostRow, findings []FindingRow) string {
 	var sb strings.Builder

@@ -32,10 +32,22 @@ func (e guardError) Error() string { return e.reason }
 //     校验请求自带的 Host 才是这一层的实质，读请求同样要校验。
 //  2. POST 必须声明 Content-Type: application/json。跨站表单发不出这个类型而不触发 CORS
 //     预检，而本服务从不授予 CORS（绝不写 Access-Control-Allow-*：写了第二道锁就作废）。
+//  3. 浏览器明确声明这是跨站请求（Sec-Fetch-Site: cross-site）时一律拒绝。这一层的价值在于
+//     它管得住**读**：一个 <img src="http://127.0.0.1:PORT/api/report.md"> 或一次
+//     fetch(..., {mode:'no-cors'}) 不需要预检、不需要 CORS 许可就能发出去，而 Host 是回环的、
+//     Content-Type 也管不到 GET。Sec-Fetch-Site 由浏览器自己填、页面脚本改不了它（头名字在
+//     forbidden header name 名单里），所以"cross-site"是一个页面伪造不出来的陈述。
+//     缺席不代表跨站：curl、脚本、以及不支持这个头的旧浏览器都不会发它，而它们本来就不受
+//     同源策略约束——这一层拦的是浏览器里的第三方页面，不是本机进程。
 func guard(r *http.Request) error {
 	if !loopbackHost(r.Host) {
 		return guardError{http.StatusForbidden, fmt.Sprintf(
 			"host %q is not a loopback host: this API only answers to 127.0.0.1, [::1] and localhost", r.Host)}
+	}
+	if site := r.Header.Get("Sec-Fetch-Site"); strings.EqualFold(site, "cross-site") {
+		return guardError{http.StatusForbidden,
+			`cross-site request rejected: this API answers only to pages served from its own origin ` +
+				`(Sec-Fetch-Site: cross-site is set by the browser and cannot be forged by a page)`}
 	}
 	if r.Method == http.MethodPost && !isJSONContentType(r.Header.Get("Content-Type")) {
 		return guardError{http.StatusUnsupportedMediaType,

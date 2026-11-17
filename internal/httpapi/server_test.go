@@ -62,11 +62,13 @@ func getPath(t *testing.T, srv *Server, path string) *httptest.ResponseRecorder 
 	return rec
 }
 
-// importResponse 是 POST /api/import 的响应体。
+// importResponse 是 POST /api/import 的响应体。Parser 让调用方看见这段输入被哪一种解析器
+// 读懂（"raw" 或 "curl"）——两种形态的证据形状不同，猜错会让人对比错东西。
 type importResponse struct {
-	RequestID int64 `json:"request_id"`
-	RunID     int64 `json:"run_id"`
-	Merged    bool  `json:"merged"`
+	RequestID int64  `json:"request_id"`
+	RunID     int64  `json:"run_id"`
+	Merged    bool   `json:"merged"`
+	Parser    string `json:"parser"`
 }
 
 // mustImport 导入一条请求；非 200 直接失败，响应体原样带进失败信息。
@@ -343,15 +345,59 @@ func TestReportMarkdownEndpointExportsSessionRun(t *testing.T) {
 
 // 什么都没导入就去点"导出"，也必须拿到 200 和一篇把"没有"说清楚的报告：
 // 这是用户拿到链接后最先走到的路径，不能是 404/500。
+//
+// 同时钉住 A2 的另一半：**导出不创建任何东西**。以前这个端点调 sessionRun("")，它会 INSERT
+// 一条 run——于是一个跨站 `<img src=.../api/report.md>` 就能在库里留下一个空白批次，而本进程
+// 会把它记成"我的批次"，之后每次导入都挂在它下面（报告的种子值从此永远是"未指定"）。
+// 断言是"导出前后 run 行数都是 0"，不是"响应里没有批次 id"。
 func TestReportMarkdownOnFreshServerIsAnEmptyReport(t *testing.T) {
-	srv, _ := newTestServer(t)
+	srv, db := newTestServer(t)
 	got := getPath(t, srv, "/api/report.md")
 	if got.Code != http.StatusOK {
 		t.Fatalf("code = %d, body = %s", got.Code, got.Body.String())
 	}
-	for _, want := range []string{"## 资产概览", "本批次未采集到请求。", "本批次未产出发现。"} {
+	for _, want := range []string{
+		"## 资产概览", "本批次未采集到请求。", "本批次未产出发现。",
+		"这个数据库里还没有任何采集批次", "导出动作本身不会创建批次",
+	} {
 		if !strings.Contains(got.Body.String(), want) {
 			t.Fatalf("empty report missing %q:\n%s", want, got.Body.String())
+		}
+	}
+	var runs int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM run`).Scan(&runs); err != nil {
+		t.Fatalf("count run rows: %v", err)
+	}
+	if runs != 0 {
+		t.Fatalf("GET /api/report.md created %d run row(s); an export must not create anything", runs)
+	}
+
+	// 再取一次也一样：导出是可重复的只读动作，越取越多就是写。
+	if rec := getPath(t, srv, "/api/report.md"); rec.Code != http.StatusOK {
+		t.Fatalf("second export code = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM run`).Scan(&runs); err != nil {
+		t.Fatalf("count run rows: %v", err)
+	}
+	if runs != 0 {
+		t.Fatalf("a second export brought the run count to %d", runs)
+	}
+}
+
+// 导出的证据响应不许被浏览器缓存，也不许被嗅探类型：落进磁盘缓存的那一份跑到了 purge
+// 够不着的地方，而响应体里有目标控制的字节。
+func TestReportAndListResponsesAreNoStore(t *testing.T) {
+	srv, _ := newTestServer(t)
+	for _, path := range []string{"/api/report.md", "/api/requests", "/api/findings"} {
+		rec := getPath(t, srv, path)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s code = %d, body = %s", path, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s Cache-Control = %q, want no-store", path, got)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("%s X-Content-Type-Options = %q, want nosniff", path, got)
 		}
 	}
 }
@@ -367,8 +413,9 @@ func TestReportMarkdownRejectsNonGet(t *testing.T) {
 // 导出失败必须是"非 2xx + JSON error"，不能是一篇空报告，也不能是空 200：
 // 一篇空报告和"这个批次没有结论"在读者眼里完全一样，那是报告唯一不许说错的谎。
 //
-// 强制失败的办法：先导入一次（于是 session run 已缓存在 Server 里），然后关掉库。
-// handler 会跳过建 run，直接死在 ExportMarkdown 的读库上——正是 lists.go 里那条分支。
+// 强制失败的办法：导入一次（库里现在有一个批次），然后关掉库。handler 先问
+// store.LatestRunID，那一步就死在读库上——正是 lists.go 里那条分支。它与"库里没有批次"
+// 必须分得开：前者是故障，后者是一份说清"没有"的报告。
 func TestReportMarkdownExportFailureIsAnError(t *testing.T) {
 	srv, db := newTestServer(t)
 	mustImport(t, srv, map[string]any{
@@ -391,7 +438,7 @@ func TestReportMarkdownExportFailureIsAnError(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatalf("error body is not JSON (%q): %v", rec.Body.String(), err)
 	}
-	if !strings.Contains(out.Error, "load run") {
+	if !strings.Contains(out.Error, "latest run id") {
 		t.Fatalf("error = %q, want it to name the step that failed", out.Error)
 	}
 }
