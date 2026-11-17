@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,13 +25,52 @@ import (
 //   - 错误说人话：不把 Go 的结构体名与 json 包的措辞漏给调用方（`json: cannot unmarshal
 //     string into Go struct field importInput.resp_status of type int` 里没有一个字是给用户看的）。
 //     两个门给出**逐字相同**的文本，所以从错误消息里看不出请求是从哪个门进来的。
+//
+// 三类**不同**的失败必须说三句不同的话，因为补救不同（这三句是本文件唯一的判据，别再合并）：
+//  1. 不是一个 JSON 文档（语法错）→ "the input is not valid JSON: …"；
+//  2. 是 JSON，但不是一个对象（`[]` / `"x"` / `123` / `null`）→ "the input must be one JSON
+//     object, got an array/…"。这一条以前落进第 1 类，于是**合法的 JSON 被说成"不合法"**，
+//     而且句子里带着 Go 的类型名（`json: cannot unmarshal array into Go value of type
+//     pipeline.IngestInput`）——两处都违反上面那条规则。`null` 只能在这里认出来：
+//     encoding/json 把 null 解进结构体当作"没有变化、也不报错"，解完之后与 `{}` 无法区分；
+//  3. 是一个对象，但字段/值不对 → 前面那两类消息（未知字段、字段类型）。
+//
+// 另外，**第一个 JSON 值之后还有东西**（`{} {}`）也拒绝：上面三条都说"one JSON object"，
+// 而 json.Decoder 只解第一个值、把剩下的静静丢掉——那正是"静默半导入"的另一种形状。
 
-// DecodeStrict 把一个 JSON 对象严格解进 dst：未知字段与类型不符都返回一句能照做的话。
+// DecodeStrict 把一个 JSON 对象严格解进 dst：形状不对、未知字段、类型不符、尾部多余内容
+// 都返回一句能照做的话。
 //
 // dst 必须是带 json 标签的结构体指针：错误消息里"接受的字段有哪些"是从 dst 的标签里读出来
 // 的，所以它不可能与结构体本身漂开（手写一份字段清单迟早会少一列）。
+//
+// 先把输入读完再解：判决"这是不是一个 JSON 对象"需要在解码之前看形状，而 io.Reader 只能读
+// 一次。调用方各自限好长度（HTTP 的 maxBodyBytes、MCP 的 arguments），这里不额外设上限。
 func DecodeStrict(r io.Reader, dst any) error {
-	dec := json.NewDecoder(r)
+	body, err := io.ReadAll(r)
+	if err != nil {
+		return fmt.Errorf("the input could not be read: %w", err)
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return errors.New("the input is empty: it must be one JSON object")
+	}
+
+	// 第 1、2 类：先确认它**是**一个 JSON 值，再看这个值是不是对象。
+	var shape any
+	probe := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := probe.Decode(&shape); err != nil {
+		return fmt.Errorf("the input is not valid JSON: %v", err)
+	}
+	if err := probe.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
+		return errors.New("the input must be one JSON object: there is more JSON after it")
+	}
+	if _, isObject := shape.(map[string]any); !isObject {
+		return fmt.Errorf("the input must be one JSON object, got %s", jsonShapeName(shape))
+	}
+
+	// 第 3 类：形状对了，再看字段与值。
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		if name, ok := unknownField(err); ok {
@@ -40,12 +80,33 @@ func DecodeStrict(r io.Reader, dst any) error {
 			return fmt.Errorf("field %q %s", field, reason)
 		}
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return errors.New("the input is empty or truncated: it must be one JSON object")
+			return errors.New("the input ends in the middle of a JSON object")
 		}
-		// 语法错误：json 的话术里没有 Go 的标识符，原样带上比只说"不合法"有用。
-		return fmt.Errorf("the input is not valid JSON: %v", err)
+		// 走到这里说明同一个字节串刚才解成 any 是成功的、解进 dst 却不是 JSON 的问题：
+		// 原样带上，但**不带**任何"它是非法 JSON"的断言。
+		return fmt.Errorf("the input could not be decoded as this contract: %v", err)
 	}
 	return nil
+}
+
+// jsonShapeName 给"是 JSON，但不是对象"的值起一个不含 Go 类型名的名字。
+//
+// 输入是 json 解进 `any` 的结果：map[string]any / []any / string / float64 / bool / nil。
+func jsonShapeName(v any) string {
+	switch v.(type) {
+	case []any:
+		return "an array"
+	case string:
+		return "a string"
+	case float64:
+		return "a number"
+	case bool:
+		return "a boolean"
+	case nil:
+		return "null"
+	default:
+		return "something that is not an object"
+	}
 }
 
 // JSONFieldNames 读出一个结构体指针的 JSON 字段名（按字段声明顺序）。

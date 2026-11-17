@@ -77,10 +77,10 @@ func countRows(t *testing.T, db *sql.DB, table string) int64 {
 
 // TestPurgeRunOfAMissingRunIsAStoreLevelNoOp 钉住"库层面的空操作"这一半（B4 的另一半在 CLI）。
 //
-// PurgeRun 对不存在的 run 不报错、四张表各删 0 行：清空命令要能被重复执行，而"这个 id 已经
-// 没有数据可删"与"这次删除失败"是两件事。**变的是呈现与退出码，不是这里**：`vhk purge
-// --run 999 --yes` 以前会把这个空操作包装成一次成功（exit 0 + "committed (irreversible)"），
-// 现在 CLI 会说"没有这个 run、什么都没删"并返回非零。
+// PurgeScope(RunScope(id)) 对一个不存在的 run 不报错、四张表各删 0 行：清空命令要能被重复
+// 执行，而"这个 id 已经没有数据可删"与"这次删除失败"是两件事。**变的是呈现与退出码，不是
+// 这里**：`vhk purge --run 999 --yes` 以前会把这个空操作包装成一次成功（exit 0 +
+// "committed (irreversible)"），现在 CLI 会说"没有这个 run、什么都没删"并返回非零。
 func TestPurgeRunOfAMissingRunIsAStoreLevelNoOp(t *testing.T) {
 	dir := t.TempDir()
 	db, _ := openTestDBIn(t, dir)
@@ -93,7 +93,7 @@ func TestPurgeRunOfAMissingRunIsAStoreLevelNoOp(t *testing.T) {
 
 	rep, err := PurgeScope(db, RunScope(runID+1000))
 	if err != nil {
-		t.Fatalf("PurgeRun of a missing run must not fail at the store level: %v", err)
+		t.Fatalf("PurgeScope of a missing run must not fail at the store level: %v", err)
 	}
 	if !rep.Committed {
 		t.Fatalf("the (empty) delete transaction still commits: %+v", rep)

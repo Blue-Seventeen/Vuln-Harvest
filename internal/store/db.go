@@ -250,8 +250,9 @@ func ProbeSchemaWithoutWriting(dbPath string) error {
 	if err != nil || !before.sameAs(after) {
 		// 快路读过之后这个库变了（或读不出状态）：那次判决作废，重来一次（这次在副本上）。
 		// 同一个库因此在同一条命令里被探测两次——刻意如此，见上面"判决要做两次"。
+		// afterFastRead=true：拒绝消息里必须承认原件刚刚被只读地读过一次。
 		reportProbeRoute("copy after an immutable read")
-		return ProbeSchemaOnCopy(target)
+		return probeSchemaOnCopy(target, true)
 	}
 	return fastErr
 }
@@ -513,21 +514,32 @@ func immutableNote(err error, dbPath string) error {
 // 里的 v1 并被**接受**，而同一个库的真状态是拒绝；接受方向最贵，它会让随后的
 // `vhk purge --yes` 去删一个本 build 声称清不掉的库。
 //
-// 所以每次复制都夹在两次快照（尺寸 + mtime + 文件身份，见 probeSnapshot）之间，任何一项变了
-// 就**整份作废、重做**；最多 probeCopyAttempts 次，仍然不稳就显式拒绝并说明"这个库在被探测
-// 期间一直在变"。判决只在"副本与某个单一状态对应"时才采用。
+// 所以每次复制都夹在两次快照之间，任何一项变了就**整份作废、重做**；最多 probeCopyAttempts
+// 次，仍然不稳就显式拒绝并说明"这个库在被探测期间一直在变"。判决只在"副本与某个单一状态
+// 对应"时才采用。
 //
-// 这条判据的边界要说准：它比的是文件元数据，不是内容。一个写者若在两次快照之间把内容改成
-// 另一个字节序列、并且让尺寸与 mtime 都退回原值（也没有换掉文件），这里看不出来；要关掉那个
-// 洞需要数据库级的锁或快照，M1 不做。
-func ProbeSchemaOnCopy(dbPath string) error {
+// 快照比的是**尺寸、mtime、文件身份与头 100 个字节**（见 probeFileState 与 probeSnapshot）。
+// 头部那一条不是补充说明，而是这条判据在本平台上真正承重的部分：实测一个开着→写→关的写者
+// 把 WAL 折回主库之后，文件 sha256 变了、伴生文件消失了，而 os.Stat 读到的尺寸与 LastWriteTime
+// 与写入前完全一样。只看元数据的话，这类写根本看不见。
+//
+// 这条判据的边界也要说准：比的是元数据与**头部**，不是全文。一个写者若只改正文深处、而头部
+// 计数器与元数据都没动（非 SQLite 的改写就是这样），这里看不出来；要关掉那个洞需要数据库级
+// 的锁或快照，M1 不做。
+func ProbeSchemaOnCopy(dbPath string) error { return probeSchemaOnCopy(dbPath, false) }
+
+// probeSchemaOnCopy 是 ProbeSchemaOnCopy 的实现。afterFastRead 表示这次副本探测是
+// "immutable 快路之后的重做"——**消息必须说出这一点**：直接走副本时原件确实没被打开过，
+// 而重做时原件刚刚被只读地打开过（mode=ro&immutable=1）。同一个句子在两条路上不可能同时
+// 为真，所以它不是一个常量。
+func probeSchemaOnCopy(dbPath string, afterFastRead bool) error {
 	target, err := resolveProbeTarget(dbPath)
 	if err != nil {
 		return err
 	}
 	var last error
 	for attempt := 1; attempt <= probeCopyAttempts; attempt++ {
-		err := probeOneCopy(target)
+		err := probeOneCopy(target, afterFastRead)
 		if err == nil {
 			return nil
 		}
@@ -538,7 +550,7 @@ func ProbeSchemaOnCopy(dbPath string) error {
 	}
 	return fmt.Errorf("probe %s: refusing to answer: the files around this database were still "+
 		"changing after %d copies, so no copy of it corresponds to a single consistent state "+
-		"(last observation: %v). Nothing was opened: stop whatever is writing to this database and "+
+		"(last observation: %v). Nothing was written: stop whatever is writing to this database and "+
 		"run this again", target, probeCopyAttempts, last)
 }
 
@@ -554,14 +566,17 @@ var errProbeSourceChanged = errors.New("the database changed while it was being 
 
 // probeOneCopy 复制一次，并且**只在副本与源文件的一个状态对应时**采用它的判决。
 //
-//  1. 快照主库与三个伴生文件（尺寸 + mtime + 身份）；
+//  1. 快照主库与三个伴生文件（尺寸 + mtime + 身份 + 头 100 字节）；
 //  2. 复制主库；
 //  3. 复制伴生文件（按第 1 步看到的存在性）；
 //  4. 再快照一次：任何一项变了就交回 errProbeSourceChanged，由 ProbeSchemaOnCopy 重做；
 //  5. 副本的尺寸必须等于第 1 步记下的尺寸（源文件在复制途中变大时，io.Copy 会把多出来的
 //     字节一起搬进来，而第 4 步看到的可能是"已经稳定下来"的状态）；
 //  6. 只有到这一步才在副本上跑探测。
-func probeOneCopy(target string) error {
+//
+// afterFastRead 只影响**拒绝时的措辞**（见 probeSchemaOnCopy）：两条路上的"原件怎么了"
+// 不一样。
+func probeOneCopy(target string, afterFastRead bool) error {
 	before, err := snapshotProbeFiles(target)
 	if err != nil {
 		return fmt.Errorf("probe %s: %w", target, err)
@@ -630,12 +645,26 @@ func probeOneCopy(target string) error {
 
 	if err := RequireSchemaAt(probePath); err != nil {
 		// 错误里可能出现的是**副本**路径（`open sqlite <tmp>`）：用户没法对一个临时目录做
-		// 任何事，所以先把路径换回真实的那一个，再补一句说明原件确实没被打开。
+		// 任何事，所以先把路径换回真实的那一个。
 		msg := strings.ReplaceAll(err.Error(), probePath, target)
-		return errors.New(msg + " (the schema check ran on a temporary copy, so " + target +
-			" itself was never opened)")
+		return errors.New(msg + probeRefusalNote(target, afterFastRead))
 	}
 	return nil
+}
+
+// probeRefusalNote 是拒绝消息里那句"原件怎么了"。两条路必须是**两句不同的话**：
+//   - 直接走副本（ProbeSchemaOnCopy 从入口就被调用）：原件没有以任何方式被打开过，
+//     "never opened" 是事实；
+//   - immutable 快路读过之后重做（afterFastRead）：原件**刚刚**被只读地打开过
+//     （mode=ro&immutable=1），此时再说"never opened"就是假话。这条消息以前对两条路用
+//     同一句话，于是它在第二条路上是假的——用例只钉了第一条路，所以没人红。
+func probeRefusalNote(target string, afterFastRead bool) string {
+	if afterFastRead {
+		return " (the schema check ran on a temporary copy, after a read-only in-place read of " +
+			target + ": neither read writes to it)"
+	}
+	return " (the schema check ran on a temporary copy, so " + target +
+		" itself was never opened)"
 }
 
 // copyFile 逐字节复制一个文件；目标以 0600 创建（探测副本里有取证数据）。

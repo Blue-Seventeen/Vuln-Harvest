@@ -67,15 +67,35 @@ func httpImport(t *testing.T, srv *httpapi.Server, payload map[string]any) (int,
 // mcpCall 在工具层调用一个工具（与 tools/call 之后的那一段完全同一条路径）。
 func mcpCall(t *testing.T, db *sql.DB, name string, args map[string]any) (string, error) {
 	t.Helper()
-	tl, ok := findTool(name)
-	if !ok {
-		t.Fatalf("tool %q is not registered", name)
-	}
 	raw, err := json.Marshal(args)
 	if err != nil {
 		t.Fatalf("encode the tool arguments: %v", err)
 	}
-	return tl.Run(Deps{DB: db, Reg: analyzer.NewRegistry(analyzer.NewSecretAnalyzer())}, raw)
+	return mcpCallRaw(t, db, name, string(raw))
+}
+
+// httpImportBody 把一段**正文原样**发到 /api/import。
+//
+// 存在的理由只有一个：`[]`、`"text"`、`123`、`null` 这些"是 JSON 但不是对象"的负载没法用
+// map 编出来，而它们恰恰是"合法 JSON 被说成非法"那条缺陷的形状。
+func httpImportBody(t *testing.T, srv *httpapi.Server, body string) (int, string) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/import", strings.NewReader(body))
+	req.Host = "127.0.0.1:18080" // guard 要求回环 Host（防 DNS rebinding）
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	return rec.Code, rec.Body.String()
+}
+
+// mcpCallRaw 用一段裸 arguments 调一个工具（与 tools/call 之后的那一段完全同一条路径）。
+func mcpCallRaw(t *testing.T, db *sql.DB, name, raw string) (string, error) {
+	t.Helper()
+	tl, ok := findTool(name)
+	if !ok {
+		t.Fatalf("tool %q is not registered", name)
+	}
+	return tl.Run(Deps{DB: db, Reg: analyzer.NewRegistry(analyzer.NewSecretAnalyzer())}, json.RawMessage(raw))
 }
 
 // errorOf 从 HTTP 的错误正文里取出 error 字段。
@@ -217,10 +237,14 @@ func allRows(t *testing.T, db *sql.DB, query string) []string {
 func TestHTTPImportAndMCPIngestStoreTheSameRows(t *testing.T) {
 	const rawA = "GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n"
 	cases := []struct {
-		name  string
-		in    map[string]any
-		times int
-		bad   bool
+		name string
+		in   map[string]any
+		body string // 非空时原样当正文发出（用来送"不是一个对象"这种负载）
+		// wantSubstr 是拒绝文本里必须出现的一句话（空表示不额外要求）：形状错的那几条
+		// 必须自己说出期望的形状，而不是退回一句笼统的"解不开"。
+		wantSubstr string
+		times      int
+		bad        bool
 	}{
 		{
 			name:  "raw packet with response evidence",
@@ -331,6 +355,34 @@ func TestHTTPImportAndMCPIngestStoreTheSameRows(t *testing.T) {
 			times: 1,
 			bad:   true,
 		},
+		// —— 形状不对：是合法的 JSON，但不是一个对象 ——
+		//
+		// 这一组以前落在"the input is not valid JSON"这一句里，而那是**假**的：`[]`、`"text"`、
+		// `123`、`null` 都是合法 JSON。句子还带着 Go 的类型名（`json: cannot unmarshal array
+		// into Go value of type pipeline.IngestInput`）。现在它们各自有自己的那句话，两扇门
+		// 逐字相同；`null` 只能在这里认出来——encoding/json 把 null 解进结构体当作"没有变化、
+		// 也不报错"，解完之后与 `{}` 分不开。
+		{name: "an array instead of an object", body: `[]`, wantSubstr: "must be one JSON object, got an array", times: 1, bad: true},
+		{name: "a string instead of an object", body: `"text"`, wantSubstr: "must be one JSON object, got a string", times: 1, bad: true},
+		{name: "a number instead of an object", body: `123`, wantSubstr: "must be one JSON object, got a number", times: 1, bad: true},
+		{name: "null instead of an object", body: `null`, wantSubstr: "must be one JSON object, got null", times: 1, bad: true},
+		{
+			// 第一个 JSON 值之后还有东西：json.Decoder 只解第一个、把剩下的静静丢掉，
+			// 而"one JSON object"这句话不许它丢。
+			name:       "two JSON objects in a row",
+			body:       `{"raw":"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n"} {"raw":"GET /b HTTP/1.1\r\nHost: example.com\r\n\r\n"}`,
+			wantSubstr: "there is more JSON after it",
+			times:      1,
+			bad:        true,
+		},
+		{
+			// 真正的语法错：这一类才该说"不是合法 JSON"（与"是 JSON 但不是对象"分开）。
+			name:       "text that is not JSON at all",
+			body:       `{"raw": }`,
+			wantSubstr: "not valid JSON",
+			times:      1,
+			bad:        true,
+		},
 	}
 
 	for _, c := range cases {
@@ -338,10 +390,18 @@ func TestHTTPImportAndMCPIngestStoreTheSameRows(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			httpDB, mcpDB := newPair(t)
 			srv := httpapi.New(httpDB, analyzer.NewRegistry(analyzer.NewSecretAnalyzer()))
+			payload := c.body
+			if payload == "" {
+				encoded, err := json.Marshal(c.in)
+				if err != nil {
+					t.Fatalf("encode the import payload: %v", err)
+				}
+				payload = string(encoded)
+			}
 
 			for i := 0; i < c.times; i++ {
-				code, body := httpImport(t, srv, c.in)
-				text, mcpErr := mcpCall(t, mcpDB, "ingest.request", c.in)
+				code, body := httpImportBody(t, srv, payload)
+				text, mcpErr := mcpCallRaw(t, mcpDB, "ingest.request", payload)
 
 				if c.bad {
 					if code != http.StatusBadRequest {
@@ -353,6 +413,18 @@ func TestHTTPImportAndMCPIngestStoreTheSameRows(t *testing.T) {
 					// 错误文本来自同一个函数，所以必须逐字相同：一份措辞漂移就说明有第二份实现。
 					if got, want := mcpErr.Error(), errorOf(t, body); got != want {
 						t.Fatalf("round %d: the two doors report different reasons:\n MCP: %s\nHTTP: %s", i, got, want)
+					}
+					// 两个门**都**不许把 Go 的内部名字漏出来：这些字会进用户的日志和模型的上下文，
+					// 而且它们既没说清期望什么形状，也没说清该改哪个字段。（"cannot unmarshal"这类
+					// json 包的措辞属于同一类：改写过的消息里不该出现。）
+					got := mcpErr.Error()
+					for _, leak := range []string{"Go value", "Go struct field", "pipeline.", "cannot unmarshal"} {
+						if strings.Contains(got, leak) {
+							t.Fatalf("round %d: the refusal leaks Go internals (%q): %s", i, leak, got)
+						}
+					}
+					if c.wantSubstr != "" && !strings.Contains(got, c.wantSubstr) {
+						t.Fatalf("round %d: the refusal must say %q, got %q", i, c.wantSubstr, got)
 					}
 					if rows := requestRows(t, httpDB); len(rows) != 0 {
 						t.Fatalf("round %d: the rejected HTTP import wrote %d request row(s): %v", i, len(rows), rows)

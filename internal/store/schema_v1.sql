@@ -108,6 +108,12 @@ CREATE TABLE IF NOT EXISTS finding_event (
 -- 名字只说它真正守的那一半：**响应**证据的三列。请求侧的列（req_headers / req_body /
 -- url_raw / request_line）不在任何 SQL 守卫之内——产品自己的合并语句根本不写它们
 -- （见 upsertRequestSQL 的 DO UPDATE 列表），但一条直接 UPDATE 可以一声不响地把它们清空。
+--
+-- 这一行 DROP 是给**已经建过的库**用的：触发器在上一个版本里叫 request_evidence_never_cleared，
+-- 而 CREATE TRIGGER IF NOT EXISTS 只会再加一个——于是老名字（一个读起来比它守的范围更宽的
+-- 名字）会永远留在那种长期保存的证据库里。行为一样，名字不该一样。丢掉旧名字再建新的，
+-- 任何一条路径之后（新的或旧的库）都只剩一个、且是新名字的那个。
+DROP TRIGGER IF EXISTS request_evidence_never_cleared;
 CREATE TRIGGER IF NOT EXISTS response_evidence_never_cleared
 BEFORE UPDATE ON request
 WHEN (old.resp_status <> 0 AND new.resp_status = 0)

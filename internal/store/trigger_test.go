@@ -198,11 +198,71 @@ func TestMergeAllowsALegitimateNoBodyRefresh(t *testing.T) {
 	}
 }
 
+// triggerNames 列出库里所有触发器名（排序），用于"只剩哪一个"这类断言。
+func triggerNames(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name`)
+	if err != nil {
+		t.Fatalf("list triggers: %v", err)
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan trigger name: %v", err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate triggers: %v", err)
+	}
+	return names
+}
+
+// TestMigrateRenamesTheOldTrigger 是"改名真的到达了已经建过的库"的判据。
+//
+// `CREATE TRIGGER IF NOT EXISTS` 只会**再加一个**：上一版库里那个名字（读起来比它守的范围
+// 更宽的那个）会一直躺在 sqlite_master 里——而这个产品的库正是长期保存的证据库，它们会带着
+// 老名字活很久。schema_v1.sql 里那句 `DROP TRIGGER IF EXISTS
+// request_evidence_never_cleared;` 就是为它们写的。
+//
+// 变异（删掉那句 DROP）：本用例在 `Migrate` 之后仍然看到两个触发器，红。
+func TestMigrateRenamesTheOldTrigger(t *testing.T) {
+	db := openTestDB(t) // 已经迁移过：新名字的触发器在
+	if _, err := db.Exec(`DROP TRIGGER response_evidence_never_cleared`); err != nil {
+		t.Fatalf("build the previous-version shape (drop the new trigger): %v", err)
+	}
+	const oldTrigger = `CREATE TRIGGER request_evidence_never_cleared
+BEFORE UPDATE ON request
+WHEN (old.resp_status <> 0 AND new.resp_status = 0)
+  OR (old.resp_headers <> '' AND new.resp_headers = '')
+  OR (old.resp_body IS NOT NULL AND new.resp_body IS NULL)
+BEGIN SELECT RAISE(ABORT, 'refusing to blank captured response evidence'); END;`
+	if _, err := db.Exec(oldTrigger); err != nil {
+		t.Fatalf("install the old trigger: %v", err)
+	}
+	if got := triggerNames(t, db); len(got) != 1 || got[0] != "request_evidence_never_cleared" {
+		t.Fatalf("fixture is not the old shape: triggers = %v", got)
+	}
+
+	if err := Migrate(db); err != nil {
+		t.Fatalf("re-run the migration on a database that carries the old trigger name: %v", err)
+	}
+
+	got := triggerNames(t, db)
+	if len(got) != 1 || got[0] != "response_evidence_never_cleared" {
+		t.Fatalf("after re-running the migration the database carries %v; want only "+
+			"response_evidence_never_cleared (the old name reads wider than what it guards)", got)
+	}
+}
+
 // TestTriggerExists 在 schema 层面也钉一次：删掉触发器（无论是有意还是被一次糟糕的迁移丢掉），
 // 上面那些行为测试会红，这一条会先给出"触发器不见了"这个更直接的原因。
 //
 // 名字是 response_evidence_never_cleared：它守的只是**响应**证据的三列。请求侧的列不在任何
-// SQL 守卫之内（schema_v1.sql 的注释里写着这条边界）。
+// SQL 守卫之内（schema_v1.sql 的注释里写着这条边界），老名字（request_evidence_never_cleared）
+// 由 TestMigrateRenamesTheOldTrigger 钉住"迁移之后不再存在"。
 func TestTriggerExists(t *testing.T) {
 	db := openTestDB(t)
 	var name string

@@ -1001,6 +1001,18 @@ func TestConditionalProbeNoticesAWriteThatLeavesNoSidecar(t *testing.T) {
 		t.Fatalf("expected the probe to abandon the immutable verdict and redo the check on a copy, "+
 			"routes = %v", *routes)
 	}
+
+	// 拒绝消息必须说这条路上真正发生的事：原件先被只读地读过一次，然后才在副本上探测。
+	// "the original was never opened" 在**这条**路上是假的（直接走副本时才为真），而以前两条
+	// 路共用同一句话——只钉了直接那条，所以没人红。
+	if strings.Contains(err.Error(), "never opened") {
+		t.Fatalf("the refusal claims the original was never opened, but this run read it in place "+
+			"with mode=ro&immutable=1 before falling back to the copy: %v", err)
+	}
+	if !strings.Contains(err.Error(), "read-only in-place read") {
+		t.Fatalf("the refusal must say what actually happened (a read-only in-place read, then a temporary "+
+			"copy), got %v", err)
+	}
 }
 
 // TestConditionalProbeResolvesSymlinksBeforeLookingForSidecars 钉住"伴生文件按名字找"的另一半。

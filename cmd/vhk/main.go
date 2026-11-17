@@ -52,7 +52,7 @@ const usageText = `usage:
                           A --run id that does not exist is an error: purge says so, deletes
                           nothing and exits non-zero (a typo must not look like a successful
                           purge to a script). A database this build does not recognise is
-                          refused without being written: with no -wal/-shm beside it, the probe
+                          refused without being written: with no -wal/-shm/-journal beside it the probe
                           reads it in place, read-only (mode=ro&immutable=1: no locks, no WAL
                           recovery, no writes); otherwise it probes a temporary copy.
                           Nothing is written in either case.
