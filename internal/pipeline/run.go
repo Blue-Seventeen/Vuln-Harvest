@@ -1,9 +1,13 @@
-// Package pipeline 是能力层到执行层的那一条链路：取一条已落库的请求，交给一个分析器，
-// 把结论写回 finding。
+// Package pipeline 是那条唯一的管线：入口归一化（ingest.go：一段粘贴文本 → 一条请求记录），
+// 以及能力执行（run.go：取一条已落库的请求，交给一个分析器，把结论写回 finding）。
 //
-// 本包只做"取记录 → 跑分析器 → 写结论"，不提供任何 finding 的查询/列表/判定接口：
-// 读侧归 Task 7（HTTP）与 Task 8（报告），这里加读接口只会多一个没人负责的一致性面。
-// 唯一用到的读操作是取那条请求本身（loadRecord），它是 RunOne 的输入，不是 CRUD。
+// 两个 transport（HTTP 界面与 MCP）都必须经过这里：POST /api/import 与 ingest.request 调的是
+// 同一个 Ingest，POST /api/analyze 与 analyze.run 调的是同一个 RunOne。谁都没有第二份实现，
+// 所以"界面上能做的，AI 也能做"不靠两份代码保持一致，而是靠只有一份。
+//
+// 本包不提供任何 finding 的查询/列表/判定接口：读侧归 internal/store 的 loader（报告、MCP、
+// 界面共用），这里加读接口只会多一个没人负责的一致性面。唯一用到的读操作是取那条请求本身
+// （loadRecord），它是 RunOne 的输入，不是 CRUD。
 package pipeline
 
 import (
@@ -100,6 +104,38 @@ func RunOne(db *sql.DB, reg *analyzer.Registry, requestID int64, analyzerName st
 		return nil, fmt.Errorf("commit findings for request %d: %w", requestID, err)
 	}
 	return results, nil
+}
+
+// AnalyzeResult 是一条结论的对外形状（小写键）。直接序列化 analyzer.Result 会得到 PascalCase
+// 键，于是要读它的人（页面脚本、AI 客户端）得为每个门写一套取值方式。
+type AnalyzeResult struct {
+	Analyzer   string `json:"analyzer"`
+	Title      string `json:"title"`
+	Severity   string `json:"severity"`
+	Confidence int    `json:"confidence"`
+	Detail     string `json:"detail"`
+}
+
+// AnalyzeResponse 是"跑一次分析"的对外形状：HTTP 的 POST /api/analyze 直接序列化它，MCP 的
+// analyze.run 直接把它编成工具正文。形状只有一份，所以两个门返回的键不可能漂。
+type AnalyzeResponse struct {
+	Count   int             `json:"count"`
+	Results []AnalyzeResult `json:"results"`
+}
+
+// NewAnalyzeResponse 把 RunOne 的结果包成对外形状。
+//
+// Results 预分配为长度 0 的切片：没有结论时要编成 []，不能是 null——"有，且为零"与"没有这个
+// 字段"在读者眼里是两件事，而一次"零结论的分析"必须读得出是前者。
+func NewAnalyzeResponse(results []analyzer.Result) AnalyzeResponse {
+	out := make([]AnalyzeResult, 0, len(results))
+	for _, r := range results {
+		out = append(out, AnalyzeResult{
+			Analyzer: r.Analyzer, Title: r.Title, Severity: r.Severity,
+			Confidence: r.Confidence, Detail: r.Detail,
+		})
+	}
+	return AnalyzeResponse{Count: len(out), Results: out}
 }
 
 // validateResults 在动一行数据之前检查分析器的整份结果集。

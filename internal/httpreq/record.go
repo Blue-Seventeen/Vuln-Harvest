@@ -37,8 +37,10 @@ type Record struct {
 	Method string
 
 	// Scheme 是这条记录归属的 scheme；SchemeCaptured 说明它是抓到的（absolute-form 的
-	// request-target、curl 的 URL）还是补的默认值（origin-form 没有 scheme 可抓）。
-	// 只有 false 的那一侧允许后续入口（导入端点）按用户提供的 scheme 覆盖。
+	// request-target、curl 的 URL）还是补的（origin-form 没有 scheme 可抓：补的是默认的 http，
+	// 或者调用方在导入时声明的那个，见 ParseRawWithScheme）。
+	// 只有 false 的那一侧接受调用方的声明；absolute-form 的 target 自带 scheme，再声明一个
+	// 不同的值是矛盾，解析处直接报错。
 	Scheme         string
 	SchemeCaptured bool
 

@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/Blue-Seventeen/vuln-harvest/internal/analyzer"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/report"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
 )
@@ -114,19 +113,6 @@ func (s *Server) handleAnalyzers(w http.ResponseWriter, r *http.Request) {
 		names = append(names, a.Name())
 	}
 	writeJSON(w, map[string]any{"items": names})
-}
-
-// resultViews 把 analyzer.Result 翻成小写键的 map：直接序列化 Result 会得到 PascalCase 键，
-// 前端就要为 /api/analyze 与 /api/findings 写两套取值方式。
-func resultViews(results []analyzer.Result) []map[string]any {
-	out := make([]map[string]any, 0, len(results))
-	for _, r := range results {
-		out = append(out, map[string]any{
-			"analyzer": r.Analyzer, "title": r.Title, "severity": r.Severity,
-			"confidence": r.Confidence, "detail": r.Detail,
-		})
-	}
-	return out
 }
 
 // handleReportMarkdown 把最近一个采集批次导出成 Markdown（GET /api/report.md）。

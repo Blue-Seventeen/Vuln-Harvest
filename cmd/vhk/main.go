@@ -35,11 +35,14 @@ const usageText = `usage:
   vhk                     print the resolved data dir
   vhk version             print the version
   vhk serve [-addr ADDR]  serve the local HTTP UI (default ` + defaultAddr + `)
-  vhk mcp                 serve the three MCP tools on stdin/stdout for an AI client.
+  vhk mcp                 serve the five MCP tools on stdin/stdout for an AI client:
+                          ingest.request and analyze.run write, query.assets,
+                          query.findings and report.export read.
                           No network port is opened, and stdout carries protocol
                           frames only (diagnostics go to stderr). The database must
                           already exist: run 'vhk serve' once first. It may run at
-                          the same time as 'vhk serve'.
+                          the same time as 'vhk serve'; both write into the most
+                          recent run.
   vhk purge --run N [--yes]
   vhk purge --all    [--yes]
                           delete one run or the whole harvest from vh.db.
@@ -51,9 +54,9 @@ const usageText = `usage:
                           purge to a script). A database this build does not recognise is
                           refused without being opened: the schema probe runs on a temporary
                           copy, so the original file and its -wal are left exactly as they were.
-                          Stop 'vhk serve' first: a running server holds its session
-                          run id in memory, so after a purge its next import fails on
-                          the foreign key.
+                          Stop 'vhk serve' first: it is another process with no coordination,
+                          and a server holding the database open can make the WAL checkpoint
+                          fail, which means the destruction cannot be confirmed.
 `
 
 func main() {
@@ -173,7 +176,8 @@ func runServe(args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "actual listen address: %s (port 0 was requested)\n", ln.Addr())
 	}
 
-	// 一个前台进程就是一个会话：handler 在第一次导入时创建 session run 并缓存到进程结束。
+	// 导入写进"库里最近一批"（没有就建一条），这条规则在 pipeline.DefaultRun 里，与
+	// `vhk mcp` 和读侧默认范围是同一条。所以重启不会让界面上多出一批：本进程不缓存批次 id。
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	serveErr := make(chan error, 1)
@@ -233,8 +237,9 @@ func isLoopbackAddr(addr string) bool {
 // runMCP 实现 `vhk mcp`：把 stdin/stdout 交给 internal/mcp，诊断一律走 stderr。
 //
 // 这个函数只做五件事：解析数据目录 → 拒绝不存在的/空的/不是我们的库 → 开库 → 探测 schema
-// → 接线。协议、分帧、三个工具全在 internal/mcp 里，所以 CLI 层没有可以独立于协议出错的
-// 分支；这里也**没有**任何一行写到 stdout 的东西——stdout 是客户端的协议流。
+// → 接线（库 + 与 serve 同一个分析器注册表）。协议、分帧、五个工具全在 internal/mcp 里，
+// 所以 CLI 层没有可以独立于协议出错的分支；这里也**没有**任何一行写到 stdout 的东西——
+// stdout 是客户端的协议流。
 //
 // 三道启动闸门，都发生在客户端连上之前，而且**都不会改动一个我们要拒绝的库**：
 //   - 文件不存在：直接拒绝（store.OpenExisting 用 SQLite 的 mode=rw，驱动**不能**创建它，
@@ -299,7 +304,10 @@ func runMCP(stdin io.Reader, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stderr, "database: %s\n", dbPath)
 	fmt.Fprintln(stderr, "mcp: stdio only, no port is opened; protocol frames go to stdout, this log goes to stderr")
 
-	if err := mcp.Serve(stdin, stdout, mcp.Deps{DB: db}); err != nil {
+	// 注册表与 serve 装的是同一份（同一个构造函数、同一个内置分析器清单）：analyze.run 能跑的
+	// 分析器与页面上能点的是同一批。装两套清单，就会有"AI 能跑、界面不能跑"的那一天。
+	reg := analyzer.NewRegistry(analyzer.NewSecretAnalyzer())
+	if err := mcp.Serve(stdin, stdout, mcp.Deps{DB: db, Reg: reg}); err != nil {
 		fmt.Fprintf(stderr, "mcp: %v\n", err)
 		return 1
 	}
@@ -316,11 +324,13 @@ var dataDirFn = resolveDataDir
 
 // purgeStopServerNote 是"先停服务"的提示，计划与结果两条路径都会打印。
 //
-// 清空是另一个进程，跟 `vhk serve` 之间没有任何协调（M1 刻意不做）：服务端在第一次导入时
-// 建 session run 并把 id 缓存到进程结束，purge 把那个 run 删掉之后，它的下一次导入会撞上
-// 外键（FOREIGN KEY constraint failed）。这条提示是 M1 唯一的防线。
-const purgeStopServerNote = "note: stop 'vhk serve' before purging. A running server keeps its session run id in " +
-	"memory, and after a purge that id is gone, so its next import fails on the foreign key."
+// 清空是另一个进程，跟 `vhk serve` 之间没有任何协调（M1 刻意不做）。这里不再声称"服务端的
+// 下一次导入会撞外键"：导入写进哪一批是每次现查的（pipeline.DefaultRun），被 purge 掉的批次
+// 不会留在内存里，所以那次导入会正常开一批新的。真实的风险在压缩那一步——服务持着库，
+// wal_checkpoint(TRUNCATE) 会 busy，删除已提交而销毁没能完成（退出码非零、输出里写着）。
+const purgeStopServerNote = "note: stop 'vhk serve' before purging. The two processes do not coordinate: a " +
+	"running server holds the database open, so the WAL checkpoint can fail and the destruction cannot be " +
+	"confirmed (the rows are gone, the bytes may not be overwritten)."
 
 // purgeBoundaryOutside 是每条清空路径都要说的那一半：本产品对数据目录之外的东西没有能力。
 const purgeBoundaryOutside = "What happens to copies outside that directory - volume shadow copies, " +

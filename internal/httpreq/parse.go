@@ -48,9 +48,27 @@ const maxBodyBytes = 8 << 20
 // 把 SchemeCaptured 置 false：默认值是允许的，冒充"抓到的"不允许。后果仍在：若 Host 头写成
 // "example.com:443"，它的主机键就是 "example.com:443"，而抓到的同一台 HTTPS 资产是
 // "example.com"（HostKey 只折叠各自 scheme 下的默认端口），聚合时会分成两台主机。不要为此加
-// 第二个入口或改签名——粘贴文本里没有这条信息，方案归属导入端点：由它接收可选 scheme 并覆盖
-// Record.Scheme / SchemeCaptured。
-func ParseRaw(text string) (Record, error) {
+// 第二个入口或改签名——粘贴文本里没有这条信息，方案归属调用方：ParseRawWithScheme 收一个可选的
+// scheme，**在派生字段那一步**（newRecord）用它代替默认值。事后覆盖 Record.Scheme 是错的：
+// HostKey 的端口折叠依赖 scheme，事后改 Scheme 会把 "example.com:443" 留成 http 下的键
+// （443 那时不是默认端口），一条 HTTPS 资产会与自己的另一个观测分成两台主机。
+func ParseRaw(text string) (Record, error) { return ParseRawWithScheme(text, "") }
+
+// ParseRawWithScheme 与 ParseRaw 相同，外加一个可选的 scheme（"http" / "https"，大小写不限）。
+//
+// scheme 只对 **origin-form** 的 target 生效（`GET /p HTTP/1.1`：报文里没有 scheme 可抓），
+// 并且只用在派生字段这一步：Scheme 取它，HostKey 的默认端口折叠随之按新 scheme 计算。
+// absolute-form 的 target（`GET https://h/p HTTP/1.1`）自己就带着 scheme，再声明一个不同的值
+// 是**证据矛盾**，显式报错而不是覆盖。
+//
+// 声明过 scheme 的记录仍然 SchemeCaptured=false：那个值来自调用方的声明，不是抓包里的字节。
+// 库里的 scheme_captured 列回答的正是"这个 scheme 是抓到的还是补的"，声明与默认值同属"补的"
+// 一侧，区别只在于补的是哪一个值（默认 http，还是调用方说的那个）——M1 不为此加一列。
+func ParseRawWithScheme(text, scheme string) (Record, error) {
+	declared, err := declaredScheme(scheme)
+	if err != nil {
+		return Record{}, err
+	}
 	if strings.TrimSpace(text) == "" {
 		return Record{}, errors.New("raw request: empty input")
 	}
@@ -108,7 +126,33 @@ func ParseRaw(text string) (Record, error) {
 		Slice(in, hdrStart, hdrEnd),
 		Slice(in, bodyStart, len(in)),
 		req.Host,
+		declared,
 	)
+}
+
+// ErrDeclaredScheme 标记"声明的 scheme 用不了"这一类解析失败：声明了 http/https 之外的 scheme，
+// 或者声明与 request-target 里已经抓到的 scheme 矛盾。
+//
+// 它单独存在，是因为调用方（pipeline 的解析回退）必须能把它与"这段输入也许是一条 curl 命令"
+// 分开：一条矛盾的声明不会因为退回 curl 解析器就变成合法的，把它折成"读不懂这段输入"等于把
+// 一句准确的错误换成一句误导的。
+var ErrDeclaredScheme = errors.New("declared scheme")
+
+// declaredScheme 归一调用方声明的 scheme：空串表示"没有声明"，其余只接受 http / https。
+//
+// 只收这两个是因为本产品的所有派生（HostKey 的默认端口折叠、规范 URL、资产聚合）都按 HTTP
+// 语义工作：声明一个 ftp:// 或 ws:// 进来，得到的是一条能落库、但聚合语义没定义过的记录。
+// 拒绝比"接受一个我们不会正确处理的 scheme"好。
+func declaredScheme(scheme string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(scheme))
+	switch s {
+	case "":
+		return "", nil
+	case "http", "https":
+		return s, nil
+	default:
+		return "", fmt.Errorf("%w: scheme %q is not supported: only http and https are", ErrDeclaredScheme, scheme)
+	}
 }
 
 // splitRequestLine 在原始头部字节里定位请求行的结束与头部的开始。
@@ -268,6 +312,7 @@ func ParseCurl(cmd string) (Record, error) {
 		headerBlock(headerLines),
 		bodyBlock(dataParts),
 		"", // authority 来自 URL，不来自 Host 头
+		"", // 一条 curl 的 URL 自带 scheme，没有可声明的空白
 	)
 }
 
@@ -311,10 +356,11 @@ func bodyBlock(parts []string) Raw {
 // 派生规则（都不碰证据）：
 //   - absolute-form 的 target（`http://h/p`、curl 的 URL）：scheme 与 authority 取自它，
 //     SchemeCaptured=true。net/url 只用来取这两个值，路径段仍取原文（见 CanonicalTarget）；
-//   - 其余（origin-form `/p`）：authority 取 Host 头，scheme 取 defaultScheme 且
-//     SchemeCaptured=false；没有 Host 头就报错，不伪造一行；
+//   - 其余（origin-form `/p`）：authority 取 Host 头，scheme 取 declared（调用方声明的那个），
+//     没有声明就取 defaultScheme；两种情况都 SchemeCaptured=false；没有 Host 头就报错，
+//     不伪造一行；
 //   - Path 是路径段的**解码**形态，只用于展示与检索；去重走转义形态（URLNormalized）。
-func newRecord(origin, method string, target, requestLine, reqHeaders, body Raw, hostHeader string) (Record, error) {
+func newRecord(origin, method string, target, requestLine, reqHeaders, body Raw, hostHeader, declared string) (Record, error) {
 	targetText := target.String()
 	rest, absolute := splitAbsoluteTarget(targetText)
 	rec := Record{
@@ -333,13 +379,24 @@ func newRecord(origin, method string, target, requestLine, reqHeaders, body Raw,
 			return Record{}, fmt.Errorf("%s: request-target %q is not a usable absolute URL (scheme=%q host=%q)",
 				origin, targetText, u.Scheme, u.Host)
 		}
+		// 抓到的 scheme 与调用方声明的 scheme 不一致是矛盾，不是"以谁为准"的问题。
+		// 大小写不敏感地比较：u.Scheme 已是小写（url.Parse 的规则），declared 也归一过。
+		if declared != "" && !strings.EqualFold(declared, u.Scheme) {
+			return Record{}, fmt.Errorf("%w: %s: the request-target already carries the scheme %q, so a "+
+				"scheme argument cannot say %q: the capture and the declaration disagree",
+				ErrDeclaredScheme, origin, u.Scheme, declared)
+		}
 		rec.Scheme, rec.SchemeCaptured, rec.HostKey = u.Scheme, true, HostKey(u)
 	} else {
 		if hostHeader == "" {
 			return Record{}, fmt.Errorf("%s: %q is origin-form but no Host header was captured", origin, targetText)
 		}
-		u := &url.URL{Scheme: defaultScheme, Host: hostHeader}
-		rec.Scheme, rec.SchemeCaptured, rec.HostKey = defaultScheme, false, HostKey(u)
+		scheme := defaultScheme
+		if declared != "" {
+			scheme = declared
+		}
+		u := &url.URL{Scheme: scheme, Host: hostHeader}
+		rec.Scheme, rec.SchemeCaptured, rec.HostKey = scheme, false, HostKey(u)
 		rest = targetText
 	}
 	// 空主机键不是一个可用的聚合键：HostKey 会把 `Host: .` 这类只有根点的值归一成空串，

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Blue-Seventeen/vuln-harvest/internal/analyzer"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/httpreq"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/report"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
@@ -103,6 +104,9 @@ type findingJSON struct {
 }
 
 // runToolText 在工具层调用一个工具，返回正文或错误。args 为空串表示不给 arguments。
+//
+// Deps 里装了库与注册表：读工具只用前者，analyze.run 两个都要——这正是两个门共用的那份装配
+// （cmd/vhk 的 runMCP 装的是同样的东西）。
 func runToolText(t *testing.T, db *sql.DB, name, args string) (string, error) {
 	t.Helper()
 	tl, ok := findTool(name)
@@ -113,7 +117,7 @@ func runToolText(t *testing.T, db *sql.DB, name, args string) (string, error) {
 	if args != "" {
 		raw = json.RawMessage(args)
 	}
-	return tl.Run(db, raw)
+	return tl.Run(Deps{DB: db, Reg: analyzer.NewRegistry(analyzer.NewSecretAnalyzer())}, raw)
 }
 
 // mustRunTool 要求工具成功，返回正文。
@@ -144,12 +148,19 @@ func decodeFindings(t *testing.T, text string) []findingJSON {
 	return out
 }
 
-// TestToolListIsExactlyTheThreeToolNames 钉死工具的名字与"参数全可选"。
+// TestToolListIsExactlyTheFiveToolNames 钉死工具的名字、顺序与"谁能写"。
 //
 // 名字是协议：改成别的写法，客户端里的提示词与人对工具的直觉都会跟着坏掉，
-// 而且不会有任何编译错误提醒。
-func TestToolListIsExactlyTheThreeToolNames(t *testing.T) {
-	want := []string{"query.assets", "query.findings", "report.export"}
+// 而且不会有任何编译错误提醒。required 也是协议的一部分：写工具有必填参数（raw /
+// request_id + analyzer），读工具一个都没有——一个空的 required 数组没有意义，
+// 有的客户端还会把它当成"必须一个都不给"。
+func TestToolListIsExactlyTheFiveToolNames(t *testing.T) {
+	want := []string{"ingest.request", "analyze.run", "query.assets", "query.findings", "report.export"}
+	// 每个工具必填的参数。读工具一个都不必填（省略 run_id 读最近一批）。
+	required := map[string][]string{
+		"ingest.request": {"raw"},
+		"analyze.run":    {"request_id", "analyzer"},
+	}
 	defs := toolDefinitions()
 	got := make([]string, 0, len(defs))
 	for _, d := range defs {
@@ -163,39 +174,85 @@ func TestToolListIsExactlyTheThreeToolNames(t *testing.T) {
 		t.Fatalf("tools/list = %v, want exactly %v", got, want)
 	}
 	for _, d := range defs {
+		name, _ := d["name"].(string)
 		schema, ok := d["inputSchema"].(map[string]any)
 		if !ok {
-			t.Errorf("%v: inputSchema is not an object: %+v", d["name"], d["inputSchema"])
+			t.Errorf("%v: inputSchema is not an object: %+v", name, d["inputSchema"])
 			continue
 		}
 		if schema["type"] != "object" {
-			t.Errorf("%v: inputSchema.type = %v, want \"object\"", d["name"], schema["type"])
+			t.Errorf("%v: inputSchema.type = %v, want \"object\"", name, schema["type"])
 		}
-		// 三个工具的参数（run_id / severity）全部可选，所以 schema 里不该出现 required。
-		if _, has := schema["required"]; has {
-			t.Errorf("%v: every argument is optional, so inputSchema must not list required: %v", d["name"], schema["required"])
+		wantRequired, isWrite := required[name]
+		if !isWrite {
+			if _, has := schema["required"]; has {
+				t.Errorf("%v: every argument is optional, so inputSchema must not list required: %v",
+					name, schema["required"])
+			}
+		} else {
+			listed, ok := schema["required"].([]string)
+			if !ok || !slices.Equal(listed, wantRequired) {
+				t.Errorf("%v: required = %v, want %v", name, schema["required"], wantRequired)
+			}
+			// 每个必填参数都必须真的在 properties 里声明，否则 schema 自相矛盾。
+			props, _ := schema["properties"].(map[string]any)
+			for _, field := range wantRequired {
+				if _, ok := props[field]; !ok {
+					t.Errorf("%v: required names %q but properties does not declare it", name, field)
+				}
+			}
 		}
 		if props, ok := schema["properties"].(map[string]any); !ok || len(props) == 0 {
-			t.Errorf("%v: inputSchema has no properties: %+v", d["name"], schema["properties"])
+			t.Errorf("%v: inputSchema has no properties: %+v", name, schema["properties"])
 		}
 	}
 }
 
-// TestToolDescriptionsStateTheDefaultRunAndReadOnly 把两条"诚实性"要求钉在描述里：
-// 省略 run_id 会读到哪一批、以及这些工具不会改任何东西。
+// TestToolDescriptionsStateTheDefaultRunAndWhetherTheyWrite 把"诚实性"要求钉在描述里：
+// 省略 run_id 会读到哪一批、以及这个工具会不会改库。
 //
-// 描述是模型唯一能读到的说明。少了默认批次，模型会把"最近一批"当成"全部数据"；
-// 少了只读，模型会以为自己能改库。两句话都是承重的，不是文案。
-func TestToolDescriptionsStateTheDefaultRunAndReadOnly(t *testing.T) {
+// 描述是模型唯一能读到的说明。少了默认批次，模型会把"最近一批"当成"全部数据"；少了"会写"，
+// 模型会以为自己只是在查询，然后在一个取证库里留下它以为不存在的行。
+func TestToolDescriptionsStateTheDefaultRunAndWhetherTheyWrite(t *testing.T) {
+	readOnly := map[string]bool{"query.assets": true, "query.findings": true, "report.export": true}
 	for _, d := range toolDefinitions() {
+		name, _ := d["name"].(string)
 		desc, _ := d["description"].(string)
 		if desc == "" {
-			t.Fatalf("%v has no description", d["name"])
+			t.Fatalf("%v has no description", name)
 		}
 		lower := strings.ToLower(desc)
-		for _, want := range []string{"read-only", "most recent run"} {
-			if !strings.Contains(lower, want) {
-				t.Errorf("description of %v must contain %q, got:\n%s", d["name"], want, desc)
+		if readOnly[name] {
+			for _, want := range []string{"read-only", "most recent run"} {
+				if !strings.Contains(lower, want) {
+					t.Errorf("description of %v must contain %q, got:\n%s", name, want, desc)
+				}
+			}
+			continue
+		}
+		// 写工具必须**明说会写**：这条要求存在的理由见上面的注释。
+		if !strings.Contains(lower, "this tool writes") {
+			t.Errorf("the write tool %v must say that it writes, got:\n%s", name, desc)
+		}
+		if strings.Contains(lower, "read-only") {
+			t.Errorf("%v writes, so its description must not call it read-only:\n%s", name, desc)
+		}
+	}
+	// 两个写工具各自还有一件模型看不见就不能自己判断的事。
+	writeFacts := map[string][]string{
+		// 导入不接 run_id：模型必须知道它写进哪一批，否则会以为能指定。
+		"ingest.request": {"most recent run"},
+		// 分析是幂等的，键是模型看得见的三个字段。
+		"analyze.run": {"idempotent", "(request_id, analyzer, title)"},
+	}
+	for name, wants := range writeFacts {
+		desc, _, ok := toolSchema(name)
+		if !ok {
+			t.Fatalf("%s is not registered", name)
+		}
+		for _, want := range wants {
+			if !strings.Contains(desc, want) {
+				t.Errorf("description of %s must contain %q, got:\n%s", name, want, desc)
 			}
 		}
 	}
@@ -699,6 +756,220 @@ func toolSchema(name string) (description string, schema map[string]any, ok bool
 	return tl.Description, tl.InputSchema, true
 }
 
+// ingestText 是 ingest.request 的正文形状。
+type ingestText struct {
+	RequestID int64  `json:"request_id"`
+	RunID     int64  `json:"run_id"`
+	Merged    bool   `json:"merged"`
+	Parser    string `json:"parser"`
+}
+
+func decodeIngest(t *testing.T, text string) ingestText {
+	t.Helper()
+	var out ingestText
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("the ingest.request text is not {request_id, run_id, merged, parser}: %v\n%s", err, text)
+	}
+	return out
+}
+
+// TestIngestToolRequiresRaw 少一个必填参数必须是一个能照做的错误，而且一行都不写。
+//
+// schema 里的 required 不是执行体：有的客户端不校验它。所以工具自己也要拒绝，并且**在
+// 建批次之前**拒绝——一条空的导入不该在库里留下一个空批次。
+func TestIngestToolRequiresRaw(t *testing.T) {
+	db := newDB(t)
+	for _, args := range []string{`{}`, `{"raw":"   "}`, `{"source":"replay"}`} {
+		text, err := runToolText(t, db, "ingest.request", args)
+		if err == nil {
+			t.Fatalf("ingest.request(%s) was accepted, it returned %s", args, text)
+		}
+		if !strings.Contains(err.Error(), "raw") || !strings.Contains(err.Error(), "required") {
+			t.Fatalf("ingest.request(%s) error = %q, want it to say raw is required", args, err)
+		}
+	}
+	if rows := mustCount(t, db, `SELECT COUNT(*) FROM run`); rows != 0 {
+		t.Fatalf("a rejected ingest created %d run(s)", rows)
+	}
+	if rows := mustCount(t, db, `SELECT COUNT(*) FROM request`); rows != 0 {
+		t.Fatalf("a rejected ingest created %d request row(s)", rows)
+	}
+}
+
+// mustCount 数一行整数（夹具断言用）。
+func mustCount(t *testing.T, db *sql.DB, query string) int64 {
+	t.Helper()
+	var n int64
+	if err := db.QueryRow(query).Scan(&n); err != nil {
+		t.Fatalf("count (%s): %v", query, err)
+	}
+	return n
+}
+
+// TestIngestToolWritesIntoTheMostRecentRun 钉住"批次不是参数"这条决定：
+// 导入写进库里最近的一批；同一请求再导一次是合并，不是新行。
+func TestIngestToolWritesIntoTheMostRecentRun(t *testing.T) {
+	db := newDB(t)
+	older := seedRun(t, db, "seed-older")
+	newer := seedRun(t, db, "seed-newer")
+	if newer <= older {
+		t.Fatalf("fixture: the second run must be the latest (older=%d newer=%d)", older, newer)
+	}
+
+	first := decodeIngest(t, mustRunTool(t, db, "ingest.request",
+		`{"raw":"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n"}`))
+	if first.RunID != newer {
+		t.Fatalf("ingest.request wrote into run %d, want the most recent run %d (the same default the read tools use)",
+			first.RunID, newer)
+	}
+	if first.Parser != "raw" || first.Merged {
+		t.Fatalf("first ingest = %+v, want parser raw and merged=false", first)
+	}
+
+	second := decodeIngest(t, mustRunTool(t, db, "ingest.request",
+		`{"raw":"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n","source":"replay"}`))
+	if second.RequestID != first.RequestID || !second.Merged {
+		t.Fatalf("a re-ingest of the same request = %+v, want request_id %d and merged=true", second, first.RequestID)
+	}
+	if got := mustCount(t, db, `SELECT hit_count FROM request WHERE id=`+fmt.Sprint(first.RequestID)); got != 2 {
+		t.Fatalf("hit_count = %d, want 2", got)
+	}
+	if got := mustCount(t, db, `SELECT COUNT(*) FROM request`); got != 1 {
+		t.Fatalf("request rows = %d, want 1 (a merge, not a second row)", got)
+	}
+
+	// 空库：没有批次时导入自己建一条（否则"AI 先导入"这件事根本没法起步）。
+	empty := newDB(t)
+	firstEver := decodeIngest(t, mustRunTool(t, empty, "ingest.request",
+		`{"raw":"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n"}`))
+	if firstEver.RunID == 0 {
+		t.Fatalf("ingest.request on an empty database reported run_id 0")
+	}
+	latest, err := store.LatestRunID(empty)
+	if err != nil {
+		t.Fatalf("LatestRunID: %v", err)
+	}
+	if firstEver.RunID != latest {
+		t.Fatalf("ingest.request created run %d but the most recent run is %d", firstEver.RunID, latest)
+	}
+}
+
+// TestIngestToolAcceptsCurlAndByteExactBase64 是"和界面同一份解析与证据代码"的第二个证据：
+// curl 回退与 _b64 通道都必须在这个门上也成立。
+func TestIngestToolAcceptsCurlAndByteExactBase64(t *testing.T) {
+	db := newDB(t)
+	curl := decodeIngest(t, mustRunTool(t, db, "ingest.request",
+		`{"raw":"curl -X POST https://example.com/api -H 'Content-Type: application/json' -d '{\"a\":1}'"}`))
+	if curl.Parser != "curl" {
+		t.Fatalf("parser = %q, want curl", curl.Parser)
+	}
+	var method, body string
+	if err := db.QueryRow(`SELECT method, req_body FROM request WHERE id=?`, curl.RequestID).Scan(&method, &body); err != nil {
+		t.Fatalf("load the curl row: %v", err)
+	}
+	if method != "POST" || body != `{"a":1}` {
+		t.Fatalf("curl row = %s %s, want POST {\"a\":1}", method, body)
+	}
+
+	// //5B 是 ff fe 41：不是合法 UTF-8，只有 _b64 通道能逐字节存下来。
+	bin := decodeIngest(t, mustRunTool(t, db, "ingest.request",
+		`{"raw":"GET /bin HTTP/1.1\r\nHost: example.com\r\n\r\n","resp_status":200,"resp_body_b64":"//5B"}`))
+	var stored []byte
+	if err := db.QueryRow(`SELECT resp_body FROM request WHERE id=?`, bin.RequestID).Scan(&stored); err != nil {
+		t.Fatalf("load resp_body: %v", err)
+	}
+	if string(stored) != string([]byte{0xff, 0xfe, 0x41}) {
+		t.Fatalf("resp_body = % x, want ff fe 41 (the base64 channel is byte-exact)", stored)
+	}
+
+	// 两条通道同时给是歧义，必须拒绝，而且错误要说清是哪两个字段。
+	_, err := runToolText(t, db, "ingest.request",
+		`{"raw":"GET /x HTTP/1.1\r\nHost: example.com\r\n\r\n","resp_body":"abc","resp_body_b64":"YWJj"}`)
+	if err == nil {
+		t.Fatal("sending resp_body and resp_body_b64 together was accepted")
+	}
+	for _, want := range []string{"resp_body", "resp_body_b64", "both"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the ambiguity error must mention %q, got %q", want, err)
+		}
+	}
+}
+
+// TestAnalyzeToolRunsOneAnalyzerAndIsIdempotent 钉住 analyze.run 的三条契约：
+// 只跑一个具名分析器、返回 {count, results}、并且按 (request_id, analyzer, title) 幂等。
+func TestAnalyzeToolRunsOneAnalyzerAndIsIdempotent(t *testing.T) {
+	db := newDB(t)
+	ing := decodeIngest(t, mustRunTool(t, db, "ingest.request",
+		`{"raw":"GET /leak HTTP/1.1\r\nHost: example.com\r\n\r\n","resp_status":200,`+
+			`"resp_body":"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n"}`))
+
+	args := fmt.Sprintf(`{"request_id":%d,"analyzer":"secret"}`, ing.RequestID)
+	first := mustRunTool(t, db, "analyze.run", args)
+	var got struct {
+		Count   int `json:"count"`
+		Results []struct {
+			Analyzer string `json:"analyzer"`
+			Title    string `json:"title"`
+			Severity string `json:"severity"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(first), &got); err != nil {
+		t.Fatalf("analyze.run text is not {count, results}: %v\n%s", err, first)
+	}
+	if got.Count < 1 || len(got.Results) != got.Count {
+		t.Fatalf("analyze.run = %s, want at least one result with count matching", first)
+	}
+	for _, r := range got.Results {
+		if r.Analyzer != "secret" {
+			t.Fatalf("a result is stamped with analyzer %q, want secret", r.Analyzer)
+		}
+	}
+	rows := mustCount(t, db, `SELECT COUNT(*) FROM finding`)
+	if rows != int64(got.Count) {
+		t.Fatalf("finding rows = %d, want %d", rows, got.Count)
+	}
+
+	second := mustRunTool(t, db, "analyze.run", args)
+	if second != first {
+		t.Fatalf("re-running the same analyzer changed the answer:\nfirst:\n%s\nsecond:\n%s", first, second)
+	}
+	if again := mustCount(t, db, `SELECT COUNT(*) FROM finding`); again != rows {
+		t.Fatalf("re-running the analyzer produced %d rows, want %d (idempotent per (request_id, analyzer, title))",
+			again, rows)
+	}
+
+	// 具名分析器的两种坏输入各有话说。
+	if _, err := runToolText(t, db, "analyze.run",
+		fmt.Sprintf(`{"request_id":%d,"analyzer":"nope"}`, ing.RequestID)); err == nil ||
+		!strings.Contains(err.Error(), "nope") {
+		t.Fatalf("an unknown analyzer must be an error that names it, got %v", err)
+	}
+	if _, err := runToolText(t, db, "analyze.run", `{"request_id":999999,"analyzer":"secret"}`); err == nil {
+		t.Fatal("analyzing a request that does not exist must fail, not return count 0")
+	}
+	if _, err := runToolText(t, db, "analyze.run", `{"analyzer":"secret"}`); err == nil ||
+		!strings.Contains(err.Error(), "request_id") {
+		t.Fatalf("a missing request_id must be an error that names it, got %v", err)
+	}
+}
+
+// TestAnalyzeToolWithoutARegistrySaysSo 一件装配错误必须说清是哪一件：一个没有注册表的服务
+// 不该让模型以为"这个分析器不存在"。
+func TestAnalyzeToolWithoutARegistrySaysSo(t *testing.T) {
+	db := newDB(t)
+	tl, ok := findTool("analyze.run")
+	if !ok {
+		t.Fatal("analyze.run is not registered")
+	}
+	_, err := tl.Run(Deps{DB: db}, json.RawMessage(`{"request_id":1,"analyzer":"secret"}`))
+	if err == nil {
+		t.Fatal("analyze.run ran without an analyzer registry")
+	}
+	if !strings.Contains(err.Error(), "registry") {
+		t.Fatalf("the error must name the missing wiring, got %q", err)
+	}
+}
+
 // TestToolPanicBecomesAToolError 工具崩了不能掐断会话。
 //
 // 直接测 safeRun 这个机制，而不是伪造一个会 panic 的生产工具：调用链是
@@ -708,11 +979,11 @@ func toolSchema(name string) (description string, schema map[string]any, ok bool
 func TestToolPanicBecomesAToolError(t *testing.T) {
 	boom := tool{
 		Name: "test.boom",
-		Run: func(*sql.DB, json.RawMessage) (string, error) {
+		Run: func(Deps, json.RawMessage) (string, error) {
 			panic("kaboom")
 		},
 	}
-	text, err := safeRun(boom, nil, nil)
+	text, err := safeRun(boom, Deps{}, nil)
 	if err == nil {
 		t.Fatal("a panicking tool must come back as an error, not as a normal result")
 	}
@@ -723,8 +994,8 @@ func TestToolPanicBecomesAToolError(t *testing.T) {
 		t.Errorf("a panicking tool must not return partial content, got %q", text)
 	}
 	// 对照：正常的工具不受这层包裹影响。
-	ok := tool{Name: "test.ok", Run: func(*sql.DB, json.RawMessage) (string, error) { return "fine", nil }}
-	if text, err := safeRun(ok, nil, nil); err != nil || text != "fine" {
+	ok := tool{Name: "test.ok", Run: func(Deps, json.RawMessage) (string, error) { return "fine", nil }}
+	if text, err := safeRun(ok, Deps{}, nil); err != nil || text != "fine" {
 		t.Errorf("safeRun changed a healthy tool's result: %q, %v", text, err)
 	}
 }

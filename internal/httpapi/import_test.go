@@ -235,6 +235,56 @@ func TestImportRawStillReportsItsParser(t *testing.T) {
 	}
 }
 
+// TestImportDeclaredSchemeIsUsedAndContradictionsAreRejected 钉住 scheme 参数的两半。
+//
+// 一半是"它真的生效"：origin-form 的报文没有 scheme 可抓，声明 https 之后落库的 scheme 是
+// https、scheme_captured 仍然是 0（声明不是抓包），而且 host_key 的默认端口折叠按 **https**
+// 计算——`Host: example.com:443` 于是归一成 example.com。这一条正是"事后改 Record.Scheme"做不到
+// 的事：那样会留下 example.com:443，于是同一台 HTTPS 资产被拆成两台主机。
+//
+// 另一半是"它不许覆盖证据"：absolute-form 的 target 自己带着 scheme，声明一个不同的值是矛盾，
+// 必须 400 而不是悄悄偏向其中一侧；http/https 之外的 scheme 也拒绝，因为本产品所有的聚合语义
+// 都按 HTTP 工作。
+func TestImportDeclaredSchemeIsUsedAndContradictionsAreRejected(t *testing.T) {
+	srv, db := newTestServer(t)
+	imp := importOK(t, srv, []byte(`{"raw":`+
+		strconvQuote("GET /secure HTTP/1.1\r\nHost: example.com:443\r\n\r\n")+`,"scheme":"https"}`))
+
+	var scheme, hostKey string
+	var captured int
+	if err := db.QueryRow(`SELECT scheme, scheme_captured, host_key FROM request WHERE id=?`,
+		imp.RequestID).Scan(&scheme, &captured, &hostKey); err != nil {
+		t.Fatalf("load the imported row: %v", err)
+	}
+	if scheme != "https" || captured != 0 {
+		t.Fatalf("scheme = %q, scheme_captured = %d; want https and 0 (a declared scheme is not a captured one)",
+			scheme, captured)
+	}
+	if hostKey != "example.com" {
+		t.Fatalf("host_key = %q, want example.com: :443 is the default port of the declared https", hostKey)
+	}
+
+	for _, c := range []struct{ name, payload string }{
+		{
+			name: "contradicts the target",
+			payload: `{"raw":` + strconvQuote("GET https://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n") +
+				`,"scheme":"http"}`,
+		},
+		{
+			name:    "unsupported scheme",
+			payload: `{"raw":` + strconvQuote("GET /x HTTP/1.1\r\nHost: example.com\r\n\r\n") + `,"scheme":"ftp"}`,
+		},
+	} {
+		msg := importError(t, srv, []byte(c.payload))
+		if !strings.Contains(msg, "scheme") {
+			t.Errorf("%s: the error must name the scheme, got %q", c.name, msg)
+		}
+	}
+	if n := countRequests(t, db); n != 1 {
+		t.Fatalf("%d request rows exist, want only the one that succeeded", n)
+	}
+}
+
 // TestImportFailureNamesTheFormsAndDoesNotEchoTheInput 是 A3 的第二半：两条解析路径都失败时，
 // 错误必须说清"收哪两种输入"，并且**一个字节的粘贴内容都不许回显**。
 //

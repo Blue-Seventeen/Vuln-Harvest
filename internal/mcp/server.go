@@ -1,9 +1,12 @@
-// Package mcp 是 Vuln-Harvest 的 AI 入口：stdio 上的一个 MCP 服务，把产品已有的读侧能力
-// （资产、发现、报告）以三个工具交给外部 AI 客户端调用。
+// Package mcp 是 Vuln-Harvest 的 AI 入口：stdio 上的一个 MCP 服务，把产品的能力（导入、分析、
+// 资产、发现、报告）以五个工具交给外部 AI 客户端调用。
 //
-// 它与 HTTP 界面共用同一份能力实现：query.assets 查的是报告资产表那条相同的分组，
-// query.findings 用的是 report 的同一份严重度权重，report.export 直接返回
-// report.ExportMarkdown 的字节。没有第二套"给 AI 用的"实现。
+// 它与 HTTP 界面共用同一份能力实现，不是"另写一套给 AI 的"：ingest.request 调 pipeline.Ingest
+// （与 POST /api/import 同一个函数），analyze.run 调 pipeline.RunOne（与 POST /api/analyze
+// 同一个函数），query.assets / query.findings 走 store 的 loader（与报告渲染同一份行），
+// report.export 直接返回 report.ExportMarkdown 的字节。一致性由两个测试守着：
+// TestHTTPImportAndMCPIngestStoreTheSameRows（逐列比较两个门存下来的行）与
+// TestReportExportReturnsTheSameBytesAsTheReportPackage（逐字节比较报告）。
 //
 // 三条约束是本包的结构，不是"注意一下"级别的约定：
 //
@@ -20,13 +23,14 @@
 //     这正是这条注释曾经写过头的地方。
 //
 //     扫描面是**可达集合**而不是本目录：`go list -deps ./internal/mcp` 里的 os 是从
-//     internal/store 进来的、internal/httpreq 又挂在 store 下面，所以这两个包与 report 的源码
-//     也在扫描范围内（规则略宽：它们必须用 os，禁的是 fmt.Print*/print/println 与任何
-//     os.Stdout 引用）。只扫本目录的两个文件时，store 读路径里一个 stray Println 会让每个
-//     客户端错位，而守卫是绿的。
+//     internal/store 进来的、internal/httpreq 又挂在 store 下面，所以这些包与 report、
+//     pipeline、analyzer 的源码也在扫描范围内（规则略宽：它们必须用 os，禁的是 fmt.Print*/print/
+//     println 与任何 os.Stdout 引用）。只扫本目录的两个文件时，store 读路径里一个 stray Println
+//     会让每个客户端错位，而守卫是绿的。
 //
-//  3. 三个工具只读。M1 不提供 ingest/analyze 类工具：把能改变取证库的动作挂到 AI 的自动
-//     调用上，需要审计与范围闸门（spec §9 的 scope.check），那是 M2 的活。
+//  3. 五个工具里有两个会写库（ingest.request、analyze.run），三个只读。M1 **没有** scope.check
+//     那道硬闸门（spec §9，M2）——写工具写的是本机采集库，它们不发任何网络请求，所以"越界
+//     目标"这件事在 M1 里没有可发生的入口。这条限制是 M1 的边界，不是"已经有闸门"。
 package mcp
 
 import (
@@ -39,6 +43,8 @@ import (
 	"io"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/Blue-Seventeen/vuln-harvest/internal/analyzer"
 )
 
 // Version 是 serverInfo 里报告的版本号，也就是 `vhk version` 打印的那个版本。
@@ -73,10 +79,16 @@ const (
 
 // Deps 是 Serve 需要的依赖。
 //
-// M1 只有库：三个工具都是只读查询，没有一个需要 analyzer.Registry（分析类工具要过
-// scope.check 闸门，留到 M2）。少一个字段也就是少一条"两个入口各自装了一半依赖"的路。
+// 两个字段就是两个门共用的那两份东西：
+//   - DB：所有工具都要用它（读 loader、pipeline.Ingest/RunOne 都只接一个 *sql.DB）；
+//   - Reg：只有 analyze.run 需要（它要按名字找到分析器）。读工具不看它，所以一个只有 DB 的
+//     Deps 能让三个读工具正常工作、并让 analyze.run 明确失败——这正是"少一条依赖"该有的样子。
+//
+// `vhk mcp` 装的是与 `vhk serve` 同一个注册表（analyzer.NewRegistry(内置分析器)），所以
+// "界面能跑的分析器"与"AI 能跑的分析器"是同一份清单。
 type Deps struct {
-	DB *sql.DB
+	DB  *sql.DB
+	Reg *analyzer.Registry
 }
 
 // request 是一条进来的 JSON-RPC 消息。
@@ -330,7 +342,7 @@ func toolsCall(req request, deps Deps) *response {
 		return errorResponse(req.ID, codeInternalError, "this server was started without a database")
 	}
 
-	text, err := safeRun(t, deps.DB, args)
+	text, err := safeRun(t, deps, args)
 	if err != nil {
 		// 工具执行失败不是协议失败：调用形状是对的，只是这件事做不成。回一个正常的 result
 		// 并置 isError，让模型看见原因、自己决定下一步；回 JSON-RPC error 会被客户端当成

@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"bytes"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"go/parser"
@@ -309,8 +308,8 @@ func TestEmptyObjectIsAnInvalidRequest(t *testing.T) {
 	}
 }
 
-// TestToolsListReturnsExactlyTheThreeNames 钉住工具集本身：名字、顺序、描述与 schema 形状。
-func TestToolsListReturnsExactlyTheThreeNames(t *testing.T) {
+// TestToolsListReturnsExactlyTheFiveNames 钉住工具集本身：名字、顺序、描述与 schema 形状。
+func TestToolsListReturnsExactlyTheFiveNames(t *testing.T) {
 	_, lines := session(t, Deps{}, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`+"\n")
 	if len(lines) != 1 {
 		t.Fatalf("want 1 frame, got %d", len(lines))
@@ -339,7 +338,7 @@ func TestToolsListReturnsExactlyTheThreeNames(t *testing.T) {
 			t.Errorf("%s: inputSchema.type = %v, want \"object\"", tl.Name, tl.InputSchema["type"])
 		}
 	}
-	want := []string{"query.assets", "query.findings", "report.export"}
+	want := []string{"ingest.request", "analyze.run", "query.assets", "query.findings", "report.export"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("tools/list = %v, want exactly %v", names, want)
 	}
@@ -521,7 +520,7 @@ func TestToolPanicAtTheWireKeepsTheSessionAlive(t *testing.T) {
 	previous := toolLookup
 	toolLookup = func(name string) (tool, bool) {
 		if name == "test.boom" {
-			return tool{Name: "test.boom", Run: func(*sql.DB, json.RawMessage) (string, error) {
+			return tool{Name: "test.boom", Run: func(Deps, json.RawMessage) (string, error) {
 				panic("kaboom at the wire")
 			}}, true
 		}
@@ -549,28 +548,34 @@ func TestToolPanicAtTheWireKeepsTheSessionAlive(t *testing.T) {
 	}
 }
 
-// scannedPackages 是"一次工具调用真的会执行到"的四个包。
+// scannedPackages 是"一次工具调用真的会执行到"的六个包。
 //
 // `go list -deps ./internal/mcp` 里有 os、net、log——它们是**经 internal/store 与
 // internal/httpreq 进来的**（store 直接用 os 做文件系统动作，httpreq 是 store 的依赖）。
 // 只扫 internal/mcp 自己的两个文件，等于对这条路径视而不见：store 的读路径里一个
 // fmt.Println 会让每个客户端的帧流错位，而守卫是绿的。
 //
-// 四个包的规则不一样，因为它们的职责不一样：
+// pipeline（ingest.request / analyze.run 走它）与 analyzer（RunOne 的分析器注册表）是 W3 之后
+// 新进可达集合的两个包：写工具把它们的源码也拉进了"一次工具调用会执行到"的范围。
+//
+// 六个包的规则不一样，因为它们的职责不一样：
 //   - mcp：最严。不 import os / log / net，且任何 fmt.Fprint* 都不许有（协议输出只走
 //     Serve 收到的 io.Writer）；
-//   - store / report / httpreq：它们**必须**用 os（store 要 stat 与复制、httpreq 没有用到但
-//     同属可达集合），所以不禁 import；禁的是"不需要 writer 就会往 stdout 写"的形态
-//     （fmt.Print*、内建 print/println）以及任何对 os.Stdout 的引用。report 的
-//     fmt.Fprintf(&sb, ...) 是写进 strings.Builder，不是 stdout。
+//   - store / report / httpreq / pipeline / analyzer：它们**必须**用 os（store 要 stat 与复制、
+//     pipeline 要读库、httpreq 同属可达集合、analyzer 没有用到但同属可达集合），所以不禁
+//     import；禁的是"不需要 writer 就会往 stdout 写"的形态（fmt.Print*、内建 print/println）
+//     以及任何对 os.Stdout 的引用。report 的 fmt.Fprintf(&sb, ...) 是写进 strings.Builder，
+//     不是 stdout。
 //
-// 文件数：mcp 2、store 4、report 1、httpreq 4（production files）。下限按这个数写死，
-// 少了任何一个包都会红。
+// 文件数：mcp 2、store 4、report 1、httpreq 4、pipeline 2、analyzer 2（production files）。
+// 下限按这个数写死，少了任何一个包都会红。
 var scannedPackages = []struct{ name, dir string }{
 	{"mcp", "."},
 	{"store", filepath.Join("..", "store")},
 	{"report", filepath.Join("..", "report")},
 	{"httpreq", filepath.Join("..", "httpreq")},
+	{"pipeline", filepath.Join("..", "pipeline")},
+	{"analyzer", filepath.Join("..", "analyzer")},
 }
 
 // TestPackageCannotWriteToStdoutOrOpenPorts 是两条结构性要求的机械守卫。
@@ -626,11 +631,13 @@ func TestPackageCannotWriteToStdoutOrOpenPorts(t *testing.T) {
 			}
 		}
 	}
-	// 下限：扫到的文件数必须真的覆盖那四个包（mcp 2、store 4、report 1、httpreq 4）。
-	const wantFiles = 11
+	// 下限：扫到的文件数必须真的覆盖那六个包（mcp 2、store 4、report 1、httpreq 4、
+	// pipeline 2、analyzer 2）。
+	const wantFiles = 15
 	if scanned != wantFiles {
 		t.Fatalf("scanned %d production files across %d packages, want %d: the guard must cover the "+
-			"whole reachable set (mcp 2 + store 4 + report 1 + httpreq 4)", scanned, len(scannedPackages), wantFiles)
+			"whole reachable set (mcp 2 + store 4 + report 1 + httpreq 4 + pipeline 2 + analyzer 2)",
+			scanned, len(scannedPackages), wantFiles)
 	}
 }
 
