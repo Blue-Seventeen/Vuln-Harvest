@@ -789,8 +789,8 @@ func TestConditionalProbeDiscardsAVerdictIfASidecarAppears(t *testing.T) {
 	// 干净的起点：合法的 v1，已经 checkpoint 并干净关闭，旁边没有伴生文件。
 	dbPath := filepath.Join(t.TempDir(), "vh.db")
 	copyMainOnly(t, newCleanDB(t), dbPath)
-	if present, err := sidecars(dbPath); err != nil || len(present) != 0 {
-		t.Fatalf("the fixture must start with no sidecars (present=%v err=%v)", present, err)
+	if snap, err := snapshotProbeFiles(dbPath); err != nil || snap.anySidecar() {
+		t.Fatalf("the fixture must start with no sidecars (err=%v)", err)
 	}
 
 	// 时间窗：immutable 已经读完、第二次 stat 还没做。这条连接一直开着。
@@ -958,18 +958,18 @@ func TestProbeSchemaCopyRefusesAMixedState(t *testing.T) {
 // "没有 -wal"：SQLite 在最后一条连接关闭时把 WAL 折回主库并删掉 -wal/-shm。于是那次过期的
 // 判决被留下来——主库已经变成 version=0，而判决还是"接受"。
 //
-// 判据：复查比的是主库与三个伴生文件的尺寸/mtime/身份，所以这次写必须让快路的判决作废，
-// 改在副本上重做，最终结论是拒绝。
+// 判据：复查比的是主库与三个伴生文件的尺寸/mtime/身份/头部字节，所以这次写必须让快路的
+// 判决作废，改在副本上重做，最终结论是拒绝。
 //
-// 变异（把复查改回 sidecars(dbPath) 的"有没有伴生文件"）：写完之后旁边什么都没有，快路的
-// "接受"被原样返回，本用例红。
+// 变异（把复查改回"有没有伴生文件"）：写完之后旁边什么都没有，快路的"接受"被原样返回，
+// 本用例红。
 func TestConditionalProbeNoticesAWriteThatLeavesNoSidecar(t *testing.T) {
 	routes := routeRecorder(t)
 
 	dbPath := filepath.Join(t.TempDir(), "vh.db")
 	copyMainOnly(t, newCleanDB(t), dbPath) // 合法的 v1、干净关闭、旁边没有伴生文件
-	if present, err := sidecars(dbPath); err != nil || len(present) != 0 {
-		t.Fatalf("the fixture must start with no sidecars (present=%v err=%v)", present, err)
+	if snap, err := snapshotProbeFiles(dbPath); err != nil || snap.anySidecar() {
+		t.Fatalf("the fixture must start with no sidecars (err=%v)", err)
 	}
 
 	probeAfterRead = func() {

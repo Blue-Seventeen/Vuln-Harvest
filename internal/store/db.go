@@ -426,22 +426,8 @@ func (s probeSnapshot) difference(o probeSnapshot) string {
 	return ""
 }
 
-// sidecars 报告 <db> 旁边存在哪些伴生文件。任何 stat 错误都返回它，由调用方当作"不确定"
-// 处理（走向复制，而不是快路）。
-func sidecars(dbPath string) ([]string, error) {
-	var present []string
-	for _, suffix := range probeFileSuffixes[1:] {
-		p := dbPath + suffix
-		switch _, err := os.Stat(p); {
-		case err == nil:
-			present = append(present, p)
-		case os.IsNotExist(err):
-		default:
-			return present, fmt.Errorf("stat %s: %w", p, err)
-		}
-	}
-	return present, nil
-}
+// 伴生文件的存在性由 probeSnapshot.anySidecar 回答：探针自己的两条路都只看那份快照（连"在
+// 不在"一起比尺寸、mtime、身份与头部字节），所以这里没有第二个按名字统计伴生文件的函数。
 
 // 三个只在测试里赋值的钩子；生产路径上它们是 nil，代价是三次 nil 判断。
 var (
