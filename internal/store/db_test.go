@@ -497,6 +497,110 @@ func TestProbeSchemaOnCopyLeavesTheDatabaseAlone(t *testing.T) {
 	}
 }
 
+// TestProbeErrorNamesTheRealDatabase 钉住一条可用性要求：探测失败的消息必须点名**真实**的库，
+// 而不是那个临时副本。用户没法对一个 <tmp>\vhk-schema-probe-… 目录做任何事。
+func TestProbeErrorNamesTheRealDatabase(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "vh.db")
+	// 一个不是 SQLite 的文件：复制会成功，探测在读第一张表时失败。
+	if err := os.WriteFile(dbPath, []byte("this is not a database, it is twelve bytes of prose"), 0o600); err != nil {
+		t.Fatalf("write the fixture: %v", err)
+	}
+
+	err := ProbeSchemaOnCopy(dbPath)
+	if err == nil {
+		t.Fatal("ProbeSchemaOnCopy accepted a file that is not a SQLite database")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, dbPath) {
+		t.Fatalf("the error must name the real database %q, got %q", dbPath, msg)
+	}
+	if strings.Contains(msg, "vhk-schema-probe-") {
+		t.Fatalf("the error leaks the temporary copy's path, which the user cannot act on: %q", msg)
+	}
+	if !strings.Contains(msg, "never opened") {
+		t.Fatalf("the error must still say the original was not opened: %q", msg)
+	}
+}
+
+// TestImmutableDSNWouldReadAStaleDatabase 把"为什么不用 mode=ro&immutable=1"钉成可重跑的测量。
+//
+// 形状：我们的库，主库文件里是合法的 v1，而 -wal 里有一条尚未 checkpoint 的
+// `UPDATE meta SET value='0'`。那种库今天会被拒绝（闸门读 WAL，看到 0）。
+//
+// `mode=ro&immutable=1` 不看 WAL，只读主库 → 看到 v1 → **接受**。这就是"过期读把拒绝变成
+// 接受"的那个方向，也是这条 DSN 被否决的唯一理由（它确实不改任何文件、也确实快）。谁将来
+// 想用它换掉复制，先让这条用例红一次再决定。
+func TestImmutableDSNWouldReadAStaleDatabase(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "vh.db")
+
+	// 造形状：先 checkpoint 出合法状态，再写一条只落在 WAL 里的降级。
+	src := filepath.Join(t.TempDir(), "vh.db")
+	writer, err := Open(src)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := Migrate(writer); err != nil {
+		writer.Close()
+		t.Fatalf("migrate: %v", err)
+	}
+	if _, err := writer.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		writer.Close()
+		t.Fatalf("checkpoint: %v", err)
+	}
+	if _, err := writer.Exec(`UPDATE meta SET value='0' WHERE key='schema_version'`); err != nil {
+		writer.Close()
+		t.Fatalf("downgrade: %v", err)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		b, err := os.ReadFile(src + suffix)
+		if err != nil {
+			writer.Close()
+			t.Fatalf("read %s: %v", src+suffix, err)
+		}
+		if err := os.WriteFile(dbPath+suffix, b, 0o600); err != nil {
+			writer.Close()
+			t.Fatalf("write %s: %v", dbPath+suffix, err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	// immutable=1：只看主库，于是看到的是旧的 v1。
+	dsn, err := fileURI(dbPath, "mode=ro&immutable=1")
+	if err != nil {
+		t.Fatalf("fileURI: %v", err)
+	}
+	stale, err := open(dbPath, dsn)
+	if err != nil {
+		t.Fatalf("open immutable: %v", err)
+	}
+	var version string
+	if err := stale.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version); err != nil {
+		stale.Close()
+		t.Fatalf("read meta over the immutable connection: %v", err)
+	}
+	if err := stale.Close(); err != nil {
+		t.Fatalf("close immutable: %v", err)
+	}
+	if version != "1" {
+		t.Fatalf("the immutable connection read version %q; this test exists because it reads the stale "+
+			"value \"1\" while the WAL holds \"0\" — if that changed, re-measure before trusting it", version)
+	}
+
+	// 今天的探测读 WAL，拒绝它。RequireSchemaAt 会顺手 checkpoint 这份夹具（它打开的是原件），
+	// 所以放在最后一步。
+	gateErr := RequireSchemaAt(dbPath)
+	if gateErr == nil {
+		t.Fatal("RequireSchemaAt accepted a database whose committed schema_version is 0")
+	}
+	if !strings.Contains(gateErr.Error(), `"0"`) {
+		t.Fatalf("the refusal must quote the version it read, got %v", gateErr)
+	}
+}
+
 // fileFingerprint 是"这个文件没被改过"的判据：尺寸 + 内容哈希。
 func fileFingerprint(t *testing.T, path string) string {
 	t.Helper()

@@ -182,15 +182,30 @@ func RequireSchemaAt(dbPath string) error {
 // 它先把 <db>（以及存在时的 -wal / -shm / -journal）复制进一个临时目录，在副本上跑同一个
 // 探测，然后删掉副本。原件从来没被这个进程打开过，所以"没有改动它"由构造保证，不靠参数挑选。
 //
-// 为什么只能靠复制：见 RequireSchemaAt 的实测——打开一个带未 checkpoint -wal 的库，关闭时
-// 就会把它折回主库并删掉伴生文件。那是打开动作本身的行为，与 PRAGMA 无关，因此不存在"一组
-// 通常不改文件的连接参数"这种解法；上一轮"不下发 PRAGMA 所以只读"的说法正是被这三条实测
-// 推翻的。
+// # 为什么不用 mode=ro&immutable=1（实测过，被否决）
+//
+// 那条 DSN 确实**不改任何文件**，也确实几乎不花时间——但它会读**过期状态**，而且在两个方向上
+// 都会改判定。实测（48 MiB 证据库、pinned 驱动；形状与数字见下）：
+//
+//	形状                                    mode=rw（旧的）      mode=ro&immutable=1
+//	A 外来库，WAL，干净关闭                  不变，拒绝            不变，拒绝
+//	B 外来库，WAL，有未 checkpoint 的 -wal    主库变 + 删 -wal/-shm 不变，拒绝
+//	C 外来库，回滚日志                        不变，拒绝            不变，拒绝
+//	D 我们的库：主库 v1，-wal 里写着 version=0 拒绝（读到 0）      **接受**（只读到主库的 1）
+//	E 我们的库：主库还没有 meta，-wal 里有 schema 接受            **拒绝**（只读到主库）
+//
+// D 是唯一危险的方向：一次过期读把"拒绝"变成"接受"，而这个闸门存在的全部意义就是不接受
+// 一个我们读不懂的库。E 是它的镜像：一次崩溃（写者死在建库之后）会让 immutable 拒绝一个
+// `vhk serve` 明明能用的库。两个方向都说明：只要还有 -wal 没被 checkpoint，主库文件就不是
+// 全貌，而"只读主库"无法知道 WAL 里有什么。
+//
+// 代价（实测，同一个 48 MiB 库）：探测 mode=rw 13.7 ms、mode=ro&immutable=1 2.5 ms、
+// 复制整库 464 ms。所以这个复制是**为"不改动别人的库"付的钱**，不是疏忽；换掉它需要一种
+// 既能读到 WAL、又保证不写原件的构造（例如"只有确认没有 -wal/-shm/-journal 时才用
+// immutable，否则退回复制"——那需要单独评审，本轮不做）。
 //
 // 复制失败（磁盘满、权限、原件本身不可读）时**显式报错，不回退到探测原件**：回退会把
 // "没改过它"重新变成一句要看运气的话。
-//
-// 代价是一次完整复制。M1 的库量级下这是 MB 级，而且只发生在启动闸门与拒绝路径上。
 func ProbeSchemaOnCopy(dbPath string) error {
 	dir, err := os.MkdirTemp("", "vhk-schema-probe-")
 	if err != nil {
@@ -218,10 +233,12 @@ func ProbeSchemaOnCopy(dbPath string) error {
 			return fmt.Errorf("probe %s: copying %s failed: %w", dbPath, src, err)
 		}
 	}
-	err = RequireSchemaAt(probePath)
-	if err != nil {
-		return fmt.Errorf("%w (the schema probe ran on a temporary copy of %s, which this command does "+
-			"not modify)", err, dbPath)
+	if err := RequireSchemaAt(probePath); err != nil {
+		// 错误里可能出现的是**副本**路径（`open sqlite <tmp>`）：用户没法对一个临时目录做
+		// 任何事，所以先把路径换回真实的那一个，再补一句说明原件确实没被打开。
+		msg := strings.ReplaceAll(err.Error(), probePath, dbPath)
+		return errors.New(msg + " (the schema check ran on a temporary copy, so " + dbPath +
+			" itself was never opened)")
 	}
 	return nil
 }

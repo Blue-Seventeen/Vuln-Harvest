@@ -247,8 +247,11 @@ func isLoopbackAddr(addr string) bool {
 //     WAL 库、关闭时 SQLite 会把它折回主库并删掉 -wal/-shm（实测三种形状，见
 //     store.RequireSchemaAt）。副本失败（磁盘满、无权限）时直接报错，不回退到探原件。
 //
-// 代价是每次启动复制一次库（M1 量级 MB 级）。换来的是"拒绝一个库"与"没有动过它"这两句话
-// 可以同时为真——在此之前，第二条对"写者死掉的 WAL 库"是假的。
+// 代价是每次启动复制一次库，实测 48 MiB 的库约 464 ms（同一库上直接探测 13.7 ms、
+// mode=ro&immutable=1 2.5 ms）。便宜的那条 DSN 被否决是有测量的：它读不到未 checkpoint 的
+// -wal，实测能把"拒绝"读成"接受"（主库 v1、WAL 里写着 version=0），也能把一次崩溃后仍然
+// 健康的库读成"不是我们的"（主库还没 meta、schema 全在 WAL 里）——表格在
+// store.ProbeSchemaOnCopy 的注释里。所以这笔复制是为"不改动别人的库"付的钱，不是疏忽。
 //
 // 少了后两道，`vhk mcp` 会起在一个"有表没数据"或"连表都没有"的服务上，对任何查询都答
 // "没有"或"No such table"。空库是最坏的一种错误信息：它看不出自己被骗了。
@@ -456,7 +459,9 @@ func runPurge(args []string, stdout, stderr io.Writer) int {
 //     RequireSchemaAt 的同一套核对，然后删掉副本。原件在这个阶段**从未被打开**——这一点是有
 //     代价换来的：一条"无 PRAGMA、mode=rw"的连接并不等于只读，打开一个带未 checkpoint -wal
 //     的库、关闭时就会把 WAL 折回主库并删掉 -wal/-shm（实测三种形状，见 store.RequireSchemaAt）。
-//     所以"拒绝一个库的同时又改了它"这件事只能靠**不打开它**来排除；
+//     所以"拒绝一个库的同时又改了它"这件事只能靠**不打开它**来排除；更便宜的
+//     mode=ro&immutable=1 也不行（它会读一份过期状态，实测能把拒绝变成接受），
+//     测量表在 store.ProbeSchemaOnCopy 的注释里；
 //  3. FileSizes：尺寸必须在任何打开之前量，否则量到的是探针自己的脚印（-wal/-shm）；
 //  4. 打开原件：--yes 走 store.Open（删除需要 secure_delete 等 PRAGMA），计划路径走
 //     store.OpenBare（**不下发任何 PRAGMA**，所以不会改文件头）。走到这里说明库是我们的，

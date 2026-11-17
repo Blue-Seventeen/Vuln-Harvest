@@ -96,6 +96,11 @@ var inspectTables = []string{"request", "finding", "finding_event", "run", "meta
 //
 // 连接用 openWithoutPragmas：不带任何连接级 PRAGMA，所以核对不会把老库的日志模式改掉。
 //
+// 它仍然是一个**读写打开**，因此会在一个带未 checkpoint -wal 的库上做一次 checkpoint（见
+// RequireSchemaAt 的实测）。这里刻意不改成 ProbeSchemaOnCopy 那套副本规则：Inspect 只在
+// 清空之后、对我们自己的库运行，而那个时刻改文件本来就是预期行为，读到的必须是清空后的真实
+// 状态——核对一份副本会核对错对象。
+//
 // 出错时返回一份已经填好的报告加错误：调用方可以把已经拿到的行数打出来，
 // 不必因为"残留列不出来"就丢掉"行数是多少"这个已经获得的证据。
 func Inspect(dbPath, dataDir string) (InspectReport, error) {
