@@ -238,6 +238,141 @@ func TestBothStartupGatesAgreeOnAnOldDatabase(t *testing.T) {
 	}
 }
 
+// requestWithoutDedupKey 是"看起来像 v1、其实缺一列"的夹具：request 表有 request_line 与
+// scheme_captured，却没有 dedup_key。它代表一种真实存在过的形状——清单只列"后加的那几列"时，
+// 两条闸门对它的回答**不一致**（实测：RequireSchemaAt 接受，Migrate 在建唯一索引时以
+// "no such column: dedup_key" 失败）。
+const requestWithoutDedupKey = `CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta(key, value) VALUES('schema_version', '1');
+CREATE TABLE run (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    seed_kind  TEXT NOT NULL,
+    seed_value TEXT NOT NULL,
+    scope_json TEXT NOT NULL DEFAULT '{}',
+    started_at TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'running'
+);
+CREATE TABLE request (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id          INTEGER NOT NULL REFERENCES run(id) ON DELETE CASCADE,
+    source          TEXT NOT NULL,
+    method          TEXT NOT NULL,
+    scheme          TEXT NOT NULL DEFAULT '',
+    scheme_captured INTEGER NOT NULL DEFAULT 0,
+    host_key        TEXT NOT NULL,
+    path            TEXT NOT NULL,
+    query_keys      TEXT NOT NULL DEFAULT '',
+    url_raw         TEXT NOT NULL,
+    request_line    TEXT NOT NULL DEFAULT '',
+    req_headers     TEXT NOT NULL DEFAULT '',
+    req_body        BLOB,
+    resp_status     INTEGER NOT NULL DEFAULT 0,
+    resp_headers    TEXT NOT NULL DEFAULT '',
+    resp_body       BLOB,
+    hit_count       INTEGER NOT NULL DEFAULT 1,
+    first_seen      TEXT NOT NULL,
+    last_seen       TEXT NOT NULL,
+    raw_ref         TEXT NOT NULL DEFAULT ''
+);`
+
+// TestBothGatesRefuseARequestTableWithoutDedupKey 是 C1.2 的第一个反例被修好的证据。
+//
+// 以前 requiredRequestColumns 只列"后加的"五列，于是同一个库：RequireSchemaAt 接受
+// （它不查 dedup_key），Migrate 拒绝（schema 里的 ux_request_dedup 建不出来）。两条入口给
+// 两个答案，而那句"两道启动闸门必须对同一个库给同一个答案"就是假的。
+//
+// 现在清单是 request 表的**全部**列，且 Migrate 在写入之前先跑同一段核对，所以两边逐字同一条
+// 消息——这里断言的就是"逐字相同"。
+func TestBothGatesRefuseARequestTableWithoutDedupKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "no-dedup.db")
+	writer, err := Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := writer.Exec(requestWithoutDedupKey); err != nil {
+		writer.Close()
+		t.Fatalf("create the fixture: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	before := fileFingerprint(t, path)
+
+	migrateErr := Migrate(mustOpenForTest(t, path))
+	gateErr := RequireSchemaAt(path)
+	if migrateErr == nil || gateErr == nil {
+		t.Fatalf("both gates must refuse a request table without dedup_key: Migrate=%v RequireSchemaAt=%v",
+			migrateErr, gateErr)
+	}
+	if !strings.Contains(gateErr.Error(), "request.dedup_key is missing") {
+		t.Fatalf("RequireSchemaAt must name the missing column, got %v", gateErr)
+	}
+	if migrateErr.Error() != gateErr.Error() {
+		t.Fatalf("the two gates disagree about the same database:\n  Migrate:         %v\n  RequireSchemaAt: %v",
+			migrateErr, gateErr)
+	}
+	// 而被拒绝的库一个字节都不许变（这是 Migrate 的 pre-flight 带来的好处：它在写入之前拒绝）。
+	if after := fileFingerprint(t, path); after != before {
+		t.Fatalf("a refused migration rewrote the database: %s -> %s", before, after)
+	}
+}
+
+// TestBothGatesRefuseAnUnknownSchemaVersion 是 C1.2 的第二个反例被修好的证据。
+//
+// 以前 schema_version = "0" 时：Migrate **接受**（INSERT OR IGNORE 什么都不写，它也不回头
+// 核对），RequireSchemaAt 拒绝，而且给的补救是"run vhk serve once to migrate it"——那句话
+// 永远做不到（再跑一次还是 0）。现在 Migrate 在事务里把版本读回来核对，两边都拒绝，且给出的
+// 补救是能真正执行的（删掉数据目录重建）。
+func TestBothGatesRefuseAnUnknownSchemaVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vh.db")
+	created, err := Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := Migrate(created); err != nil {
+		created.Close()
+		t.Fatalf("migrate: %v", err)
+	}
+	if _, err := created.Exec(`UPDATE meta SET value='0' WHERE key='schema_version'`); err != nil {
+		created.Close()
+		t.Fatalf("rewrite the version: %v", err)
+	}
+	if err := created.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	migrateErr := Migrate(mustOpenForTest(t, path))
+	gateErr := RequireSchemaAt(path)
+	if migrateErr == nil || gateErr == nil {
+		t.Fatalf("both gates must refuse schema_version=\"0\": Migrate=%v RequireSchemaAt=%v", migrateErr, gateErr)
+	}
+	for name, err := range map[string]error{"Migrate": migrateErr, "RequireSchemaAt": gateErr} {
+		if !strings.Contains(err.Error(), `"0"`) {
+			t.Errorf("%s: the refusal must quote the stored version, got %v", name, err)
+		}
+		// 照做也没用的建议比没有建议更糟：这条必须指向"删掉数据目录重建"。
+		if !strings.Contains(err.Error(), "delete the data directory") {
+			t.Errorf("%s: the remedy must be one that works, got %v", name, err)
+		}
+		if strings.Contains(err.Error(), "run `vhk serve` once to migrate it") {
+			t.Errorf("%s: INSERT OR IGNORE cannot rewrite a version row, so this remedy is unusable: %v", name, err)
+		}
+	}
+	// 版本行没有被 Migrate 悄悄留下一个"看起来迁移过"的状态。
+	var version string
+	check, err := OpenExisting(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer check.Close()
+	if err := check.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version); err != nil {
+		t.Fatalf("read version: %v", err)
+	}
+	if version != "0" {
+		t.Fatalf("schema_version = %q, want the untouched \"0\"", version)
+	}
+}
+
 // mustOpenForTest 打开一个已存在的库，失败即终止测试。
 func mustOpenForTest(t *testing.T, path string) *sql.DB {
 	t.Helper()

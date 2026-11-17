@@ -50,9 +50,13 @@ func durableBytes(s DBSizes) int64 { return s.DB + s.WAL }
 
 // PurgeRun 删除某个 run 及其全部下级数据：finding_event → finding → request → run。
 //
-// runID 不存在时不算错误：四张表都删 0 行，报告如实写 0。清空命令的"计划"输出
-// 已经把每个范围的行数打出来了，操作者在按下 -yes 之前就看得到 0，
-// 因此这里不必再用一次报错来防手误；而保全"可重复执行"更重要。
+// runID 不存在时不算错误：四张表都删 0 行，报告如实写 0。这是**库层面**的决定：清空命令要能
+// 被重复执行，而"这个 id 已经没有数据可删"与"这次删除失败"是两件事。
+//
+// 呈现层负起另一半责任：`vhk purge --run N` 在删除之前先问 RunExists，不存在的范围会被报成
+// "no run with id N exists: nothing was deleted" 并返回非零退出码。那不是在重复这里的判断，
+// 而是在回答一个库层回答不了的问题——"操作者是不是打错了"。以前只有这里的一半，于是
+// `purge --run 999 --yes` 会 exit 0 并打出一份成功形状的报告。
 func PurgeRun(db *sql.DB, runID int64) (PurgeReport, error) {
 	if runID <= 0 {
 		return PurgeReport{}, fmt.Errorf("purge run: run id must be positive, got %d", runID)

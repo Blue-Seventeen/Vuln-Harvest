@@ -2,6 +2,7 @@ package report
 
 import (
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -41,15 +42,25 @@ func newTestDBWithRun(t *testing.T) *sql.DB {
 
 // insertRawRequest 直接写一条 request 行。host/path 里要带表格字符时不能走 store：
 // store 的写路径会校验证据形状（url_raw 必须是抓到的 target、scheme/host_key 必须已派生），
-// 恶意 host 在 store 入口就会被拒，测不到报告这一层。
-// 报告只读这几列（run_id、host_key、path），所以直写是诚实的构造方式。
+// 而它**不校验 host_key 的内容**——validateEvidence 只要求 scheme/host_key 非空，一个
+// `host_key = "evil|host.example"` 的记录照样能落库（实测）。所以这条直写不是"绕过守卫"，
+// 而是**构造报告这一层真正要处理的输入**：主机名与路径都来自被扫目标，报告必须自己转义。
+// 报告只读这几列（run_id、host_key、path），直写是诚实的构造方式。
+//
+// dedup_key 带上当前行数：两条 host+path 相同的请求（解码后同形、抓到的 target 不同）在
+// ux_request_dedup 下必须各有各的键，否则第二行会被唯一索引拒绝。
 func insertRawRequest(t *testing.T, db *sql.DB, host, path string) int64 {
 	t.Helper()
 	const ts = "2026-11-16T00:00:00Z"
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM request`).Scan(&n); err != nil {
+		t.Fatalf("count requests: %v", err)
+	}
 	res, err := db.Exec(
 		`INSERT INTO request(run_id, source, method, scheme, host_key, path, url_raw, dedup_key, first_seen, last_seen)
 		 VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		fixtureRunID, "import", "GET", "http", host, path, "http://evil.example/a", "raw-"+host+path, ts, ts,
+		fixtureRunID, "import", "GET", "http", host, path, "http://evil.example/a",
+		fmt.Sprintf("raw-%s%s-%d", host, path, n), ts, ts,
 	)
 	if err != nil {
 		t.Fatalf("insert raw request %q%q: %v", host, path, err)
@@ -85,13 +96,19 @@ func firstRequestID(t *testing.T, db *sql.DB) int64 {
 }
 
 // insertFinding 直接写一条 finding：store 目前没有对外写入函数（finding 由 pipeline 写），
-// 报告是只读的，所以测试从 SQL 这一层种数据。
+// 报告是只读的，所以测试从 SQL 这一层种数据。结论挂在第一条请求上。
 func insertFinding(t *testing.T, db *sql.DB, sev, title, verdict, analyzer, detail string) int64 {
+	t.Helper()
+	return insertFindingOn(t, db, firstRequestID(t, db), sev, title, verdict, analyzer, detail)
+}
+
+// insertFindingOn 把一条 finding 挂到指定的请求上（C4 的用例需要两条不同的请求各挂一条）。
+func insertFindingOn(t *testing.T, db *sql.DB, requestID int64, sev, title, verdict, analyzer, detail string) int64 {
 	t.Helper()
 	res, err := db.Exec(
 		`INSERT INTO finding(run_id, request_id, analyzer, title, verdict, confidence, severity, detail, created_at, updated_at)
 		 VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		fixtureRunID, firstRequestID(t, db), analyzer, title, verdict, 60, sev, detail,
+		fixtureRunID, requestID, analyzer, title, verdict, 60, sev, detail,
 		"2026-11-16T00:00:00Z", "2026-11-16T00:00:00Z",
 	)
 	if err != nil {
@@ -464,6 +481,47 @@ func TestExportMarkdownEmptyRunSaysSoInWords(t *testing.T) {
 		if !strings.Contains(emptyMD, want) {
 			t.Fatalf("report of a run without requests missing %q:\n%s", want, emptyMD)
 		}
+	}
+}
+
+// TestExportMarkdownNamesTheRequestBehindEachFinding 是 C4 的第二半：报告必须能说清一条结论
+// 出自哪一**包**，而不只是"哪个路径看起来一样"。
+//
+// 背景：wave 1 让 `/a%2Fb` 与 `/a/b` 成为两条 request（去重键用转义形态），而 path 列存的是
+// **解码后**的路径——于是两条不同的报文在"位置"这一格里显示成同一个字符串。以前那两行发现
+// 逐字相同，读者无法判断它们是不是同一条请求的重复结论。
+//
+// 现在位置格里带请求 id。这里构造的正是那个形状：两条 request 的 host 与 path 列相同（模拟
+// 解码后的同一个路径），各挂一条结论，断言两行的位置格互不相同、且各自等于自己那条请求的 id。
+func TestExportMarkdownNamesTheRequestBehindEachFinding(t *testing.T) {
+	db := newTestDBWithRun(t)
+	// 两条不同的 request，解码后的 path 列相同——正是 /a%2Fb 与 /a/b 在库里的样子。
+	escaped := insertRawRequest(t, db, "example.com", "/a/b")
+	plain := insertRawRequest(t, db, "example.com", "/a/b")
+	if escaped == plain {
+		t.Fatalf("fixture: both findings hang on request %d", escaped)
+	}
+	insertFindingOn(t, db, escaped, "High", "结论一", "suspected", "secret", "详情")
+	insertFindingOn(t, db, plain, "High", "结论二", "suspected", "secret", "详情")
+
+	sec := section(t, mustExport(t, db, fixtureRunID), "## 发现清单")
+	rowA := rowLine(t, sec, "结论一")
+	rowB := rowLine(t, sec, "结论二")
+	if rowA == rowB {
+		t.Fatalf("two findings on different requests render to the same line:\n%s", rowA)
+	}
+	for _, c := range []struct {
+		row string
+		id  int64
+	}{{rowA, escaped}, {rowB, plain}} {
+		want := fmt.Sprintf("（请求 #%d）", c.id)
+		if !strings.Contains(c.row, want) {
+			t.Fatalf("the location cell must name %q:\n%s", want, c.row)
+		}
+	}
+	// 位置格仍然只有 6 列（转义没被新加的后缀弄坏）。
+	if got := unescapedCount(rowA, '|'); got != 7 {
+		t.Fatalf("row has %d unescaped pipes, want 7 (6 cells + 1):\n%s", got, rowA)
 	}
 }
 

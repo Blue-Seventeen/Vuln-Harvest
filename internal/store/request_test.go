@@ -533,6 +533,43 @@ func TestHeaderlessObservationInheritsTheStoredHeaderBlock(t *testing.T) {
 	}
 }
 
+// TestRawRefMovesEvenWhenTheNewValueEqualsTheOld 钉住 raw_ref 的真正规则（C1.7）。
+//
+// 判据是"这一列有没有话要说"，**不是"值有没有变"**：一条再次报出同一个状态 200 的观测照样把
+// raw_ref 指过来，尽管库里那一格一个字节都没变。所以 raw_ref 记的是"最后一位发言人"，而不是
+// "最后一位改变了什么的人"——把它读成"当前值的主人"会得出错的结论（这个包可能只贡献了一个
+// 与旧值相同的状态）。
+//
+// 这个用例存在的理由：那条规则以前被写成"三列里有任何一列**真的刷新了**，raw_ref 才换成这次
+// 观测的包引用"，而"刷新"在实现里指的是"有话要说"。一行值不变的观测把这句话证伪了。
+func TestRawRefMovesEvenWhenTheNewValueEqualsTheOld(t *testing.T) {
+	db := openTestDB(t)
+	runID, err := EnsureRun(db, "url", "http://example.com")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	first := responseFixture(t) // 200 + Content-Type + "ok"
+	second := first             // 一字不改：状态、头部、体全部与第一次相同
+
+	id, _, err := InsertOrMergeRequest(db, runID, "import", first, "raw/1")
+	if err != nil {
+		t.Fatalf("insert first: %v", err)
+	}
+	if _, _, err := InsertOrMergeRequest(db, runID, "import", second, "raw/2"); err != nil {
+		t.Fatalf("merge: %v", err)
+	}
+
+	status, headers, body, rawRef := readResponseEvidence(t, db, id)
+	if status != 200 || headers != "Content-Type: text/plain\n" || !body.Valid || body.String != "ok" {
+		t.Fatalf("the stored evidence changed although the observation carried the same values: %d %q %v",
+			status, headers, body)
+	}
+	if rawRef != "raw/2" {
+		t.Fatalf("raw_ref = %q, want \"raw/2\": it follows \"this observation said something\", "+
+			"not \"this observation changed something\"", rawRef)
+	}
+}
+
 // readResponseEvidence 读回一行的响应证据四列，压缩掉每个用例里重复的 Scan。
 func readResponseEvidence(t *testing.T, db *sql.DB, id int64) (status int, headers string, body sql.NullString, rawRef string) {
 	t.Helper()

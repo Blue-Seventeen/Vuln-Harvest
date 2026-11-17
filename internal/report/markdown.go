@@ -152,15 +152,21 @@ type HostRow struct {
 // Severity 存的是**显示形态**（首尾空白已去掉、空值折成 Unknown），所以两个读侧的严重度
 // 排序与显示不可能各说一套。HostKey/Path 指回这条结论挂着的请求：读者必须能复核结论出自
 // 哪条报文，否则"可回溯"只是口号。
+//
+// RequestID 是**这条结论挂在哪一条请求上**，也是"两条发现看起来一样、其实来自不同的包"
+// 时唯一能把它们分开的东西：path 列存的是解码后的路径，于是被捕获为 `/a%2Fb` 与 `/a/b`
+// 的两条 request 会显示成同一个位置（wave 1 把它们正确地拆成了两行，报告却分不出来）。
+// 有了 request id，读者可以顺着它回到库里的那一行（以及它的 raw_ref）。
 type FindingRow struct {
-	ID       int64  `json:"id"`
-	Severity string `json:"severity"`
-	Title    string `json:"title"`
-	Verdict  string `json:"verdict"`
-	Analyzer string `json:"analyzer"`
-	HostKey  string `json:"host_key"`
-	Path     string `json:"path"`
-	Detail   string `json:"detail"`
+	ID        int64  `json:"id"`
+	RequestID int64  `json:"request_id"`
+	Severity  string `json:"severity"`
+	Title     string `json:"title"`
+	Verdict   string `json:"verdict"`
+	Analyzer  string `json:"analyzer"`
+	HostKey   string `json:"host_key"`
+	Path      string `json:"path"`
+	Detail    string `json:"detail"`
 }
 
 // ExportMarkdown 生成 run 维度的 Markdown 报告。
@@ -234,7 +240,7 @@ func LoadHosts(db *sql.DB, runID int64) ([]HostRow, error) {
 // 严重度是文本，排序规则在 Go 这一层的 severityRank 里，一处定义、一处维护。
 func LoadFindings(db *sql.DB, runID int64) ([]FindingRow, error) {
 	rows, err := db.Query(
-		`SELECT f.id, f.severity, f.title, f.verdict, f.analyzer, f.detail, r.host_key, r.path
+		`SELECT f.id, f.request_id, f.severity, f.title, f.verdict, f.analyzer, f.detail, r.host_key, r.path
 		 FROM finding f JOIN request r ON r.id = f.request_id
 		 WHERE f.run_id = ?
 		 ORDER BY f.id`, runID)
@@ -246,7 +252,7 @@ func LoadFindings(db *sql.DB, runID int64) ([]FindingRow, error) {
 	for rows.Next() {
 		var f FindingRow
 		var severityInDB string
-		if err := rows.Scan(&f.ID, &severityInDB, &f.Title, &f.Verdict, &f.Analyzer, &f.Detail, &f.HostKey, &f.Path); err != nil {
+		if err := rows.Scan(&f.ID, &f.RequestID, &severityInDB, &f.Title, &f.Verdict, &f.Analyzer, &f.Detail, &f.HostKey, &f.Path); err != nil {
 			return nil, fmt.Errorf("scan finding: %w", err)
 		}
 		f.Severity = severityText(severityInDB)
@@ -326,7 +332,7 @@ func render(run runRow, hosts []HostRow, findings []FindingRow) string {
 				mdCell(f.Title),
 				mdCell(f.Verdict),
 				mdCell(f.Analyzer),
-				mdCell(location(f.HostKey, f.Path)),
+				mdCell(location(f)),
 				mdCell(f.Detail),
 			)
 		}
@@ -339,11 +345,17 @@ func render(run runRow, hosts []HostRow, findings []FindingRow) string {
 
 // location 拼出"这条结论出自哪条请求"：host 与 path 都是目标能影响的文本，拼接后整串交给
 // mdCell（拼接不会让各自的转义失效：转义是逐字符的）。
-func location(host, path string) string {
-	if path == "" {
-		return host
+//
+// 后面那个"（请求 #id）"不是装饰：path 列存的是**解码后**的路径，于是被捕获为 `/a%2Fb` 与
+// `/a/b` 的两条 request（wave 1 刻意把它们拆成两行）在报告里会显示成同一个位置。请求 id 是
+// 这一格里唯一能区分"哪一包"的东西，读者可以顺着它回到库里那一行（进而回到 raw_ref）。
+// 括号里的字符全部由本函数生成（十进制整数），不来自目标，所以不需要转义；整串仍然过 mdCell。
+func location(f FindingRow) string {
+	where := f.HostKey
+	if f.Path != "" {
+		where += f.Path
 	}
-	return host + path
+	return fmt.Sprintf("%s（请求 #%d）", where, f.RequestID)
 }
 
 // seedValueText 是种子值的显示形态。空种子（例如报告比首次导入先被请求）不能显示成一个空的

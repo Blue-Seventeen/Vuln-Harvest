@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/report"
 )
@@ -49,6 +50,11 @@ func sessionAndError(t *testing.T, deps Deps, in string) (string, []string, erro
 	}
 	if !strings.HasSuffix(raw, "\n") {
 		t.Fatalf("stdout does not end with a newline, so the last frame is not framed: %q", raw)
+	}
+	// 整条流必须是合法 UTF-8。json.Valid 只查语法、不查编码，所以这一条要单独断言：
+	// 一个非法字节就能让客户端解析那一帧失败，而 stdio 是一条流，后面的帧跟着遭殃。
+	if !utf8.ValidString(raw) {
+		t.Fatalf("stdout is not valid UTF-8 (a frame carries raw bytes the transport cannot hold): %q", raw)
 	}
 	lines := strings.Split(strings.TrimSuffix(raw, "\n"), "\n")
 	for i, line := range lines {
@@ -240,6 +246,70 @@ func TestValidJSONThatIsNotARequestIsInvalidRequest(t *testing.T) {
 	}
 }
 
+// TestInvalidUTF8IDDoesNotCorruptTheStream 钉住 C2 的第一条。
+//
+// `{"jsonrpc":"2.0","id":"\xff\xfe","method":"ping"}` 是**语法上合法**的 JSON（Go 的
+// json.Valid 只查语法，不查编码），而它的 id 原样写回去会让 stdout 上出现非法 UTF-8：
+// 客户端解析那一帧失败，而 stdio 是一条流，后面的帧也一起废掉。
+//
+// 修复是不把那个 id 送回去（换成 null）：那一条请求对不上号，但它失败得明确；合法 id 一个
+// 字节都不动（相邻的 TestIDsKeepTheirOriginalJSONType 守着这一半）。整条流的合法性由
+// sessionAndError 的那条 utf8.ValidString 断言兜住，这里只管"这一帧确实回来了并且 id 是 null"。
+func TestInvalidUTF8IDDoesNotCorruptTheStream(t *testing.T) {
+	raw, lines := session(t, Deps{}, `{"jsonrpc":"2.0","id":"`+"\xff\xfe"+`","method":"ping"}`+"\n")
+	if len(lines) != 1 {
+		t.Fatalf("want exactly one frame, got %d: %q", len(lines), raw)
+	}
+	f := decodeFrame(t, lines[0])
+	if f.Error != nil {
+		t.Fatalf("ping with an unusable id should still be answered, got %+v", f.Error)
+	}
+	if string(f.ID) != "null" {
+		t.Fatalf("id = %q, want null (an id that is not valid UTF-8 cannot be echoed)", string(f.ID))
+	}
+}
+
+// TestEmptyObjectIsAnInvalidRequest 钉住 C2 的第二条：判据是"有 method 或 id"，不是"有 id"。
+//
+// `{}` 是合法 JSON、不是请求：JSON-RPC 2.0 要求 -32600 并把 id 置为 null。以前它落进
+// "没有 id = 通知"那一支，一个字节都不回——客户端永远等不到答案，也看不出自己发错了。
+func TestEmptyObjectIsAnInvalidRequest(t *testing.T) {
+	cases := []struct {
+		name   string
+		line   string
+		wantID string
+	}{
+		{"empty object", `{}`, "null"},
+		{"only jsonrpc", `{"jsonrpc":"2.0"}`, "null"},
+		{"id without a method", `{"jsonrpc":"2.0","id":7}`, "7"},
+		{"string id without a method", `{"jsonrpc":"2.0","id":"x"}`, `"x"`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			raw, lines := session(t, Deps{}, c.line+"\n")
+			if len(lines) != 1 {
+				t.Fatalf("want exactly one frame (silence would look like a hang), got %d: %q", len(lines), raw)
+			}
+			f := decodeFrame(t, lines[0])
+			if f.Error == nil || f.Error.Code != -32600 {
+				t.Fatalf("want -32600 (this is not a request), got %+v", f.Error)
+			}
+			if got := string(f.ID); got != c.wantID {
+				t.Fatalf("id = %s, want %s", got, c.wantID)
+			}
+			if !strings.Contains(f.Error.Message, "method") {
+				t.Fatalf("the message must say what is missing, got %q", f.Error.Message)
+			}
+		})
+	}
+
+	// 反向对照：有 method、没有 id 的仍然是通知，一个字节都不回。
+	if raw, lines := session(t, Deps{}, `{"jsonrpc":"2.0","method":"notifications/initialized"}`+"\n"); raw != "" || len(lines) != 0 {
+		t.Fatalf("a notification must still get no reply, got %q", raw)
+	}
+}
+
+// TestToolsListReturnsExactlyTheThreeNames 钉住工具集本身：名字、顺序、描述与 schema 形状。
 func TestToolsListReturnsExactlyTheThreeNames(t *testing.T) {
 	_, lines := session(t, Deps{}, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`+"\n")
 	if len(lines) != 1 {
@@ -479,6 +549,24 @@ func TestToolPanicAtTheWireKeepsTheSessionAlive(t *testing.T) {
 	}
 }
 
+// scannedPackages 是"一次工具调用真的会执行到"的三个包。
+//
+// `go list -deps ./internal/mcp` 里有 os、net、log——它们是**经 internal/store 进来的**
+// （store 直接用 os 做文件系统动作）。只扫 internal/mcp 自己的四个文件，等于对这条路径视而
+// 不见：store 的读路径里一个 fmt.Println 会让每个客户端的帧流错位，而守卫是绿的。
+//
+// 三个包的规则不一样，因为它们的职责不一样：
+//   - mcp：最严。不 import os / log / net，且任何 fmt.Fprint* 都不许有（协议输出只走
+//     Serve 收到的 io.Writer）；
+//   - store / report：它们**必须**用 os（store 要 stat、量尺寸），所以不禁 import；禁的是
+//     "不需要 writer 就会往 stdout 写"的形态（fmt.Print*、内建 print/println）以及任何对
+//     os.Stdout 的引用。report 的 fmt.Fprintf(&sb, ...) 是写进 strings.Builder，不是 stdout。
+var scannedPackages = []struct{ name, dir string }{
+	{"mcp", "."},
+	{"store", filepath.Join("..", "store")},
+	{"report", filepath.Join("..", "report")},
+}
+
 // TestPackageCannotWriteToStdoutOrOpenPorts 是两条结构性要求的机械守卫。
 //
 // "stdout 只有协议帧"与"绝不绑网络端口"最可靠的守法，是让本包**拿不到**那些东西：
@@ -486,35 +574,56 @@ func TestToolPanicAtTheWireKeepsTheSessionAlive(t *testing.T) {
 // 不 import log，就不存在一个测试捕获不到的全进程 writer。
 //
 // import 名单还不够：`fmt` 本来就在包里（错误消息要用），所以 `fmt.Println("debug")`
-// 能编译、能通过上面那一半。因此这里再扫一遍**源码文本**（扫描函数见 productionSources）。
-// 将来谁要加 Print 或 Listen，会先在这里红——而不是在一个客户端的 parse error 里红。
+// 能编译、能通过上面那一半。因此这里再扫一遍**源码文本**。而且扫描面必须是**可达集合**
+// （见 scannedPackages），否则"没扫到"会被读成"没有"。
 func TestPackageCannotWriteToStdoutOrOpenPorts(t *testing.T) {
 	fset := token.NewFileSet()
-	for name, src := range productionSources(t) {
-		f, err := parser.ParseFile(fset, name, src, parser.ImportsOnly)
-		if err != nil {
-			t.Fatalf("parse %s: %v", name, err)
+	scanned := 0
+	for _, pkg := range scannedPackages {
+		files := productionSources(t, pkg.dir)
+		if len(files) == 0 {
+			t.Fatalf("package %s (%s): no production source files found, so the guard proves nothing", pkg.name, pkg.dir)
 		}
-		for _, imp := range f.Imports {
-			path, err := strconv.Unquote(imp.Path.Value)
+		scanned += len(files)
+		for name, src := range files {
+			label := pkg.name + "/" + name
+			f, err := parser.ParseFile(fset, filepath.Join(pkg.dir, name), src, parser.ImportsOnly)
 			if err != nil {
-				t.Fatalf("%s: unquote import %s: %v", name, imp.Path.Value, err)
+				t.Fatalf("parse %s: %v", label, err)
 			}
-			switch {
-			case path == "os":
-				t.Errorf("%s imports os: this package must not be able to reach os.Stdout; "+
-					"diagnostics belong to the CLI layer and frames go to the io.Writer passed to Serve", name)
-			case path == "log":
-				t.Errorf("%s imports log: log writes to a process-wide writer no test can capture, "+
-					"which is exactly the stray-output hazard this package avoids", name)
-			case path == "net" || strings.HasPrefix(path, "net/"):
-				t.Errorf("%s imports %s: the M1 transport is stdio only and must never open a port", name, path)
+			// import 禁令只对 mcp 自己成立：store 必须 import os 才能 stat 文件。
+			if pkg.name == "mcp" {
+				for _, imp := range f.Imports {
+					path, err := strconv.Unquote(imp.Path.Value)
+					if err != nil {
+						t.Fatalf("%s: unquote import %s: %v", label, imp.Path.Value, err)
+					}
+					switch {
+					case path == "os":
+						t.Errorf("%s imports os: this package must not be able to reach os.Stdout; "+
+							"diagnostics belong to the CLI layer and frames go to the io.Writer passed to Serve", label)
+					case path == "log":
+						t.Errorf("%s imports log: log writes to a process-wide writer no test can capture, "+
+							"which is exactly the stray-output hazard this package avoids", label)
+					case path == "net" || strings.HasPrefix(path, "net/"):
+						t.Errorf("%s imports %s: the M1 transport is stdio only and must never open a port", label, path)
+					}
+				}
+			}
+			hits := unqualifiedStdoutWrites(src)
+			if pkg.name == "mcp" {
+				hits = stdoutWritingCalls(src)
+			}
+			for _, hit := range hits {
+				t.Errorf("%s writes to stdout (%s): a single line there corrupts the frame stream and the client "+
+					"drops the session with a parse error that looks like a server bug", label, hit)
 			}
 		}
-		for _, hit := range stdoutWritingCalls(src) {
-			t.Errorf("%s writes to stdout (%s): a single line there corrupts the frame stream and the client "+
-				"drops the session with a parse error that looks like a server bug", name, hit)
-		}
+	}
+	// 下限：扫到的文件数必须真的覆盖那三个包（mcp 2 个、store 6 个、report 1 个，随实现增长）。
+	if scanned < 5 {
+		t.Fatalf("scanned only %d files across %d packages: the guard is no longer looking at the reachable set",
+			scanned, len(scannedPackages))
 	}
 }
 
@@ -530,6 +639,29 @@ func stdoutWritingCalls(src []byte) []string {
 		regexp.MustCompile(`fmt\.Print(?:f|ln)?\(`),
 		regexp.MustCompile(`fmt\.Fprint(?:f|ln)?\(`),
 		regexp.MustCompile(`(?:^|[^\w.])print(?:ln)?\s*\(`),
+	} {
+		for _, m := range re.FindAll(src, -1) {
+			hits = append(hits, strings.TrimSpace(string(m)))
+		}
+	}
+	return hits
+}
+
+// unqualifiedStdoutWrites 是**可达包**（store / report）用的判据：不需要 writer 就会写到
+// 进程 stdout 的形态，以及任何对 os.Stdout 的引用。
+//
+// 为什么比 stdoutWritingCalls 宽松一档：report 用 fmt.Fprintf(&sb, ...) 往 strings.Builder
+// 里拼报告，那是它的本职工作；把这些一并拦下只会让守卫因为噪声被关掉。而 Fprint 族一旦拿到
+// os.Stdout，源码里必然出现 os.Stdout 这个标识符——所以"禁止引用 os.Stdout"覆盖了那一半。
+//
+// 它是**文本**扫描，所以注释里出现 `os.Stdout` 这几个字节也会被抓到。这个方向是刻意的
+// （fail closed）：多一句要改的注释，好过漏掉一行真的写到 stdout 的代码。
+func unqualifiedStdoutWrites(src []byte) []string {
+	var hits []string
+	for _, re := range []*regexp.Regexp{
+		regexp.MustCompile(`fmt\.Print(?:f|ln)?\(`),
+		regexp.MustCompile(`(?:^|[^\w.])print(?:ln)?\s*\(`),
+		regexp.MustCompile(`\bos\.Stdout\b`),
 	} {
 		for _, m := range re.FindAll(src, -1) {
 			hits = append(hits, strings.TrimSpace(string(m)))
@@ -571,12 +703,43 @@ func TestStdoutWritingCallDetectorMatchesItsShapes(t *testing.T) {
 	}
 }
 
-// productionSources 读出本包所有非测试源文件，并用"扫到了东西"的下限保证守卫不会空转。
-func productionSources(t *testing.T) map[string][]byte {
+// TestUnqualifiedStdoutDetectorMatchesItsShapes 是可达包那一条判据的下限测试。
+//
+// 三件事必须都被抓到：fmt.Print*（不需要 writer）、内建 print/println、以及任何 os.Stdout
+// 引用（`fmt.Fprintln(os.Stdout, ...)`、`os.Stdout.Write(...)`）。同时它不能误报
+// `fmt.Fprintf(&sb, ...)`——report 正是这么拼报告的。
+func TestUnqualifiedStdoutDetectorMatchesItsShapes(t *testing.T) {
+	for _, line := range []string{
+		`fmt.Println("x")`,
+		`fmt.Printf("%d", 1)`,
+		`print("x")`,
+		`println("x")`,
+		`fmt.Fprintln(os.Stdout, "x")`,
+		`os.Stdout.Write([]byte("x"))`,
+	} {
+		if got := unqualifiedStdoutWrites([]byte(line)); len(got) == 0 {
+			t.Errorf("the reachable-set detector does not match %q", line)
+		}
+	}
+	for _, line := range []string{
+		`fmt.Fprintf(&sb, "x %d", 1)`,
+		`fmt.Fprintf(w, "x")`,
+		`fmt.Errorf("x")`,
+		`fmt.Sprintf("x")`,
+		`os.Stderr.Write([]byte("x"))`,
+	} {
+		if got := unqualifiedStdoutWrites([]byte(line)); len(got) != 0 {
+			t.Errorf("the reachable-set detector wrongly flags %q (%v)", line, got)
+		}
+	}
+}
+
+// productionSources 读出 dir 下所有非测试源文件，并用"扫到了东西"的下限保证守卫不会空转。
+func productionSources(t *testing.T, dir string) map[string][]byte {
 	t.Helper()
-	entries, err := os.ReadDir(".")
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		t.Fatalf("read the package directory: %v", err)
+		t.Fatalf("read the package directory %s: %v", dir, err)
 	}
 	out := make(map[string][]byte, len(entries))
 	for _, e := range entries {
@@ -584,14 +747,14 @@ func productionSources(t *testing.T) map[string][]byte {
 		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		src, err := os.ReadFile(filepath.Join(".", name))
+		src, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
-			t.Fatalf("read %s: %v", name, err)
+			t.Fatalf("read %s: %v", filepath.Join(dir, name), err)
 		}
 		out[name] = src
 	}
 	if len(out) == 0 {
-		t.Fatal("no production source files found, so the guard proves nothing")
+		t.Fatalf("no production source files found in %s, so the guard proves nothing", dir)
 	}
 	return out
 }

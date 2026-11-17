@@ -379,8 +379,8 @@ var purgeFn = func(db *sql.DB, scope purgeScope) (store.PurgeReport, error) {
 	return scope.purge(db)
 }
 
-// runPurge 实现 `vhk purge`：解析范围 → 解析数据目录 → 开库 → 报计划 →（-yes 时）删除
-// → 关库 → 另开连接核对 → 打印。
+// runPurge 实现 `vhk purge`：解析范围 → 解析数据目录 → 探测这个库是不是我们的 → 开库 →
+// 报计划 →（-yes 时）删除 → 关库 → 另开连接核对 → 打印。
 //
 // 这个文件里没有一条 SQL：删除与压缩归 internal/store/purge.go，独立核对归 inspect.go，
 // 这里只做 flag 解析、先后顺序和打印。破坏性命令的入口是 CLI 子命令而不是 HTTP 路由：

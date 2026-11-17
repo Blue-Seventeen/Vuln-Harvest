@@ -656,7 +656,7 @@ func TestMCPAndReportShareTheSameRows(t *testing.T) {
 // 唯一的读入口是 report 的 loader，所以"AI 看到的行"与"人看到的行"不可能因为两段 SQL
 // 各自演化而分叉——不是靠一个 fixture 去猜哪种演化会发生。
 func TestPackageHoldsNoSQL(t *testing.T) {
-	for name, src := range productionSources(t) {
+	for name, src := range productionSources(t, ".") {
 		for _, hit := range sqlStatements(string(src)) {
 			t.Errorf("%s contains SQL (%q): read through report.LoadHosts/report.LoadFindings instead, "+
 				"so the tool cannot drift away from what the report shows", name, hit)

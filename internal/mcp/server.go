@@ -10,6 +10,7 @@
 //  1. 传输只有 stdio，一行一个 JSON-RPC 2.0 对象，不绑任何网络端口。本包不 import "net"
 //     （server_test.go 的 TestPackageCannotWriteToStdoutOrOpenPorts 守着），所以"顺手再加一个
 //     HTTP 传输"不会悄悄发生。
+//
 //  2. stdout 只承载协议帧，别的什么都没有。协议输出只走 Serve 的 io.Writer 参数，
 //     诊断信息归 CLI 层（写 stderr）。守法分两层，都由
 //     TestPackageCannotWriteToStdoutOrOpenPorts 守着：一层是依赖面（本包不 import "os"，
@@ -17,6 +18,12 @@
 //     另一层是源码文本（`fmt` 本来就在包里，`fmt.Println` 不 import 任何东西就能写 stdout，
 //     所以再扫一遍 fmt.Print* / print / println 的调用形态）。只靠第一层是不够的，
 //     这正是这条注释曾经写过头的地方。
+//
+//     扫描面是**可达集合**而不是本目录：`go list -deps ./internal/mcp` 里的 os 是从
+//     internal/store 进来的，所以 store 与 report 的源码也在扫描范围内（规则略宽：它们必须
+//     用 os，禁的是 fmt.Print*/print/println 与任何 os.Stdout 引用）。只扫四个文件时，
+//     store 读路径里一个 stray Println 会让每个客户端错位，而守卫是绿的。
+//
 //  3. 三个工具只读。M1 不提供 ingest/analyze 类工具：把能改变取证库的动作挂到 AI 的自动
 //     调用上，需要审计与范围闸门（spec §9 的 scope.check），那是 M2 的活。
 package mcp
@@ -30,6 +37,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode/utf8"
 )
 
 // Version 是 serverInfo 里报告的版本号，也就是 `vhk version` 打印的那个版本。
@@ -74,9 +82,13 @@ type Deps struct {
 //
 // ID 用 json.RawMessage 而不是 any：本包对 id 的全部承诺是"原样送回"，而解成 any 再
 // 序列化一次会改掉数字的表示形式（1e2 → 100、大整数丢精度），客户端就在自己的待办表里
-// 找不到这条响应了。缺少 id 的消息是**通知**，len(ID)==0 就是它的判据；显式的 `"id":null`
-// 视为一条"id 为 null 的请求"并照常回复（JSON-RPC 只禁止省略 id 的通知，没有把 null 归进去，
-// 而两种情况在 len(ID) 上就分开了，不必再猜）。
+// 找不到这条响应了。
+//
+// 请求/通知的判据是 **method 与 id 两件事**，不是只看 id：
+//   - 有 method、没有 id → 通知（不回帧）；
+//   - 有 method、有 id（含显式的 `"id":null`）→ 请求（照常回复。JSON-RPC 只禁止省略 id 的
+//     通知，没有把 null 归进去，而两种情况在 len(ID) 上就分开了）；
+//   - 没有 method → 两者都不是，-32600（`{}` 是最小的那个形状，它以前被当成通知吞掉了）。
 //
 // JSONRPC 字段会被解出来但**不参与校验**：本进程只服务一个客户端、不做多路复用，一个漏掉
 // "jsonrpc" 的消息仍然语义明确，回一个 -32600 只会让本来能用的客户端连不上。回复里永远写
@@ -102,11 +114,27 @@ type rpcError struct {
 }
 
 func resultResponse(id json.RawMessage, result any) *response {
-	return &response{JSONRPC: "2.0", ID: id, Result: result}
+	return &response{JSONRPC: "2.0", ID: idForEcho(id), Result: result}
 }
 
 func errorResponse(id json.RawMessage, code int, msg string) *response {
-	return &response{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: code, Message: msg}}
+	return &response{JSONRPC: "2.0", ID: idForEcho(id), Error: &rpcError{Code: code, Message: msg}}
+}
+
+// idForEcho 是 id 的**回显**形态：合法 UTF-8 原样返回（逐字节），否则换成 null。
+//
+// JSON-RPC 的 id 是调用方给的不透明值，本包承诺"原样送回"——但这条承诺有一个前提：stdout 上
+// 的每个帧必须自己是合法 UTF-8。`{"jsonrpc":"2.0","id":"\xff\xfe","method":"ping"}` 是
+// **语法上合法**的 JSON（Go 的 json.Valid 只查语法，不查编码），它的 id 原样写回去会让流上
+// 出现非法 UTF-8：客户端解析那一帧失败，而 stdio 是一条流，后续帧一起跟着遭殃。
+//
+// 两害相权：回一个 null（那一条请求对不上号，但它失败得明确）好过写坏整条流。合法 id 一个
+// 字节都不动——TestIDsKeepTheirOriginalJSONType 与 TestNullAndZeroIDsAreRequests 守着这一半。
+func idForEcho(id json.RawMessage) json.RawMessage {
+	if len(id) == 0 || utf8.Valid(id) {
+		return id
+	}
+	return nullID()
 }
 
 // nullID 是"没有 id 可回"时的 id：解析错误与非请求对象的响应必须带 id: null，
@@ -169,13 +197,18 @@ var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
 // 这个函数的返回值只有三种：一帧响应、零帧（通知/空行）、一个错误帧。
 // 没有第四种可能——尤其没有"写点什么到别处"。
 //
-// 四类坏输入的回答不一样，区分它们是承重的：
+// 坏输入的回答不一样，区分它们是承重的：
 //   - 根本不是 JSON → -32700 + id:null（连消息是什么都不知道）；
 //   - 合法 JSON 但不是对象 → -32600 + id:null；
 //   - 合法 JSON 对象、但某个字段类型不对 → -32600 + **尽量回显它的 id**。这一行没有传输
 //     问题，id 一读就出来；回 -32700 会让客户端永远对不上这条响应，还会因为"重试"语义
 //     对着一个永久写错的请求无限重试；
-//   - 通知（没有 id）→ 不回复，这是 JSON-RPC 2.0 的硬规则。
+//   - 合法 JSON 对象、既没有 method 也没有 id（典型形状是 `{}`）→ -32600 + id:null。
+//     它不是通知：JSON-RPC 2.0 的通知必须有 method。以前这里按"有没有 id"判定，于是 `{}`
+//     被当成通知、一个字节都不回——客户端永远等不到答案，也看不出自己发错了；
+//   - 有 id 但没有 method → -32600 + 回显那个 id（method 是请求的必需字段，"unknown method \"\""
+//     会把"你少写了一个字段"说成"这个方法不存在"）；
+//   - 通知（有 method、没有 id）→ 不回复，这是 JSON-RPC 2.0 的硬规则。
 func handleLine(line []byte, deps Deps) *response {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 {
@@ -193,6 +226,16 @@ func handleLine(line []byte, deps Deps) *response {
 	if err := json.Unmarshal(trimmed, &req); err != nil {
 		return errorResponse(idOf(trimmed), codeInvalidRequest,
 			"the request object is malformed: "+describeMalformedRequest(err))
+	}
+	if req.Method == "" {
+		// method 是请求与通知的共同必需字段：没有它，这个对象两者都不是。
+		if len(req.ID) == 0 {
+			return errorResponse(nullID(), codeInvalidRequest,
+				"a JSON-RPC message needs a method: this object has neither a method nor an id, "+
+					"so it is neither a request nor a notification")
+		}
+		return errorResponse(req.ID, codeInvalidRequest,
+			"a JSON-RPC request needs a method: this object has an id but no method")
 	}
 	if len(req.ID) == 0 {
 		// 通知：不得回复。notifications/initialized 走的就是这条，M1 没有握手状态要维护，
