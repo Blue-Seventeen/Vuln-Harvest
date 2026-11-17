@@ -618,17 +618,16 @@ func TestPurgeRefusesAForeignDatabaseWithoutTouchingIt(t *testing.T) {
 	}
 	before := fingerprint(t, dbPath)
 
-	for _, args := range [][]string{{"--all"}, {"--all", "--yes"}, {"--run", "1", "--yes"}} {
+	// 顺序是刻意的：先跑**带 --yes 的那条**——那是会真的调用 store.Open（DSN 带
+	// _journal_mode=WAL）的路径，也是实测里把外来库改成 WAL 的那一条。计划路径排在最后，
+	// 因为它现在走 store.OpenBare（不下发任何 PRAGMA），本身就不该改文件头。
+	for _, args := range [][]string{{"--all", "--yes"}, {"--run", "1", "--yes"}, {"--all"}} {
 		code, stdout, stderr := runPurgeCLI(t, args...)
 		if code == 0 {
 			t.Fatalf("%v on a foreign database must fail, got exit 0 (stdout %q)", args, stdout)
 		}
-		if !strings.Contains(stderr, "refusing to touch") {
-			t.Fatalf("%v: stderr must say the database was refused, got %q", args, stderr)
-		}
-		if !strings.Contains(stdout, "not modified") {
-			t.Fatalf("%v: stdout must say the database was not modified:\n%s", args, stdout)
-		}
+		// 先断言"一个字节都没改"：这是 B1 的核心（拒绝一个库的同时不许改它），
+		// 也是这条用例存在的理由——被拒绝的理由说得再清楚，改过文件就是缺陷。
 		if after := fingerprint(t, dbPath); after != before {
 			t.Fatalf("%v rewrote the database it refused: %s -> %s", args, before, after)
 		}
@@ -636,6 +635,12 @@ func TestPurgeRefusesAForeignDatabaseWithoutTouchingIt(t *testing.T) {
 			if _, err := os.Stat(dbPath + suffix); !os.IsNotExist(err) {
 				t.Fatalf("%v left %s behind (stat error: %v)", args, dbPath+suffix, err)
 			}
+		}
+		if !strings.Contains(stderr, "refusing to touch") {
+			t.Fatalf("%v: stderr must say the database was refused, got %q", args, stderr)
+		}
+		if !strings.Contains(stdout, "not modified") {
+			t.Fatalf("%v: stdout must say the database was not modified:\n%s", args, stdout)
 		}
 	}
 }

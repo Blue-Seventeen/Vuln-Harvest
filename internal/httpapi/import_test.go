@@ -94,6 +94,19 @@ func TestImportBase64BodySurvivesByteExactly(t *testing.T) {
 	if got := storedRespBody(t, db, unpadded.RequestID); string(got) != string([]byte{0xff, 0xfe}) {
 		t.Fatalf("unpadded base64 stored % x, want ff fe", got)
 	}
+
+	// 头部那一半走的是同一个解码器，也必须逐字节：resp_headers 是 TEXT 列，SQLite 不校验
+	// 其中的 UTF-8，所以这些字节能原样存回来（这里钉住它，免得"头部只能传文本"成了默认假定）。
+	headers := importOK(t, srv, []byte(`{`+rawGetA+`,"resp_headers_b64":"/v5B"}`))
+	var storedHeaders []byte
+	if err := db.QueryRow(`SELECT resp_headers FROM request WHERE id=?`, headers.RequestID).
+		Scan(&storedHeaders); err != nil {
+		t.Fatalf("read resp_headers of %d: %v", headers.RequestID, err)
+	}
+	if string(storedHeaders) != string([]byte{0xfe, 0xfe, 0x41}) {
+		t.Fatalf("resp_headers = % x, want fe fe 41 (the base64 channel must be byte-exact for headers too)",
+			storedHeaders)
+	}
 }
 
 // TestImportTextBodyIsLossyForNonUTF8 把**文本通道的有损性**钉成可观察的事实。

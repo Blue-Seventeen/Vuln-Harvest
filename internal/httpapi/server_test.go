@@ -356,6 +356,14 @@ func TestReportMarkdownOnFreshServerIsAnEmptyReport(t *testing.T) {
 	if got.Code != http.StatusOK {
 		t.Fatalf("code = %d, body = %s", got.Code, got.Body.String())
 	}
+	// 先断言"什么都没写"：这是这条用例存在的理由，也是改动回退时最先该红的那一条。
+	var runs int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM run`).Scan(&runs); err != nil {
+		t.Fatalf("count run rows: %v", err)
+	}
+	if runs != 0 {
+		t.Fatalf("GET /api/report.md created %d run row(s); an export must not create anything", runs)
+	}
 	for _, want := range []string{
 		"## 资产概览", "本批次未采集到请求。", "本批次未产出发现。",
 		"这个数据库里还没有任何采集批次", "导出动作本身不会创建批次",
@@ -363,13 +371,6 @@ func TestReportMarkdownOnFreshServerIsAnEmptyReport(t *testing.T) {
 		if !strings.Contains(got.Body.String(), want) {
 			t.Fatalf("empty report missing %q:\n%s", want, got.Body.String())
 		}
-	}
-	var runs int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM run`).Scan(&runs); err != nil {
-		t.Fatalf("count run rows: %v", err)
-	}
-	if runs != 0 {
-		t.Fatalf("GET /api/report.md created %d run row(s); an export must not create anything", runs)
 	}
 
 	// 再取一次也一样：导出是可重复的只读动作，越取越多就是写。
