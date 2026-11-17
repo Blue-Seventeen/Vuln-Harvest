@@ -22,6 +22,12 @@ func now() string { return time.Now().UTC().Format(time.RFC3339) }
 // 一次 CLI 运行就是一个 run：request/finding 全部挂在它下面（ON DELETE CASCADE），
 // 所以这里没有"复用今天已有的 run"之类的逻辑——每次调用都新开一条。
 // scope_json 与 status 交给 schema 的默认值（'{}' / 'running'），本函数只管种子。
+//
+// 生产路径上没有它的调用方（写入只有一个入口：InsertOrMergeIntoDefaultRun 在写事务里自己
+// 建那一批）。它留在这里是因为**夹具**需要一个"显式开一批"的原语：store 自己的用例与
+// internal/mcp、internal/report、cmd/vhk 的用例都用它构造"库里已有几批数据"的形状。也就是说
+// 它的调用方全部是测试；哪天有生产代码调它，那句话就该重新审一遍——两个入口各自建批，正是
+// 本轮在默认批次上关掉的那扇门。
 func EnsureRun(db *sql.DB, seedKind, seedValue string) (int64, error) {
 	res, err := db.Exec(
 		`INSERT INTO run(seed_kind, seed_value, started_at) VALUES(?,?,?)`,
@@ -183,6 +189,13 @@ const upsertRequestSQL = `INSERT INTO request(run_id, source, method, scheme, sc
 // （>1 即合并过），而不是由"查到了没有"推断。
 //
 // 请求头不参与去重键，所以同一个 POST 带着不同的 Cookie 仍算同一个请求、走合并路径；
+//
+// # 生产路径上只有一个写入口
+//
+// 本函数（写进调用方指定的批次）现在**没有生产调用方**：pipeline.Ingest 走的是
+// InsertOrMergeIntoDefaultRun（批次解析与插入同事务）。留着它的理由是夹具——store 自己的用例
+// 与 internal/mcp、internal/report、cmd/vhk 的用例要用"写进这一批"来构造多批数据。哪天生产
+// 代码调它，就等于又开了一个"调用方自己决定写哪批"的入口，那时的默认批次规则要重新审一遍。
 // 落库保留的是首次那份请求证据（见 upsertRequestSQL），最新一次的响应则被记下。
 func InsertOrMergeRequest(db *sql.DB, runID int64, source string, rec httpreq.Record, rawRef string) (id int64, merged bool, err error) {
 	dedup, err := prepareRequest(rec)
