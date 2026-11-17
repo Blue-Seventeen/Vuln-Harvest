@@ -59,6 +59,14 @@ const usageText = `usage:
                           Stop 'vhk serve' first: it is another process with no coordination,
                           and a server holding the database open can make the WAL checkpoint
                           fail, which means the destruction cannot be confirmed.
+
+environment:
+  VHK_DATA_DIR            use this directory instead of the exe-sibling data/.
+                          It is checked first; if it cannot be created or written to,
+                          the command fails instead of falling back elsewhere (you named
+                          a directory, so a different one would be the wrong answer).
+                          Needed for 'go run', whose binary lives in a temp build
+                          directory that Go deletes on exit.
 `
 
 func main() {
@@ -86,11 +94,36 @@ func main() {
 	fmt.Println("data dir:", dataDir)
 }
 
+// DataDirEnv 是可以取代"可执行文件同级 data/"的目录来源。
+//
+// 它存在的原因是 `go run`：go run 把二进制放在临时构建目录里，于是 os.Executable()
+// 指向 %TEMP%\go-buildNNN\…，数据跟着落进临时目录，而 go run 退出时会把这个目录删掉——
+// 源码运行因此只能看界面，不能真的用（实测两次运行的路径都不同，且跑完就没了）。
+// 设了这个变量，源码运行就能指向一个固定的库。
+const DataDirEnv = "VHK_DATA_DIR"
+
 // resolveDataDir 解析数据目录，并在退回用户主目录时把原因写到 stderr。
 //
+// 优先级：DataDirEnv 指定的目录 > 可执行文件同级 data/ > 用户主目录 .vuln-harvest。
 // 退回的提示格式是 Task 1 定下的契约（Global Constraint：退回时必须提示），
 // 无参数路径与 serve 共用这一份，避免两条路径对同一件事给出不同说法。
+//
+// 注意两条路径对失败的处理不同，这是有意的：
+//   - exe 同级不可写 → 退回主目录并**提示**（用户没有点名任何目录，总得给一个能用的）；
+//   - DataDirEnv 不可用 → **直接报错，不退回**（用户点名了目录，换成别的等于骗他）。
 func resolveDataDir() (string, error) {
+	if override := strings.TrimSpace(os.Getenv(DataDirEnv)); override != "" {
+		abs, err := filepath.Abs(override)
+		if err != nil {
+			return "", fmt.Errorf("%s=%q cannot be resolved to a path: %w", DataDirEnv, override, err)
+		}
+		if err := config.PrepareDir(abs); err != nil {
+			return "", fmt.Errorf("%s=%q is not usable: %w", DataDirEnv, override, err)
+		}
+		// 说清楚这个目录不是默认位置，免得以后有人对着两个库困惑。
+		fmt.Fprintf(os.Stderr, "data dir from %s: %s\n", DataDirEnv, abs)
+		return abs, nil
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return "", fmt.Errorf("cannot resolve executable path: %w", err)

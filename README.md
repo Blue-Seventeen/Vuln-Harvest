@@ -8,6 +8,8 @@
 
 ## 快速开始
 
+双击 **`start.cmd`** 即可（它会选端口、启动、打开浏览器）。命令行方式：
+
 ```powershell
 go build -o vhk.exe ./cmd/vhk
 
@@ -18,6 +20,19 @@ go build -o vhk.exe ./cmd/vhk
 ```
 
 数据默认存放在**可执行文件同级的 `data/`**；若该位置不可写，回退到 `~/.vuln-harvest`，并在 stderr 明确提示回退原因。
+
+### 源码运行（不产出 exe）
+
+```powershell
+$env:VHK_DATA_DIR = "$PWD\data"
+go run ./cmd/vhk serve
+```
+
+**`VHK_DATA_DIR` 这一步不能省。** `go run` 把二进制放在临时构建目录里，程序据此推导的数据目录会落在 `%TEMP%\go-build…\`，而 `go run` 退出时会删掉整个临时目录——一次导入、停止、再启动就是空库。设了这个变量，数据才固定落在仓库的 `data/` 里。
+
+启动耗时参考：`go run` 热启动约 0.9 秒，`go build` 约 2.4 秒，服务就绪约 2 秒。
+
+`VHK_DATA_DIR` 的失败语义与默认路径不同：默认路径不可写会**退回**主目录并提示；点名了 `VHK_DATA_DIR` 却不可用则**直接报错**，因为换成别的目录等于让你对着空库以为数据丢了。
 
 ### 典型流程
 
