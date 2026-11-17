@@ -407,7 +407,7 @@ func runQueryAssets(deps Deps, args json.RawMessage) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	hosts, err := report.LoadHosts(deps.DB, runID)
+	hosts, err := store.LoadHosts(deps.DB, runID)
 	if err != nil {
 		return "", err
 	}
@@ -434,11 +434,14 @@ func runQueryFindings(deps Deps, args json.RawMessage) (string, error) {
 		filter = strings.TrimSpace(*a.Severity)
 	}
 
-	findings, err := report.LoadFindings(deps.DB, runID)
+	findings, err := store.LoadFindings(deps.DB, runID)
 	if err != nil {
 		return "", err
 	}
 	if filter != "" {
+		// 过滤与显示同一口径：Severity 已经是显示形态（空值折成 Unknown），所以
+		// {"severity":"unknown"} 也能命中库里 severity 为空的那种行。
+		filter = store.SeverityText(filter)
 		kept := findings[:0]
 		for _, f := range findings {
 			if strings.EqualFold(f.Severity, filter) {

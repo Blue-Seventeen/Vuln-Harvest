@@ -6,7 +6,16 @@
 // （上一版注释写的是"被结构保证"，而当时没有任何东西在保证它——同一类"把修复写成更强保证"
 // 的缺陷，所以这次补的是守卫本身。）
 //
-// 每个端点各自的方式：首页与 /api/analyzers 根本不查库；两个列表端点只发 SELECT；报告端点
+// 这一层也**不再写自己的 SQL**：列表端点读的是 store 的三个 loader（LoadRequests /
+// LoadFindings / LoadHosts），与报告、MCP 是同一份行、同一份排序、同一份严重度显示。以前
+// 这里各写一条 SELECT，范围不带 run_id、`LIMIT 200` 被当成总数、排序也与报告不同，于是
+// serve 重启一次之后界面上是两批数据、报告里只有一批。
+//
+// 范围与报告/MCP 默认的那一批相同（store.LatestRunID）：三个出口对"这一批有什么"只有一个答案。
+// 截断也是诚实的：store.NewListPage 同时给出 items / total / truncated，页面写"显示 N / 共 M"，
+// 而不是把 len(items) 当成总数。
+//
+// 每个端点各自的方式：首页与 /api/analyzers 根本不查库；两个列表端点只读 loader；报告端点
 // 用 store.LatestRunID + report 的只读 loader，库里没有批次时渲染 report.EmptyMarkdown，
 // 而不是像以前那样顺手 INSERT 一条 run（一次跨站 GET 就能触发的写入口，见
 // handleReportMarkdown）。guard 之外的策略仍然一条也没有（每个 handler 的第一行还是 allow）。
@@ -39,68 +48,52 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(page) // 响应已经开始写了，失败无处可报，显式丢弃
 }
 
+// currentRunID 是列表端点的范围：库里最近的一批，与报告端点、MCP 的默认 run 同一条规则。
+//
+// 库里一批都没有时返回 0（不是错误）：那是一个空库，页面上该写"还没有导入"，而不是一次
+// 读失败。真正的读库故障照样上抛，由 handler 变成 500。
+func (s *Server) currentRunID() (int64, error) { return store.LatestRunID(s.db) }
+
+// handleRequests 列出本批次的请求。
+//
+// 响应是 {run_id, items, total, truncated}：total 是这个批次真正有多少条，truncated 说明列表
+// 被 store.ListLimit 截过。三个数由 store.NewListPage 一处算出，页面照着写"显示 N / 共 M"。
 func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
 	}
-	rows, err := s.db.Query(
-		`SELECT id, method, host_key, path, resp_status, hit_count, last_seen
-		 FROM request ORDER BY id DESC LIMIT 200`)
+	runID, err := s.currentRunID()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	defer rows.Close()
-	out := make([]map[string]any, 0, 32)
-	for rows.Next() {
-		var id, status, hits int64
-		var method, host, path, last string
-		if err := rows.Scan(&id, &method, &host, &path, &status, &hits, &last); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		out = append(out, map[string]any{
-			"id": id, "method": method, "host": host, "path": path,
-			"status": status, "hits": hits, "last_seen": last,
-		})
-	}
-	if err := rows.Err(); err != nil {
+	rows, err := store.LoadRequests(s.db, runID)
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, map[string]any{"items": out})
+	writeJSON(w, store.NewListPage(runID, rows, store.ListLimit))
 }
 
+// handleFindings 列出本批次的发现。
+//
+// 与报告、MCP 的 query.findings 读同一份行：严重度是同一份显示形态（空值折成 Unknown，
+// 不是界面上的一个空白格），顺序是同一份全序（严重度降序，再按 id 升序）。
 func (s *Server) handleFindings(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
 	}
-	rows, err := s.db.Query(
-		`SELECT f.id, f.request_id, f.analyzer, f.title, f.severity, f.verdict, f.confidence
-		 FROM finding f ORDER BY f.id DESC LIMIT 200`)
+	runID, err := s.currentRunID()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	defer rows.Close()
-	out := make([]map[string]any, 0, 32)
-	for rows.Next() {
-		var id, reqID, conf int64
-		var an, title, sev, verdict string
-		if err := rows.Scan(&id, &reqID, &an, &title, &sev, &verdict, &conf); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		out = append(out, map[string]any{
-			"id": id, "request_id": reqID, "analyzer": an, "title": title,
-			"severity": sev, "verdict": verdict, "confidence": conf,
-		})
-	}
-	if err := rows.Err(); err != nil {
+	rows, err := store.LoadFindings(s.db, runID)
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, map[string]any{"items": out})
+	writeJSON(w, store.NewListPage(runID, rows, store.ListLimit))
 }
 
 // handleAnalyzers 让页面知道有哪些分析器可选，而不是把名字硬编码进 HTML。

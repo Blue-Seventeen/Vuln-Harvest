@@ -77,11 +77,13 @@ func TestReadSideCannotWriteToTheDatabase(t *testing.T) {
 	text := string(src)
 
 	// 下限一：真的读到了那个文件，而且它确实有读路径（否则这条守卫可能在看一个空文件或
-	// 别的文件）。
+	// 别的文件）。条数来源在 W3-2 从"这里自己写 SELECT"换成了 store 的三个 loader：
+	// 读路径变成了函数调用，这条下限跟着换成"它真的在调那些 loader"。
 	for _, want := range []string{
 		"func (s *Server) handleReportMarkdown",
 		"store.LatestRunID",
-		"db.Query(",
+		"store.LoadRequests",
+		"store.LoadFindings",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("lists.go no longer contains %q: the guard is looking at the wrong file", want)

@@ -567,7 +567,7 @@ func TestToolPanicAtTheWireKeepsTheSessionAlive(t *testing.T) {
 //     以及任何对 os.Stdout 的引用。report 的 fmt.Fprintf(&sb, ...) 是写进 strings.Builder，
 //     不是 stdout。
 //
-// 文件数：mcp 2、store 4、report 1、httpreq 4、pipeline 2、analyzer 2（production files）。
+// 文件数：mcp 2、store 5、report 1、httpreq 4、pipeline 2、analyzer 2（production files）。
 // 下限按这个数写死，少了任何一个包都会红。
 var scannedPackages = []struct{ name, dir string }{
 	{"mcp", "."},
@@ -631,12 +631,12 @@ func TestPackageCannotWriteToStdoutOrOpenPorts(t *testing.T) {
 			}
 		}
 	}
-	// 下限：扫到的文件数必须真的覆盖那六个包（mcp 2、store 4、report 1、httpreq 4、
+	// 下限：扫到的文件数必须真的覆盖那六个包（mcp 2、store 5、report 1、httpreq 4、
 	// pipeline 2、analyzer 2）。
-	const wantFiles = 15
+	const wantFiles = 16
 	if scanned != wantFiles {
 		t.Fatalf("scanned %d production files across %d packages, want %d: the guard must cover the "+
-			"whole reachable set (mcp 2 + store 4 + report 1 + httpreq 4 + pipeline 2 + analyzer 2)",
+			"whole reachable set (mcp 2 + store 5 + report 1 + httpreq 4 + pipeline 2 + analyzer 2)",
 			scanned, len(scannedPackages), wantFiles)
 	}
 }

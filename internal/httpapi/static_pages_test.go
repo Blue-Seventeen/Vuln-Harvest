@@ -121,6 +121,12 @@ func TestPagesDoNotTurnFailuresIntoEmptyResults(t *testing.T) {
 			"加载失败",              // 失败要有话说
 			"data.items.length", // 报告的条数必须来自真正收到的那一份
 			"Array.isArray",     // 200 但形状不对同样是失败
+			// W3-2：条数必须说"显示 N / 共 M"。data.total 来自服务端（store.NewListPage），
+			// 不是 len(items)；truncated 说明列表被上限截过。少了这两个词，页面会重新把
+			// 显示出来的那 N 条当成整批——那正是"LIMIT 200 当成总数"的界面版本。
+			"data.total",
+			"truncated",
+			"共 ",
 		} {
 			if !strings.Contains(src, want) {
 				t.Errorf("%s: missing %q: a list page must distinguish \"empty\" from \"failed\" in words", name, want)
@@ -130,6 +136,10 @@ func TestPagesDoNotTurnFailuresIntoEmptyResults(t *testing.T) {
 		// 折成同一个空列表，然后打印长度。
 		if strings.Contains(src, "data.items || []") {
 			t.Errorf("%s still folds a malformed response into an empty list (`data.items || []`)", name)
+		}
+		// describe 必须以 total 为分母：直接拿 len(items) 当总数的写法会在这里被抓到。
+		if strings.Contains(src, "'已加载 ' + data.items.length") {
+			t.Errorf("%s still prints len(items) as the total", name)
 		}
 	}
 

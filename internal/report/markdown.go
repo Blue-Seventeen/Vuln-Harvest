@@ -1,8 +1,12 @@
 // Package report 把一次 run 的数据渲染成 Markdown 报告。
 //
-// 这一层只读库、只出字符串：没有 HTTP、没有当前时间、没有随机量。同样的库内容导出两次必须
-// 逐字节相同（报告是要能 diff 的），所以里面唯一的时间是 run.started_at——它对同一个 run
-// 是常量，而不是"导出时刻"。
+// 这一层**只渲染**：读行归 internal/store 的 loader（LoadHosts / LoadFindings），严重度的
+// 词汇表（显示形态与排序权重）也归那里。报告、MCP 的查询工具与 HTTP 的列表端点是同一条读
+// 路径的三个出口，所以"报告里的数字"与"界面上/AI 看到的数字"不可能因为两段 SQL 各自演化
+// 而分叉——这句话由 store 的单一实现保证，不是由这里的注释保证。
+//
+// 本层没有 HTTP、没有当前时间、没有随机量。同样的库内容导出两次必须逐字节相同（报告是要能
+// diff 的），所以里面唯一的时间是 run.started_at——它对同一个 run 是常量，而不是"导出时刻"。
 //
 // 报告的读者往往不是跑工具的那个人：标题、详情、路径、主机名都来自被扫目标，也就是**攻击者
 // 能影响的文本**。因此每一个插值都过 mdCell（规则见其注释），没有例外。
@@ -14,48 +18,11 @@ package report
 import (
 	"database/sql"
 	"fmt"
-	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
 )
-
-// rankUnknown 是认不出的严重度的权重，与显式的 "Unknown" 同档。
-//
-// severityRank 直接引用它，而不是各自写一个 0：两处各写一份字面量，改一处就会让"写着
-// unknown 的行"和"认不出的行"排进不同档位，而这种偏差在报告里看不出来。
-const rankUnknown = 0
-
-// severityRank 是严重度的**显式**排序权重：数字越大越严重。
-//
-// 不用字符串比较，也不用库里出现的顺序：severity 是 TEXT，字典序会把 Critical 排在 High
-// 后面（'C' < 'H'），而漏一个等级的权重会让排序悄悄退化成"按 id"——两者都不是
-// "严重度降序"。认不出来的写法落到 rankUnknown 同一档，按 id 升序，于是顺序永远确定。
-var severityRank = map[string]int{
-	"critical": 5,
-	"high":     4,
-	"medium":   3,
-	"low":      2,
-	"info":     1,
-	"unknown":  rankUnknown,
-}
-
-// severityWeight 把库里的严重度折成权重：大小写与首尾空白不影响判定。
-func severityWeight(severity string) int {
-	if w, ok := severityRank[strings.ToLower(strings.TrimSpace(severity))]; ok {
-		return w
-	}
-	return rankUnknown
-}
-
-// severityText 是表格里显示的严重度。库里空着就写 Unknown：一个空格子读起来像"报告忘了"，
-// 而 severity 列虽然 NOT NULL、却没有枚举校验，所以"空"这件事只有写法能表达。
-func severityText(severity string) string {
-	severity = strings.TrimSpace(severity)
-	if severity == "" {
-		return "Unknown"
-	}
-	return severity
-}
 
 // mdCell 把任意字符串变成表格里安全的一格。
 //
@@ -137,38 +104,6 @@ type runRow struct {
 	status    string
 }
 
-// HostRow 是资产概览的一行：一个 host_key 与它在本 run 下的请求数。
-//
-// 字段导出、并带 json 标签：这是本包对"一个 run 的资产"的读模型，两个读侧
-// （Markdown 报告与 MCP 的 query.assets）直接用它，谁也不维护自己的镜像结构——镜像结构
-// 就是"两段 SQL 各自演化"的入口。
-type HostRow struct {
-	HostKey  string `json:"host_key"`
-	Requests int64  `json:"requests"`
-}
-
-// FindingRow 是发现清单的一行，也是 MCP 的 query.findings 返回的形状。
-//
-// Severity 存的是**显示形态**（首尾空白已去掉、空值折成 Unknown），所以两个读侧的严重度
-// 排序与显示不可能各说一套。HostKey/Path 指回这条结论挂着的请求：读者必须能复核结论出自
-// 哪条报文，否则"可回溯"只是口号。
-//
-// RequestID 是**这条结论挂在哪一条请求上**，也是"两条发现看起来一样、其实来自不同的包"
-// 时唯一能把它们分开的东西：path 列存的是解码后的路径，于是被捕获为 `/a%2Fb` 与 `/a/b`
-// 的两条 request 会显示成同一个位置（wave 1 把它们正确地拆成了两行，报告却分不出来）。
-// 有了 request id，读者可以顺着它回到库里的那一行（以及它的 raw_ref）。
-type FindingRow struct {
-	ID        int64  `json:"id"`
-	RequestID int64  `json:"request_id"`
-	Severity  string `json:"severity"`
-	Title     string `json:"title"`
-	Verdict   string `json:"verdict"`
-	Analyzer  string `json:"analyzer"`
-	HostKey   string `json:"host_key"`
-	Path      string `json:"path"`
-	Detail    string `json:"detail"`
-}
-
 // ExportMarkdown 生成 run 维度的 Markdown 报告。
 //
 // run 不存在时返回错误（里面是 sql.ErrNoRows）：导出"某个不存在的批次"没有正确答案，
@@ -178,11 +113,11 @@ func ExportMarkdown(db *sql.DB, runID int64) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	hosts, err := LoadHosts(db, runID)
+	hosts, err := store.LoadHosts(db, runID)
 	if err != nil {
 		return "", err
 	}
-	findings, err := LoadFindings(db, runID)
+	findings, err := store.LoadFindings(db, runID)
 	if err != nil {
 		return "", err
 	}
@@ -200,76 +135,12 @@ func loadRun(db *sql.DB, runID int64) (runRow, error) {
 	return r, nil
 }
 
-// LoadHosts 按 host_key 分组统计请求数。
-//
-// 导出它是因为报告不是唯一的读者：MCP 的 query.assets 必须看到同一批数字。两个读侧共用
-// 这一句分组，而不是各自抄一遍——抄一遍之后，给报告加一个过滤条件（例如只统计带响应的
-// 请求）就会让"AI 看到的资产"与"人看到的资产"从此不同，而这在两边都看不出异常。
-//
-// 排序写在 SQL 里：分组的输出顺序本来就不保证，而资产表的行序必须是确定的（报告要能 diff），
-// BINARY collation 的字节序就是 Go 的字节序。
-func LoadHosts(db *sql.DB, runID int64) ([]HostRow, error) {
-	rows, err := db.Query(
-		`SELECT host_key, COUNT(*) FROM request WHERE run_id=? GROUP BY host_key ORDER BY host_key`, runID)
-	if err != nil {
-		return nil, fmt.Errorf("query hosts of run %d: %w", runID, err)
-	}
-	defer rows.Close()
-	// 预分配 len 0：空集合必须编成 []，不能是 null（"有，且为零"与"没有这个字段"是两件事）。
-	out := make([]HostRow, 0, 16)
-	for rows.Next() {
-		var h HostRow
-		if err := rows.Scan(&h.HostKey, &h.Requests); err != nil {
-			return nil, fmt.Errorf("scan host: %w", err)
-		}
-		out = append(out, h)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate hosts: %w", err)
-	}
-	return out, nil
-}
-
-// LoadFindings 读本 run 的结论并按 (严重度降序, id 升序) 排序。
-//
-// 与 LoadHosts 同理：报告与 MCP 的 query.findings 读的是同一份行、同一份排序、同一份显示
-// 口径（见 FindingRow.Severity）。给报告加一个"只列未判定结论"的过滤，就等于让 AI 看到
-// 人看不到的结论——共用这一处读入路径之后，这种事不可能悄悄发生。
-//
-// 比较器是**全序**（id 唯一），不依赖 sort.Slice 的稳定性，也不需要 SQL 参与排序：
-// 严重度是文本，排序规则在 Go 这一层的 severityRank 里，一处定义、一处维护。
-func LoadFindings(db *sql.DB, runID int64) ([]FindingRow, error) {
-	rows, err := db.Query(
-		`SELECT f.id, f.request_id, f.severity, f.title, f.verdict, f.analyzer, f.detail, r.host_key, r.path
-		 FROM finding f JOIN request r ON r.id = f.request_id
-		 WHERE f.run_id = ?
-		 ORDER BY f.id`, runID)
-	if err != nil {
-		return nil, fmt.Errorf("query findings of run %d: %w", runID, err)
-	}
-	defer rows.Close()
-	out := make([]FindingRow, 0, 16)
-	for rows.Next() {
-		var f FindingRow
-		var severityInDB string
-		if err := rows.Scan(&f.ID, &f.RequestID, &severityInDB, &f.Title, &f.Verdict, &f.Analyzer, &f.Detail, &f.HostKey, &f.Path); err != nil {
-			return nil, fmt.Errorf("scan finding: %w", err)
-		}
-		f.Severity = severityText(severityInDB)
-		out = append(out, f)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate findings: %w", err)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		wi, wj := severityWeight(out[i].Severity), severityWeight(out[j].Severity)
-		if wi != wj {
-			return wi > wj // 严重度降序
-		}
-		return out[i].ID < out[j].ID // 同一档按 id 升序
-	})
-	return out, nil
-}
+// HostRow 与 FindingRow 的定义在 internal/store：它们是"一个 run 的读模型"，报告只是它的
+// 一个渲染器。这里的别名让本文件的签名读起来仍是报告的语言，而不引入第二份结构体。
+type (
+	HostRow    = store.HostRow
+	FindingRow = store.FindingRow
+)
 
 // EmptyMarkdown 是一份"库里一个采集批次都没有"时的报告。
 //

@@ -77,6 +77,25 @@ async function loadAnalyzers() {
     $('anerr').textContent = '服务端没有注册任何分析器：按“分析”会被服务端以 400 拒绝。';
   }
 }
+// describe 是列表页共用的那一句"这一批有多少条、显示了几条"。
+//
+// 条数不来自 len(items)：服务端把列表截到上限时（truncated）会同时给出 total，页面必须写
+// "显示 N / 共 M"——以前那句"已加载 N 条请求"把显示出来的那 N 条当成了整批，于是"还有 57 条
+// 没显示"变成一句看不见的话。
+function describe(data, noun) {
+  if (data.run_id === 0) {
+    return '这个数据库里还没有任何批次：导入一条请求之后再刷新（列表按批次统计）。';
+  }
+  const shown = data.items.length;
+  const total = (typeof data.total === 'number') ? data.total : shown;
+  let text = '显示 ' + shown + ' / 共 ' + total + ' 条' + noun + '（批次 ' + data.run_id + '）';
+  if (data.truncated || total > shown) {
+    text += '：列表上限已截断，剩下的 ' + (total - shown) + ' 条没有显示';
+  } else if (total === 0) {
+    text += '：这个批次里还没有' + noun;
+  }
+  return text;
+}
 async function load() {
   $('out').textContent = '加载中…';
   let data;
@@ -106,8 +125,7 @@ async function load() {
     tr.appendChild(td);
     rows.appendChild(tr);
   }
-  $('out').textContent = '已加载 ' + data.items.length + ' 条请求' +
-    (data.items.length === 0 ? '（这个数据库里还没有请求）' : '');
+  $('out').textContent = describe(data, '请求');
 }
 async function analyze(id) {
   const analyzer = $('analyzer').value;

@@ -29,6 +29,25 @@ const cell = (tr, text) => {
 // "加载失败"与"没有发现"必须是两句不同的话。以前这里把缺失的 items 折成空列表再打印
 // 长度，于是一次 500 会显示成 "500 0 条"——正是这个代码库自己说最糟的那种失败：把故障
 // 说成"确实没有"。现在的每一支都把原因说出来，一个都不吞。
+//
+// 条数也不再来自 len(items)：列表被服务端截断时（truncated），页面必须写"显示 N / 共 M"，
+// 而不是把显示出来的那 N 条当成这一批的全部。三个数（items / total / truncated）由服务端
+// 一处算出（store.NewListPage），页面只负责念出来。
+// describe 是列表页共用的那一句"这一批有多少条、显示了几条"。
+function describe(data, noun) {
+  if (data.run_id === 0) {
+    return '这个数据库里还没有任何批次：导入一条请求之后再刷新（' + noun + '按批次统计）。';
+  }
+  const shown = data.items.length;
+  const total = (typeof data.total === 'number') ? data.total : shown;
+  let text = '显示 ' + shown + ' / 共 ' + total + ' 条' + noun + '（批次 ' + data.run_id + '）';
+  if (data.truncated || total > shown) {
+    text += '：列表上限已截断，剩下的 ' + (total - shown) + ' 条没有显示';
+  } else if (total === 0) {
+    text += '：这个批次里还没有' + noun;
+  }
+  return text;
+}
 async function load() {
   $('out').textContent = '加载中…';
   let res;
@@ -64,8 +83,7 @@ async function load() {
     cell(tr, it.severity); cell(tr, it.verdict); cell(tr, it.confidence);
     rows.appendChild(tr);
   }
-  $('out').textContent = '已加载 ' + data.items.length + ' 条发现' +
-    (data.items.length === 0 ? '（这个数据库里还没有发现）' : '');
+  $('out').textContent = describe(data, '发现');
 }
 $('reload').onclick = load;
 load();
