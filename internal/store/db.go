@@ -88,9 +88,26 @@ func openExistingDSN(dbPath string) string {
 // 会被解码。未转义时那个路径会**截断成别的一个文件**，而 query 里的 mode=rw 也跟着失效——
 // 于是"只打开已存在的库"恰好做成了它要防止的事：在别处新建一个空库。
 // `Open` 的裸路径 DSN 不受影响，因为 SQLite 只在名字以 `file:` 开头时才按 URI 解析。
+//
+// 形状是 `file://` + 以 "/" 开头的转义路径 + "?" + query，**authority 段永远为空**。
+// 两个前导斜杠缺一不可：
+//   - 没有它，`file:C:/work/vh.db` 会被当成"相对路径 + 一个叫 C 的 authority"；
+//   - 有了它但用 `file://C:/...`，`C:` 又会被解析成 authority 的主机名；
+//   - UNC 路径（`\\server\share\vh.db`）转成斜杠后本身就以 "//" 开头，于是得到
+//     `file:////server/share/vh.db`：authority 为空、路径是 `//server/share/vh.db`，
+//     SQLite 在 Windows 上按 UNC 打开。旧写法 `file://server/share/vh.db` 会让 SQLite
+//     把 "server" 当 authority 并直接报 `SQL logic error: invalid uri authority: server`，
+//     于是 `vhk mcp` 拒绝一个存在且健康的网络共享库，而 `vhk serve`/`vhk purge` 接受的
+//     是同一个文件（它们的 DSN 不带 `file:` 前缀，不按 URI 解析）。
+//
+// 五种形状（普通盘符、带空格、带 `#`、带 `%`、UNC 含 `\\localhost\share`）各有测试：
+// TestFileURIIsAuthorityFree / TestOpenExistingResolvesTheIntendedFile / TestOpenExistingUNC.
 func fileURI(dbPath, query string) string {
-	escaped := (&url.URL{Path: filepath.ToSlash(dbPath)}).EscapedPath()
-	return "file:" + escaped + "?" + query
+	p := filepath.ToSlash(dbPath)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return "file://" + (&url.URL{Path: p}).EscapedPath() + "?" + query
 }
 
 // open 是两条打开路径的公共部分：sql.Open + 单连接 + Ping 逼出真实连接。
@@ -154,23 +171,87 @@ func requireSchema(db *sql.DB) error {
 
 // Migrate 建表并记录 schema 版本。可重复调用：DDL 全是 IF NOT EXISTS，
 // 版本写入用 INSERT OR IGNORE，所以每次运行对同一个库重放都是安全的。
+//
+// 整个 schema 文件是**一条 Exec**，且与版本写入在**同一个事务**里。以前是按 ';' 切开逐条
+// Exec，那个切分器自己就是缺陷源：字符串字面量里的 ';' 会把它劈成两半（硬失败），注释里的
+// ';' 会把注释尾巴当成一条语句执行（静默执行不存在的东西），触发器的 BEGIN…END 体里必然含
+// ';'（于是触发器根本无法表达），而且没有事务——任何一条失败都留下一个只建了一半、没有
+// schema_version 的库，重启后启动闸门永远拒绝它并给出一句照做也没用的建议。
+//
+// 单条 Exec 让 SQLite 自己按它的语法切分语句（实测 pinned 的 modernc.org/sqlite v1.62.0
+// 会顺着文件一路执行完，含触发器体）；事务让"失败"等于"什么都没发生"。
+//
+// 迁移之后还有一步核对（requireRequestColumns）：CREATE TABLE IF NOT EXISTS 不会给已存在的
+// 表补列，所以一个更早的库会"迁移成功"却在第一次 INSERT 才报 no such column。核对是只读的，
+// 放在事务之后：失败时已经没有什么可回滚的，那句话本身就是处置建议。
 func Migrate(db *sql.DB) error {
-	// 按 ';' 切开逐条执行，并不是为了让 v1 能跑：v1.62.0 的 Exec 会顺着语句尾部一路
-	// 执行，整个文件一次 Exec 也能建出全部 5 表 3 索引（已实测）。保留切分是为了让
-	// **将来的**迁移在语句体（触发器体、字符串字面量）里出现 ';' 时立刻带上语句序号
-	// 报错，而不是被拆成两半、静默执行出半条语句。其前提是每个迁移文件的字面量与
-	// 注释里都不含 ';'——当前 v1 没有这种情况。
-	for i, stmt := range strings.Split(schemaV1, ";") {
-		stmt = strings.TrimSpace(stmt)
-		if stmt == "" {
-			continue
-		}
-		if _, err := db.Exec(stmt); err != nil {
-			return fmt.Errorf("apply schema v1 statement %d: %w", i+1, err)
-		}
+	if err := migrateSchema(db, schemaV1); err != nil {
+		return err
 	}
-	if _, err := db.Exec(`INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)`, schemaVersion); err != nil {
+	return requireRequestColumns(db)
+}
+
+// migrateSchema 是 Migrate 的"应用 schema + 写版本"那一半，schema 参数是给测试用的接缝：
+// 测试注入一份**故意写坏的** schema，证明失败时库还是空的（见 TestMigrateRollsBackOnBrokenSchema）。
+// 生产路径只传内嵌的 schemaV1。
+func migrateSchema(db *sql.DB, schema string) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin schema migration: %w", err)
+	}
+	// 提交成功后 Rollback 是空操作；这里只兜失败的路径。
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(schema); err != nil {
+		return fmt.Errorf("apply schema v1: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)`, schemaVersion); err != nil {
 		return fmt.Errorf("record schema_version: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit schema migration: %w", err)
+	}
+	return nil
+}
+
+// requiredRequestColumns 是 schema v1 里 request 表的证据/派生列里"后加的"那几列的期望集合。
+//
+// 为什么要单独校验：CREATE TABLE IF NOT EXISTS 对**已经存在**的表什么都不做，它不会给旧表补列。
+// 于是一个早于本次 schema 的库会一路"迁移成功"（版本还是 1、表都在），直到第一次 INSERT 才报
+// 一句 no such column。那既不是可照做的错误，也把一个 schema 问题伪装成了导入问题。
+//
+// M1 尚未发布、没有任何需要保留的数据，所以处置就是删掉数据目录重建；但这句话必须在启动时
+// 说，而不是等到用户导入了半天才出现。
+var requiredRequestColumns = []string{"url_raw", "request_line", "scheme_captured", "req_headers", "resp_headers"}
+
+// requireRequestColumns 核对 request 表真的有这些列。
+func requireRequestColumns(db *sql.DB) error {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info('request')`)
+	if err != nil {
+		return fmt.Errorf("read request columns: %w", err)
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return fmt.Errorf("read request columns: %w", err)
+		}
+		have[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("read request columns: %w", err)
+	}
+	// 先关闭再返回：连接池只有一条连接，别把游标留给下一条语句。
+	rows.Close()
+
+	for _, name := range requiredRequestColumns {
+		if !have[name] {
+			return fmt.Errorf("this database predates schema v1 (%s.%s is missing; "+
+				"CREATE TABLE IF NOT EXISTS cannot add columns to an existing table): "+
+				"delete the data directory and run `vhk serve` once to create a fresh database", "request", name)
+		}
 	}
 	return nil
 }

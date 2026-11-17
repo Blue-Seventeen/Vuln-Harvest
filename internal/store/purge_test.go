@@ -12,15 +12,16 @@ import (
 	"github.com/Blue-Seventeen/vuln-harvest/internal/httpreq"
 )
 
-// sampleRec 造一条可落库的记录。URLRaw 必须是带 scheme 与 host 的绝对 URL：
-// InsertOrMergeRequest 会显式拒绝相对路径，退化 url 会让所有样本塌成一个去重键。
+// sampleRec 造一条可落库的记录。URLRaw 是抓到的 request-target（这里用 absolute-form 的形态，
+// 因为样本是从 URL 造出来的）；scheme 与 host_key 必须已经派生，否则 InsertOrMergeRequest
+// 会显式拒绝——空派生字段会让规范 URL 退化，所有样本塌成一个去重键。
 func sampleRec(path string) httpreq.Record {
 	return httpreq.Record{
 		Method:  "GET",
 		Scheme:  "http",
 		HostKey: "example.com",
 		Path:    path,
-		URLRaw:  "http://example.com" + path,
+		URLRaw:  rawText("http://example.com" + path),
 	}
 }
 
@@ -227,7 +228,7 @@ func TestPurgeAllReclaimsFileSpace(t *testing.T) {
 	const bodySize = 4096
 	for i := 0; i < rows; i++ {
 		rec := sampleRec(fmt.Sprintf("/bulk/%03d", i))
-		rec.ReqBody = []byte(strings.Repeat(fmt.Sprintf("%04d", i), bodySize/4))
+		rec.ReqBody = rawText(strings.Repeat(fmt.Sprintf("%04d", i), bodySize/4))
 		if _, _, err := InsertOrMergeRequest(db, runID, "import", rec, "inline"); err != nil {
 			t.Fatalf("insert bulk row %d: %v", i, err)
 		}
@@ -325,7 +326,7 @@ func TestPurgeAllReclaimsSpaceWithoutAutoVacuum(t *testing.T) {
 	const rows = 300
 	for i := 0; i < rows; i++ {
 		rec := sampleRec(fmt.Sprintf("/legacy/%03d", i))
-		rec.ReqBody = []byte(strings.Repeat(fmt.Sprintf("%04d", i), 1024))
+		rec.ReqBody = rawText(strings.Repeat(fmt.Sprintf("%04d", i), 1024))
 		if _, _, err := InsertOrMergeRequest(db, runID, "import", rec, "inline"); err != nil {
 			t.Fatalf("insert row %d: %v", i, err)
 		}
@@ -653,7 +654,7 @@ func TestInspectReportsLiveWALSize(t *testing.T) {
 	}
 	for i := 0; i < 50; i++ {
 		rec := sampleRec(fmt.Sprintf("/wal/%03d", i))
-		rec.ReqBody = []byte(strings.Repeat("x", 1024))
+		rec.ReqBody = rawText(strings.Repeat("x", 1024))
 		if _, _, err := InsertOrMergeRequest(db, runID, "import", rec, "inline"); err != nil {
 			t.Fatalf("insert %d: %v", i, err)
 		}

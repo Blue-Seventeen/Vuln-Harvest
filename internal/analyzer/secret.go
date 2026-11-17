@@ -86,14 +86,15 @@ func (*secretAnalyzer) Name() string { return secretAnalyzerName }
 // 同一条规则两个面都命中时只报一条，Detail 写先命中的那个面（响应体优先）：
 // 对"这条请求泄漏了凭据"这个判断来说，两处都有并不会让它更严重，只会让报告更长。
 func (s *secretAnalyzer) Analyze(rec httpreq.Record) []Result {
-	body := string(rec.RespBody)
+	// 证据字段是 httpreq.Raw：这里要的是字节本身（逐字节取自抓到的报文），不是某个解析视图。
+	body := rec.RespBody.String()
 	var out []Result
 	for _, rule := range s.rules {
 		var where string
 		switch {
 		case rule.re.MatchString(body):
 			where = "响应体"
-		case rule.re.MatchString(rec.ReqHeaders):
+		case rule.re.MatchString(rec.ReqHeaders.String()):
 			where = "请求头"
 		default:
 			continue // 这一条规则没命中，看下一条；命中不打断循环，每条规则各自成一条结论

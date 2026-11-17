@@ -28,8 +28,114 @@ func TestParseRawBuildsRecord(t *testing.T) {
 	if r.QueryKeys != "a,b" {
 		t.Errorf("querykeys = %s", r.QueryKeys)
 	}
-	if string(r.ReqBody) != "user=admin&pass=123456" {
-		t.Errorf("body = %q", string(r.ReqBody))
+	if r.ReqBody.String() != "user=admin&pass=123456" {
+		t.Errorf("body = %q", r.ReqBody.String())
+	}
+	// origin-form 的 target 里没有 scheme：补 defaultScheme 是允许的，声称"抓到的"不允许。
+	if r.Scheme != "http" || r.SchemeCaptured {
+		t.Errorf("scheme = %q captured=%v, want the defaulted http (origin-form has no scheme to capture)",
+			r.Scheme, r.SchemeCaptured)
+	}
+}
+
+// TestParseRawStoresTheCapturedTargetVerbatim 是 Finding 1 的回归测试：url_raw 存的是
+// request-target 的**原始字节**，不是任何重建值。
+//
+// 四个用例都来自评审实测：scheme 被常量覆盖（HTTPS 资产被记成非标准端口的 http 主机）、
+// 凭据整段消失、`#`/`"` 被转义成 %23/%22。根因是 `"http://" + Host + RequestURI()` 与
+// `u.String()` 这两处重渲染——它们"看起来对"，所以四次单点修复都没拦住。
+func TestParseRawStoresTheCapturedTargetVerbatim(t *testing.T) {
+	cases := []struct {
+		name       string
+		raw        string
+		wantURLRaw string
+		wantScheme string
+		wantCapt   bool
+		wantHost   string
+		wantLine   string
+	}{
+		{
+			name:       "absolute-form https with the default port",
+			raw:        "GET https://example.com:443/p HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			wantURLRaw: "https://example.com:443/p",
+			wantScheme: "https", wantCapt: true, wantHost: "example.com", // 443 在 https 下折叠
+			wantLine: "GET https://example.com:443/p HTTP/1.1",
+		},
+		{
+			name:       "absolute-form with userinfo",
+			raw:        "GET http://u:p@example.com/p HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			wantURLRaw: "http://u:p@example.com/p", // 凭据必须留在证据里
+			wantScheme: "http", wantCapt: true, wantHost: "example.com",
+			wantLine: "GET http://u:p@example.com/p HTTP/1.1",
+		},
+		{
+			name:       "origin-form with a fragment-like #",
+			raw:        "GET /p#frag HTTP/1.1\r\nHost: h.example\r\n\r\n",
+			wantURLRaw: "/p#frag",
+			wantScheme: "http", wantCapt: false, wantHost: "h.example",
+			wantLine: "GET /p#frag HTTP/1.1",
+		},
+		{
+			name:       "origin-form with a quote and a backslash",
+			raw:        "GET /\\\" HTTP/1.1\r\nHost: h.example\r\n\r\n",
+			wantURLRaw: "/\\\"",
+			wantScheme: "http", wantCapt: false, wantHost: "h.example",
+			wantLine: "GET /\\\" HTTP/1.1",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r, err := ParseRaw(c.raw)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if got := r.URLRaw.String(); got != c.wantURLRaw {
+				t.Errorf("url_raw = %q, want the captured target %q", got, c.wantURLRaw)
+			}
+			if r.Scheme != c.wantScheme || r.SchemeCaptured != c.wantCapt {
+				t.Errorf("scheme = %q captured=%v, want %q captured=%v", r.Scheme, r.SchemeCaptured, c.wantScheme, c.wantCapt)
+			}
+			if r.HostKey != c.wantHost {
+				t.Errorf("host_key = %q, want %q", r.HostKey, c.wantHost)
+			}
+			if got := r.RequestLine.String(); got != c.wantLine {
+				t.Errorf("request_line = %q, want %q (the request line used to be stored nowhere)", got, c.wantLine)
+			}
+			// 证据必须是输入的一段连续切片：重渲染出来的值不可能同时满足这两条。
+			if !strings.Contains(c.raw, r.URLRaw.String()) || !strings.Contains(c.raw, r.RequestLine.String()) {
+				t.Errorf("url_raw %q / request_line %q are not contiguous slices of the input", r.URLRaw.String(), r.RequestLine.String())
+			}
+		})
+	}
+}
+
+// TestParseRawEvidenceIsASliceOfTheInput 把"证据 = 输入的一段"逐字段钉住（含头部块与体部）。
+// 字节相等是必要条件，连续性才是 Raw 承诺的那件事：它排除了"另造一个内容相同的缓冲区"。
+func TestParseRawEvidenceIsASliceOfTheInput(t *testing.T) {
+	r, err := ParseRaw(rawSample)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	for _, f := range []struct {
+		column string
+		raw    Raw
+	}{
+		{"url_raw", r.URLRaw},
+		{"request_line", r.RequestLine},
+		{"req_headers", r.ReqHeaders},
+		{"req_body", r.ReqBody},
+	} {
+		if !f.raw.Valid() {
+			t.Fatalf("%s is not a valid slice", f.column)
+		}
+		if !strings.Contains(rawSample, f.raw.String()) {
+			t.Errorf("%s = %q is not a contiguous slice of the input", f.column, f.raw.String())
+		}
+	}
+	// 头部块是逐字节的：原始输入用的是 CRLF，存下来的也必须还是 CRLF。
+	const wantHeaders = "Host: Example.com\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+	if got := r.ReqHeaders.String(); got != wantHeaders {
+		t.Errorf("req_headers = %q, want the captured bytes %q", got, wantHeaders)
 	}
 }
 
@@ -54,6 +160,16 @@ func TestParseCurl(t *testing.T) {
 	}
 	if r.Method != "POST" || r.HostKey != "example.com" || r.Path != "/api" {
 		t.Fatalf("unexpected record: %+v", r)
+	}
+	// curl 记录里 url_raw 是那条 URL 参数的原文（不是 u.String()），没有请求行可存。
+	if got := r.URLRaw.String(); got != "https://example.com/api?x=1" {
+		t.Errorf("url_raw = %q, want the URL argument as written", got)
+	}
+	if !r.RequestLine.IsAbsent() {
+		t.Errorf("curl record must have no request line, got %q", r.RequestLine.String())
+	}
+	if !r.SchemeCaptured || r.Scheme != "https" {
+		t.Errorf("scheme = %q captured=%v, want the captured https", r.Scheme, r.SchemeCaptured)
 	}
 }
 
@@ -81,8 +197,8 @@ func TestParseRawKeepsBodyWithoutContentLength(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parse: %v", err)
 			}
-			if string(r.ReqBody) != c.wantBody {
-				t.Errorf("body = %q, want %q (literal bytes after the blank line)", string(r.ReqBody), c.wantBody)
+			if got := r.ReqBody.String(); got != c.wantBody {
+				t.Errorf("body = %q, want %q (literal bytes after the blank line)", got, c.wantBody)
 			}
 		})
 	}
@@ -102,11 +218,11 @@ func TestParseRawKeepsChunkedHeadersAndBodyTogether(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	const wantHeaders = "Host: h.example\nTransfer-Encoding: chunked\n"
-	if r.ReqHeaders != wantHeaders {
-		t.Errorf("ReqHeaders = %q, want %q (the chunked declaration must survive next to the body)", r.ReqHeaders, wantHeaders)
+	const wantHeaders = "Host: h.example\r\nTransfer-Encoding: chunked\r\n"
+	if got := r.ReqHeaders.String(); got != wantHeaders {
+		t.Errorf("ReqHeaders = %q, want %q (the chunked declaration must survive next to the body)", got, wantHeaders)
 	}
-	if got := string(r.ReqBody); got != body {
+	if got := r.ReqBody.String(); got != body {
 		t.Errorf("body = %q, want %q (evidence bytes: chunk framing and CRLF intact)", got, body)
 	}
 }
@@ -133,13 +249,13 @@ func TestParseRawKeepsMultipartBodyByteExact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if got := string(r.ReqBody); got != body {
+	if got := r.ReqBody.String(); got != body {
 		t.Errorf("body = %q, want %q (multipart CRLF must survive byte-exact)", got, body)
 	}
 }
 
 // TestParseRawLFOnlyBodyParses：对照组。整段粘贴只有 LF（没有任何 CRLF）时，边界走 "\n\n" 回退，
-// 体部仍然逐字节保留。
+// 体部仍然逐字节保留，头部块也逐字节保留（这次它本来就全是 LF）。
 func TestParseRawLFOnlyBodyParses(t *testing.T) {
 	const body = "field=value&other=2"
 	const raw = "POST /x HTTP/1.1\n" +
@@ -151,11 +267,15 @@ func TestParseRawLFOnlyBodyParses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if string(r.ReqBody) != body {
-		t.Errorf("body = %q, want %q", string(r.ReqBody), body)
+	if got := r.ReqBody.String(); got != body {
+		t.Errorf("body = %q, want %q", got, body)
 	}
 	if r.Method != "POST" || r.HostKey != "h.example" || r.Path != "/x" {
 		t.Fatalf("unexpected record: %+v", r)
+	}
+	const wantHeaders = "Host: h.example\nContent-Type: application/x-www-form-urlencoded\n"
+	if got := r.ReqHeaders.String(); got != wantHeaders {
+		t.Errorf("req_headers = %q, want %q", got, wantHeaders)
 	}
 }
 
@@ -168,8 +288,8 @@ func TestParseRawLFHeadKeepsCRLFBody(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if string(r.ReqBody) != body {
-		t.Errorf("body = %q, want %q", string(r.ReqBody), body)
+	if got := r.ReqBody.String(); got != body {
+		t.Errorf("body = %q, want %q", got, body)
 	}
 }
 
@@ -191,14 +311,15 @@ func TestParseRawKeepsSemicolonQueryText(t *testing.T) {
 	if plain.QueryKeys != "" {
 		t.Fatalf("plain QueryKeys = %q, want empty", plain.QueryKeys)
 	}
-	withQuery := DedupKey(r.Method, CanonicalURL(mustURL(t, r.URLRaw)), r.ReqBody)
-	withoutQuery := DedupKey(plain.Method, CanonicalURL(mustURL(t, plain.URLRaw)), plain.ReqBody)
+	// 去重键吃的是派生出来的规范 URL（URLNormalized），不是 url_raw 原文。
+	withQuery := DedupKey(r.Method, r.URLNormalized(), r.ReqBody.Bytes())
+	withoutQuery := DedupKey(plain.Method, plain.URLNormalized(), plain.ReqBody.Bytes())
 	if withQuery == withoutQuery {
 		t.Fatal("semicolon query must not dedup onto the same path with no query")
 	}
 }
 
-// TestParseRawHeaderOrderAsWritten 钉住头部块的取法：逐行照抄原文，按书写顺序，不排序。
+// TestParseRawHeaderOrderAsWritten 钉住头部块的取法：逐字节照抄原文，按书写顺序，不排序。
 // 排序是"确定性"的廉价替代品；而输入本身就是固定的，照抄原文同样确定，且它是证据。
 func TestParseRawHeaderOrderAsWritten(t *testing.T) {
 	const raw = "GET / HTTP/1.1\r\n" +
@@ -212,9 +333,9 @@ func TestParseRawHeaderOrderAsWritten(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	want := "Host: example.com\nX-Zeta: z\nUser-Agent: ua\nX-Alpha: a\nAccept: */*\n"
-	if r.ReqHeaders != want {
-		t.Errorf("ReqHeaders =\n%q\nwant (written order, not sorted)\n%q", r.ReqHeaders, want)
+	want := "Host: example.com\r\nX-Zeta: z\r\nUser-Agent: ua\r\nX-Alpha: a\r\nAccept: */*\r\n"
+	if got := r.ReqHeaders.String(); got != want {
+		t.Errorf("ReqHeaders =\n%q\nwant (written order, byte for byte)\n%q", got, want)
 	}
 }
 
@@ -232,9 +353,9 @@ func TestParseRawKeepsDuplicateHeaderLines(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	const want = "Host: h.example\nSet-Cookie: a=1\nX-Mid: m\nSet-Cookie: b=2\n"
-	if r.ReqHeaders != want {
-		t.Errorf("ReqHeaders = %q, want %q (both Set-Cookie lines, in written order)", r.ReqHeaders, want)
+	const want = "Host: h.example\r\nSet-Cookie: a=1\r\nX-Mid: m\r\nSet-Cookie: b=2\r\n"
+	if got := r.ReqHeaders.String(); got != want {
+		t.Errorf("ReqHeaders = %q, want %q (both Set-Cookie lines, in written order)", got, want)
 	}
 }
 
@@ -246,9 +367,9 @@ func TestParseRawKeepsHeaderNameCaseAndSpacing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	const want = "Host: h.example\nx-zeta:   1\n"
-	if r.ReqHeaders != want {
-		t.Errorf("ReqHeaders = %q, want %q (case and spacing as written)", r.ReqHeaders, want)
+	const want = "Host: h.example\r\nx-zeta:   1\r\n"
+	if got := r.ReqHeaders.String(); got != want {
+		t.Errorf("ReqHeaders = %q, want %q (case and spacing as written)", got, want)
 	}
 }
 
@@ -260,12 +381,15 @@ func TestParseRawAbsoluteFormAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	const wantHeaders = "Host: pasted.example\n"
-	if r.ReqHeaders != wantHeaders {
-		t.Errorf("ReqHeaders = %q, want %q (as written, nothing added)", r.ReqHeaders, wantHeaders)
+	const wantHeaders = "Host: pasted.example\r\n"
+	if got := r.ReqHeaders.String(); got != wantHeaders {
+		t.Errorf("ReqHeaders = %q, want %q (as written, nothing added)", got, wantHeaders)
 	}
 	if r.HostKey != "other.example" || r.Path != "/p" {
 		t.Errorf("authority must come from the request-target: hostkey=%q path=%q", r.HostKey, r.Path)
+	}
+	if got := r.URLRaw.String(); got != "http://other.example/p" {
+		t.Errorf("url_raw = %q, want the absolute-form target as written", got)
 	}
 
 	// 完全没有 Host 行的粘贴：不得伪造一行。
@@ -273,11 +397,19 @@ func TestParseRawAbsoluteFormAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse without Host line: %v", err)
 	}
-	if noHost.ReqHeaders != "" {
-		t.Errorf("ReqHeaders = %q, want empty (no Host line was sent)", noHost.ReqHeaders)
+	if got := noHost.ReqHeaders.String(); got != "" {
+		t.Errorf("ReqHeaders = %q, want empty (no Host line was sent)", got)
 	}
 	if noHost.HostKey != "other.example" {
 		t.Errorf("hostkey = %q, want other.example", noHost.HostKey)
+	}
+}
+
+// TestParseRawRejectsOriginFormWithoutHost：origin-form 的 authority 只能来自 Host 头；
+// 没有它就没有可派生的主机键。伪造一行 Host 会让记录看起来完整，但那是编的。
+func TestParseRawRejectsOriginFormWithoutHost(t *testing.T) {
+	if _, err := ParseRaw("GET /p HTTP/1.1\r\n\r\n"); err == nil {
+		t.Fatal("want error for an origin-form target with no Host header")
 	}
 }
 
@@ -288,11 +420,68 @@ func TestParseRawAcceptsMissingTrailingBlankLine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("paste without the trailing blank line must still parse: %v", err)
 	}
-	if len(r.ReqBody) != 0 {
-		t.Errorf("body = %q, want empty", string(r.ReqBody))
+	if r.ReqBody.Len() != 0 {
+		t.Errorf("body = %q, want empty", r.ReqBody.String())
 	}
 	if r.HostKey != "h.example" || r.Path != "/p" {
 		t.Fatalf("unexpected record: %+v", r)
+	}
+}
+
+// TestParseRawRejectsTargetsItCannotExpress 钉住"解析器只产出落库口接受的东西"这条契约。
+//
+// 三条输入都是 fuzz（internal/store 的 FuzzEvidenceRoundTrip）实测抓出来的：解析成功了，
+// 但记录走到落库口才被拒——错误离原因很远，而且中间那条记录的形状本身就不成立。
+//   - `A:` 是 authority-form（CONNECT 的写法），没有 path 可派生；
+//   - `//0://` 不是 absolute-form：`://` 前面的 `//0` 不是合法 scheme（url.Parse 会把它读成
+//     protocol-relative 的 host="0:"、scheme=""，于是一条空 scheme 的记录被造出来）；
+//   - `Host: .` 只有根点，HostKey 归一后是空串，聚合键不成立。
+//
+// 现在三种都在解析处显式失败。这三条也作为 fuzz 语料留在 internal/store/testdata/fuzz 里。
+func TestParseRawRejectsTargetsItCannotExpress(t *testing.T) {
+	cases := []struct{ name, raw, want string }{
+		{
+			name: "authority-form target",
+			raw:  "CONNECT A: HTTP/1.1\r\nHost: h.example\r\n\r\n",
+			want: "neither origin-form nor absolute-form",
+		},
+		{
+			name: "protocol-relative target is not absolute-form",
+			raw:  "0 //0:// HTTP/0.0",
+			want: "no Host header was captured",
+		},
+		{
+			name: "root-dot host yields no host key",
+			raw:  "0 / HTTP/0.0\r\nHost:.",
+			want: "cannot derive a host key",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := ParseRaw(c.raw)
+			if err == nil {
+				t.Fatalf("input %q was accepted; it must fail explicitly at parse time", c.raw)
+			}
+			if !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("error %q must contain %q", err, c.want)
+			}
+		})
+	}
+}
+
+// TestValidScheme 钉住 absolute-form 判据的一半：`://` 前面必须是 RFC 3986 的 scheme。
+func TestValidScheme(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{"http", true}, {"HTTPS", true}, {"h+1-2.3", true}, {"a", true},
+		{"", false}, {"1http", false}, {"h_ttp", false}, {"//0", false}, {"ht tp", false},
+	}
+	for _, c := range cases {
+		if got := validScheme(c.in); got != c.want {
+			t.Errorf("validScheme(%q) = %v, want %v", c.in, got, c.want)
+		}
 	}
 }
 
@@ -351,20 +540,37 @@ func TestParseCurlIgnoresNoopFlags(t *testing.T) {
 	if r.Method != "GET" || r.HostKey != "example.com" || r.Path != "/p" {
 		t.Fatalf("unexpected record: %+v", r)
 	}
-	if r.ReqHeaders != "" {
-		t.Errorf("no-op flags must not produce headers: %q", r.ReqHeaders)
+	if got := r.ReqHeaders.String(); got != "" {
+		t.Errorf("no-op flags must not produce headers: %q", got)
+	}
+	if !r.ReqBody.IsAbsent() {
+		t.Errorf("no -d means no body evidence, got %q", r.ReqBody.String())
 	}
 }
 
-// TestParseCurlTwoHeadersSorted：两个 -H 都在，且按名字排序输出；同名多值保持顺序。
-func TestParseCurlTwoHeadersSorted(t *testing.T) {
+// TestParseCurlHeadersInWrittenOrder：-H 参数值按**书写顺序**原样成为头部块。
+//
+// 以前这里按名字排序渲染：那是对解析结构（http.Header）的重排，同名值会被聚到一起，
+// 与用户写下的顺序（也就是 curl 实际发出去的顺序）不一致。证据里没有"排序"这个动作。
+func TestParseCurlHeadersInWrittenOrder(t *testing.T) {
 	r, err := ParseCurl(`curl https://example.com/ -H 'X-Beta: b' -H 'X-Alpha: a1' -H 'X-Alpha: a2'`)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	want := "X-Alpha: a1\nX-Alpha: a2\nX-Beta: b\n"
-	if r.ReqHeaders != want {
-		t.Errorf("ReqHeaders =\n%q\nwant\n%q", r.ReqHeaders, want)
+	want := "X-Beta: b\nX-Alpha: a1\nX-Alpha: a2\n"
+	if got := r.ReqHeaders.String(); got != want {
+		t.Errorf("ReqHeaders =\n%q\nwant (written order, not sorted)\n%q", got, want)
+	}
+}
+
+// TestParseCurlKeepsHeaderSpacing：冒号后的空格属于用户写下的字节，不 TrimSpace。
+func TestParseCurlKeepsHeaderSpacing(t *testing.T) {
+	r, err := ParseCurl(`curl https://example.com/ -H 'X-Zeta:   1'`)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got := r.ReqHeaders.String(); got != "X-Zeta:   1\n" {
+		t.Errorf("ReqHeaders = %q, want the value as written", got)
 	}
 }
 
@@ -426,11 +632,11 @@ func TestParseCurlDataImpliesPostOnlyWithoutX(t *testing.T) {
 	if implicit.Method != "POST" {
 		t.Errorf("method = %s, want POST when -d is given without -X", implicit.Method)
 	}
-	if string(implicit.ReqBody) != "a=1" {
-		t.Errorf("body = %q, want %q", string(implicit.ReqBody), "a=1")
+	if got := implicit.ReqBody.String(); got != "a=1" {
+		t.Errorf("body = %q, want %q", got, "a=1")
 	}
-	if implicit.Scheme != "https" {
-		t.Errorf("scheme = %q, want https (from the URL)", implicit.Scheme)
+	if implicit.Scheme != "https" || !implicit.SchemeCaptured {
+		t.Errorf("scheme = %q captured=%v, want https captured from the URL", implicit.Scheme, implicit.SchemeCaptured)
 	}
 
 	explicit, err := ParseCurl(`curl -X GET https://example.com/p -d 'a=1'`)
@@ -445,8 +651,8 @@ func TestParseCurlDataImpliesPostOnlyWithoutX(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse joined: %v", err)
 	}
-	if string(joined.ReqBody) != "a=1&b=2" {
-		t.Errorf("body = %q, want %q (curl merges repeated -d with &)", string(joined.ReqBody), "a=1&b=2")
+	if got := joined.ReqBody.String(); got != "a=1&b=2" {
+		t.Errorf("body = %q, want %q (curl merges repeated -d with &)", got, "a=1&b=2")
 	}
 }
 
@@ -468,7 +674,7 @@ func TestParseBodySizeLimitIsAnError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("8 MiB body must be accepted: %v", err)
 	}
-	if len(r.ReqBody) != len(exact) {
-		t.Errorf("body length = %d, want %d", len(r.ReqBody), len(exact))
+	if r.ReqBody.Len() != len(exact) {
+		t.Errorf("body length = %d, want %d", r.ReqBody.Len(), len(exact))
 	}
 }

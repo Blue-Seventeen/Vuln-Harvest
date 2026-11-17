@@ -187,3 +187,88 @@ func TestDedupKeyIgnoresBodyBytesOrderingNotContent(t *testing.T) {
 		t.Fatal("dedup key must be deterministic")
 	}
 }
+
+// TestCanonicalURLKeepsTheEscapedPath 是 Finding 2 在 CanonicalURL 一侧的回归测试。
+//
+// 用解码形态（u.Path）拼规范形会让下面每一对不同的 request-target 共享一个键，于是后到的那条
+// 只剩 hit_count+1——对一个靠编码路径证明 WAF 绕过的工具，这是把证据合并掉的方向。
+func TestCanonicalURLKeepsTheEscapedPath(t *testing.T) {
+	cases := []struct{ a, b string }{
+		{"http://h/a%2Fb", "http://h/a/b"},
+		{"http://h/%61dmin", "http://h/admin"},
+		{"http://h/a%2Fb", "http://h/a%2fb"}, // 百分号转义的大小写不同 = 同一个 target，但都不是 a/b
+	}
+	for _, c := range cases {
+		if got, want := CanonicalURL(mustURL(t, c.a)), CanonicalURL(mustURL(t, c.b)); got == want {
+			t.Errorf("CanonicalURL(%s) == CanonicalURL(%s) == %q; distinct request-targets must not collapse", c.a, c.b, got)
+		}
+	}
+	if got := CanonicalURL(mustURL(t, "http://h/a%2Fb")); got != "http://h/a%2Fb?" {
+		t.Errorf("CanonicalURL kept %q, want the escaped path as captured", got)
+	}
+}
+
+// TestCanonicalTargetKeepsEscapedPath 是 Finding 2 的真正兑现处：落库侧的去重键走
+// CanonicalTarget(scheme, hostKey, 抓到的 target)，路径段**逐字节**进入规范形。
+//
+// 三对都是评审实测出来的碰撞：/a%2Fb ≡ /a/b、/%61dmin ≡ /admin、/a%2f b ≡ /a%2Fb。
+// 第三对里的空格是 curl 的 URL 参数（`curl 'http://h/a%2f b'`），request-target 里不可能有空格。
+// 最后一组是正例：真正相同的 repeat 必须仍然合并，否则去重就废了。
+func TestCanonicalTargetKeepsEscapedPath(t *testing.T) {
+	distinct := [][2]string{
+		{"/a%2Fb", "/a/b"},
+		{"/%61dmin", "/admin"},
+		{"/a%2f b", "/a%2Fb"},
+	}
+	for _, pair := range distinct {
+		a := CanonicalTarget("http", "h", pair[0])
+		b := CanonicalTarget("http", "h", pair[1])
+		if a == b {
+			t.Errorf("targets %q and %q share the canonical form %q", pair[0], pair[1], a)
+		}
+		if DedupKey("GET", a, nil) == DedupKey("GET", b, nil) {
+			t.Errorf("targets %q and %q share a dedup key", pair[0], pair[1])
+		}
+	}
+
+	// 正例：同一个 target 写两遍必须是同一个键（换个 scheme 就不同）。
+	same := CanonicalTarget("http", "h", "/a?b=2&a=1")
+	if same != "http://h/a?a=1&b=2" {
+		t.Errorf("canonical target = %q, want the canonical query form with a trailing ?", same)
+	}
+	if DedupKey("GET", same, nil) != DedupKey("get", CanonicalTarget("http", "h", "/a?b=2&a=1"), nil) {
+		t.Error("an identical repeat must still merge (method case and query order aside)")
+	}
+}
+
+// TestCanonicalTargetHandlesBothForms 钉住 absolute-form 的切分：scheme 与 authority 由调用方给
+// （已经过 HostKey 归一），target 只贡献路径段与 query。
+func TestCanonicalTargetHandlesBothForms(t *testing.T) {
+	cases := []struct{ target, want string }{
+		{"http://h/p?b=2&a=1", "http://h/p?a=1&b=2"},
+		{"http://h", "http://h?"}, // absolute-form 但没有路径：路径段是空串，不与 "/" 等同
+		{"/p", "http://h/p?"},
+		{"#frag", "http://h#frag?"},     // request-target 里的 # 会被发出去，不能当 fragment 拆掉
+		{"/p#frag", "http://h/p#frag?"}, // 同上：拆掉它就会与 /p 合并
+	}
+	for _, c := range cases {
+		if got := CanonicalTarget("http", "h", c.target); got != c.want {
+			t.Errorf("CanonicalTarget(%q) = %q, want %q", c.target, got, c.want)
+		}
+	}
+	if CanonicalTarget("https", "example.com:8443", "https://example.com:8443/a") != "https://example.com:8443/a?" {
+		t.Error("the authority of an absolute-form target must be the caller's, not the target's")
+	}
+}
+
+// TestRecordURLNormalizedUsesTheDerivedFields 钉住 Record.URLNormalized 的拼法：它是派生的，
+// 不落库，但去重键只认它。
+func TestRecordURLNormalizedUsesTheDerivedFields(t *testing.T) {
+	r := Record{
+		Method: "GET", Scheme: "https", HostKey: "example.com",
+		URLRaw: Slice([]byte("https://example.com:443/a?b=2&a=1"), 0, len("https://example.com:443/a?b=2&a=1")),
+	}
+	if got := r.URLNormalized(); got != "https://example.com/a?a=1&b=2" {
+		t.Errorf("URLNormalized = %q, want the scheme+host_key with the captured escaped path", got)
+	}
+}

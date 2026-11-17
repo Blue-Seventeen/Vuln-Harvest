@@ -97,14 +97,16 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "parse raw: "+err.Error())
 		return
 	}
+	// 响应证据来自请求负载本身（这个 JSON 字段就是"抓到的响应"），所以它是自己那段输入的
+	// 切片——httpreq.Slice 在这里和解析器里是同一个语义：缓冲区里的字节就是证据的字节。
 	if in.RespStatus != nil {
 		rec.RespStatus = *in.RespStatus
 	}
 	if in.RespHeaders != nil {
-		rec.RespHeaders = *in.RespHeaders
+		rec.RespHeaders = httpreq.Slice([]byte(*in.RespHeaders), 0, len(*in.RespHeaders))
 	}
 	if in.RespBody != nil {
-		rec.RespBody = []byte(*in.RespBody)
+		rec.RespBody = httpreq.Slice([]byte(*in.RespBody), 0, len(*in.RespBody))
 	}
 	source := cmp.Or(in.Source, "import")
 	runID, err := s.sessionRun(in.SeedValue)

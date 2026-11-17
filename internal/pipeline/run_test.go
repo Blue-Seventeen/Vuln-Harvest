@@ -26,15 +26,18 @@ func openTestDB(t *testing.T) *sql.DB {
 	return db
 }
 
+// rawText 把夹具里的字面字节包成证据：夹具本身就是"抓到的字节"（见 httpreq/evidence.go）。
+func rawText(s string) httpreq.Raw { return httpreq.Slice([]byte(s), 0, len(s)) }
+
 // cleanRecord 是一条干净（不含任何凭据）的响应记录。
 func cleanRecord() httpreq.Record {
 	return httpreq.Record{
 		Method: "GET", Scheme: "https", HostKey: "example.com", Path: "/a",
-		URLRaw:      "https://example.com/a",
-		ReqHeaders:  "Host: example.com\n",
+		URLRaw:      rawText("https://example.com/a"),
+		ReqHeaders:  rawText("Host: example.com\n"),
 		RespStatus:  200,
-		RespHeaders: "Content-Type: text/html\n",
-		RespBody:    []byte("<html>hello</html>"),
+		RespHeaders: rawText("Content-Type: text/html\n"),
+		RespBody:    rawText("<html>hello</html>"),
 	}
 }
 
@@ -42,7 +45,7 @@ func cleanRecord() httpreq.Record {
 // 不直接拼 INSERT：RunOne 依赖的 run_id/request_id 关系应当与生产路径一致。
 func seedRequest(t *testing.T, db *sql.DB, rec httpreq.Record) (int64, int64) {
 	t.Helper()
-	runID, err := store.EnsureRun(db, "url", rec.URLRaw)
+	runID, err := store.EnsureRun(db, "url", rec.URLRaw.String())
 	if err != nil {
 		t.Fatalf("ensure run: %v", err)
 	}
@@ -309,8 +312,8 @@ func TestRunOneUnknownAnalyzerWritesNothing(t *testing.T) {
 func TestRunOneLoadsStoredRecord(t *testing.T) {
 	db := openTestDB(t)
 	rec := cleanRecord()
-	rec.RespBody = []byte("-----BEGIN RSA PRIVATE KEY-----\nMIIEow...\n")
-	rec.RespHeaders = "Content-Type: text/plain\n"
+	rec.RespBody = rawText("-----BEGIN RSA PRIVATE KEY-----\nMIIEow...\n")
+	rec.RespHeaders = rawText("Content-Type: text/plain\n")
 	runID, requestID := seedRequest(t, db, rec)
 
 	results, err := RunOne(db, analyzer.NewRegistry(analyzer.NewSecretAnalyzer()), requestID, "secret")

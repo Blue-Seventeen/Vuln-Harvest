@@ -9,6 +9,11 @@ import (
 	"github.com/Blue-Seventeen/vuln-harvest/internal/httpreq"
 )
 
+// rawText 把测试夹具里的字面字节包成证据：夹具本身就是"抓到的字节"，没有更大的输入可切。
+// 生产代码没有这个便利函数——解析器必须交出**输入缓冲区上的切片**（见 httpreq/evidence.go），
+// 正因为如此"重新渲染出来的值"才写不成证据。
+func rawText(s string) httpreq.Raw { return httpreq.Slice([]byte(s), 0, len(s)) }
+
 // TestEnsureRunStoresSeedAndReturnsDistinctIDs 钉住 EnsureRun 的另一半契约：
 // 每次调用都是新批次（ID 互不相同），种子字段与 RFC3339 UTC 起始时间真的落库。
 // 这一条不依赖 InsertOrMergeRequest，避免 EnsureRun 的错误被合并测试顺带掩盖。
@@ -51,7 +56,7 @@ func TestInsertOrMergeRequestMergesDuplicates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	rec := httpreq.Record{Method: "GET", Scheme: "http", HostKey: "example.com", Path: "/a", URLRaw: "http://example.com/a"}
+	rec := httpreq.Record{Method: "GET", Scheme: "http", HostKey: "example.com", Path: "/a", URLRaw: rawText("http://example.com/a")}
 	firstID, merged, err := InsertOrMergeRequest(db, runID, "import", rec, "raw/1.txt")
 	if err != nil {
 		t.Fatalf("insert: %v", err)
@@ -98,11 +103,11 @@ func TestInsertOrMergeRequestKeepsDistinctQueries(t *testing.T) {
 	}
 	recX := httpreq.Record{
 		Method: "GET", Scheme: "http", HostKey: "example.com", Path: "/a",
-		QueryKeys: "x", URLRaw: "http://example.com/a?x=1",
+		QueryKeys: "x", URLRaw: rawText("http://example.com/a?x=1"),
 	}
 	recY := recX
 	recY.QueryKeys = "y"
-	recY.URLRaw = "http://example.com/a?y=2"
+	recY.URLRaw = rawText("http://example.com/a?y=2")
 
 	idX, merged, err := InsertOrMergeRequest(db, runID, "import", recX, "raw/x.txt")
 	if err != nil {
@@ -136,10 +141,10 @@ func TestInsertOrMergeRequestKeepsDistinctBodies(t *testing.T) {
 	}
 	recA := httpreq.Record{
 		Method: "POST", Scheme: "http", HostKey: "example.com", Path: "/login",
-		URLRaw: "http://example.com/login", ReqHeaders: "Host: example.com\n", ReqBody: []byte("user=alice"),
+		URLRaw: rawText("http://example.com/login"), ReqHeaders: rawText("Host: example.com\n"), ReqBody: rawText("user=alice"),
 	}
 	recB := recA
-	recB.ReqBody = []byte("user=bob")
+	recB.ReqBody = rawText("user=bob")
 
 	idA, _, err := InsertOrMergeRequest(db, runID, "import", recA, "raw/a.txt")
 	if err != nil {
@@ -172,10 +177,10 @@ func TestInsertOrMergeRequestMergesReorderedQuery(t *testing.T) {
 	}
 	recAB := httpreq.Record{
 		Method: "GET", Scheme: "http", HostKey: "example.com", Path: "/a",
-		QueryKeys: "a,b", URLRaw: "http://example.com/a?a=1&b=2",
+		QueryKeys: "a,b", URLRaw: rawText("http://example.com/a?a=1&b=2"),
 	}
 	recBA := recAB
-	recBA.URLRaw = "http://example.com/a?b=2&a=1"
+	recBA.URLRaw = rawText("http://example.com/a?b=2&a=1")
 
 	idAB, merged, err := InsertOrMergeRequest(db, runID, "import", recAB, "raw/ab.txt")
 	if err != nil {
@@ -214,9 +219,9 @@ func TestInsertOrMergeRequestKeepsResponseEvidenceWhenObservationHasNone(t *test
 	}
 	withResp := httpreq.Record{
 		Method: "GET", Scheme: "http", HostKey: "example.com", Path: "/a",
-		URLRaw:     "http://example.com/a",
-		ReqHeaders: "Host: example.com\n",
-		RespStatus: 200, RespHeaders: "Content-Type: text/plain\n", RespBody: []byte("ok"),
+		URLRaw:     rawText("http://example.com/a"),
+		ReqHeaders: rawText("Host: example.com\n"),
+		RespStatus: 200, RespHeaders: rawText("Content-Type: text/plain\n"), RespBody: rawText("ok"),
 	}
 	id, merged, err := InsertOrMergeRequest(db, runID, "import", withResp, "raw/1")
 	if err != nil {
@@ -232,8 +237,8 @@ func TestInsertOrMergeRequestKeepsResponseEvidenceWhenObservationHasNone(t *test
 
 	noResp := withResp
 	noResp.RespStatus = 0
-	noResp.RespHeaders = ""
-	noResp.RespBody = nil
+	noResp.RespHeaders = httpreq.Raw{}
+	noResp.RespBody = httpreq.Raw{}
 	id2, merged, err := InsertOrMergeRequest(db, runID, "import", noResp, "raw/2")
 	if err != nil {
 		t.Fatalf("insert without response: %v", err)
@@ -273,24 +278,75 @@ func TestInsertOrMergeRequestKeepsResponseEvidenceWhenObservationHasNone(t *test
 	}
 }
 
-// TestInsertOrMergeRequestHeadersOnlyCountsAsResponse 钉住"带响应"判据的第三项：
-// status 为 0、响应体为 nil，但带着非空响应头，仍算一条响应证据，四列一起刷新。
-// 这一条与上一条互为反面，判据只要退化成"只看 resp_status"就会有一条红。
-func TestInsertOrMergeRequestHeadersOnlyCountsAsResponse(t *testing.T) {
+// responseFixture 造一对记录：第一次观测带完整响应证据，第二次观测只带 tc 指定的那一列。
+// 三个"只带一列"的测试共用它，于是"哪一列没被守住"在断言里一眼能看出来。
+func responseFixture(t *testing.T) (first httpreq.Record) {
+	t.Helper()
+	return httpreq.Record{
+		Method: "GET", Scheme: "http", HostKey: "example.com", Path: "/a",
+		URLRaw:     rawText("http://example.com/a"),
+		RespStatus: 200, RespHeaders: rawText("Content-Type: text/plain\n"), RespBody: rawText("ok"),
+	}
+}
+
+// TestInsertOrMergeRequestStatusOnlyRefreshesStatusOnly 是 Finding 3 的第一个"每列各测一次"：
+// 后到的观测只带了状态（500），没有响应头、没有响应体。它必须**只**刷新状态，把已抓到的
+// 响应头与响应体原样留着。
+//
+// 这一条与 HeadersOnly / BodyOnly 两条互为反面：判据只要退化成"三选一成立就四列一起换"
+// （也就是原来那种组谓词），去掉这里任何一个守卫都会有一条红。
+func TestInsertOrMergeRequestStatusOnlyRefreshesStatusOnly(t *testing.T) {
 	db := openTestDB(t)
 	runID, err := EnsureRun(db, "url", "http://example.com")
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	first := httpreq.Record{
-		Method: "GET", Scheme: "http", HostKey: "example.com", Path: "/a",
-		URLRaw:     "http://example.com/a",
-		RespStatus: 200, RespHeaders: "Content-Type: text/plain\n", RespBody: []byte("ok"),
+	first := responseFixture(t)
+	second := first
+	second.RespStatus = 500
+	second.RespHeaders = httpreq.Raw{}
+	second.RespBody = httpreq.Raw{}
+
+	id, _, err := InsertOrMergeRequest(db, runID, "import", first, "raw/1")
+	if err != nil {
+		t.Fatalf("insert first: %v", err)
 	}
+	id2, merged, err := InsertOrMergeRequest(db, runID, "import", second, "raw/2")
+	if err != nil {
+		t.Fatalf("insert status-only: %v", err)
+	}
+	if !merged || id2 != id {
+		t.Fatalf("same request must merge into id %d, got id %d (merged=%v)", id, id2, merged)
+	}
+
+	status, headers, body, rawRef := readResponseEvidence(t, db, id)
+	if status != 500 {
+		t.Fatalf("resp_status = %d, want 500 (this observation did carry a status)", status)
+	}
+	if headers != "Content-Type: text/plain\n" {
+		t.Fatalf("resp_headers = %q, want the captured block: a status-only observation must not blank it", headers)
+	}
+	if !body.Valid || body.String != "ok" {
+		t.Fatalf("resp_body = %v, want \"ok\": a status-only observation must not blank it", body)
+	}
+	if rawRef != "raw/2" {
+		t.Fatalf("raw_ref = %q, want \"raw/2\" (the packet that contributed the newest response evidence)", rawRef)
+	}
+}
+
+// TestInsertOrMergeRequestHeadersOnlyRefreshesHeadersOnly 是 Finding 3 的第二个"每列各测一次"：
+// 后到的观测只带了响应头。状态与响应体必须原样保留。
+func TestInsertOrMergeRequestHeadersOnlyRefreshesHeadersOnly(t *testing.T) {
+	db := openTestDB(t)
+	runID, err := EnsureRun(db, "url", "http://example.com")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	first := responseFixture(t)
 	second := first
 	second.RespStatus = 0
-	second.RespHeaders = "X-Debug: 1\n"
-	second.RespBody = nil
+	second.RespHeaders = rawText("X-Debug: 1\n")
+	second.RespBody = httpreq.Raw{}
 
 	id, _, err := InsertOrMergeRequest(db, runID, "import", first, "raw/1")
 	if err != nil {
@@ -304,59 +360,190 @@ func TestInsertOrMergeRequestHeadersOnlyCountsAsResponse(t *testing.T) {
 		t.Fatalf("same request must merge into id %d, got id %d (merged=%v)", id, id2, merged)
 	}
 
-	var status int
-	var respHeaders, rawRef string
-	var respBody sql.NullString
-	if err := db.QueryRow(`SELECT resp_status, resp_headers, resp_body, raw_ref FROM request WHERE id=?`, id).
-		Scan(&status, &respHeaders, &respBody, &rawRef); err != nil {
-		t.Fatalf("query merged row: %v", err)
+	status, headers, body, rawRef := readResponseEvidence(t, db, id)
+	if headers != "X-Debug: 1\n" {
+		t.Fatalf("resp_headers = %q, want \"X-Debug: 1\\n\" (this observation did carry headers)", headers)
 	}
-	if respHeaders != "X-Debug: 1\n" {
-		t.Fatalf("resp_headers = %q, want \"X-Debug: 1\\n\" (non-empty headers make it a response)", respHeaders)
+	if status != 200 {
+		t.Fatalf("resp_status = %d, want 200: a headers-only observation must not zero the captured status", status)
 	}
-	if status != 0 {
-		t.Fatalf("resp_status = %d, want 0 (the refreshing observation's status)", status)
-	}
-	if respBody.Valid {
-		t.Fatalf("resp_body = %q, want NULL (the refreshing observation carried no body)", respBody.String)
+	if !body.Valid || body.String != "ok" {
+		t.Fatalf("resp_body = %v, want \"ok\": a headers-only observation must not blank it", body)
 	}
 	if rawRef != "raw/3" {
 		t.Fatalf("raw_ref = %q, want \"raw/3\"", rawRef)
 	}
 }
 
-// TestInsertOrMergeRequestRejectsNonAbsoluteURL 覆盖退化 URLRaw：空串与相对路径都能被
-// url.Parse 接受，但它们的规范 URL 会退化，若放行则所有这类记录共用一个 dedup_key、
-// 被静默并成一条。必须报错，且一行都不许写进去。
-func TestInsertOrMergeRequestRejectsNonAbsoluteURL(t *testing.T) {
-	for _, tc := range []struct {
+// TestInsertOrMergeRequestBodyOnlyRefreshesBodyOnly 是 Finding 3 的第三个"每列各测一次"：
+// 后到的观测只带了响应体。状态与响应头必须原样保留。
+//
+// 体部的"有东西要说"判据是 IS NOT NULL，所以它同时覆盖了第三种判据：抓到一个**空**体部
+// （零长 BLOB）也算"有"，也允许把旧的体部换成空——那是"抓到了，就是空的"。
+func TestInsertOrMergeRequestBodyOnlyRefreshesBodyOnly(t *testing.T) {
+	db := openTestDB(t)
+	runID, err := EnsureRun(db, "url", "http://example.com")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	first := responseFixture(t)
+	second := first
+	second.RespStatus = 0
+	second.RespHeaders = httpreq.Raw{}
+	second.RespBody = rawText("")
+
+	id, _, err := InsertOrMergeRequest(db, runID, "import", first, "raw/1")
+	if err != nil {
+		t.Fatalf("insert first: %v", err)
+	}
+	id2, merged, err := InsertOrMergeRequest(db, runID, "import", second, "raw/4")
+	if err != nil {
+		t.Fatalf("insert body-only: %v", err)
+	}
+	if !merged || id2 != id {
+		t.Fatalf("same request must merge into id %d, got id %d (merged=%v)", id, id2, merged)
+	}
+
+	status, headers, body, rawRef := readResponseEvidence(t, db, id)
+	if !body.Valid || body.String != "" {
+		t.Fatalf("resp_body = %v, want an empty (captured) body", body)
+	}
+	if status != 200 {
+		t.Fatalf("resp_status = %d, want 200: a body-only observation must not zero it", status)
+	}
+	if headers != "Content-Type: text/plain\n" {
+		t.Fatalf("resp_headers = %q, want the captured block: a body-only observation must not blank it", headers)
+	}
+	if rawRef != "raw/4" {
+		t.Fatalf("raw_ref = %q, want \"raw/4\"", rawRef)
+	}
+}
+
+// readResponseEvidence 读回一行的响应证据四列，压缩掉每个用例里重复的 Scan。
+func readResponseEvidence(t *testing.T, db *sql.DB, id int64) (status int, headers string, body sql.NullString, rawRef string) {
+	t.Helper()
+	if err := db.QueryRow(`SELECT resp_status, resp_headers, resp_body, raw_ref FROM request WHERE id=?`, id).
+		Scan(&status, &headers, &body, &rawRef); err != nil {
+		t.Fatalf("query response evidence: %v", err)
+	}
+	return status, headers, body, rawRef
+}
+
+// capturedRecord 返回一条真实的抓包记录作为各坏证据用例的基底：用例只改一处，
+// 于是"是这个守卫拦住的"不会与别的字段有关。
+func capturedRecord(t *testing.T) httpreq.Record {
+	t.Helper()
+	rec, err := httpreq.ParseRaw("GET https://example.com/a HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	if err != nil {
+		t.Fatalf("parse fixture: %v", err)
+	}
+	return rec
+}
+
+// TestInsertOrMergeRequestRejectsBadEvidence 逐个钉住写路径的守卫。
+//
+// 类型（httpreq.Raw）让"重新渲染的值"写不成证据，但类型管不了三件事：越界的边界、
+// 空派生字段（空 scheme/host 会让规范 URL 退化成 "://?"，所有记录共用一个 dedup 键）、
+// 以及不像 target 的 url_raw。这三件都在这里显式失败，且一行都不许写进去。
+func TestInsertOrMergeRequestRejectsBadEvidence(t *testing.T) {
+	cases := []struct {
 		name   string
-		urlRaw string
+		mutate func(rec *httpreq.Record)
+		want   string
 	}{
-		{"empty", ""},
-		{"relative_path", "a/b?x=1"},
-	} {
+		{
+			name:   "empty url_raw",
+			mutate: func(rec *httpreq.Record) { rec.URLRaw = httpreq.Raw{} },
+			want:   "neither an origin-form request-target nor an absolute URL",
+		},
+		{
+			name:   "relative url_raw",
+			mutate: func(rec *httpreq.Record) { rec.URLRaw = rawText("a/b?x=1") },
+			want:   "neither an origin-form request-target nor an absolute URL",
+		},
+		{
+			name:   "scheme not derived",
+			mutate: func(rec *httpreq.Record) { rec.Scheme = "" },
+			want:   "needs a derived scheme and host_key",
+		},
+		{
+			name:   "host_key not derived",
+			mutate: func(rec *httpreq.Record) { rec.HostKey = "" },
+			want:   "needs a derived scheme and host_key",
+		},
+		{
+			name: "request body is not a slice of its input",
+			mutate: func(rec *httpreq.Record) {
+				rec.ReqBody = httpreq.Slice([]byte("ab"), 0, 3) // 越界：不可能来自任何输入
+			},
+			want: "store: req_body is not a slice of the input it was parsed from",
+		},
+		{
+			name: "response body is not a slice of its input",
+			mutate: func(rec *httpreq.Record) {
+				rec.RespBody = httpreq.Slice([]byte("ab"), 2, 1) // 颠倒的边界
+			},
+			want: "store: resp_body is not a slice of the input it was parsed from",
+		},
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			db := openTestDB(t)
 			runID, err := EnsureRun(db, "url", "http://example.com")
 			if err != nil {
 				t.Fatalf("run: %v", err)
 			}
-			rec := httpreq.Record{Method: "GET", Path: "/a", URLRaw: tc.urlRaw}
+			rec := capturedRecord(t)
+			tc.mutate(&rec)
 			_, merged, err := InsertOrMergeRequest(db, runID, "import", rec, "raw/x")
 			if err == nil {
-				t.Fatalf("url_raw %q accepted; a degenerate URL must be an error, not a shared dedup key", tc.urlRaw)
+				t.Fatalf("the record was accepted; this must be an explicit error, not a stored row")
 			}
-			if !strings.Contains(err.Error(), "url_raw must be absolute") {
-				t.Fatalf("error must say the URL must be absolute, got: %v", err)
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q must contain %q", err, tc.want)
 			}
 			if merged {
 				t.Fatalf("rejected insert must not report a merge, got merged=true")
 			}
 			if n := readCount(t, db, "SELECT COUNT(*) FROM request WHERE run_id=?", runID); n != 0 {
-				t.Fatalf("rows for run = %d, want 0 (nothing may be stored for a rejected URL)", n)
+				t.Fatalf("rows for run = %d, want 0 (nothing may be stored for a rejected record)", n)
 			}
 		})
+	}
+}
+
+// TestInsertOrMergeRequestRefusesARerenderedURLRaw 是 Finding 6.2：写路径的拒绝**真的会响**。
+//
+// 这里重建的正是原来的缺陷：把 url_raw 换成 `"http://" + Host + RequestURI()`（旧 site，
+// internal/httpreq/parse.go 曾用它）——内容"看起来对"、scheme 却与抓到的不同。它落在
+// request_line 之外，所以落库口直接拒绝，而不是等对比证据的人发现。
+//
+// 这一条与 TestEvidenceRoundTrip 是两层：类型让重渲染写不出来，这一层让"绕过类型造一个
+// 缓冲区"也落不了库，round-trip 属性测试则保证真写进去的字节与输入一致。
+func TestInsertOrMergeRequestRefusesARerenderedURLRaw(t *testing.T) {
+	db := openTestDB(t)
+	runID, err := EnsureRun(db, "url", "http://example.com")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	rec := capturedRecord(t)
+	if rec.URLRaw.String() != "https://example.com/a" {
+		t.Fatalf("fixture url_raw = %q, want the captured target", rec.URLRaw.String())
+	}
+	rec.URLRaw = rawText("http://example.com/a") // 旧 site 的重建值：scheme 被常量覆盖
+
+	_, merged, err := InsertOrMergeRequest(db, runID, "import", rec, "raw/rerendered")
+	if err == nil {
+		t.Fatal("a re-rendered url_raw was accepted: write-path validation is not firing")
+	}
+	if !strings.Contains(err.Error(), "store: url_raw") || !strings.Contains(err.Error(), "is not a slice of request_line") {
+		t.Fatalf("the refusal must name url_raw and the request line, got: %v", err)
+	}
+	if merged {
+		t.Fatal("rejected insert must not report a merge")
+	}
+	if n := readCount(t, db, "SELECT COUNT(*) FROM request WHERE run_id=?", runID); n != 0 {
+		t.Fatalf("rows for run = %d, want 0", n)
 	}
 }
 
@@ -375,16 +562,16 @@ func TestInsertOrMergeRequestRefreshesResponseOnMerge(t *testing.T) {
 	}
 	first := httpreq.Record{
 		Method: "POST", Scheme: "http", HostKey: "example.com", Path: "/login",
-		URLRaw:     "http://example.com/login",
-		ReqHeaders: "Host: example.com\nCookie: sid=1\n",
-		ReqBody:    []byte("user=alice"), RespStatus: 200,
-		RespHeaders: "Content-Type: text/html\n", RespBody: []byte("v1"),
+		URLRaw:     rawText("http://example.com/login"),
+		ReqHeaders: rawText("Host: example.com\nCookie: sid=1\n"),
+		ReqBody:    rawText("user=alice"), RespStatus: 200,
+		RespHeaders: rawText("Content-Type: text/html\n"), RespBody: rawText("v1"),
 	}
 	second := first
-	second.ReqHeaders = "Host: example.com\nCookie: sid=2\n"
+	second.ReqHeaders = rawText("Host: example.com\nCookie: sid=2\n")
 	second.RespStatus = 500
-	second.RespHeaders = "Content-Type: text/plain\n"
-	second.RespBody = []byte("v2")
+	second.RespHeaders = rawText("Content-Type: text/plain\n")
+	second.RespBody = rawText("v2")
 
 	id, merged, err := InsertOrMergeRequest(db, runID, "import", first, "raw/1.txt")
 	if err != nil {
@@ -424,14 +611,14 @@ func TestInsertOrMergeRequestRefreshesResponseOnMerge(t *testing.T) {
 	if rawRef != "raw/2.txt" {
 		t.Fatalf("raw_ref = %q, want \"raw/2.txt\"", rawRef)
 	}
-	if reqHeaders != first.ReqHeaders {
-		t.Fatalf("req_headers = %q, want the first observation %q", reqHeaders, first.ReqHeaders)
+	if reqHeaders != first.ReqHeaders.String() {
+		t.Fatalf("req_headers = %q, want the first observation %q", reqHeaders, first.ReqHeaders.String())
 	}
-	if reqBody != string(first.ReqBody) {
-		t.Fatalf("req_body = %q, want the first observation %q", reqBody, first.ReqBody)
+	if reqBody != first.ReqBody.String() {
+		t.Fatalf("req_body = %q, want the first observation %q", reqBody, first.ReqBody.String())
 	}
-	if urlRaw != first.URLRaw {
-		t.Fatalf("url_raw = %q, want the first observation %q", urlRaw, first.URLRaw)
+	if urlRaw != first.URLRaw.String() {
+		t.Fatalf("url_raw = %q, want the first observation %q", urlRaw, first.URLRaw.String())
 	}
 	if firstSeenNow != firstSeen {
 		t.Fatalf("first_seen changed on merge: %q -> %q", firstSeen, firstSeenNow)

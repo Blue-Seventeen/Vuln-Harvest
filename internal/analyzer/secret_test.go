@@ -7,6 +7,9 @@ import (
 	"github.com/Blue-Seventeen/vuln-harvest/internal/httpreq"
 )
 
+// rawText 把夹具里的字面字节包成证据：夹具本身就是"抓到的字节"（见 httpreq/evidence.go）。
+func rawText(s string) httpreq.Raw { return httpreq.Slice([]byte(s), 0, len(s)) }
+
 // TestSecretAnalyzerDetectsPrivateKey 是计划里的第一条测试：响应体里有私钥块就必须报，
 // 并且 Analyzer 名与 Severity 是契约的一部分（Task 7 的列表、Task 8 的报告都按它们展示）。
 // 追加的断言是"结论里不许出现密钥原文"：Detail 会把 finding 写进报告与被导出的库，
@@ -14,7 +17,7 @@ import (
 func TestSecretAnalyzerDetectsPrivateKey(t *testing.T) {
 	a := NewSecretAnalyzer()
 	rec := httpreq.Record{
-		RespBody: []byte("-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n"),
+		RespBody: rawText("-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n"),
 	}
 	got := a.Analyze(rec)
 	if len(got) == 0 {
@@ -34,7 +37,7 @@ func TestSecretAnalyzerDetectsPrivateKey(t *testing.T) {
 // TestSecretAnalyzerIgnoresCleanResponse 是计划里的第二条测试：干净的响应不能报。
 func TestSecretAnalyzerIgnoresCleanResponse(t *testing.T) {
 	a := NewSecretAnalyzer()
-	if got := a.Analyze(httpreq.Record{RespBody: []byte("<html>hello</html>")}); len(got) != 0 {
+	if got := a.Analyze(httpreq.Record{RespBody: rawText("<html>hello</html>")}); len(got) != 0 {
 		t.Fatalf("want no result, got %+v", got)
 	}
 }
@@ -44,8 +47,8 @@ func TestSecretAnalyzerIgnoresCleanResponse(t *testing.T) {
 func TestSecretAnalyzerScansRequestHeaders(t *testing.T) {
 	a := NewSecretAnalyzer()
 	rec := httpreq.Record{
-		ReqHeaders: "Host: example.com\nX-Debug-Password: hunter2hunter2\n",
-		RespBody:   []byte("<html>hello</html>"),
+		ReqHeaders: rawText("Host: example.com\nX-Debug-Password: hunter2hunter2\n"),
+		RespBody:   rawText("<html>hello</html>"),
 	}
 	got := a.Analyze(rec)
 	if len(got) != 1 {
@@ -69,9 +72,9 @@ func TestSecretAnalyzerScansRequestHeaders(t *testing.T) {
 func TestSecretAnalyzerIgnoresRequestBody(t *testing.T) {
 	a := NewSecretAnalyzer()
 	rec := httpreq.Record{
-		ReqHeaders: "Host: example.com\nContent-Type: application/x-www-form-urlencoded\n",
-		ReqBody:    []byte("user=alice&password=hunter2hunter2"),
-		RespBody:   []byte("<html>login failed</html>"),
+		ReqHeaders: rawText("Host: example.com\nContent-Type: application/x-www-form-urlencoded\n"),
+		ReqBody:    rawText("user=alice&password=hunter2hunter2"),
+		RespBody:   rawText("<html>login failed</html>"),
 	}
 	if got := a.Analyze(rec); len(got) != 0 {
 		t.Fatalf("request body must not be scanned, got %+v", got)
@@ -84,7 +87,7 @@ func TestSecretAnalyzerIgnoresRequestBody(t *testing.T) {
 func TestSecretAnalyzerReportsEachRuleInFixedOrder(t *testing.T) {
 	a := NewSecretAnalyzer()
 	rec := httpreq.Record{
-		RespBody: []byte("-----BEGIN OPENSSH PRIVATE KEY-----\nb3Bl...\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\n"),
+		RespBody: rawText("-----BEGIN OPENSSH PRIVATE KEY-----\nb3Bl...\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\n"),
 	}
 	got := a.Analyze(rec)
 	if len(got) != 2 {

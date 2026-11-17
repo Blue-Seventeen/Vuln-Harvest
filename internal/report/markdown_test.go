@@ -63,7 +63,11 @@ func insertRawRequest(t *testing.T, db *sql.DB, host, path string) int64 {
 // addRequest 往 fixture 的 run 里再加一条请求（资产表按 host_key 分组，两个主机才看得出排序）。
 func addRequest(t *testing.T, db *sql.DB, host, path string) {
 	t.Helper()
-	rec := httpreq.Record{Method: "GET", Scheme: "http", HostKey: host, Path: path, URLRaw: "http://" + host + path}
+	target := "http://" + host + path
+	rec := httpreq.Record{
+		Method: "GET", Scheme: "http", HostKey: host, Path: path,
+		URLRaw: httpreq.Slice([]byte(target), 0, len(target)),
+	}
 	if _, _, err := store.InsertOrMergeRequest(db, fixtureRunID, "import", rec, "inline"); err != nil {
 		t.Fatalf("insert request %s%s: %v", host, path, err)
 	}

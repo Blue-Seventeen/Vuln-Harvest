@@ -48,12 +48,15 @@ func seedRun(t *testing.T, db *sql.DB, seedValue string) int64 {
 	return id
 }
 
-// seedRequest 走生产的落库路径写一条请求（去重键、绝对 URL 校验都参与）。
+// rawText 把夹具里的字面字节包成证据：夹具本身就是"抓到的字节"（见 httpreq/evidence.go）。
+func rawText(s string) httpreq.Raw { return httpreq.Slice([]byte(s), 0, len(s)) }
+
+// seedRequest 走生产的落库路径写一条请求（去重键、证据校验都参与）。
 func seedRequest(t *testing.T, db *sql.DB, runID int64, host, path string) int64 {
 	t.Helper()
 	rec := httpreq.Record{
 		Method: "GET", Scheme: "http", HostKey: host, Path: path,
-		URLRaw: "http://" + host + path,
+		URLRaw: rawText("http://" + host + path),
 	}
 	id, _, err := store.InsertOrMergeRequest(db, runID, "import", rec, "inline")
 	if err != nil {

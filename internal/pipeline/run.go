@@ -145,22 +145,42 @@ func safeAnalyze(a analyzer.Analyzer, rec httpreq.Record) (out []analyzer.Result
 
 // loadRecord 取一条请求的全部证据列，外加它所属的 run_id。
 //
-// resp_body/req_body 在库里是可空 BLOB，扫进 []byte 时 NULL 会得到 nil：
-// pipeline 只需要"能交给分析器的字节"，nil 与 []byte{} 的区别（是否抓到过响应体）
-// 由 store 的合并语义负责，这里不额外区分。
+// **这个函数拿不到原始输入缓冲区**：库里只有几段各自独立的字节列，没有它们曾经指向的整包。
+// 所以它用 httpreq.RawFromColumn 把每一列包成 Raw——那只是"把库里的值搬进 Record"，
+// 不构成"这段证据来自输入"的证明。也正因如此，**把证据写进库的那一侧必须自己校验**
+// （store.InsertOrMergeRequest 校验每个字段是不是合法区间、url_raw 是否落在 request_line
+// 之内）；读路径不重复那套校验，它只是搬运工。
+//
+// resp_body/req_body 在库里是可空 BLOB，扫进 []byte 时 NULL 会得到 nil：pipeline 只需要
+// "能交给分析器的字节"，nil 与 []byte{} 的区别（是否抓到过响应体）由 store 的合并语义负责，
+// 这里不额外区分。
 func loadRecord(db *sql.DB, id int64) (httpreq.Record, int64, error) {
 	var (
-		rec   httpreq.Record
-		runID int64
+		rec            httpreq.Record
+		runID          int64
+		schemeCaptured int
+		urlRaw         []byte
+		requestLine    []byte
+		reqHeaders     []byte
+		reqBody        []byte
+		respHeaders    []byte
+		respBody       []byte
 	)
 	err := db.QueryRow(
-		`SELECT run_id, method, scheme, host_key, path, query_keys, url_raw,
-		        req_headers, req_body, resp_status, resp_headers, resp_body
+		`SELECT run_id, method, scheme, scheme_captured, host_key, path, query_keys,
+		        url_raw, request_line, req_headers, req_body, resp_status, resp_headers, resp_body
 		 FROM request WHERE id=?`, id,
-	).Scan(&runID, &rec.Method, &rec.Scheme, &rec.HostKey, &rec.Path, &rec.QueryKeys, &rec.URLRaw,
-		&rec.ReqHeaders, &rec.ReqBody, &rec.RespStatus, &rec.RespHeaders, &rec.RespBody)
+	).Scan(&runID, &rec.Method, &rec.Scheme, &schemeCaptured, &rec.HostKey, &rec.Path, &rec.QueryKeys,
+		&urlRaw, &requestLine, &reqHeaders, &reqBody, &rec.RespStatus, &respHeaders, &respBody)
 	if err != nil {
 		return httpreq.Record{}, 0, fmt.Errorf("load request %d: %w", id, err)
 	}
+	rec.SchemeCaptured = schemeCaptured != 0
+	rec.URLRaw = httpreq.RawFromColumn(urlRaw)
+	rec.RequestLine = httpreq.RawFromColumn(requestLine)
+	rec.ReqHeaders = httpreq.RawFromColumn(reqHeaders)
+	rec.ReqBody = httpreq.RawFromColumn(reqBody)
+	rec.RespHeaders = httpreq.RawFromColumn(respHeaders)
+	rec.RespBody = httpreq.RawFromColumn(respBody)
 	return rec, runID, nil
 }

@@ -4,7 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net/url"
+	"strings"
 	"time"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/httpreq"
@@ -65,93 +65,158 @@ func RunExists(db *sql.DB, runID int64) (bool, error) {
 	return true, nil
 }
 
-// InsertOrMergeRequest 把一条请求按 dedup_key 落库：首次观测插入，重复观测合并。
-//
-// 去重键由 httpreq.DedupKey(方法, 规范 URL, 请求体) 决定，其中规范 URL 必须由
-// url.Parse(rec.URLRaw) + httpreq.CanonicalURL 得到。不存在"用 Scheme/HostKey/Path
-// 拼一个规范 URL"的捷径：那样会丢掉 query，于是 /a?x=1 与 /a?y=2 算成同一个键、
-// 被静默合并成一条记录——T3 那轮 canonicalisation 的全部意义就此作废。
-// URLRaw 解析失败时返回错误而不是退回某种退化键：宁可这一次导入失败并说清原因，
-// 也不要把两条不同的目标悄悄并成一条。同样地，解析成功但不是绝对 URL（空串、相对路径）
-// 也报错：url.Parse 对这些输入不报错，它们的规范 URL 会退化（空串规范化为 "://?"），
-// 于是所有这类记录共用一个去重键、被静默并成一条。记录层的两个解析入口都保证给出
-// 带 scheme 与 host 的绝对 URL，所以这条守卫拦的只是调用方的错误。
-//
-// 插入与合并是同一条语句（INSERT ... ON CONFLICT(run_id, dedup_key) DO UPDATE ...
-// RETURNING），没有 SELECT-then-write 的检查/使用时间窗：两个调用方并发写同一个键时，
-// 后到的那条不会因为"先查后写"之间被别人插入而撞唯一索引失败。merged 由 RETURNING
-// 回来的 hit_count 判断（>1 即合并过），而不是由"查到了没有"推断。
+// upsertRequestSQL 落一条请求：首次观测插入，再次观测合并。
 //
 // 合并语义（合并 = 同一个请求又观测到一次）：
-//   - 保留首次观测的 first_seen、source 与 req_* 列（method/scheme/host_key/path/
-//     query_keys/url_raw/req_headers/req_body）：它们是"这个请求长什么样"的证据，
-//     不该被后来的观测改写成另一个样子；
+//   - 保留首次观测的 first_seen、source 与 req_* 列（method/scheme/scheme_captured/host_key/
+//     path/query_keys/url_raw/request_line/req_headers/req_body）：它们是"这个请求长什么样"
+//     的证据，不该被后来的观测改写成另一个样子；
 //   - hit_count 累加，last_seen 刷新为这次观测的时间；
-//   - 响应证据（resp_*）与它的 raw_ref **同进同出，且只在这一条观测真的带响应时才刷新**：
-//     判据是 resp_status <> 0、resp_headers 非空、resp_body 非 NULL 三者有其一。
-//     带响应时四列一起换成这次观测的值（最新的响应才是当前的事实）；不带响应时四列
-//     原样保留——否则一条只抓到请求、没抓到响应的观测会用 0/NULL 覆盖掉已知的响应，
-//     并把 raw_ref 指向一个没有响应的包，响应证据就被静默销毁了。
-//     存储的响应证据与它的 raw_ref 因此永远来自同一次观测，读的人不会拿到"status 来自
-//     A、raw_ref 指向 B"的错配。
-//
-// 请求头不参与去重键，所以同一个 POST 带着不同的 Cookie 仍算同一个请求、走合并路径；
-// 落库保留的是首次那份请求证据（见上一条），最新一次的响应则被记下。
+//   - 响应证据三列（resp_status / resp_headers / resp_body）**每列各带一个"我有没有东西
+//     要说"的谓词**：状态只在这次观测的状态非 0 时刷新，响应头只在这次观测的响应头非空时
+//     刷新，响应体只在这次观测的响应体非 NULL（= 抓到了）时刷新。**不是**三列共用一个组谓词。
+//     组谓词（"三选一成立就四列一起换"）会把 {status:200, headers:"", body:NULL} 这种
+//     "只拿到状态、没抓到体"的观测变成一次销毁：已存的响应头与响应体被换成 ”/NULL，而
+//     "没抓到体"与"没有体"从此不可区分——那是把证据抹掉，不是更新。
+//     分列谓词之后，一条后到的观测只会替换它真的带来的东西，其余原样保留。
+//   - raw_ref 跟着"这一列有东西要说"走：三列里有任何一列真的刷新了，raw_ref 才换成这次
+//     观测的包引用。于是 raw_ref 永远指向携带**当前**响应证据的那个包（存储的响应证据与
+//     它的 raw_ref 来自同一次观测，读的人不会拿到"status 来自 A、raw_ref 指向 B"的错配）。
 //
 // resp_body 的 NULL 与空 BLOB 是两种意思，判据依赖这个区别：nil 表示"这次没抓到响应体"
 // （不构成一条响应证据），[]byte{} 表示"抓到了，就是空的"（构成）。已实测 pinned 驱动
-// 把 nil []byte 绑成 NULL、把空 []byte 绑成零长 BLOB。
+// 把 nil []byte 绑成 NULL、把空 []byte 绑成零长 BLOB；httpreq.Raw 的零值与空切片正好对应
+// 这两者（见 httpreq/evidence.go）。
 //
-// 那条三选一的判据在 SQL 里写了四遍（SQL 没有局部变量可用），所以改一处必须改四处；
+// raw_ref 那个 CASE 在 SQL 里写了三遍（SQL 没有局部变量可用），所以改一处必须改三处；
 // CASE 的 ELSE 分支用不带前缀的列名——在 upsert 的 DO UPDATE 里它指**原行**，
 // 而 excluded. 前缀指"这次想插入的那一行"。
+//
+// 这套分列谓词之外还有一道机械守卫：schema_v1.sql 里的 request_evidence_never_cleared
+// 触发器。它的存在意义是当有人（包括将来的我）把这四个 CASE 合并回一个组谓词、或写成
+// 无条件刷新时，SQLite 自己报错而不是安静地抹掉证据。
+const upsertRequestSQL = `INSERT INTO request(run_id, source, method, scheme, scheme_captured,
+        host_key, path, query_keys, url_raw, request_line, req_headers, req_body,
+        resp_status, resp_headers, resp_body, dedup_key, hit_count, first_seen, last_seen, raw_ref)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)
+    ON CONFLICT(run_id, dedup_key) DO UPDATE SET
+        hit_count        = hit_count + 1,
+        last_seen        = excluded.last_seen,
+        raw_ref          = CASE WHEN excluded.resp_status <> 0
+                                 OR length(excluded.resp_headers) > 0
+                                 OR excluded.resp_body IS NOT NULL
+                            THEN excluded.raw_ref ELSE raw_ref END,
+        resp_status      = CASE WHEN excluded.resp_status <> 0
+                            THEN excluded.resp_status ELSE resp_status END,
+        resp_headers     = CASE WHEN length(excluded.resp_headers) > 0
+                            THEN excluded.resp_headers ELSE resp_headers END,
+        resp_body        = CASE WHEN excluded.resp_body IS NOT NULL
+                            THEN excluded.resp_body ELSE resp_body END
+    RETURNING id, hit_count`
+
+// InsertOrMergeRequest 把一条请求按 dedup_key 落库：首次观测插入，重复观测合并。
+//
+// # 去重键
+//
+// 键由 httpreq.DedupKey(方法, rec.URLNormalized(), 请求体) 决定。URLNormalized() 是**现算**的：
+// scheme + HostKey + url_raw 的路径段（逐字节，不解码、不重新转义）+ 规范化后的 query。
+// 路径段保持转义形态是承重的：用 url.Parse(u.Path) 那种解码形态会让 /a%2Fb ≡ /a/b、
+// /%61dmin ≡ /admin、/a%2f b ≡ /a%2Fb 三对不同的 request-target 共享一个键，后到的那条
+// 只剩 hit_count+1（T3 canonicalisation 的全部意义就此作废，而且对一个靠编码路径证明
+// WAF 绕过的工具，这是把证据合并掉的方向）。
+//
+// 不存在"用 Scheme/HostKey/Path 拼一个规范 URL"的捷径：那样会丢掉 query，于是 /a?x=1 与
+// /a?y=2 算成同一个键、被静默合并成一条记录。
+//
+// # 证据校验（写路径的把关）
+//
+// 证据字段是 httpreq.Raw，正常路径（ParseRaw/ParseCurl）交过来的只能是输入字节的切片，
+// 所以"重新渲染的值"在类型上就写不成证据。但类型管不了边界，也管不了"有人用别的缓冲区
+// 伪造一段 Raw"，所以这里逐个字段校验，失败就一行都不写：
+//   - 每个证据字段必须是某个缓冲区内的合法区间（否则无法保证它就是抓到的字节）；
+//   - scheme 与 host_key 必须已经派生（空值会让规范 URL 退化成 "://?"，所有记录共用一个键）；
+//   - url_raw 必须是 origin-form 的 target（以 "/" 开头）或 absolute URL（含 "://"），
+//     空串与相对路径都拒绝——它们的规范 URL 会退化，同样导致"所有这类记录并成一条"；
+//   - 有 request_line 时，url_raw 必须是 request_line 的一段连续子串。这一条正是把
+//     "url_raw 又变回 u.String() 的重建值"钉死在落库口上：重渲染出来的绝对 URL 不在
+//     原文请求行里，于是第一次导入就失败，而不是等到对比证据的人发现。
+//
+// # 并发
+//
+// 插入与合并是同一条语句（INSERT ... ON CONFLICT(run_id, dedup_key) DO UPDATE ... RETURNING），
+// 没有 SELECT-then-write 的检查/使用时间窗：两个调用方并发写同一个键时，后到的那条不会因为
+// "先查后写"之间被别人插入而撞唯一索引失败。merged 由 RETURNING 回来的 hit_count 判断
+// （>1 即合并过），而不是由"查到了没有"推断。
+//
+// 请求头不参与去重键，所以同一个 POST 带着不同的 Cookie 仍算同一个请求、走合并路径；
+// 落库保留的是首次那份请求证据（见 upsertRequestSQL），最新一次的响应则被记下。
 func InsertOrMergeRequest(db *sql.DB, runID int64, source string, rec httpreq.Record, rawRef string) (id int64, merged bool, err error) {
-	u, err := url.Parse(rec.URLRaw)
-	if err != nil {
-		return 0, false, fmt.Errorf("parse url_raw %q: %w", rec.URLRaw, err)
+	if err := validateEvidence(rec); err != nil {
+		return 0, false, err
 	}
-	if u.Scheme == "" || u.Host == "" {
-		return 0, false, fmt.Errorf("store: url_raw must be absolute, got %q", rec.URLRaw)
-	}
-	dedup := httpreq.DedupKey(rec.Method, httpreq.CanonicalURL(u), rec.ReqBody)
+	dedup := httpreq.DedupKey(rec.Method, rec.URLNormalized(), rec.ReqBody.Bytes())
 
 	ts := now()
 	var hitCount int
 	err = db.QueryRow(
-		`INSERT INTO request(run_id, source, method, scheme, host_key, path, query_keys, url_raw,
-		        req_headers, req_body, resp_status, resp_headers, resp_body,
-		        dedup_key, hit_count, first_seen, last_seen, raw_ref)
-		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)
-		 ON CONFLICT(run_id, dedup_key) DO UPDATE SET
-		     hit_count    = hit_count + 1,
-		     last_seen    = excluded.last_seen,
-		     raw_ref      = CASE WHEN
-		             excluded.resp_status <> 0
-		             OR length(excluded.resp_headers) > 0
-		             OR excluded.resp_body IS NOT NULL
-		         THEN excluded.raw_ref ELSE raw_ref END,
-		     resp_status  = CASE WHEN
-		             excluded.resp_status <> 0
-		             OR length(excluded.resp_headers) > 0
-		             OR excluded.resp_body IS NOT NULL
-		         THEN excluded.resp_status ELSE resp_status END,
-		     resp_headers = CASE WHEN
-		             excluded.resp_status <> 0
-		             OR length(excluded.resp_headers) > 0
-		             OR excluded.resp_body IS NOT NULL
-		         THEN excluded.resp_headers ELSE resp_headers END,
-		     resp_body    = CASE WHEN
-		             excluded.resp_status <> 0
-		             OR length(excluded.resp_headers) > 0
-		             OR excluded.resp_body IS NOT NULL
-		         THEN excluded.resp_body ELSE resp_body END
-		 RETURNING id, hit_count`,
-		runID, source, rec.Method, rec.Scheme, rec.HostKey, rec.Path, rec.QueryKeys, rec.URLRaw,
-		rec.ReqHeaders, rec.ReqBody, rec.RespStatus, rec.RespHeaders, rec.RespBody,
+		upsertRequestSQL,
+		runID, source, rec.Method, rec.Scheme, boolToInt(rec.SchemeCaptured),
+		rec.HostKey, rec.Path, rec.QueryKeys,
+		rec.URLRaw.String(), rec.RequestLine.String(),
+		rec.ReqHeaders.String(), rec.ReqBody.Bytes(),
+		rec.RespStatus, rec.RespHeaders.String(), rec.RespBody.Bytes(),
 		dedup, ts, ts, rawRef,
 	).Scan(&id, &hitCount)
 	if err != nil {
 		return 0, false, fmt.Errorf("insert or merge request: %w", err)
 	}
 	return id, hitCount > 1, nil
+}
+
+// validateEvidence 是落库前的证据守卫，返回的错误点名是哪一列不对。
+//
+// 每条错误都说"是哪个字段、为什么"：一句话里既要有列名（能立刻定位到调用方），也要说清
+// 判据（不是"非法"，而是"不是输入切片"/"不是 target"/"不在请求行里"）。
+func validateEvidence(rec httpreq.Record) error {
+	for _, f := range []struct {
+		column string
+		raw    httpreq.Raw
+	}{
+		{"url_raw", rec.URLRaw},
+		{"request_line", rec.RequestLine},
+		{"req_headers", rec.ReqHeaders},
+		{"req_body", rec.ReqBody},
+		{"resp_headers", rec.RespHeaders},
+		{"resp_body", rec.RespBody},
+	} {
+		if !f.raw.Valid() {
+			return fmt.Errorf("store: %s is not a slice of the input it was parsed from", f.column)
+		}
+	}
+
+	if rec.Scheme == "" || rec.HostKey == "" {
+		return fmt.Errorf("store: a request needs a derived scheme and host_key, got scheme=%q host_key=%q",
+			rec.Scheme, rec.HostKey)
+	}
+
+	target := rec.URLRaw.String()
+	if !httpreq.ExpressibleTarget(target) {
+		return fmt.Errorf("store: url_raw %q is neither an origin-form request-target nor an absolute URL", target)
+	}
+
+	// url_raw 与 request_line 必须互相一致：两者都取自同一段输入，target 就在请求行里。
+	// 重渲染出来的绝对 URL 不满足这一条（这也是它落不了库的机械原因）。
+	if line := rec.RequestLine.String(); line != "" && !strings.Contains(line, target) {
+		return fmt.Errorf("store: url_raw %q is not a slice of request_line %q it was parsed from", target, line)
+	}
+	return nil
+}
+
+// boolToInt 把布尔列值转成 SQLite 的 0/1，不用驱动对 bool 的隐式转换：
+// 显式绑定让"这个列里到底是什么"不必依赖驱动版本。
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

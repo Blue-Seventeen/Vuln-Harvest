@@ -37,7 +37,7 @@ func seedDataDir(t *testing.T) string {
 	}
 	rec := httpreq.Record{
 		Method: "GET", Scheme: "http", HostKey: "example.com", Path: "/a",
-		URLRaw: "http://example.com/a",
+		URLRaw: rawText("http://example.com/a"),
 	}
 	if _, _, err := store.InsertOrMergeRequest(db, runID, "import", rec, "inline"); err != nil {
 		db.Close()

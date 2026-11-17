@@ -39,6 +39,9 @@ func withDataDir(t *testing.T, dir string) {
 	t.Cleanup(func() { dataDirFn = orig })
 }
 
+// rawText 把夹具里的字面字节包成证据：夹具本身就是"抓到的字节"（见 httpreq/evidence.go）。
+func rawText(s string) httpreq.Raw { return httpreq.Slice([]byte(s), 0, len(s)) }
+
 // seedCLIDB 在 dir 里建一个"已经被 serve 用过"的库：runs 个 run，各带一条请求与一条 finding。
 func seedCLIDB(t *testing.T, dir string, runs int) string {
 	t.Helper()
@@ -62,8 +65,8 @@ func seedCLIDB(t *testing.T, dir string, runs int) string {
 			Scheme:  "http",
 			HostKey: "example.com",
 			Path:    fmt.Sprintf("/seed/%d", i),
-			URLRaw:  fmt.Sprintf("http://example.com/seed/%d", i),
-			ReqBody: []byte(strings.Repeat("s", 2048)),
+			URLRaw:  rawText(fmt.Sprintf("http://example.com/seed/%d", i)),
+			ReqBody: rawText(strings.Repeat("s", 2048)),
 		}
 		if _, _, err := store.InsertOrMergeRequest(db, runID, "import", rec, "inline"); err != nil {
 			db.Close()
