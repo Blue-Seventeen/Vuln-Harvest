@@ -385,6 +385,7 @@ details.panel > summary:hover { background: var(--surface-3); }
 
 /* ---------------------------------------------------------------- 报告页 */
 .report-frame { width: 100%; height: calc(100vh - 260px); min-height: 520px; border: 1px solid var(--line); border-radius: var(--radius); background: #fff; }
+.src-sep { color: var(--ink-faint); }
 .mcp-grid { display: grid; grid-template-columns: max-content 1fr; gap: var(--sp-1) var(--sp-3); font-size: var(--fs-sm); }
 .mcp-grid .mcp-key { color: var(--ink-faint); }
 .tool-list { display: flex; flex-wrap: wrap; gap: var(--sp-1); }

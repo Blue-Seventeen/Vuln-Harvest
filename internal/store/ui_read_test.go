@@ -364,3 +364,168 @@ func TestLocalTimeTextFoldsUTCIntoLocalTime(t *testing.T) {
 		t.Fatalf("LocalTimeText kept %q instead of returning the unparseable value", got)
 	}
 }
+
+// TestSeverityAndVerdictLabelsAreTheDisplayForm 钉住**唯一一份**中英映射。
+//
+// 库里的枚举是 High / suspected：MCP 的 JSON、severityRank 的排序权重、既有数据都靠它，所以它
+// 不动。变的是给人看的那一层——报告、发现列表、抽屉都读 SeverityLabel/VerdictLabel 算出来的
+// 字段。这条用例红了，说明"三处各写一份映射"那种分叉又回来了。
+func TestSeverityAndVerdictLabelsAreTheDisplayForm(t *testing.T) {
+	severities := []struct{ in, want string }{
+		{"Critical", "严重"},
+		{"High", "高危"},
+		{"Medium", "中危"},
+		{"Low", "低危"},
+		{"Info", "信息"},
+		{"high", "高危"},   // 大小写不影响
+		{" High ", "高危"}, // 首尾空白不影响
+		{"", "未知"},       // 空值不是"信息"
+		{"weird", "未知"},  // 认不出的档与 Unknown 同档
+		{"unknown", "未知"},
+	}
+	for _, c := range severities {
+		if got := SeverityLabel(c.in); got != c.want {
+			t.Errorf("SeverityLabel(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+	verdicts := []struct{ in, want string }{
+		{"suspected", "疑似"},
+		{"confirmed", "已确认"},
+		{"false_positive", "误报"},
+		{"Suspected", "疑似"},
+		{"", "未知"},
+		// 判定值是一个开放集合：认不出的写法原样返回（不折成"未知"把它藏起来）。
+		{"deferred", "deferred"},
+	}
+	for _, c := range verdicts {
+		if got := VerdictLabel(c.in); got != c.want {
+			t.Errorf("VerdictLabel(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+// TestFindingsCarryBothTheEnumAndTheLabel 确认两个 loader 真的把标签带出来了（只测纯函数不够：
+// 页面与报告读的是 JSON 里的 severity_label / verdict_label）。
+//
+// 两条路径各测一次：整批清单（LoadFindings）与单条请求（LoadFindingsOfRequest）——它们共用
+// decorateFinding，这条用例钉住"共用"这件事仍然成立。
+func TestFindingsCarryBothTheEnumAndTheLabel(t *testing.T) {
+	db := openTestDB(t)
+	runID, err := EnsureRun(db, "session", "seed")
+	if err != nil {
+		t.Fatalf("ensure run: %v", err)
+	}
+	reqID := insertOn(t, db, runID, "h.example", "/a")
+	if _, err := db.Exec(`INSERT INTO finding(run_id, request_id, analyzer, title, verdict, confidence, severity, detail, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`, runID, reqID, "secret", "标题", "suspected", 60, "High", "命中规则：私钥块",
+		"2026-11-17T09:00:00Z", "2026-11-17T09:00:00Z"); err != nil {
+		t.Fatalf("insert finding: %v", err)
+	}
+
+	batch, err := LoadFindings(db, runID)
+	if err != nil {
+		t.Fatalf("LoadFindings: %v", err)
+	}
+	if len(batch) != 1 {
+		t.Fatalf("LoadFindings returned %d rows, want 1", len(batch))
+	}
+	if batch[0].Severity != "High" || batch[0].SeverityLabel != "高危" {
+		t.Errorf("batch row = severity %q / label %q, want High / 高危", batch[0].Severity, batch[0].SeverityLabel)
+	}
+	if batch[0].Verdict != "suspected" || batch[0].VerdictLabel != "疑似" {
+		t.Errorf("batch row = verdict %q / label %q, want suspected / 疑似", batch[0].Verdict, batch[0].VerdictLabel)
+	}
+
+	single, err := LoadFindingsOfRequest(db, reqID)
+	if err != nil {
+		t.Fatalf("LoadFindingsOfRequest: %v", err)
+	}
+	if len(single) != 1 || single[0].SeverityLabel != "高危" || single[0].VerdictLabel != "疑似" {
+		t.Fatalf("the drawer path disagrees with the batch path: %+v", single)
+	}
+}
+
+// TestLoadRunStatsCountsTheBatch 是报告头那五个数字的数据契约。
+//
+// 报告头不再印 run 上的 seed_kind/seed_value/status（那三列没有写入者），改成算出来的事实。
+// 这条用例逐项钉住"算什么"：请求数、主机数、发现数、时间范围（库里 UTC + 本地显示）、
+// 严重度分布（降序、带中文标签）。
+func TestLoadRunStatsCountsTheBatch(t *testing.T) {
+	db := openTestDB(t)
+	runID, err := EnsureRun(db, "session", "seed")
+	if err != nil {
+		t.Fatalf("ensure run: %v", err)
+	}
+	first := insertOn(t, db, runID, "a.example", "/x")
+	second := insertOn(t, db, runID, "b.example", "/y")
+	if _, err := db.Exec(`UPDATE request SET first_seen=?, last_seen=? WHERE id=?`,
+		"2026-11-17T09:22:15Z", "2026-11-17T09:22:40Z", first); err != nil {
+		t.Fatalf("set times: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE request SET first_seen=?, last_seen=? WHERE id=?`,
+		"2026-11-17T09:22:40Z", "2026-11-17T10:05:00Z", second); err != nil {
+		t.Fatalf("set times: %v", err)
+	}
+
+	for _, f := range []struct{ sev, title string }{{"High", "a"}, {"High", "b"}, {"Low", "c"}} {
+		if _, err := db.Exec(`INSERT INTO finding(run_id, request_id, analyzer, title, verdict, confidence, severity, detail, created_at, updated_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?)`, runID, first, "secret", f.title, "suspected", 60, f.sev, "",
+			"2026-11-17T09:00:00Z", "2026-11-17T09:00:00Z"); err != nil {
+			t.Fatalf("insert finding: %v", err)
+		}
+	}
+
+	stats, err := LoadRunStats(db, runID)
+	if err != nil {
+		t.Fatalf("LoadRunStats: %v", err)
+	}
+	if stats.Requests != 2 || stats.Hosts != 2 || stats.Findings != 3 {
+		t.Fatalf("stats = %d requests / %d hosts / %d findings, want 2/2/3",
+			stats.Requests, stats.Hosts, stats.Findings)
+	}
+	if stats.FirstSeen != "2026-11-17T09:22:15Z" || stats.LastSeen != "2026-11-17T10:05:00Z" {
+		t.Fatalf("time range = %q ~ %q, want the earliest first_seen and the latest last_seen",
+			stats.FirstSeen, stats.LastSeen)
+	}
+	if stats.FirstSeenText != LocalTimeText("2026-11-17T09:22:15Z") {
+		t.Fatalf("FirstSeenText = %q, want the local form of the stored instant", stats.FirstSeenText)
+	}
+	if len(stats.Severities) != 2 {
+		t.Fatalf("severity distribution has %d buckets, want 2 (High, Low): %+v", len(stats.Severities), stats.Severities)
+	}
+	if stats.Severities[0].Severity != "High" || stats.Severities[0].Label != "高危" || stats.Severities[0].Count != 2 {
+		t.Fatalf("first bucket = %+v, want High/高危/2 (descending severity)", stats.Severities[0])
+	}
+	if stats.Severities[1].Severity != "Low" || stats.Severities[1].Count != 1 {
+		t.Fatalf("second bucket = %+v, want Low/1", stats.Severities[1])
+	}
+
+	// 空批次：三个 0 + 空时间 + 空分布（报告据此写"无"，不写 0）。
+	emptyRun, err := EnsureRun(db, "session", "second")
+	if err != nil {
+		t.Fatalf("second run: %v", err)
+	}
+	empty, err := LoadRunStats(db, emptyRun)
+	if err != nil {
+		t.Fatalf("LoadRunStats(empty): %v", err)
+	}
+	if empty.Requests != 0 || empty.Hosts != 0 || empty.Findings != 0 {
+		t.Fatalf("empty stats = %+v, want zeros", empty)
+	}
+	if empty.FirstSeen != "" || empty.FirstSeenText != "" || len(empty.Severities) != 0 {
+		t.Fatalf("empty stats = %+v, want empty range and no buckets", empty)
+	}
+}
+
+// insertOn 走生产写路径落一条请求，返回它的 id（host 可指定：资产统计要两台主机）。
+func insertOn(t *testing.T, db *sql.DB, runID int64, host, path string) int64 {
+	t.Helper()
+	rec := sampleRec(path)
+	rec.HostKey = host
+	rec.URLRaw = rawText("http://" + host + path)
+	id, _, err := InsertOrMergeRequest(db, runID, "import", rec, RawRefInline)
+	if err != nil {
+		t.Fatalf("insert request %s%s: %v", host, path, err)
+	}
+	return id
+}

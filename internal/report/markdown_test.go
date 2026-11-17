@@ -275,8 +275,8 @@ func TestExportMarkdownEscapesTargetControlledText(t *testing.T) {
 
 	row := rowLine(t, nastySec, `a\|b`)
 	// 6 列 → 7 个分隔符。多出来的任何一个都是单元格里的裸 `|`（转义的那个不算分隔符）。
-	if got, want := unescapedCount(row, '|'), 7; got != want {
-		t.Fatalf("row has %d unescaped pipes, want %d (%d cells + 1):\n%s", got, want, 6, row)
+	if got, want := unescapedCount(row, '|'), 8; got != want {
+		t.Fatalf("row has %d unescaped pipes, want %d (%d cells + 1 - the findings table now carries 置信度 as its own column):\n%s", got, want, 7, row)
 	}
 	for _, ch := range []byte{'[', ']', '`'} {
 		if got := unescapedCount(row, ch); got != 0 {
@@ -329,8 +329,8 @@ func TestExportMarkdownDefangsAutolinkShapedValues(t *testing.T) {
 		t.Fatalf("@ was not defanged:\n%s", sec)
 	}
 	// 三条新规则不能顺手破坏表格结构。
-	if got := unescapedCount(row, '|'); got != 7 {
-		t.Fatalf("row has %d unescaped pipes, want 7:\n%s", got, row)
+	if got := unescapedCount(row, '|'); got != 8 {
+		t.Fatalf("row has %d unescaped pipes, want 8 (7 cells + 1):\n%s", got, row)
 	}
 }
 
@@ -349,8 +349,8 @@ func TestExportMarkdownEscapesEveryColumnNotJustTitle(t *testing.T) {
 
 	findings := section(t, md, "## 发现清单")
 	row := rowLine(t, findings, "标题普通") // 用没被转义影响的标记定位，否则规则一坏就死在"找不到行"上
-	if got, want := unescapedCount(row, '|'), 7; got != want {
-		t.Fatalf("findings row has %d unescaped pipes, want %d (6 cells + 1):\n%s", got, want, row)
+	if got, want := unescapedCount(row, '|'), 8; got != want {
+		t.Fatalf("findings row has %d unescaped pipes, want %d (7 cells + 1):\n%s", got, want, row)
 	}
 	for _, ch := range []byte{'[', ']', '`'} {
 		if got := unescapedCount(row, ch); got != 0 {
@@ -520,12 +520,114 @@ func TestExportMarkdownNamesTheRequestBehindEachFinding(t *testing.T) {
 		}
 	}
 	// 位置格仍然只有 6 列（转义没被新加的后缀弄坏）。
-	if got := unescapedCount(rowA, '|'); got != 7 {
-		t.Fatalf("row has %d unescaped pipes, want 7 (6 cells + 1):\n%s", got, rowA)
+	if got := unescapedCount(rowA, '|'); got != 8 {
+		t.Fatalf("row has %d unescaped pipes, want 8 (7 cells + 1):\n%s", got, rowA)
 	}
 }
 
 // 导出不存在的批次是错误：静默返回一篇空报告会让调用方以为那个批次是空的。
+// TestReportHeaderIsComputedAndCarriesNoDeadRunColumns 钉住报告头这一刀的两个要求。
+//
+// 一、头五项必须是**算出来的**：请求数、主机数、发现数、时间范围、严重度分布。
+// 二、run 上那三列（seed_kind / seed_value / status）不许再出现在报告里——它们在本 build 里
+// 没有写入者，印出来就是"写了但没有任何东西支撑它"：seed_kind 恒为 'session'、seed_value
+// 恒为空、status 恒为 schema 默认值 'running'。
+//
+// 判据里同时钉了"旧的三句真的走了"：只要有人把它们加回去（哪怕只是加一句），这条用例会红。
+func TestReportHeaderIsComputedAndCarriesNoDeadRunColumns(t *testing.T) {
+	db := newTestDBWithRun(t)
+	first := insertRawRequest(t, db, "a.example", "/x")
+	second := insertRawRequest(t, db, "b.example", "/y")
+	// 两条请求的时间不同，报告要写成一个区间；本地时间与库里 UTC 都出现。
+	if _, err := db.Exec(`UPDATE request SET first_seen=?, last_seen=? WHERE id=?`,
+		"2026-11-17T09:22:15Z", "2026-11-17T09:22:40Z", first); err != nil {
+		t.Fatalf("set times: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE request SET first_seen=?, last_seen=? WHERE id=?`,
+		"2026-11-17T09:22:40Z", "2026-11-17T09:22:40Z", second); err != nil {
+		t.Fatalf("set times: %v", err)
+	}
+	insertFindingOn(t, db, first, "High", "高危级", "suspected", "secret", "详情一")
+	insertFindingOn(t, db, second, "Medium", "中危级", "suspected", "secret", "详情二")
+
+	md, err := ExportMarkdown(db, fixtureRunID)
+	if err != nil {
+		t.Fatalf("ExportMarkdown: %v", err)
+	}
+	for _, want := range []string{
+		"- 请求数：2\n",
+		"- 主机数：2\n",
+		"- 发现数：2\n",
+		"- 严重度分布：高危 1 / 中危 1\n", // 降序：高危在前
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("the report header is missing %q:\n%s", want, md)
+		}
+	}
+
+	// 时间范围：同一天只写一次日期，括号里给库里的 UTC 原值（报告是证据，要能对上库里的行）。
+	firstText := store.LocalTimeText("2026-11-17T09:22:15Z")
+	lastText := store.LocalTimeText("2026-11-17T09:22:40Z")
+	wantRange := fmt.Sprintf("- 时间范围：%s ~ %s（本地时间；库里记录 2026-11-17T09:22:15Z ~ 2026-11-17T09:22:40Z）",
+		firstText, lastText[11:])
+	if !strings.Contains(md, wantRange) {
+		t.Errorf("the time range is not\n  %s\n%s", wantRange, md)
+	}
+
+	// 三句死字段必须一句都不剩。
+	for _, dead := range []string{"种子类型", "种子值", "批次状态", "running", "session", "（未指定）"} {
+		if strings.Contains(md, dead) {
+			t.Errorf("the report still prints %q, a run column no writer maintains:\n%s", dead, md)
+		}
+	}
+}
+
+// TestReportHeaderSaysNoneWhenThereIsNothingToCount 钉住空批次那一格：算不出来就说"无"，
+// 不写 0 冒充"查过了都是 0"，也不留空白让人以为报告忘了。
+func TestReportHeaderSaysNoneWhenThereIsNothingToCount(t *testing.T) {
+	db := newTestDBWithRun(t) // run 存在，但没有请求
+	md, err := ExportMarkdown(db, fixtureRunID)
+	if err != nil {
+		t.Fatalf("ExportMarkdown: %v", err)
+	}
+	for _, want := range []string{
+		"- 请求数：0\n",
+		"- 主机数：0\n",
+		"- 发现数：0\n",
+		"- 时间范围：无（这个批次没有请求）\n",
+		"- 严重度分布：无（这个批次没有发现）\n",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("the report header is missing %q:\n%s", want, md)
+		}
+	}
+}
+
+// TestReportUsesTheChineseSeverityAndVerdictLabels 钉住枚举的显示形态。
+//
+// 库里的枚举（High / suspected）不动——MCP 的 JSON、排序权重、既有数据都靠它；变的是**显示**：
+// 报告里的严重度写"高危"、判定写"疑似"。映射只有一份（store.SeverityLabel / store.VerdictLabel），
+// 报告、发现列表、抽屉读的都是它算出来的字段，所以这条用例红了就说明显示映射断了。
+func TestReportUsesTheChineseSeverityAndVerdictLabels(t *testing.T) {
+	db := newTestDBWithRun(t)
+	insertRawRequest(t, db, "a.example", "/x")
+	insertFinding(t, db, "Critical", "严重级结论", "false_positive", "secret", "详情")
+
+	md, err := ExportMarkdown(db, fixtureRunID)
+	if err != nil {
+		t.Fatalf("ExportMarkdown: %v", err)
+	}
+	for _, want := range []string{"| 严重 |", "| 误报 |", "- 严重度分布：严重 1\n"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("the report does not show %q:\n%s", want, md)
+		}
+	}
+	for _, unwanted := range []string{"| Critical |", "| false_positive |", "| Critical", "false_positive"} {
+		if strings.Contains(md, unwanted) {
+			t.Errorf("the report still shows the raw enum %q:\n%s", unwanted, md)
+		}
+	}
+}
 func TestExportMarkdownUnknownRunIsAnError(t *testing.T) {
 	db := newTestDBWithFixture(t)
 	if _, err := ExportMarkdown(db, 424242); err == nil {

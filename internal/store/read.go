@@ -66,6 +66,55 @@ func SeverityRank(severity string) int {
 	return rankUnknown
 }
 
+// severityLabel 是严重度的**中文显示形态**。键与 severityRank 一样是英文枚举（库里的值），
+// 值是界面与报告上给人看的字。
+//
+// 为什么标签在这里、而不是在 CSS 或页面里：界面有三处要显示严重度（发现列表、抽屉、报告），
+// 报告又由 Go 渲染。三处各写一份映射，迟早会出现"报告写高危、界面写 High"这种同一批结论两种
+// 叫法。库里的枚举不动——MCP 的 JSON、既有的 finding 行、severityRank 都靠它。
+var severityLabel = map[string]string{
+	"critical": "严重",
+	"high":     "高危",
+	"medium":   "中危",
+	"low":      "低危",
+	"info":     "信息",
+	"unknown":  "未知",
+}
+
+// SeverityLabel 返回严重度的中文标签；认不出的写法返回"未知"（与 SeverityRank 同档）。
+func SeverityLabel(severity string) string {
+	if label, ok := severityLabel[strings.ToLower(strings.TrimSpace(severity))]; ok {
+		return label
+	}
+	return severityLabel["unknown"]
+}
+
+// verdictLabel 是判定状态的中文显示形态。
+//
+// 判定是**人工/AI 的判定链**（finding_event）的当前值，本版本没有任何写入者，所以恒为
+// suspected。即便如此它也照实显示——"疑似"是一个真的结论状态，不是占位文案。
+var verdictLabel = map[string]string{
+	"suspected":      "疑似",
+	"confirmed":      "已确认",
+	"false_positive": "误报",
+}
+
+// VerdictLabel 返回判定状态的中文标签；认不出的写法原样返回（不编一个档）。
+//
+// 与 SeverityLabel 的差别是刻意的：严重度有确定的档位表（多一个档要同时改排序权重），
+// 而判定值是一个开放集合——库里出现一个新值，界面该把它原样显示出来让人看见，而不是折成
+// "未知"把它藏起来。
+func VerdictLabel(verdict string) string {
+	v := strings.TrimSpace(verdict)
+	if label, ok := verdictLabel[strings.ToLower(v)]; ok {
+		return label
+	}
+	if v == "" {
+		return "未知"
+	}
+	return v
+}
+
 // HostRow 是资产概览的一行：一个 host_key 与它在本 run 下的请求数。
 //
 // 字段导出、并带 json 标签：这是"一个 run 的资产"的读模型，Markdown 报告与 MCP 的
@@ -86,17 +135,30 @@ type HostRow struct {
 // 的两条 request 会显示成同一个位置（wave 1 把它们正确地拆成了两行，报告却分不出来）。
 // 有了 request id，读者可以顺着它回到库里的那一行。它的 raw_ref 在本 build 里对每一行都是
 // 常量 "inline"（没有外部原文归档，见 store.RawRefInline），所以那不是一条可追的路径。
+// SeverityLabel 与 VerdictLabel 是**显示标签**（中文），Severity 与 Verdict 是库里的枚举
+// （英文）。两样都带着，是因为它们的读者不同：界面与报告要中文，样式与排序要英文键，
+// 而 MCP 的 JSON 一直返回英文——三处读的都是这一行，不许各自再映射一次。
 type FindingRow struct {
-	ID         int64  `json:"id"`
-	RequestID  int64  `json:"request_id"`
-	Severity   string `json:"severity"`
-	Title      string `json:"title"`
-	Verdict    string `json:"verdict"`
-	Analyzer   string `json:"analyzer"`
-	Confidence int64  `json:"confidence"`
-	HostKey    string `json:"host_key"`
-	Path       string `json:"path"`
-	Detail     string `json:"detail"`
+	ID            int64  `json:"id"`
+	RequestID     int64  `json:"request_id"`
+	Severity      string `json:"severity"`
+	SeverityLabel string `json:"severity_label"`
+	Title         string `json:"title"`
+	Verdict       string `json:"verdict"`
+	VerdictLabel  string `json:"verdict_label"`
+	Analyzer      string `json:"analyzer"`
+	Confidence    int64  `json:"confidence"`
+	HostKey       string `json:"host_key"`
+	Path          string `json:"path"`
+	Detail        string `json:"detail"`
+}
+
+// decorateFinding 填上两列的显示形态。两个 loader（整批清单、单条请求）共用它，
+// 于是"同一条发现在两处显示成两种叫法"不可能发生。
+func decorateFinding(f *FindingRow, severityInDB string) {
+	f.Severity = SeverityText(severityInDB)
+	f.SeverityLabel = SeverityLabel(severityInDB)
+	f.VerdictLabel = VerdictLabel(f.Verdict)
 }
 
 // RequestRow 是请求列表的一行。字段名与 HTTP 列表端点的 JSON 键一致（id/method/host/path/
@@ -208,7 +270,7 @@ func LoadFindings(db *sql.DB, runID int64) ([]FindingRow, error) {
 		if err := rows.Scan(&f.ID, &f.RequestID, &severityInDB, &f.Title, &f.Verdict, &f.Analyzer, &f.Confidence, &f.Detail, &f.HostKey, &f.Path); err != nil {
 			return nil, fmt.Errorf("scan finding: %w", err)
 		}
-		f.Severity = SeverityText(severityInDB)
+		decorateFinding(&f, severityInDB)
 		out = append(out, f)
 	}
 	if err := rows.Err(); err != nil {
@@ -607,7 +669,7 @@ func LoadFindingsOfRequest(db *sql.DB, requestID int64) ([]FindingRow, error) {
 		if err := rows.Scan(&f.ID, &f.RequestID, &severityInDB, &f.Title, &f.Verdict, &f.Analyzer, &f.Confidence, &f.Detail, &f.HostKey, &f.Path); err != nil {
 			return nil, fmt.Errorf("scan finding: %w", err)
 		}
-		f.Severity = SeverityText(severityInDB)
+		decorateFinding(&f, severityInDB)
 		out = append(out, f)
 	}
 	if err := rows.Err(); err != nil {
@@ -615,4 +677,90 @@ func LoadFindingsOfRequest(db *sql.DB, requestID int64) ([]FindingRow, error) {
 	}
 	sortFindings(out)
 	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// 批次统计：报告头的那几个数字。
+//
+// 它们以前**不是**算出来的，而是直接印 run 上的三列：seed_kind、seed_value、status。
+// 那三列在本 build 里没有写入者——seed_kind 永远是写的 'session'，seed_value 永远是空串，
+// status 永远是 schema 的默认值 'running'。报告因此印着"种子类型：session / 种子值：（未指定）/
+// 批次状态：running"三句没有任何东西支撑的话。一个"看起来像状态"的常量列，比空着更糟：读的人
+// 会以为它有意义。
+//
+// 现在报告头只说**能从行里算出来的事实**：请求数、主机数、发现数、时间范围、严重度分布。
+// ---------------------------------------------------------------------------
+
+// SeverityCount 是严重度分布的一格。
+//
+// 三个字段各有各的读者：Severity 是库里的枚举（样式与排序用），Label 是中文标签（显示用），
+// Count 是数。SeverityLabel 与它同一份映射（见 SeverityLabel），所以报告与界面不可能各叫一套。
+type SeverityCount struct {
+	Severity string `json:"severity"`
+	Label    string `json:"label"`
+	Count    int64  `json:"count"`
+}
+
+// RunStats 是一个批次的统计事实。
+//
+// 两个时间都带两份：FirstSeen/LastSeen 是库里的 UTC 原值（可 diff 的证据），*Text 是本地时间
+// （给人看）。时间范围为空串表示"这个批次没有请求"——不是"时间是 0"。
+type RunStats struct {
+	Requests      int64           `json:"requests"`
+	Hosts         int64           `json:"hosts"`
+	Findings      int64           `json:"findings"`
+	FirstSeen     string          `json:"first_seen"`
+	LastSeen      string          `json:"last_seen"`
+	FirstSeenText string          `json:"first_seen_text"`
+	LastSeenText  string          `json:"last_seen_text"`
+	Severities    []SeverityCount `json:"severities"`
+}
+
+// LoadRunStats 算出一个批次的统计数字。
+//
+// 全部是聚合查询，没有一行是"再数一遍别的 loader 的结果"：报告与界面（概览页）因此读的是同一
+// 组定义。严重度分布按 severityRank 降序（认不出的档与"未知"同档），同档按标签升序——与
+// sortFindings 的严重度口径是同一个 map。
+func LoadRunStats(db *sql.DB, runID int64) (RunStats, error) {
+	var s RunStats
+	var first, last sql.NullString
+	if err := db.QueryRow(
+		`SELECT COUNT(*), COUNT(DISTINCT host_key), COALESCE(MIN(first_seen),''), COALESCE(MAX(last_seen),'')
+		 FROM request WHERE run_id=?`, runID,
+	).Scan(&s.Requests, &s.Hosts, &first, &last); err != nil {
+		return RunStats{}, fmt.Errorf("count requests of run %d: %w", runID, err)
+	}
+	s.FirstSeen, s.LastSeen = first.String, last.String
+	s.FirstSeenText, s.LastSeenText = LocalTimeText(s.FirstSeen), LocalTimeText(s.LastSeen)
+
+	if err := db.QueryRow(`SELECT COUNT(*) FROM finding WHERE run_id=?`, runID).Scan(&s.Findings); err != nil {
+		return RunStats{}, fmt.Errorf("count findings of run %d: %w", runID, err)
+	}
+
+	rows, err := db.Query(`SELECT severity, COUNT(*) FROM finding WHERE run_id=? GROUP BY severity`, runID)
+	if err != nil {
+		return RunStats{}, fmt.Errorf("count severities of run %d: %w", runID, err)
+	}
+	defer rows.Close()
+	counts := make([]SeverityCount, 0, 6)
+	for rows.Next() {
+		var raw string
+		var n int64
+		if err := rows.Scan(&raw, &n); err != nil {
+			return RunStats{}, fmt.Errorf("scan severity count: %w", err)
+		}
+		counts = append(counts, SeverityCount{Severity: SeverityText(raw), Label: SeverityLabel(raw), Count: n})
+	}
+	if err := rows.Err(); err != nil {
+		return RunStats{}, fmt.Errorf("iterate severity counts: %w", err)
+	}
+	sort.Slice(counts, func(i, j int) bool {
+		wi, wj := SeverityRank(counts[i].Severity), SeverityRank(counts[j].Severity)
+		if wi != wj {
+			return wi > wj
+		}
+		return counts[i].Label < counts[j].Label
+	})
+	s.Severities = counts
+	return s, nil
 }

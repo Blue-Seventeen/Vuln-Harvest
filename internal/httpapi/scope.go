@@ -267,6 +267,10 @@ type reportPreview struct {
 // 页面不用自己拼一遍（拼一遍就会有一个地方忘了改）。
 const mcpCommand = "vhk mcp"
 
+// appStylesheetPath 是共用的界面样式表。报告预览把它引进来，于是预览的字体、边框色、行高与
+// 列表页同源（不是各抄一份字面量颜色），报告看起来是"应用里的交付物"而不是"一个网页源码"。
+const appStylesheetPath = "/static/app.css"
+
 // handleReportPreview 渲染报告并连同 MCP 连接信息一起返回。
 //
 // "渲染"发生在服务端：页面拿到的是一份自包含的 HTML 文档，塞进一个 sandbox 的 iframe 里显示
@@ -303,7 +307,8 @@ func (s *Server) handleReportPreview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, reportPreview{
 		RunID:    runID,
 		Markdown: md,
-		HTML:     report.PreviewDocument(md),
+		// 传界面的样式表路径：预览因此和应用是同一套字体与颜色，而不是浏览器默认的衬线页。
+		HTML: report.PreviewDocument(md, appStylesheetPath),
 		MCP: mcpInfo{
 			Command:   mcpCommand,
 			Transport: "stdio",

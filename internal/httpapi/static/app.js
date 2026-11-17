@@ -156,7 +156,12 @@ function emptyRow(tbody, cols, title, body) {
 }
 
 // severityBadge 把服务端给的严重度显示形态折成一个徽章（颜色按档）。
-function severityBadge(severity) {
+// severityBadge 画严重度徽章：**类名取英文枚举，文字取服务端给的中文标签**。
+//
+// 中文标签（高危 / 中危 / …）由 store.SeverityLabel 在服务端算好，界面三处（发现列表、抽屉、
+// 报告预览）用的是同一个字段 severity_label。界面这一层只负责"哪个档配哪个颜色"——那是样式
+// 映射，不是文案映射；文案在这里再写一份的话，报告与列表迟早会各叫一套。
+function severityBadge(severity, label) {
   const s = String(severity || '').toLowerCase();
   const map = {
     critical: 'badge badge-critical',
@@ -165,7 +170,8 @@ function severityBadge(severity) {
     low: 'badge badge-low',
     info: 'badge badge-info'
   };
-  return el('span', map[s] || 'badge badge-unknown', severity === '' ? 'Unknown' : severity);
+  const text = label || severity || '未知';
+  return el('span', map[s] || 'badge badge-unknown', text);
 }
 // ------------------------------------------------------------------ 顶部框架
 // renderChrome 画出顶部范围条、全局导航与项目内页签。
@@ -502,7 +508,7 @@ async function loadRequestDetail(id) {
     const table = el('table', 'grid');
     const thead = el('thead');
     const headRow = el('tr');
-    for (const h of ['ID', '严重度', '标题', '判定', '规则出处']) headRow.appendChild(el('th', '', h));
+    for (const h of ['ID', '严重度', '标题', '判定', '来源', '规则出处']) headRow.appendChild(el('th', '', h));
     thead.appendChild(headRow);
     table.appendChild(thead);
     const tbody = el('tbody');
@@ -510,11 +516,14 @@ async function loadRequestDetail(id) {
       const tr = el('tr');
       tr.appendChild(el('td', 'num', '#' + f.id));
       const sevCell = el('td');
-      sevCell.appendChild(severityBadge(f.severity));
+      sevCell.appendChild(severityBadge(f.severity, f.severity_label));
       tr.appendChild(sevCell);
       tr.appendChild(el('td', '', f.title));
-      tr.appendChild(el('td', '', f.verdict));
-      tr.appendChild(el('td', 'mono-cell', f.analyzer + ' · ' + f.detail));
+      // 判定这里是**真值**（库里 finding.verdict，本 build 恒为 suspected），照实显示成"疑似"。
+      // 发现列表里那一列换成了「来源」，原因写在那一处：一列恒定的值不该占着会变的位置。
+      tr.appendChild(el('td', '', f.verdict_label));
+      tr.appendChild(el('td', 'mono-cell', f.analyzer + ' · ' + f.confidence));
+      tr.appendChild(el('td', 'mono-cell', f.detail));
       tbody.appendChild(tr);
     }
     table.appendChild(tbody);
@@ -692,7 +701,7 @@ async function bootFindings() {
       data = await getJSON('/api/findings' + runQuery());
     } catch (err) {
       clear(rows);
-      emptyRow(rows, 8, '发现列表加载失败', err.message);
+      emptyRow(rows, 7, '发现列表加载失败', err.message);
       setStatus(status, '发现列表加载失败：' + err.message, true);
       return;
     }
@@ -703,7 +712,7 @@ async function bootFindings() {
     }
     clear(rows);
     if (data.items.length === 0) {
-      emptyRow(rows, 9, '这个批次里还没有结论',
+      emptyRow(rows, 7, '这个批次里还没有结论',
         '结论是分析器产出的：在「请求记录」页选一条请求、选一个分析器，点「分析」。');
     }
     for (const it of data.items) {
@@ -719,14 +728,22 @@ async function bootFindings() {
       });
       reqCell.appendChild(link);
       tr.appendChild(reqCell);
-      tr.appendChild(el('td', 'mono-cell', it.analyzer));
-      tr.appendChild(el('td', 'truncate', it.title));
       const sevCell = el('td');
-      sevCell.appendChild(severityBadge(it.severity));
+      sevCell.appendChild(severityBadge(it.severity, it.severity_label));
       tr.appendChild(sevCell);
-      tr.appendChild(el('td', '', it.verdict));
-      tr.appendChild(el('td', 'num', it.confidence));
-      // 规则出处：分析器 + Detail 里的规则名/位置。规则本身写在 Go 代码里（还没有 YAML 规则库），
+      tr.appendChild(el('td', 'truncate', it.title));
+      // 来源：分析器 + 置信度合成一列。
+      //
+      // 上一版这里是「判定」列，五行全是 suspected——一列从来不会变的值占着位置，只会让人以为
+      // 它能变（判定链 finding_event 在本 build 里没有写入者）。判定状态等有写路径时再回来，
+      // 现在这一列换成每行都真的不同的东西：谁报的、多确定。
+      const srcCell = el('td', 'mono-cell');
+      srcCell.appendChild(el('span', '', it.analyzer));
+      srcCell.appendChild(el('span', 'src-sep', ' · '));
+      srcCell.appendChild(el('span', 'num', it.confidence));
+      srcCell.title = '分析器 ' + it.analyzer + '，置信度 ' + it.confidence + '（0–100）';
+      tr.appendChild(srcCell);
+      // 规则出处：Detail 里的规则名与位置。规则本身写在 Go 代码里（还没有 YAML 规则库），
       // 所以这一格是"能翻到哪段代码"的线索，不是一条点得开的链接。
       tr.appendChild(el('td', 'mono-cell truncate', it.detail));
       tr.appendChild(el('td', 'mono-cell truncate', it.host_key + it.path));
@@ -840,9 +857,19 @@ async function bootReport() {
     setStatus(status, '报告渲染失败：' + err.message, true);
     return;
   }
-  // 预览是一份自包含的 HTML 文档，塞进 sandbox="" 的 iframe：报告正文里每一个字都可能来自
-  // 被扫目标，所以它既不能拼进本页 DOM，也不能在 iframe 里执行脚本。
-  if (frame) frame.srcdoc = data.html;
+  // 预览是一份完整的 HTML 文档（带自己的样式），塞进 sandbox="" 的 iframe：报告正文里每一个字
+  // 都可能来自被扫目标，所以它既不能拼进本页 DOM，也不能在 iframe 里执行脚本。
+  //
+  // 这里不直接 `frame.srcdoc = data.html`：字段缺失时那样会把字符串 "undefined" 渲染出来，
+  // 而它会显示成一个没有样式的衬线文本页——看起来像"报告没有样式"，其实是"响应里没有 html"。
+  if (frame) {
+    if (typeof data.html === 'string' && data.html !== '') {
+      frame.srcdoc = data.html;
+    } else {
+      setStatus(status, '报告渲染结果为空：/api/report 没有返回 html 字段', true);
+      return;
+    }
+  }
   setStatus(status, '已渲染批次 ' + data.run_id + ' 的报告（Markdown ' + data.markdown.length + ' 字符）', false);
   if (note) note.textContent = data.time_note;
   if (mcpBox) {

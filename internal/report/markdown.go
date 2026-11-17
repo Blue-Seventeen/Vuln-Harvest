@@ -95,21 +95,25 @@ func endsWithWWW(before string) bool {
 	return len(before) >= 3 && strings.EqualFold(before[len(before)-3:], "www")
 }
 
-// runRow 是报告头需要的 run 元数据。
-type runRow struct {
-	id        int64
-	seedKind  string
-	seedValue string
-	startedAt string
-	status    string
-}
+// 报告头只写**算得出来的东西**。
+//
+// 上一版印的是 run 上的三列（seed_kind / seed_value / status）：那三列在本 build 里没有写入者
+// ——seed_kind 恒为 'session'，seed_value 恒为空，status 恒为 schema 默认值 'running'。报告因此
+// 写着"种子类型：session / 种子值：（未指定）/ 批次状态：running"三句没有任何东西支撑的话。
+// 一个"看起来像状态"的常量，比空着更糟：读的人会以为它有意义。
+//
+// 现在这五项都是从一个批次的行里算出来的（store.LoadRunStats）：请求数、主机数、发现数、
+// 时间范围、严重度分布。算不出来就说"无"，不留空格、也不编。
 
 // ExportMarkdown 生成 run 维度的 Markdown 报告。
 //
 // run 不存在时返回错误（里面是 sql.ErrNoRows）：导出"某个不存在的批次"没有正确答案，
 // 静默返回一篇空报告会让调用方以为那个批次真的是空的。
 func ExportMarkdown(db *sql.DB, runID int64) (string, error) {
-	run, err := loadRun(db, runID)
+	if err := requireRun(db, runID); err != nil {
+		return "", err
+	}
+	stats, err := store.LoadRunStats(db, runID)
 	if err != nil {
 		return "", err
 	}
@@ -121,18 +125,23 @@ func ExportMarkdown(db *sql.DB, runID int64) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return render(run, hosts, findings), nil
+	// 报告里"发现数：N"与"共 M 条发现"必须是同一个数。它们来自两次查询，如果哪天分叉了，
+	// 报告会自相矛盾——那时候宁可导不出来，也不要交出一份自己打自己的报告。
+	if int64(len(findings)) != stats.Findings {
+		return "", fmt.Errorf("run %d: counted %d findings but loaded %d rows; refusing to export a report "+
+			"that contradicts itself", runID, stats.Findings, len(findings))
+	}
+	return render(runID, stats, hosts, findings), nil
 }
 
-func loadRun(db *sql.DB, runID int64) (runRow, error) {
-	var r runRow
-	err := db.QueryRow(
-		`SELECT id, seed_kind, seed_value, started_at, status FROM run WHERE id=?`, runID,
-	).Scan(&r.id, &r.seedKind, &r.seedValue, &r.startedAt, &r.status)
-	if err != nil {
-		return runRow{}, fmt.Errorf("load run %d: %w", runID, err)
+// requireRun 确认批次存在。只查存在性：报告头要的所有东西都由 LoadRunStats 算，
+// run 行上那几列（seed_kind/seed_value/status）不再进报告。
+func requireRun(db *sql.DB, runID int64) error {
+	var id int64
+	if err := db.QueryRow(`SELECT id FROM run WHERE id=?`, runID).Scan(&id); err != nil {
+		return fmt.Errorf("load run %d: %w", runID, err)
 	}
-	return r, nil
+	return nil
 }
 
 // HostRow 与 FindingRow 的定义在 internal/store：它们是"一个 run 的读模型"，报告只是它的
@@ -154,10 +163,9 @@ func EmptyMarkdown() string {
 	var sb strings.Builder
 	sb.WriteString("# 渗透测试报告\n\n")
 	sb.WriteString("- 批次 ID：无（这个数据库里还没有任何采集批次）\n")
-	sb.WriteString("- 批次开始时间（UTC）：未知（没有批次）\n")
-	sb.WriteString("- 种子类型：无\n")
-	sb.WriteString("- 种子值：无\n")
-	sb.WriteString("- 批次状态：无\n")
+	sb.WriteString("- 请求数：0\n- 主机数：0\n- 发现数：0\n")
+	sb.WriteString("- 时间范围：无（没有批次）\n")
+	sb.WriteString("- 严重度分布：无（没有批次）\n")
 	sb.WriteString("\n## 资产概览\n\n")
 	sb.WriteString("本批次未采集到请求。\n")
 	sb.WriteString("\n## 发现清单\n\n")
@@ -167,17 +175,19 @@ func EmptyMarkdown() string {
 	return sb.String()
 }
 
-// render 把已读出的数据拼成 Markdown。纯函数：不碰库、不看时钟，所以两次调用的输出必然相同。
-func render(run runRow, hosts []HostRow, findings []FindingRow) string {
+// render 把已读出的数据拼成 Markdown。纯函数：不碰库、不看时钟，所以同一台机器上两次导出的
+// 输出逐字节相同（时间用本地时间显示，时区来自运行环境——它是常量，不是变量）。
+func render(runID int64, stats store.RunStats, hosts []HostRow, findings []FindingRow) string {
 	var sb strings.Builder
 
-	// 溯源信息只放"对一个 run 恒定"的值：导出时刻会让两次导出的字节不同，报告就没法 diff 了。
-	sb.WriteString("# 渗透测试报告\n\n")
-	fmt.Fprintf(&sb, "- 批次 ID：%d\n", run.id)
-	fmt.Fprintf(&sb, "- 批次开始时间（UTC）：%s\n", mdCell(run.startedAt))
-	fmt.Fprintf(&sb, "- 种子类型：%s\n", mdCell(run.seedKind))
-	fmt.Fprintf(&sb, "- 种子值：%s\n", seedValueText(run.seedValue))
-	fmt.Fprintf(&sb, "- 批次状态：%s\n", mdCell(run.status))
+	fmt.Fprintf(&sb, "# 渗透测试报告\n\n")
+	fmt.Fprintf(&sb, "- 批次 ID：%d\n", runID)
+	// 三个数各占一行：一行三格看着整齐，但 diff 的时候"哪个数变了"要人再去对位。
+	fmt.Fprintf(&sb, "- 请求数：%d\n", stats.Requests)
+	fmt.Fprintf(&sb, "- 主机数：%d\n", stats.Hosts)
+	fmt.Fprintf(&sb, "- 发现数：%d\n", stats.Findings)
+	fmt.Fprintf(&sb, "- 时间范围：%s\n", timeRangeText(stats))
+	fmt.Fprintf(&sb, "- 严重度分布：%s\n", severityDistributionText(stats))
 
 	sb.WriteString("\n## 资产概览\n\n")
 	if len(hosts) == 0 {
@@ -195,14 +205,16 @@ func render(run runRow, hosts []HostRow, findings []FindingRow) string {
 		sb.WriteString("本批次未产出发现。\n")
 	} else {
 		fmt.Fprintf(&sb, "共 %d 条发现，按严重度降序排列。\n\n", len(findings))
-		sb.WriteString("| 严重度 | 标题 | 结论 | 分析器 | 位置 | 详情 |\n|---|---|---|---|---|---|\n")
+		sb.WriteString("| 严重度 | 标题 | 结论 | 分析器 | 置信度 | 位置 | 详情 |\n|---|---|---|---|---:|---|---|\n")
 		for _, f := range findings {
-			// f.Severity 已经是显示形态（LoadFindings 折过），这里只做表格转义。
-			fmt.Fprintf(&sb, "| %s | %s | %s | %s | %s | %s |\n",
-				mdCell(f.Severity),
+			// 严重度与判定在这里用**中文标签**（store.SeverityLabel / store.VerdictLabel）。
+			// 这是报告与界面共用同一份映射的地方：库里仍是英文枚举，显示是中文，两处叫法一致。
+			fmt.Fprintf(&sb, "| %s | %s | %s | %s | %d | %s | %s |\n",
+				mdCell(f.SeverityLabel),
 				mdCell(f.Title),
-				mdCell(f.Verdict),
+				mdCell(f.VerdictLabel),
 				mdCell(f.Analyzer),
+				f.Confidence,
 				mdCell(location(f)),
 				mdCell(f.Detail),
 			)
@@ -210,8 +222,38 @@ func render(run runRow, hosts []HostRow, findings []FindingRow) string {
 	}
 
 	// 报告的边界要说清：工具只知道自己记下了什么。
-	fmt.Fprintf(&sb, "\n> 本报告只包含批次 %d 在数据库中已有的记录；未记录的项不做推断。\n", run.id)
+	fmt.Fprintf(&sb, "\n> 本报告只包含批次 %d 在数据库中已有的记录；未记录的项不做推断。\n", runID)
 	return sb.String()
+}
+
+// timeRangeText 把"最早一条 ~ 最近一条"写成人能读的一句。
+//
+// 同一天只写一次日期（`2026-11-17 17:22 ~ 17:22`），跨天写全两侧；两端相同时也仍然写成区间：
+// 一个叫"时间范围"的字段只有一个时间点，读起来像少了半边。括号里给库里的 UTC 原值——报告是
+// 证据，读的人要能对上库里那一行。
+func timeRangeText(stats store.RunStats) string {
+	if stats.FirstSeenText == "" || stats.LastSeenText == "" {
+		return "无（这个批次没有请求）"
+	}
+	last := stats.LastSeenText
+	if len(stats.FirstSeenText) >= 16 && len(last) >= 16 && stats.FirstSeenText[:10] == last[:10] {
+		last = last[11:]
+	}
+	return fmt.Sprintf("%s ~ %s（本地时间；库里记录 %s ~ %s）",
+		stats.FirstSeenText, last, stats.FirstSeen, stats.LastSeen)
+}
+
+// severityDistributionText 写严重度分布。一个批次没有发现时说明"没有"，而不是写一排 0：
+// 一排 0 看起来像"查过了，各档都是 0 条"，而事实是"没有结论可分布"。
+func severityDistributionText(stats store.RunStats) string {
+	if len(stats.Severities) == 0 {
+		return "无（这个批次没有发现）"
+	}
+	parts := make([]string, 0, len(stats.Severities))
+	for _, s := range stats.Severities {
+		parts = append(parts, fmt.Sprintf("%s %d", s.Label, s.Count))
+	}
+	return strings.Join(parts, " / ")
 }
 
 // location 拼出"这条结论出自哪条请求"：host 与 path 都是目标能影响的文本，拼接后整串交给
@@ -229,13 +271,4 @@ func location(f FindingRow) string {
 		where += f.Path
 	}
 	return fmt.Sprintf("%s（请求 #%d）", where, f.RequestID)
-}
-
-// seedValueText 是种子值的显示形态。空种子（例如报告比首次导入先被请求）不能显示成一个空的
-// 冒号结尾——那看起来像"目标丢失了"，而事实是"这个批次还没有种子值"。
-func seedValueText(seedValue string) string {
-	if strings.TrimSpace(seedValue) == "" {
-		return "（未指定）"
-	}
-	return mdCell(seedValue)
 }

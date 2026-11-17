@@ -25,13 +25,13 @@
 
   <div class="toolbar">
     <button class="btn" id="reload" type="button">刷新</button>
-    <span class="message-note">规则出处一列写的是「分析器 + 命中规则名」；规则本身在 Go 代码里（internal/analyzer），还没有 YAML 规则库。</span>
+    <span class="message-note">「来源」= 分析器 · 置信度（0–100）。「规则出处」= 命中规则名与位置；规则本身在 Go 代码里（internal/analyzer），还没有 YAML 规则库。</span>
   </div>
 
   <table class="grid">
     <thead>
       <tr>
-        <th>ID</th><th>请求</th><th>分析器</th><th>标题</th><th>严重度</th><th>判定</th><th>置信度</th><th>规则出处（detail）</th><th>位置</th>
+        <th>ID</th><th>请求</th><th>严重度</th><th>标题</th><th>来源</th><th>规则出处（detail）</th><th>位置</th>
       </tr>
     </thead>
     <tbody id="rows"></tbody>

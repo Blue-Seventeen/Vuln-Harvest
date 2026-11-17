@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -347,5 +348,46 @@ func TestAnalyzerFailureHasItsOwnSink(t *testing.T) {
 	loadAt := strings.Index(js, "await load();\n    setStatus(status, '分析完成")
 	if loadAt < 0 {
 		t.Error("the analyze result must be composed **after** load() refreshes the list")
+	}
+}
+
+// TestFindingsTableShowsWhereEachConclusionCameFrom 钉住发现页第 5 列这一刀。
+//
+// 上一版这一列是「判定」，五行全是 suspected——一列从来不会变的值占着位置，只会让人以为它能变
+// （判定的写入链 finding_event 在本 build 里没有写入者）。现在换成「来源」= 分析器 · 置信度：
+// 每一行都真的不同，而且能回答"这条结论是谁报的、多确定"。
+//
+// 判据同时钉住反面：判定列不许再出现在**发现页**的表头里（它还在抽屉里，那里是真值、
+// 也是"本版本不可改"的说明所在地）。
+func TestFindingsTableShowsWhereEachConclusionCameFrom(t *testing.T) {
+	src, err := os.ReadFile("static/findings.html")
+	if err != nil {
+		t.Fatalf("read findings.html: %v", err)
+	}
+	page := string(src)
+	head := page[strings.Index(page, "<thead>"):strings.Index(page, "</thead>")]
+	for _, want := range []string{"<th>严重度</th>", "<th>来源</th>", "<th>置信度</th>"} {
+		if want == "<th>置信度</th>" {
+			// 置信度不再是独立列：它合成进「来源」了。
+			if strings.Contains(head, want) {
+				t.Errorf("the findings table still has a standalone 置信度 column; it is part of 来源 now")
+			}
+			continue
+		}
+		if !strings.Contains(head, want) {
+			t.Errorf("the findings table has no %q column:\n%s", want, head)
+		}
+	}
+	if strings.Contains(head, "<th>判定</th>") {
+		t.Errorf("the findings table shows a 判定 column again: in this build every row is 疑似, "+
+			"so the column cannot tell anything apart (it belongs in the drawer until verdicts are writable):\n%s", head)
+	}
+	// 来源那一格必须是「分析器 · 置信度」两段，而不是只有分析器（那会让人以为置信度消失了）。
+	js, err := os.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("read app.js: %v", err)
+	}
+	if !strings.Contains(string(js), "it.analyzer") || !strings.Contains(string(js), "it.confidence") {
+		t.Error("app.js no longer builds the 来源 cell from analyzer + confidence")
 	}
 }

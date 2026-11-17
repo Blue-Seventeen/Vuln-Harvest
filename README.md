@@ -75,7 +75,7 @@ go run ./cmd/vhk serve
 | `/recon` | 资产侦察 | 主机清单（`store.LoadHosts`），每行跳到 `/requests?host=…` |
 | `/requests` | 请求记录（= 首页 `/`） | 导入面板 + 列表 + **证据抽屉**（请求行/头/体、响应三列、该请求的结论） |
 | `/findings` | 漏洞发现 | 结论列表 + 点请求号打开同一个抽屉 + 规则出处 |
-| `/report` | 报告导出 | 渲染后的报告预览（sandbox iframe）+ 下载 Markdown + MCP 连接信息 |
+| `/report` | 报告导出 | 渲染后的报告预览（sandbox iframe，带自己的排版与界面同源样式表）+ 下载 Markdown + MCP 连接信息 |
 
 页面共用 `internal/httpapi/static/app.css`（一份样式，CSS 变量统一）与 `app.js`（全部 JS，只用
 `textContent`）。仓库里没有构建链、没有 npm、没有 CSS 框架。
@@ -110,6 +110,27 @@ go run ./cmd/vhk serve
 ## M1 的能力边界
 
 **已具备**：原始包与 curl 两种导入 / 请求去重与命中计数 / 分析器注册表与内置敏感信息分析器（扫响应体、响应头、请求体、请求头四处）/ 本地 HTTP 界面（两层导航、十二页，见下节）/ 报告渲染预览与 Markdown 导出 / MCP 双向能力（读写）/ 可验证的清空 / v1 → v2 的就地升级。
+
+### 报告里写什么（只写算得出来的）
+
+报告头五项**全部从行里算出来**，没有一项是"读 run 上那一列"：
+
+```
+- 批次 ID：1
+- 请求数：10
+- 主机数：4
+- 发现数：5
+- 时间范围：2026-11-17 17:22 ~ 17:22（本地时间；库里记录 2026-11-17T09:22:29Z ~ 2026-11-17T09:22:29Z）
+- 严重度分布：高危 5
+```
+
+上一版印的是 `run` 上的 `seed_kind` / `seed_value` / `status`——那三列在本 build 里**没有写入者**
+（恒为 `session` / 空 / `running`），印出来就是三句没有任何东西支撑的话。它们已经从报告里拿掉；
+`run` 表那几列的清理是另一刀（会动 schema，不混在这次里）。
+
+严重度与判定的**显示**用中文（高危 / 中危 / 疑似 / 已确认 / 误报），映射只有一份
+（`store.SeverityLabel` / `store.VerdictLabel`），报告、发现列表、抽屉读的都是它算出来的字段；
+**库里的枚举不动**（`High` / `suspected`），MCP 的 JSON 与排序权重仍按枚举走。
 
 **尚未具备**（M2 起）：
 
@@ -157,7 +178,7 @@ go run ./cmd/vhk serve
 go test ./... -count=1
 ```
 
-337 个顶层测试 + 118 个子测试（`=== RUN` 计 455 次）；含一个在存储层做往返比对的 fuzz 目标（`FuzzEvidenceRoundTrip`），它会从输入本身推导期望值，而不是从被测结构推导。
+348 个顶层测试 + 118 个子测试（`=== RUN` 计 466 次）；含一个在存储层做往返比对的 fuzz 目标（`FuzzEvidenceRoundTrip`），它会从输入本身推导期望值，而不是从被测结构推导。
 
 界面这一轮新增的守卫（全部是机械检查，不需要浏览器）：
 
@@ -173,3 +194,10 @@ go test ./... -count=1
 | `TestNavigationAndPagesAgree` / `TestImportPanelSaysWhatTheTextChannelLoses` | 导入面板的提示与"为什么"链接真的存在 |
 | `TestReadSideCannotWriteToTheDatabase` | 读侧（`lists.go` + `scope.go`）不写库 |
 | `TestMigrateUpgradesAV1DatabaseInPlace` | v1 库能就地升到 v2，且证据一个字节都不少 |
+| `TestReportHeaderIsComputedAndCarriesNoDeadRunColumns` | 报告头五项都算得出来，且 `种子类型/种子值/批次状态` 一句不剩 |
+| `TestSeverityAndVerdictLabelsAreTheDisplayForm` | 中英映射只有一份（含大小写、空值、认不出的值） |
+| `TestFindingsCarryBothTheEnumAndTheLabel` | 两个 loader 都带 `severity_label` / `verdict_label` |
+| `TestLoadRunStatsCountsTheBatch` | 请求/主机/发现三个数、时间范围、严重度分布（降序、带标签） |
+| `TestPreviewDocumentCarriesItsOwnTypography` | 预览自带排版，且不用"变量一坏就整条丢弃"的 `font:` 简写 |
+| `TestPreviewDocumentOnlyLinksASameOriginStylesheet` | 预览只允许同源样式表，外链一律忽略 |
+| `TestFindingsTableShowsWhereEachConclusionCameFrom` | 发现页第 5 列是「来源」，不是恒定的「判定」 |

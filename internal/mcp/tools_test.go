@@ -455,12 +455,13 @@ func TestRunIDOmittedReadsTheLatestRun(t *testing.T) {
 		t.Fatalf(`{"run_id":%d} must read the older run, got %+v`, older, old)
 	}
 
-	// 三个工具遵守同一条默认规则。种子的字符串在报告头里是原样出现的（没有需要转义的字符），
-	// 所以"报告里出现 seed-newer"就是"这份报告来自最新一批"的证据。
-	if got := mustRunTool(t, db, "report.export", `{}`); !strings.Contains(got, "seed-newer") || strings.Contains(got, "seed-older") {
+	// 三个工具遵守同一条默认规则。"这份报告来自哪一批"要看**能从行里算出来的东西**：报告头
+	// 已经不再印 run 上的 seed_kind/seed_value（那三列没有写入者），所以这里改用资产表里的主机名
+	// 来判断——两批各有一台不同的主机，这是真实数据，不是种子字符串。
+	if got := mustRunTool(t, db, "report.export", `{}`); !strings.Contains(got, "newer.example") || strings.Contains(got, "older.example") {
 		t.Fatalf("report.export without run_id must export the most recent run, got:\n%s", got)
 	}
-	if got := mustRunTool(t, db, "report.export", fmt.Sprintf(`{"run_id":%d}`, older)); !strings.Contains(got, "seed-older") {
+	if got := mustRunTool(t, db, "report.export", fmt.Sprintf(`{"run_id":%d}`, older)); !strings.Contains(got, "older.example") {
 		t.Fatalf(`report.export({"run_id":%d}) must export the older run, got:\n%s`, older, got)
 	}
 	if got := decodeFindings(t, mustRunTool(t, db, "query.findings", `{}`)); len(got) != 1 || got[0].Title != "newer finding" {
@@ -694,8 +695,10 @@ func TestMCPAndReportShareTheSameRows(t *testing.T) {
 		prev = at
 	}
 	// 报告里没有"隐藏已判定结论"这回事，工具也就不能有。
-	if !strings.Contains(md, "false_positive") {
-		t.Fatalf("the fixture is broken: the report should show the false_positive finding:\n%s", md)
+	// 报告显示的是中文标签（误报），库里与 MCP 的 JSON 仍是 false_positive —— 两处都是这一条
+	// 结论，所以这里按显示形态找，再按枚举核对工具那一侧。
+	if !strings.Contains(md, "误报") {
+		t.Fatalf("the fixture is broken: the report should show the already-triaged finding (误报):\n%s", md)
 	}
 	var sawFalsePositive bool
 	for _, f := range findings {

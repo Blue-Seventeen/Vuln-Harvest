@@ -499,3 +499,114 @@ func TestUnknownPageIs404(t *testing.T) {
 		t.Fatalf("GET / -> %d, want the requests page", home.Code)
 	}
 }
+
+// TestFindingsCarryTheChineseLabels 钉住"枚举不变、显示变中文"这条，两个读路径各测一次。
+//
+// 库里的枚举是 High / suspected（MCP、排序、既有数据都靠它），界面与报告要的是"高危 / 疑似"。
+// 两个字段都必须在 JSON 里：severity 给样式与排序，severity_label 给人看。少一个字段，页面就
+// 会显示成 "High" 或者一个空徽章——而这两件事都不会报错，只会看起来像"界面没做完"。
+func TestFindingsCarryTheChineseLabels(t *testing.T) {
+	srv, db := newTestServer(t)
+	runID := seedRunRow(t, db, "labels")
+	req := seedRequestRow(t, db, runID, "labels.example", "/x")
+	seedFindingRow(t, db, runID, req, "High", "响应或请求中出现私钥块")
+
+	resp := getPath(t, srv, "/api/findings")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("GET /api/findings -> %d: %s", resp.Code, resp.Body.String())
+	}
+	var page struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &page); err != nil {
+		t.Fatalf("decode findings: %v", err)
+	}
+	if len(page.Items) != 1 {
+		t.Fatalf("findings page has %d rows, want 1", len(page.Items))
+	}
+	if got := page.Items[0]["severity"]; got != "High" {
+		t.Fatalf("severity = %#v, want the stored enum High (styles and sorting key off it)", got)
+	}
+	if got := page.Items[0]["severity_label"]; got != "高危" {
+		t.Fatalf("severity_label = %#v, want 高危", got)
+	}
+	if got := page.Items[0]["verdict"]; got != "suspected" {
+		t.Fatalf("verdict = %#v, want the stored enum suspected", got)
+	}
+	if got := page.Items[0]["verdict_label"]; got != "疑似" {
+		t.Fatalf("verdict_label = %#v, want 疑似", got)
+	}
+
+	// 抽屉那条路径用的是另一个 loader（LoadFindingsOfRequest），必须给出同一对标签。
+	resp = getPath(t, srv, fmt.Sprintf("/api/requests/%d", req))
+	if resp.Code != http.StatusOK {
+		t.Fatalf("GET detail -> %d: %s", resp.Code, resp.Body.String())
+	}
+	var detail struct {
+		Findings []map[string]any `json:"findings"`
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode detail: %v", err)
+	}
+	if len(detail.Findings) != 1 {
+		t.Fatalf("the drawer carries %d findings, want 1", len(detail.Findings))
+	}
+	if detail.Findings[0]["severity_label"] != "高危" || detail.Findings[0]["verdict_label"] != "疑似" {
+		t.Fatalf("the drawer disagrees with the list: %+v", detail.Findings[0])
+	}
+}
+
+// TestReportPreviewIsStyledAndInChinese 钉住报告预览这一刀。
+//
+// 三件事：
+//   - 文档里必须有一份**自己的排版**（<style> 里有字体族与表格边框）——预览看起来要是交付物；
+//   - 文档引用界面样式表（同一套变量），但只允许同源路径；
+//   - 报告正文用中文标签（高危 / 疑似），不是库里的英文枚举。
+func TestReportPreviewIsStyledAndInChinese(t *testing.T) {
+	srv, db := newTestServer(t)
+	runID := seedRunRow(t, db, "styled")
+	req := seedRequestRow(t, db, runID, "styled.example", "/r")
+	seedFindingRow(t, db, runID, req, "High", "响应体中出现私钥块")
+
+	resp := getPath(t, srv, "/api/report")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("GET /api/report -> %d: %s", resp.Code, resp.Body.String())
+	}
+	var out struct {
+		HTML     string `json:"html"`
+		Markdown string `json:"markdown"`
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode report: %v", err)
+	}
+	for _, want := range []string{
+		`<link rel="stylesheet" href="/static/app.css">`, // 同一套变量
+		"<style>",
+		"font-family:", // 自带排版（没有它，iframe 里就是一页衬线裸文本）
+		"border-collapse:collapse",
+	} {
+		if !strings.Contains(out.HTML, want) {
+			t.Errorf("the preview document has no %q:\n%s", want, out.HTML)
+		}
+	}
+	if strings.Contains(out.HTML, "<script") {
+		t.Error("the preview document contains a <script>: it renders target-controlled text inside an iframe")
+	}
+	if !strings.Contains(out.HTML, "高危") || !strings.Contains(out.HTML, "疑似") {
+		t.Errorf("the preview shows the raw enum instead of the Chinese labels:\n%s", out.HTML)
+	}
+	if strings.Contains(out.HTML, "| High |") || strings.Contains(out.Markdown, "| High |") {
+		t.Error("the report still carries the raw severity enum")
+	}
+	// 报告头是算出来的，不是 run 上那三列死字段。
+	for _, want := range []string{"请求数：1", "主机数：1", "发现数：1", "严重度分布：高危 1"} {
+		if !strings.Contains(out.Markdown, want) {
+			t.Errorf("the report header is missing %q:\n%s", want, out.Markdown)
+		}
+	}
+	for _, dead := range []string{"种子类型", "种子值", "批次状态"} {
+		if strings.Contains(out.Markdown, dead) {
+			t.Errorf("the report still prints the dead run column %q:\n%s", dead, out.Markdown)
+		}
+	}
+}

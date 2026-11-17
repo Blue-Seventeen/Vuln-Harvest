@@ -136,23 +136,89 @@ func TestPreviewUnescapesTheReportsOwnEscapes(t *testing.T) {
 	}
 }
 
-// TestPreviewDocumentIsSelfContained 钉住 iframe 契约：文档自带样式，且不含脚本/外链。
+// TestPreviewDocumentIsSelfContained 钉住 iframe 契约的两半：**不传样式表时**文档完全自包含
+// （没有脚本、没有外链、样式全在 <style> 里），并且正文真的渲染出来了。
 func TestPreviewDocumentIsSelfContained(t *testing.T) {
-	doc := PreviewDocument("# 渗透测试报告\n\n正文。\n")
+	doc := PreviewDocument("# 渗透测试报告\n\n正文。\n", "")
 
 	if !strings.HasPrefix(doc, "<!doctype html>") {
 		t.Fatalf("the preview document must be a standalone html document, got %q", doc[:40])
 	}
 	if !strings.Contains(doc, "<style>") {
-		t.Error("the preview document carries no <style>: an iframe srcdoc cannot borrow app.css")
+		t.Error("the preview document carries no <style>: an iframe srcdoc cannot borrow app.css by itself")
 	}
 	for _, forbidden := range []string{"<script", "src=", "href=", "@import"} {
 		if strings.Contains(strings.ToLower(doc), forbidden) {
-			t.Errorf("the preview document contains %q: it must be self-contained and inert", forbidden)
+			t.Errorf("the preview document contains %q: without a stylesheet it must stay self-contained", forbidden)
 		}
 	}
 	if !strings.Contains(doc, "<h1>渗透测试报告</h1>") || !strings.Contains(doc, "<p>正文。</p>") {
 		t.Errorf("the preview document did not render its body:\n%s", doc)
+	}
+}
+
+// TestPreviewDocumentCarriesItsOwnTypography 钉住"预览有自己的排版"这件事本身。
+//
+// 这条是给一个真实故障写的：预览曾经看上去是一页衬线字体的裸文本，读的人会以为"报告没有样式"
+// ——而报告是不是"交付物"，一半取决于它看起来像不像。所以文档必须带字体族、字号、行高、
+// 表格边框与标题层级，而且要用**长写属性**（简写里塞 var() 一旦有一个变量解析不出来，整条
+// 声明会被丢弃，字体就退回浏览器默认的衬线体）。
+func TestPreviewDocumentCarriesItsOwnTypography(t *testing.T) {
+	doc := PreviewDocument("| a | b |\n|---|---|\n| 1 | 2 |\n", "")
+
+	for _, want := range []string{
+		"font-family:",
+		"font-size:",
+		"line-height:",
+		"border-collapse:collapse",
+		"h1{font-size",
+		"h2{font-size",
+		"max-width:880px",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("the preview stylesheet has no %q: the report would render as a bare serif page", want)
+		}
+	}
+	// 简写写法是"变量解析失败就整条丢弃"的那个坑，钉住它不再出现。
+	if strings.Contains(doc, "font:var(") || strings.Contains(doc, "font:var(--") {
+		t.Error("the preview stylesheet uses the `font:` shorthand with a var(): one unresolved variable drops the whole " +
+			"declaration and the document falls back to a serif face")
+	}
+}
+
+// TestPreviewDocumentOnlyLinksASameOriginStylesheet 钉住唯一允许的外链形态：同源路径。
+//
+// 界面把 /static/app.css 传进来，于是预览与列表页共用字体与颜色；但报告正文里每一个字都可能来自
+// 被扫目标，所以 http://、//host、data:、javascript: 这些形态一律忽略——预览不该有能力把页面
+// 指向别处。
+func TestPreviewDocumentOnlyLinksASameOriginStylesheet(t *testing.T) {
+	cases := []struct {
+		stylesheet string
+		wantLinked bool
+	}{
+		{"/static/app.css", true},
+		{"", false},
+		{"static/app.css", false},             // 相对路径：不在约定的形态里
+		{"//evil.example/x.css", false},       // 协议相对：就是外链
+		{"http://evil.example/x.css", false},  // 绝对外链
+		{"https://evil.example/x.css", false}, // 绝对外链
+		{"javascript:alert(1)", false},        // 不是样式表
+		{"/static/app.css?x=<script>", true},  // 仍然是同源路径，且被转义
+	}
+	for _, c := range cases {
+		doc := PreviewDocument("# x\n", c.stylesheet)
+		linked := strings.Contains(doc, `<link rel="stylesheet"`)
+		if linked != c.wantLinked {
+			t.Errorf("stylesheet %q -> linked=%v, want %v", c.stylesheet, linked, c.wantLinked)
+		}
+		if !c.wantLinked && (strings.Contains(doc, "href=") || strings.Contains(doc, "//evil")) {
+			t.Errorf("stylesheet %q left an external reference in the document", c.stylesheet)
+		}
+	}
+	// 允许的那一种要真的指到界面样式表，并且属性值经过转义。
+	doc := PreviewDocument("# x\n", "/static/app.css?x=<script>")
+	if !strings.Contains(doc, `href="/static/app.css?x=&lt;script&gt;"`) {
+		t.Errorf("the allowed stylesheet href was not escaped:\n%s", doc)
 	}
 }
 

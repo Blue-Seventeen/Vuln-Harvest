@@ -26,13 +26,28 @@ import (
 )
 
 // PreviewDocument 把 ExportMarkdown 的输出包成一份**自包含**的 HTML 文档。
+// PreviewDocument 把 ExportMarkdown 的输出包成一份可以放进 iframe 的 HTML 文档。
 //
-// 自包含是给 iframe 用的：iframe 的 srcdoc 不与父页面共享样式表，样式必须写进文档里。
-// 它不含脚本、不含外链、不含图片。
-func PreviewDocument(markdown string) string {
+// stylesheet 是**界面样式表的同源路径**（界面传 "/static/app.css"）：它由调用方给，因为这个包
+// 不该知道 HTTP 路由长什么样。传空串（或任何不以 "/" 开头的值）就得到一份完全自包含的文档。
+//
+// 样式分两层，两层都写在文档里：
+//   - 一层是"和应用同一套变量"：字体、字号、行高、前景/边框色全部取 app.css 的同名变量
+//     （`var(--sans, …)` 这种写法带兜底值），于是预览与列表页是同一副面孔；
+//   - 一层是"交付物该有的样子"：白纸、正文宽度、标题层级、表格边框、引用块。
+//
+// 为什么两层都要：只有链接就够了的前提是那份样式表一定加载得到；只有内联就够了的前提是不在乎
+// 与应用一致。预览是给人核对内容的地方，排版坏了会让人以为报告本身有问题——所以宁可多写一份
+// 兜底，也不要让"样式表没生效"变成"衬线字体的报告"。
+func PreviewDocument(markdown, stylesheet string) string {
 	var b strings.Builder
 	b.WriteString("<!doctype html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\">")
-	b.WriteString("<title>渗透测试报告</title><style>")
+	b.WriteString("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+	b.WriteString("<title>渗透测试报告</title>")
+	if href := sameOriginStylesheet(stylesheet); href != "" {
+		b.WriteString(`<link rel="stylesheet" href="` + html.EscapeString(href) + `">`)
+	}
+	b.WriteString("<style>")
 	b.WriteString(previewCSS)
 	b.WriteString("</style></head><body><article class=\"report\">")
 	b.WriteString(RenderHTML(markdown))
@@ -40,24 +55,44 @@ func PreviewDocument(markdown string) string {
 	return b.String()
 }
 
-// previewCSS 是预览文档自己的样式：它必须**自成一页**（iframe 里的文档读不到 app.css），
-// 所以只抄排版必需的那几条规则，不引用任何外部资源。
+// sameOriginStylesheet 只接受"同源路径"形态的样式表位置（以单个 "/" 开头）。
+//
+// 报告正文里每一个字都可能来自被扫目标，而这份文档会进 iframe；外链（http://、//host、data:、
+// javascript:）在这里没有正当用途，一律忽略——预览不该有能力把页面指向别处。
+func sameOriginStylesheet(href string) string {
+	h := strings.TrimSpace(href)
+	if !strings.HasPrefix(h, "/") || strings.HasPrefix(h, "//") {
+		return ""
+	}
+	return h
+}
+
+// previewCSS 是预览文档自己的样式。
+//
+// 用长写属性（font-family / font-size / line-height）而不是 font 简写：简写里塞 var() 时，一旦
+// 某一个变量没解析出来，整条声明会被丢弃，字体就退回浏览器的默认衬线体——那正是"预览看起来
+// 像网页源码"的样子。长写属性各自带兜底，坏一条不会连累排版。
 const previewCSS = `:root{color-scheme:light}
-body{margin:0;background:#fff;color:#1f2328;font:13px/1.65 "Segoe UI",system-ui,-apple-system,"Microsoft YaHei",sans-serif}
-.report{max-width:900px;padding:20px 28px 40px}
-h1{font-size:21px;margin:0 0 14px;padding-bottom:8px;border-bottom:1px solid #d8dee4}
-h2{font-size:15px;margin:22px 0 8px;color:#0b3d6b}
-h3,h4,h5,h6{font-size:13px;margin:16px 0 6px}
+html{background:#fff}
+body{margin:0;background:#fff;color:var(--ink,#1f2328);
+font-family:var(--sans,"Segoe UI",system-ui,-apple-system,"Microsoft YaHei","PingFang SC",sans-serif);
+font-size:var(--fs,13px);line-height:var(--lh,1.55);-webkit-font-smoothing:antialiased}
+.report{max-width:880px;margin:0 auto;padding:24px 32px 48px}
+h1{font-size:21px;line-height:1.3;margin:0 0 16px;padding-bottom:8px;border-bottom:1px solid var(--line,#d8dee4)}
+h2{font-size:15px;line-height:1.4;margin:26px 0 10px;color:var(--accent,#0b5fbf)}
+h3,h4,h5,h6{font-size:13px;line-height:1.4;margin:18px 0 6px}
 p{margin:6px 0}
 ul,ol{margin:6px 0;padding-left:22px}
 li{margin:2px 0}
-table{border-collapse:collapse;width:100%;margin:8px 0 14px;font-size:12.5px}
-th,td{border:1px solid #d8dee4;padding:4px 8px;text-align:left;vertical-align:top}
-th{background:#f4f6f8;font-weight:600}
-code{font-family:"Cascadia Mono",Consolas,monospace;background:#f4f6f8;padding:0 3px;border-radius:2px}
-pre{background:#f4f6f8;padding:8px 10px;overflow:auto}
-blockquote{margin:10px 0;padding:6px 12px;border-left:3px solid #c9d1d9;background:#f8fafc;color:#3d444d}
-hr{border:0;border-top:1px solid #d8dee4;margin:14px 0}`
+table{border-collapse:collapse;width:100%;margin:10px 0 16px;font-size:var(--fs-sm,12px)}
+th,td{border:1px solid var(--line,#d8dee4);padding:5px 8px;text-align:left;vertical-align:top}
+th{background:var(--surface-2,#f7f9fb);font-weight:600;white-space:nowrap}
+tbody tr:nth-child(even) td{background:#fbfcfd}
+code{font-family:var(--mono,"Cascadia Mono",Consolas,"Courier New",monospace);background:var(--surface-2,#f7f9fb);padding:0 3px;border-radius:var(--radius,3px)}
+pre{background:var(--surface-2,#f7f9fb);padding:8px 10px;overflow:auto}
+blockquote{margin:12px 0;padding:6px 12px;border-left:3px solid var(--line-strong,#b9c1ca);
+background:var(--surface-2,#f7f9fb);color:var(--ink-soft,#57606a);font-size:var(--fs-sm,12px)}
+hr{border:0;border-top:1px solid var(--line,#d8dee4);margin:16px 0}`
 
 // RenderHTML 是渲染本体：按块解析，块内再按行内语法处理。
 //
