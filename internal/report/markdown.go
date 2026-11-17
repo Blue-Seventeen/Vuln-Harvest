@@ -219,7 +219,9 @@ func render(run runRow, hosts []HostRow, findings []FindingRow) string {
 //
 // 后面那个"（请求 #id）"不是装饰：path 列存的是**解码后**的路径，于是被捕获为 `/a%2Fb` 与
 // `/a/b` 的两条 request（wave 1 刻意把它们拆成两行）在报告里会显示成同一个位置。请求 id 是
-// 这一格里唯一能区分"哪一包"的东西，读者可以顺着它回到库里那一行（进而回到 raw_ref）。
+// 这一格里唯一能区分"哪一包"的东西，读者可以顺着它回到库里的那一行。
+// （这一行没有 raw_ref 可翻：本 build 把每一行的 raw_ref 都写成常量 "inline"，见
+// store.RawRefInline——它不是一条能翻到原文的路径。）
 // 括号里的字符全部由本函数生成（十进制整数），不来自目标，所以不需要转义；整串仍然过 mdCell。
 func location(f FindingRow) string {
 	where := f.HostKey

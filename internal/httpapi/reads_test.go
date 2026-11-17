@@ -24,15 +24,20 @@ import (
 var sqlWriteRe = regexp.MustCompile(`(?is)\b(?:insert\s+(?:or\s+\w+\s+)?into|update\s+\w+\s+set|delete\s+from|replace\s+into)\b`)
 
 // storeWriters 是会写库（或建库）的 store 入口：读侧一个都不许用。
+//
+// 名单里必须是**真的会被调用**的那些入口。以前这里列着 PurgeRun / PurgeAll——两个已经没有任何
+// 调用方的包装（生产与测试都不用，本轮已删），而真正会不可逆地删数据的 store.PurgeScope 不在
+// 名单里。于是"读侧不许删数据"这条守卫漏掉了唯一那个能删数据的入口：一个 handler 写下
+// `store.PurgeScope(db, store.AllScope())` 时它是绿的。
 var storeWriters = map[string]bool{
-	"Open":                 true,
-	"OpenExisting":         true,
-	"OpenBare":             true,
-	"EnsureRun":            true,
-	"InsertOrMergeRequest": true,
-	"PurgeRun":             true,
-	"PurgeAll":             true,
-	"Migrate":              true,
+	"Open":                        true,
+	"OpenExisting":                true,
+	"OpenBare":                    true,
+	"EnsureRun":                   true,
+	"InsertOrMergeRequest":        true,
+	"InsertOrMergeIntoDefaultRun": true,
+	"PurgeScope":                  true,
+	"Migrate":                     true,
 }
 
 // scanForWrites 解析一段 Go 源码，返回所有"会写数据库"的迹象（人类可读的描述）。
@@ -91,17 +96,19 @@ func TestReadSideCannotWriteToTheDatabase(t *testing.T) {
 	}
 
 	// 下限二：探测器对一段**已知会写库**的样本必须把三类迹象都认出来，否则"lists.go 干净"
-	// 只说明探测器瞎了。
+	// 只说明探测器瞎了。样本里的 store.PurgeScope 就是那个"真的会删数据"的入口：它出现在
+	// 名单里、也必须被这条样本证明是认得出的。
 	const sample = `package x
 
 func f(db *sql.DB) {
 	db.Exec("DELETE FROM run")
 	store.EnsureRun(db, "session", "")
+	_, _ = store.PurgeScope(db, store.AllScope())
 	_, _ = db.Exec(` + "`INSERT INTO run(seed_kind) VALUES('x')`" + `)
 }
 `
 	hits := scanForWrites(t, "sample.go", sample)
-	var sawExec, sawStore, sawSQL bool
+	var sawExec, sawStore, sawSQL, sawPurge bool
 	for _, h := range hits {
 		switch {
 		case strings.Contains(h, "calls Exec"):
@@ -111,10 +118,17 @@ func f(db *sql.DB) {
 		case strings.Contains(h, "contains a write statement"):
 			sawSQL = true
 		}
+		if strings.Contains(h, "uses store.PurgeScope") {
+			sawPurge = true
+		}
 	}
 	if !sawExec || !sawStore || !sawSQL {
 		t.Fatalf("the write detector missed a class in a sample that has all three (Exec=%v store=%v SQL=%v): %v\n"+
 			"the guard cannot be trusted if it cannot see these", sawExec, sawStore, sawSQL, hits)
+	}
+	if !sawPurge {
+		t.Fatalf("the detector did not recognise store.PurgeScope, the one store entry that deletes rows "+
+			"irreversibly; a read-side handler could call it and this guard would stay green: %v", hits)
 	}
 
 	// 主角：lists.go 一处都不许有。

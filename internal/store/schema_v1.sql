@@ -104,7 +104,11 @@ CREATE TABLE IF NOT EXISTS finding_event (
 --
 -- 写成 BEFORE UPDATE + RAISE(ABORT) 而不是 AFTER：AFTER 要靠回滚去抵消已经发出的写入，
 -- 而这里一个字节都不许写进去。
-CREATE TRIGGER IF NOT EXISTS request_evidence_never_cleared
+--
+-- 名字只说它真正守的那一半：**响应**证据的三列。请求侧的列（req_headers / req_body /
+-- url_raw / request_line）不在任何 SQL 守卫之内——产品自己的合并语句根本不写它们
+-- （见 upsertRequestSQL 的 DO UPDATE 列表），但一条直接 UPDATE 可以一声不响地把它们清空。
+CREATE TRIGGER IF NOT EXISTS response_evidence_never_cleared
 BEFORE UPDATE ON request
 WHEN (old.resp_status <> 0 AND new.resp_status = 0)
   OR (old.resp_headers <> '' AND new.resp_headers = '')

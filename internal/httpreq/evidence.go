@@ -27,11 +27,13 @@ package httpreq
 // U+FFFE，落库是 ef bf be，一个字节都没变。两种都说明同一件事：**JSON 解码不是抓包**，
 // 前一种还会静默改写字节。
 //
-// 唯一的入口是 internal/httpapi 的导入端点（`POST /api/import`），它现在有两条通道：
+// 入口有两个，而且都走同一份实现：internal/httpapi 的 `POST /api/import` 与 MCP 的
+// `ingest.request` 解的是同一个结构（pipeline.IngestInput），折合证据的是同一个函数
+// （pipeline 的 evidenceField）。两个门各有一条逐字节通道与一条文本通道：
 //   - `resp_body_b64` / `resp_headers_b64`（标准 base64）：解码出来的缓冲区就是证据，
 //     逐字节保真，非 UTF-8 的响应只能走这条；
 //   - `resp_body` / `resp_headers`（JSON 文本）：按上面那段机制有损，只适合"人眼里是文本"
-//     的响应；两个字段不许同时出现（歧义，端点会 400）。
+//     的响应；两个字段不许同时出现（歧义，两个门都会拒绝）。
 //
 // 留在这里是为了让这个类型**不要看起来比实际更可靠**：类型挡住的是"从解析结构重新渲染"，
 // 挡不住"把一次解码当成一次抓包"。

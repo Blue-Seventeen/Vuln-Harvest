@@ -106,7 +106,7 @@ BEGIN SELECT RAISE(ABORT, 'no note; refusing'); END;`
 }
 
 // preWave1Schema 是本次改动之前的 v1 schema（提交 4bafe1f），故意留在这里当夹具：
-// 没有 request_line / scheme_captured，也没有 request_evidence_never_cleared 触发器。
+// 没有 request_line / scheme_captured，也没有 response_evidence_never_cleared 触发器。
 // 它代表"一个真实存在过的旧数据目录"，而不是随手造的一张缺列的表。
 const preWave1Schema = `CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 INSERT INTO meta(key, value) VALUES('schema_version', '1');

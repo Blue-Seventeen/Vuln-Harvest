@@ -9,7 +9,7 @@ import (
 )
 
 // unconditionalRefreshUpsert 是**旧缺陷的写法**，故意抄进了测试：不管这次观测有没有带响应，
-// 四列一起换成 excluded 的值。它是触发器 request_evidence_never_cleared 存在的理由。
+// 四列一起换成 excluded 的值。它是触发器 response_evidence_never_cleared 存在的理由。
 //
 // 这段 SQL 不属于产品代码（产品代码用的是 upsertRequestSQL 的分列谓词），所以它留在这里
 // 作为"缺陷若复发会被谁拦住"的证据。
@@ -200,13 +200,16 @@ func TestMergeAllowsALegitimateNoBodyRefresh(t *testing.T) {
 
 // TestTriggerExists 在 schema 层面也钉一次：删掉触发器（无论是有意还是被一次糟糕的迁移丢掉），
 // 上面那些行为测试会红，这一条会先给出"触发器不见了"这个更直接的原因。
+//
+// 名字是 response_evidence_never_cleared：它守的只是**响应**证据的三列。请求侧的列不在任何
+// SQL 守卫之内（schema_v1.sql 的注释里写着这条边界）。
 func TestTriggerExists(t *testing.T) {
 	db := openTestDB(t)
 	var name string
-	err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='trigger' AND name='request_evidence_never_cleared'`).Scan(&name)
+	err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='trigger' AND name='response_evidence_never_cleared'`).Scan(&name)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			t.Fatal("the schema has no request_evidence_never_cleared trigger; response evidence can be blanked by an unconditional refresh")
+			t.Fatal("the schema has no response_evidence_never_cleared trigger; response evidence can be blanked by an unconditional refresh")
 		}
 		t.Fatalf("look up the trigger: %v", err)
 	}
