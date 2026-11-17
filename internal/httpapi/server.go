@@ -12,7 +12,6 @@ package httpapi
 import (
 	"database/sql"
 	"embed"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -36,9 +35,9 @@ const (
 // Server 持有依赖与路由。Handler 是唯一对外入口：测试调 srv.Handler.ServeHTTP，
 // cmd/vhk 把它装进 http.Server。
 //
-// 它**不持有任何批次状态**：导入写进哪一批由 pipeline.DefaultRun 决定（库里最近一批，没有就
-// 建一条），与 `vhk mcp` 和读侧用的是同一条规则。以前这里缓存着"本进程的 session run"，
-// 于是重启一次就多出一批：界面上两批、报告里一批，而两边都看不出异常。
+// 它**不持有任何批次状态**：导入写进哪一批由 store.InsertOrMergeIntoDefaultRun 在写事务里
+// 决定（库里最近一批，没有就建一条），与 `vhk mcp` 和读侧用的是同一条规则。以前这里缓存着
+// "本进程的 session run"，于是重启一次就多出一批：界面上两批、报告里一批，而两边都看不出异常。
 type Server struct {
 	db      *sql.DB
 	reg     *analyzer.Registry
@@ -66,8 +65,18 @@ func New(db *sql.DB, reg *analyzer.Registry) *Server {
 	return s
 }
 
-// importInput 是 POST /api/import 的输入：一个 transport 的 DTO，与 MCP 的 ingest.request
-// 参数一一对应（同一个动作，两个门允许的字段必须一样，否则"界面能做的 AI 也能做"就不成立）。
+// importInput 已经不存在了：HTTP 这一侧直接解进 pipeline.IngestInput——与 MCP 的
+// ingest.request 是**同一个结构**，所以两个门接受的字段集合不可能是两份。（以前这里有一个
+// 自己的 DTO，它多一个 seed_value、而解码器不拒绝未知字段：于是 `resp_body_64` 这样的拼写
+// 错误在 HTTP 上得到 200 并落库一条没有响应证据的请求，同一个负载从 MCP 进来却被拒绝。）
+
+// handleImport 是 HTTP 这一侧的全部：严格解 JSON、把输入交给 pipeline.Ingest、按错误类别
+// 决定状态码、把 pipeline.IngestResult 原样写回去。
+//
+// **这里没有解析、没有 base64 解码、没有批次创建、没有参数校验。** 同一个动作的另一扇门是
+// MCP 的 ingest.request：两者解同一个结构（pipeline.IngestInput）、调同一个函数
+// （pipeline.Ingest）、用同一个解码器（pipeline.DecodeStrict），所以字段集合、错误文本与
+// 行为不可能是两份。一致性由 internal/mcp 的 parity 用例用逐列比较与逐字比较守着。
 //
 // 端点契约（四种写法各有不同后果，改之前先读 store.upsertRequestSQL 的合并语义）：
 //   - 字段**不出现**（指针为 nil）：这次观测没抓到那一列 → 库里已有值原样保留，raw_ref 不动；
@@ -79,31 +88,13 @@ func New(db *sql.DB, reg *analyzer.Registry) *Server {
 //     所以它算一次替换；调用方要表达"没抓到"就必须省略这个字段，不能发空串；
 //   - "resp_headers": ""：与上一条相反，**不构成替换**——resp_headers 只有 "" 一个空值，
 //     "抓到一个空头部块"与"没抓到"在这里不可区分，合并只能把 "" 当成"没东西要说"
-//     （不对称的原因见 schema_v1.sql 里 resp_headers 列的注释）。
+//     （不对称的原因见 schema_v1.sql 里 resp_headers 列的注释）；
+//   - "resp_status" 的合法范围是 0..999，越界值（例如 -7）是 400，不是"另一个状态码"；
+//   - **未知字段是 400**：一个把 resp_body_b64 拼成 resp_body_64 的调用方，如果键被静默
+//     丢掉，会得到 200 与一条没有响应证据的记录——一次"成功"的半导入。
 //
 // 两条响应证据通道（文本有损 / base64 逐字节）与"同一字段两种形态不许同时出现"的规则写在
-// pipeline.IngestInput 上——实现也在那里，这里只是把 JSON 字段搬过去。
-type importInput struct {
-	Raw       string `json:"raw"`
-	Source    string `json:"source"`
-	Scheme    string `json:"scheme"`
-	SeedValue string `json:"seed_value"`
-
-	RespStatus  *int    `json:"resp_status"`
-	RespHeaders *string `json:"resp_headers"`
-	RespBody    *string `json:"resp_body"`
-
-	// 逐字节通道（见 pipeline.IngestInput）。两个字段的值都是标准 base64。
-	RespHeadersB64 *string `json:"resp_headers_b64"`
-	RespBodyB64    *string `json:"resp_body_b64"`
-}
-
-// handleImport 是 HTTP 这一侧的全部：解 JSON、把字段搬进 pipeline.IngestInput、按错误类别
-// 决定状态码、把 pipeline.IngestResult 原样写回去。
-//
-// **这里没有解析、没有 base64 解码、没有批次创建。** 同一个动作的另一扇门是 MCP 的
-// ingest.request；两者调的是同一个 pipeline.Ingest，一致性由 internal/mcp 的
-// TestHTTPImportAndMCPIngestStoreTheSameRows 用逐列比较守着。
+// pipeline.IngestInput 上——实现也在那里，这里只是把解出来的结构交过去。
 func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
@@ -112,24 +103,15 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "POST only")
 		return
 	}
-	var in importInput
-	if err := json.NewDecoder(io.LimitReader(r.Body, maxBodyBytes)).Decode(&in); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
+	var in pipeline.IngestInput
+	if err := pipeline.DecodeStrict(io.LimitReader(r.Body, maxBodyBytes), &in); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	res, err := pipeline.Ingest(s.db, pipeline.DefaultRun(s.db, in.SeedValue), pipeline.IngestInput{
-		Raw:            in.Raw,
-		Source:         in.Source,
-		Scheme:         in.Scheme,
-		RespStatus:     in.RespStatus,
-		RespHeaders:    in.RespHeaders,
-		RespHeadersB64: in.RespHeadersB64,
-		RespBody:       in.RespBody,
-		RespBodyB64:    in.RespBodyB64,
-	})
+	res, err := pipeline.Ingest(s.db, in)
 	if err != nil {
-		// 输入读不懂是 400，其余（库写不进去、批次解析失败）是 500。这个分派只有一份，
-		// 判据是 pipeline.IsBadInput，不是字符串匹配。
+		// 输入读不懂是 400，其余（库写不进去）是 500。这个分派只有一份，判据是
+		// pipeline.IsBadInput，不是字符串匹配。
 		if pipeline.IsBadInput(err) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -142,6 +124,11 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, res)
 }
 
+// handleAnalyze 与 MCP 的 analyze.run 是同一个动作的两个门：解同一个结构
+// （pipeline.AnalyzeRequest）、调同一个 pipeline.RunOne、用同一个解码器。
+//
+// 参数校验（request_id 为正、analyzer 非空且已注册）**不在这一层**：它在 RunOne 里，
+// 所以两个门对同一个坏输入给出逐字相同的错误文本。这里只按错误类别决定状态码。
 func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
@@ -150,35 +137,33 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "POST only")
 		return
 	}
-	var in struct {
-		RequestID int64  `json:"request_id"`
-		Analyzer  string `json:"analyzer"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, maxBodyBytes)).Decode(&in); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
-		return
-	}
-	if in.RequestID <= 0 {
-		writeErr(w, http.StatusBadRequest, "request_id must be a positive number")
+	var in pipeline.AnalyzeRequest
+	if err := pipeline.DecodeStrict(io.LimitReader(r.Body, maxBodyBytes), &in); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	results, err := pipeline.RunOne(s.db, s.reg, in.RequestID, in.Analyzer)
 	if err != nil {
 		// 错误原样上报：折成 {"count":0} 会让一次真实故障看起来像"这次没发现东西"。
-		writeErr(w, analyzeStatus(s.reg, in.Analyzer, err), err.Error())
+		writeErr(w, analyzeStatus(err), err.Error())
 		return
 	}
 	writeJSON(w, pipeline.NewAnalyzeResponse(results))
 }
 
-// analyzeStatus 决定 pipeline 失败时的状态码：分析器未注册是调用方传错名字（400），请求
-// 不存在是 404，其余——分析器 panic、结果集非法、事务失败——是服务端（500）。
-func analyzeStatus(reg *analyzer.Registry, name string, err error) int {
-	if _, ok := reg.Get(name); !ok {
+// analyzeStatus 决定 pipeline 失败时的状态码：参数不可能成立（request_id 非正、analyzer
+// 为空或未注册）是调用方传错（400），请求不存在是 404，其余——分析器 panic、结果集非法、
+// 事务失败——是服务端（500）。
+//
+// 判据是 pipeline 的 typed error，不是"再查一遍注册表"：以前这里用 reg.Get(name) 判断，
+// 而 RunOne 在内部会对名字做归一化，于是同一个名字在两边可以有不同结论。
+func analyzeStatus(err error) int {
+	switch {
+	case errors.Is(err, pipeline.ErrInvalidArgument):
 		return http.StatusBadRequest
-	}
-	if errors.Is(err, sql.ErrNoRows) {
+	case errors.Is(err, sql.ErrNoRows):
 		return http.StatusNotFound
+	default:
+		return http.StatusInternalServerError
 	}
-	return http.StatusInternalServerError
 }

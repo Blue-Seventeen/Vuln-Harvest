@@ -37,7 +37,16 @@ func IsBadInput(err error) bool { return errors.Is(err, ErrBadInput) }
 // "没有来源"，而事实是"调用方没说，按导入记"。
 const DefaultSource = "import"
 
-// IngestInput 是一次导入的全部输入，两个 transport 的唯一交汇点。
+// IngestInput 是一次导入的全部输入，两个 transport 的**唯一**交汇点。
+//
+// 它同时是线上的字段契约：POST /api/import 的 JSON 体与 ingest.request 的 arguments 都解进
+// 这个结构（都走 DecodeStrict，未知字段一律报错）。字段集合因此不可能是两份——以前 HTTP 的
+// DTO 还多一个 seed_value，而 MCP 没有它，于是同一个动作在两个门上接受的键不同。
+//
+// 关于批次：写入哪一批不是参数。批次由 store.InsertOrMergeIntoDefaultRun 在**执行插入的那个
+// 事务里**解析（库里最近一批，一批都没有就建），所以两个门、两个进程写的是同一批，而且
+// "先查后建"的窗口不存在。run 的 seed 也不是客户端输入：本 build 建的批次固定是
+// seed_kind='session' 与一个空的 seed_value。
 //
 // 响应证据用指针区分三件事，这个区别是承重的（合并语义依赖它，见 store 的 upsertRequestSQL）：
 //   - 字段为 nil：这次观测**没抓到**那一列 → 库里已有的值原样保留；
@@ -47,16 +56,19 @@ const DefaultSource = "import"
 // 文本通道（RespHeaders/RespBody）是有损的：它们的值在到达本进程之前已经过一次 JSON 解码，
 // 任何非法 UTF-8 字节都已被换成 U+FFFD。要逐字节保真只有 _b64 通道（见 evidenceField）。
 // 同一个字段的两种形态**不许同时出现**：哪一个才是抓到的字节无法从请求本身判断。
+//
+// RespStatus 的取值范围是 0..999（0 表示"没抓到状态"）：HTTP 没有 0 号状态，也没有 1000 号
+// 状态，而这一列会进证据表、会被报告原样打印，所以越界值是**输入错误**，不是"另一个状态码"。
 type IngestInput struct {
-	Raw    string // 原始 HTTP 报文，或一条 curl 命令
-	Source string // "" → DefaultSource
-	Scheme string // "" → 不声明；只对 origin-form 的 raw 报文有效（见 httpreq.ParseRawWithScheme）
+	Raw    string `json:"raw"`    // 原始 HTTP 报文，或一条 curl 命令
+	Source string `json:"source"` // "" → DefaultSource
+	Scheme string `json:"scheme"` // "" → 不声明；只对 origin-form 的 raw 报文有效（见 httpreq.ParseRawWithScheme）
 
-	RespStatus     *int
-	RespHeaders    *string
-	RespHeadersB64 *string
-	RespBody       *string
-	RespBodyB64    *string
+	RespStatus     *int    `json:"resp_status"`
+	RespHeaders    *string `json:"resp_headers"`
+	RespHeadersB64 *string `json:"resp_headers_b64"`
+	RespBody       *string `json:"resp_body"`
+	RespBodyB64    *string `json:"resp_body_b64"`
 }
 
 // IngestResult 是一次导入的结果，也是两个 transport 的响应形状本身（带 json 标签，HTTP 直接
@@ -69,58 +81,45 @@ type IngestResult struct {
 	Parser    string `json:"parser"` // "raw" 或 "curl"：这段输入被哪一种解析器读懂的
 }
 
-// RunSource 返回这次导入要写进哪一批。
+// maxRespStatus 是 resp_status 允许的上界。
 //
-// 它是函数而不是一个 int64，只有一个理由：**只有输入被校验通过之后才允许建批次**。一个解析
-// 失败的粘贴不该在库里留下一条空批次（那会让"我明明没导入成功，报告里却多了一批"）。所以
-// Ingest 先解析、再调用它。
-type RunSource func() (int64, error)
+// 100..599 是 HTTP 的语义范围，这里放到 999 是为了收下那些真实抓包里出现过的非标状态码
+// （例如某些设备回的 7xx）；再往上是"这不是一个状态码"。0 单独合法，含义是"这次没抓到状态"。
+const maxRespStatus = 999
 
-// DefaultRun 是导入的默认批次，两个 transport 共用：库里最近的一批（store.LatestRunID）；
-// 一批都没有时建一条（种子类型 session）。
-//
-// 与**读**的默认范围是同一条规则：query.assets / query.findings / report.export 省略 run_id 时
-// 也读最近一批，所以"刚导入的东西"立刻就是"不带 run_id 的查询看到的东西"。两个方向若各用一套
-// 默认，AI 与人在同一台机器上就会读到不同的批次，而两边都看不出异常。
-//
-// 这个函数不缓存 batch id：`vhk serve` 重启之后继续写同一个批次，而不是每启动一次就新开一批
-// （旧行为），于是重启不再让界面上多出一批、报告里少掉一批。代价是每次导入多一条 SELECT MAX(id)。
-func DefaultRun(db *sql.DB, seedValue string) RunSource {
-	return func() (int64, error) {
-		id, err := store.LatestRunID(db)
-		if err != nil {
-			return 0, err
-		}
-		if id != 0 {
-			return id, nil
-		}
-		return store.EnsureRun(db, "session", seedValue)
-	}
-}
-
-// Ingest 把一段输入落库：解析 → 组装响应证据 → 取批次 → insert-or-merge。
+// Ingest 把一段输入落库：解析 → 校验响应证据 → 写进默认批次（在写事务里解析批次）。
 //
 // 顺序是刻意的，而且每一步都能单独失败：
 //  1. 解析（raw 优先，失败且以 curl 开头时退回 ParseCurl）。失败时**一个字节都不回显**，
 //     见 parseInput；
-//  2. 响应证据两条通道的折合：两种形态同时给是 400 级歧义，base64 解不开也是；
-//  3. 批次解析（RunSource），在 1、2 都通过之后——被拒的导入不留空批次；
-//  4. store.InsertOrMergeRequest：去重键与证据校验都在那一层（写路径的把关只有一份）。
+//  2. resp_status 的范围，与响应证据两条通道的折合：两种形态同时给是 400 级歧义，base64
+//     解不开也是；
+//  3. store.InsertOrMergeIntoDefaultRun：批次解析与 insert-or-merge 在同一个事务里（去重键
+//     与证据校验都在那一层——写路径的把关只有一份）。
 //
-// 错误分两类（见 ErrBadInput）：1、2 是输入的问题，3、4 是库的问题。调用方按 IsBadInput 分派，
+// 错误分两类（见 ErrBadInput）：1、2 是输入的问题，3 是库的问题。调用方按 IsBadInput 分派，
 // 本函数不替它们决定状态码。
-func Ingest(db *sql.DB, run RunSource, in IngestInput) (IngestResult, error) {
+//
+// 没有"调用方自己指定 run"的入口：M1 的写入范围只有"默认批次"一个，而它的解析必须与插入
+// 同事务（见 store.InsertOrMergeIntoDefaultRun 的注释），所以这里不给调用方留一个"先解析、
+// 后写入"的钩子。
+func Ingest(db *sql.DB, in IngestInput) (IngestResult, error) {
 	rec, parser, err := parseInput(in.Raw, in.Scheme)
 	if err != nil {
 		return IngestResult{}, err
 	}
 
-	// 响应证据有两条通道（见 IngestInput 的说明）。base64 那条的缓冲区就是解码结果，所以证据
-	// 是**这块缓冲区的切片**；文本那条的缓冲区是 JSON 解码出来的字符串——两者形状相同、
-	// 保真度不同（httpreq/evidence.go 的"这个保证有多强"一节说的就是这件事）。
+	if in.RespStatus != nil && (*in.RespStatus < 0 || *in.RespStatus > maxRespStatus) {
+		return IngestResult{}, fmt.Errorf("%w: resp_status must be between 0 and %d (0 means "+
+			"\"no status was captured\"), got %d", ErrBadInput, maxRespStatus, *in.RespStatus)
+	}
 	if in.RespStatus != nil {
 		rec.RespStatus = *in.RespStatus
 	}
+
+	// 响应证据有两条通道（见 IngestInput 的说明）。base64 那条的缓冲区就是解码结果，所以证据
+	// 是**这块缓冲区的切片**；文本那条的缓冲区是 JSON 解码出来的字符串——两者形状相同、
+	// 保真度不同（httpreq/evidence.go 的"这个保证有多强"一节说的就是这件事）。
 	headers, err := evidenceField(in.RespHeaders, in.RespHeadersB64, "resp_headers")
 	if err != nil {
 		return IngestResult{}, err
@@ -136,18 +135,11 @@ func Ingest(db *sql.DB, run RunSource, in IngestInput) (IngestResult, error) {
 		rec.RespBody = *body
 	}
 
-	if run == nil {
-		return IngestResult{}, errors.New("ingest: no run source was given, so there is nowhere to write")
-	}
-	runID, err := run()
-	if err != nil {
-		return IngestResult{}, fmt.Errorf("ingest: resolve the run to write into: %w", err)
-	}
 	source := strings.TrimSpace(in.Source)
 	if source == "" {
 		source = DefaultSource
 	}
-	id, merged, err := store.InsertOrMergeRequest(db, runID, source, rec, "inline")
+	id, runID, merged, err := store.InsertOrMergeIntoDefaultRun(db, "", source, rec, store.RawRefInline)
 	if err != nil {
 		return IngestResult{}, fmt.Errorf("ingest: %w", err)
 	}

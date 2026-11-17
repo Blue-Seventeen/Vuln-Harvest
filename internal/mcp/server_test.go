@@ -632,11 +632,11 @@ func TestPackageCannotWriteToStdoutOrOpenPorts(t *testing.T) {
 		}
 	}
 	// 下限：扫到的文件数必须真的覆盖那六个包（mcp 2、store 6、report 1、httpreq 4、
-	// pipeline 2、analyzer 2）。
-	const wantFiles = 17
+	// pipeline 3、analyzer 2）。
+	const wantFiles = 18
 	if scanned != wantFiles {
 		t.Fatalf("scanned %d production files across %d packages, want %d: the guard must cover the "+
-			"whole reachable set (mcp 2 + store 6 + report 1 + httpreq 4 + pipeline 2 + analyzer 2)",
+			"whole reachable set (mcp 2 + store 6 + report 1 + httpreq 4 + pipeline 3 + analyzer 2)",
 			scanned, len(scannedPackages), wantFiles)
 	}
 }

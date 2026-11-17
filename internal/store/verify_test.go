@@ -199,7 +199,7 @@ func TestVerifyPurgeRejectsAWrongScopeOfTheSameCount(t *testing.T) {
 			"so the test would pass for the wrong reason (it must fail *because* the counts agree)")
 	}
 	if ver.ScopeEmpty {
-		t.Fatalf("ScopeEmpty = true, but run %d still holds rows (the purged run was %d)", planned.RunID, f.runs[1])
+		t.Fatalf("ScopeEmpty = true, but run %d still holds rows (the purged run was %d)", planned.RunID(), f.runs[1])
 	}
 	if ver.ComplementUnchanged {
 		t.Fatalf("ComplementUnchanged = true, but rows outside the planned scope disappeared")

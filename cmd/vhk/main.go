@@ -52,8 +52,10 @@ const usageText = `usage:
                           A --run id that does not exist is an error: purge says so, deletes
                           nothing and exits non-zero (a typo must not look like a successful
                           purge to a script). A database this build does not recognise is
-                          refused without being opened: the schema probe runs on a temporary
-                          copy, so the original file and its -wal are left exactly as they were.
+                          refused without being written: with no -wal/-shm beside it, the probe
+                          reads it in place, read-only (mode=ro&immutable=1: no locks, no WAL
+                          recovery, no writes); otherwise it probes a temporary copy.
+                          Nothing is written in either case.
                           Stop 'vhk serve' first: it is another process with no coordination,
                           and a server holding the database open can make the WAL checkpoint
                           fail, which means the destruction cannot be confirmed.
@@ -246,17 +248,22 @@ func isLoopbackAddr(addr string) bool {
 //     所以这不是"先 stat 再 Open"的竞争判断，而是驱动自己的保证）；
 //   - 文件是 0 字节：在**打开之前**就按尺寸拒绝。打开一个 0 字节文件会让驱动把它写成
 //     4096 字节的"空库"——拒绝一个库的同时又改了它，是最不该做的事；
-//   - 文件在、表不在（别人的 sqlite 库、手工放进去的空库）：store.ProbeSchemaOnCopy 把库
-//     （连同 -wal/-shm/-journal）复制到临时目录，在副本上核对 meta.schema_version 与列集合。
-//     为什么不能直接在原件上探：**无 PRAGMA 不等于只读**——打开一个带未 checkpoint -wal 的
-//     WAL 库、关闭时 SQLite 会把它折回主库并删掉 -wal/-shm（实测三种形状，见
-//     store.RequireSchemaAt）。副本失败（磁盘满、无权限）时直接报错，不回退到探原件。
+//   - 文件在、表不在（别人的 sqlite 库、手工放进去的空库）：store.ProbeSchemaWithoutWriting
+//     用**两条路**之一核对 meta.schema_version 与列集合。这个库旁边没有 -wal/-shm/-journal
+//     时，它用 `mode=ro&immutable=1` 原地只读地读一遍（SQLite 不加锁、不做日志/WAL 恢复、
+//     不写文件），读完之后再比一次主库与伴生文件的尺寸、mtime、身份与头部字节，任何一项变了
+//     就把那次判决作废、改在副本上重做；有伴生文件（或 stat 读不出来）时，直接把库连同
+//     -wal/-shm/-journal 复制到临时目录，在副本上探测。
+//     为什么不能"直接在原件上打开来探"：**无 PRAGMA 不等于只读**——打开一个带未 checkpoint
+//     -wal 的 WAL 库、关闭时 SQLite 会把它折回主库并删掉 -wal/-shm（实测三种形状，见
+//     store.RequireSchemaAt）。复制失败（磁盘满、无权限）时直接报错，不回退到探原件。
 //
-// 代价是每次启动复制一次库，实测 48 MiB 的库约 464 ms（同一库上直接探测 13.7 ms、
-// mode=ro&immutable=1 2.5 ms）。便宜的那条 DSN 被否决是有测量的：它读不到未 checkpoint 的
-// -wal，实测能把"拒绝"读成"接受"（主库 v1、WAL 里写着 version=0），也能把一次崩溃后仍然
-// 健康的库读成"不是我们的"（主库还没 meta、schema 全在 WAL 里）——表格在
-// store.ProbeSchemaOnCopy 的注释里。所以这笔复制是为"不改动别人的库"付的钱，不是疏忽。
+// 代价：没有伴生文件的常见情形只花一次只读探测（实测 48 MiB 的库 2.5 ms），有伴生文件时才
+// 复制（实测 464 ms）。immutable 不能单独承重是有测量的：它读不到未 checkpoint 的 -wal，
+// 实测能把"拒绝"读成"接受"（主库 v1、WAL 里写着 version=0），也能把一次崩溃后仍然健康的库
+// 读成"不是我们的"（主库还没 meta、schema 全在 WAL 里）——表格在
+// store.ProbeSchemaWithoutWriting 的注释里。所以"没有伴生文件才走它"这条条件与复制，都是为
+// "不改动别人的库"付的钱，不是疏忽。
 //
 // 少了后两道，`vhk mcp` 会起在一个"有表没数据"或"连表都没有"的服务上，对任何查询都答
 // "没有"或"No such table"。空库是最坏的一种错误信息：它看不出自己被骗了。
@@ -284,10 +291,12 @@ func runMCP(stdin io.Reader, stdout, stderr io.Writer) int {
 			dbPath)
 		return 1
 	}
-	// schema 探测必须在**打开之前**，而且必须在**副本上**做：OpenExisting 的 DSN 会下发
-	// _journal_mode=WAL（文件头持久变更），而即便是无 PRAGMA 的 mode=rw 连接，打开一个带未
-	// checkpoint -wal 的库也会在关闭时把它折回主库并删掉 -wal/-shm。一个我们要拒绝的库，
-	// 一个字节都不该改——所以它根本不被这个阶段打开。探测通过之后才真正打开来服务。
+	// schema 探测必须在**打开之前**：OpenExisting 的 DSN 会下发 _journal_mode=WAL（文件头
+	// 持久变更），而即便是无 PRAGMA 的 mode=rw 连接，打开一个带未 checkpoint -wal 的库也会在
+	// 关闭时把它折回主库并删掉 -wal/-shm——那是**写**。一个我们要拒绝的库不该被这个阶段以
+	// 数据库方式打开：ProbeSchemaWithoutWriting 在没有伴生文件时用 mode=ro&immutable=1 原地
+	// 只读地读（不加锁、不做 WAL 恢复、不写文件），有伴生文件时只在副本上探测。探测通过之后
+	// 才真正打开来服务。
 	if err := store.ProbeSchemaWithoutWriting(dbPath); err != nil {
 		fmt.Fprintf(stderr, "mcp: %s: %v\n", dbPath, err)
 		return 1
@@ -372,7 +381,7 @@ func scopeLabel(sc store.Scope) string {
 	if sc.IsAll() {
 		return "whole database (run + request + finding + finding_event)"
 	}
-	return fmt.Sprintf("run %d only (its requests, findings, finding_events, and the run row)", sc.RunID)
+	return fmt.Sprintf("run %d only (its requests, findings, finding_events, and the run row)", sc.RunID())
 }
 
 // purgeFn 执行一次清空，生产环境就是 store.PurgeScope。
@@ -451,15 +460,19 @@ func runPurge(args []string, stdout, stderr io.Writer) int {
 //
 // 核对没通过也返回 1：报告照实打印，但退出码要能让脚本知道"这次清理没有得到确认"。
 //
-// 顺序是承重的，而且是这次修复的重点：**先探测（在副本上）、再打开原件**。
+// 顺序是承重的，而且是这次修复的重点：**先探测、再打开原件**。探测有两条路（见
+// store.ProbeSchemaWithoutWriting）：
 //  1. stat：库不存在就直接拒绝（Open 会创建它，而 purge 不该在磁盘上留下空库）；
 //  2. ProbeSchemaWithoutWriting：先看 `vh.db` 旁边有没有 -wal/-shm/-journal。
-//     没有 → 用 `mode=ro&immutable=1` 只读探测（SQLite 不加锁、不做日志/WAL 恢复、不写文件
-//     与伴生文件），然后**再看一眼**伴生文件：只要冒出来就作废刚才的判决、改在副本上重做。
-//     有（或 stat 出错）→ 直接把库与伴生文件复制进临时目录，在副本上探测，然后删掉副本。
-//     两条路的共同点是**原件一个字节都不会被写**；区别只是快路读得到"没有 WAL 时的真状态"，
-//     而慢路能读 WAL。为什么快路必须挂"没有伴生文件"这个条件：immutable 在带 pending -wal
-//     的库上读的是旧状态，实测能把"拒绝"读成"接受"。实测耗时（48 MiB 库）：immutable 2.5 ms、
+//     没有 → 用 `mode=ro&immutable=1` 原地只读探测（SQLite 不加锁、不做日志/WAL 恢复、
+//     不写文件与伴生文件），然后**再比一次**主库与伴生文件的尺寸、mtime、身份与头部字节：
+//     只要有任何变化就作废刚才的判决、改在副本上重做（实测 mtime 在这里不够用，见
+//     probeFileState）。
+//     有（或 stat 出错）→ 直接把库与伴生文件复制进临时目录，在副本上探测，然后删掉副本；
+//     复制前后各比一次文件状态，变了就重做，重做 probeCopyAttempts 次仍不稳则显式拒绝。
+//     两条路的共同点是**原件不会被写**；区别只是快路读得到"没有 WAL 时的真状态"，而慢路
+//     能读 WAL。为什么快路必须挂"没有伴生文件"这个条件：immutable 在带 pending -wal 的库上
+//     读的是旧状态，实测能把"拒绝"读成"接受"。实测耗时（48 MiB 库）：immutable 2.5 ms、
 //     复制 464 ms、mode=rw 13.7 ms。表格与理由在 store.ProbeSchemaWithoutWriting 的注释里；
 //  3. FileSizes：尺寸必须在任何打开之前量，否则量到的是探针自己的脚印（-wal/-shm）；
 //  4. 打开原件：--yes 走 store.Open（删除需要 secure_delete 等 PRAGMA），计划路径走
@@ -481,12 +494,12 @@ func purgeDataDir(dataDir string, scope store.Scope, yes bool, stdout, stderr io
 		fmt.Fprintf(stderr, "purge: %v\n", err)
 		return 1
 	}
-	// 我们是不是这个库的主人？这一问必须在**任何形式的打开**之前回答，而且探针自己也不许
-	// 写它：打开一个带未 checkpoint -wal 的库，关闭时就会把 WAL 折回主库并删掉 -wal/-shm
-	// （实测见 store.RequireSchemaAt 的注释）。所以：
-	//   - 库旁边没有伴生文件时，用 immutable=1 只读探测（不锁、不做 WAL 恢复、不写），探测后
-	//     再复查伴生文件，一旦冒出来就作废判决、在副本上重做；
-	//   - 有伴生文件时，直接探测**副本**：原件从未被本进程打开。
+	// 我们是不是这个库的主人？这一问必须在**任何以数据库方式的打开**之前回答，而且探针自己
+	// 也不许写它：打开一个带未 checkpoint -wal 的库，关闭时就会把 WAL 折回主库并删掉
+	// -wal/-shm（实测见 store.RequireSchemaAt 的注释）。所以：
+	//   - 库旁边没有伴生文件时，用 immutable=1 原地只读探测（不锁、不做 WAL 恢复、不写），
+	//     探测后按尺寸/mtime/身份/头部字节复查，任何变化都作废判决、在副本上重做；
+	//   - 有伴生文件时，只探测**副本**：原件不会被任何 SQLite 连接打开。
 	// 两条路都不写原件，差别只是"读不读得到 WAL"。同一句结论因此由测量支撑，而不是由参数挑选。
 	if err := store.ProbeSchemaWithoutWriting(dbPath); err != nil {
 		fmt.Fprintf(stderr, "purge: refusing to touch %s: %v\n", dbPath, err)
@@ -543,7 +556,7 @@ func purgeDataDir(dataDir string, scope store.Scope, yes bool, stdout, stderr io
 	// 仍然是空操作（四张表各删 0 行，见 store.PurgeScope），变的是**呈现与退出码**：
 	// 说清不存在，并返回非零。计划路径同样要说，否则"计划里的 0"会被读成"范围是空的"。
 	if !scope.IsAll() {
-		exists, err := store.RunExists(db, scope.RunID)
+		exists, err := store.RunExists(db, scope.RunID())
 		if err != nil {
 			db.Close()
 			fmt.Fprintf(stderr, "purge: %v\n", err)
@@ -551,7 +564,7 @@ func purgeDataDir(dataDir string, scope store.Scope, yes bool, stdout, stderr io
 		}
 		if !exists {
 			closeErr := db.Close()
-			fmt.Fprintf(stdout, "no run with id %d exists in %s: nothing was deleted.\n", scope.RunID, dbPath)
+			fmt.Fprintf(stdout, "no run with id %d exists in %s: nothing was deleted.\n", scope.RunID(), dbPath)
 			fmt.Fprintln(stdout, purgeBoundaryNothingDeleted)
 			if closeErr != nil {
 				fmt.Fprintf(stderr, "purge: close %s: %v\n", dbPath, closeErr)

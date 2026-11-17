@@ -15,30 +15,87 @@ import (
 // 所以这里的函数只回答"这次清空对不对"，不打印任何东西：cmd/vhk 负责解析路径、调用、打印、
 // 设退出码；判据、容差与容差的理由都在这里。
 
-// Scope 是一次清空的范围：整库，或单个 run。
+// Scope 是一次清空的范围：整库，或单个 run。**零值不是任何范围。**
 //
-// RunID == 0 表示整库。这一个哨兵值只活在包内部与 store 的范围函数之间，对操作者是
-// `--all` / `--run N` 两个 flag。**数数与删除共用同一个范围定义**（countScoped 与
-// deleteScoped 都走 scopeWhere），否则"计划里说要删 3 行、实际删了 2 行"会无声地发生。
+// 为什么不是 `struct{ RunID int64 }`：那样 `RunScope(0)`、`Scope{}` 与"整库"是同一个值，而
+// 整库会删掉每一行。实测过的形状：`store.RunScope(0).IsAll() == true`，
+// `PurgeScope(RunScope(0))` 删掉了 request:3、run:2 并返回 nil 错误，而 RunScope 的文档当时
+// 写着"id 必须为正"。
+//
+// 现在"整库"只有一条构造路径：AllScope()。它显式、grep 得到；RunScope 与零值都造不出它——
+// RunScope 对非正 id 返回一个标记为**无效**的范围（id 保留下来，好让错误消息说出它），零值的
+// 标记同样是无效。validate 与 scopeWhere 都会显式拒绝无效范围；scopeWhere 尤其重要，它以前
+// 正是用 `runID == 0` 表示"不加 WHERE"（零值 = 整库的实现）。
+//
+// # 与读侧的 `0 = 没有批次` 恰好相反，两者不许混用
+//
+// 读侧 loader（LoadRequests / LoadHosts / LoadFindings）收的是裸 int64：HTTP 列表端点用
+// store.LatestRunID 取"最近一批"，空库上拿到 0，于是 `LoadRequests(db, 0)` 过滤 run_id=0、
+// 返回一份空页。那是**只读**的"没有"，从来不表示"全部"。
+//
+// 本类型的零值是**无效**，既不表示"没有"也不表示"全部"。两者能共存，是因为它们回答不同的
+// 问题（"读哪一批" vs "删哪一批"），而删除侧不需要"0 = 没有"这个值：清空一个不存在的 run
+// 是 RunScope(id) 在库层面的空操作（见 PurgeScope 的说明），不是一个哨兵值。
 type Scope struct {
-	RunID int64
+	kind  scopeKind
+	runID int64
 }
 
-// AllScope 是整库范围。
-func AllScope() Scope { return Scope{} }
+// scopeKind 是 Scope 的标签。零值 scopeInvalid 是刻意的：一个没有构造过的 Scope 不是一个
+// 范围，而不是"整库"。
+type scopeKind uint8
 
-// RunScope 是单个批次的范围。id 必须为正；非法值在 CountScope/PurgeScope 里显式失败。
-func RunScope(id int64) Scope { return Scope{RunID: id} }
+const (
+	scopeInvalid scopeKind = iota // 零值：不是一个范围
+	scopeAll
+	scopeRun
+)
 
-// IsAll 报告这个范围是不是整库。
-func (s Scope) IsAll() bool { return s.RunID == 0 }
+// AllScope 是整库范围，也是唯一能构造出它的入口。
+func AllScope() Scope { return Scope{kind: scopeAll} }
 
-// validate 拒绝一个无法表达的范围（负数）。0 是"整库"，不是错误。
-func (s Scope) validate() error {
-	if s.RunID < 0 {
-		return fmt.Errorf("purge scope: run id must be positive or zero (whole database), got %d", s.RunID)
+// RunScope 是单个批次的范围。id 必须为正；非正值得到一个**无效**范围（不是整库），
+// CountScope / PurgeScope / VerifyPurge / Inspect 都会因此显式失败。
+func RunScope(id int64) Scope {
+	if id <= 0 {
+		return Scope{kind: scopeInvalid, runID: id}
 	}
-	return nil
+	return Scope{kind: scopeRun, runID: id}
+}
+
+// IsAll 报告这个范围是不是整库。只有 AllScope() 为真。
+func (s Scope) IsAll() bool { return s.kind == scopeAll }
+
+// RunID 是这个范围指向的 run id；整库范围返回 0，无效范围返回构造时给的那个非正 id。
+//
+// 它刻意不是一个字段：字段能被复合字面量直接写成 0，而"读出来是 0"正是这条缺陷的起点。
+func (s Scope) RunID() int64 { return s.runID }
+
+// String 是范围在错误消息与输出里的写法。
+func (s Scope) String() string {
+	switch s.kind {
+	case scopeAll:
+		return "the whole database"
+	case scopeRun:
+		return fmt.Sprintf("run %d", s.runID)
+	}
+	return fmt.Sprintf("an invalid scope (run id %d)", s.runID)
+}
+
+// validate 拒绝一个不是范围的值：零值，或 RunScope 拿到的非正 id。
+func (s Scope) validate() error {
+	switch s.kind {
+	case scopeAll:
+		return nil
+	case scopeRun:
+		// RunScope 已经拒绝过非正 id；这里复查一次，因为包内还可以用复合字面量直接造一个
+		// scopeRun。两道检查都在，读者不必依赖"没有别的代码那样写"这个假设。
+		if s.runID > 0 {
+			return nil
+		}
+	}
+	return fmt.Errorf("purge scope: %s is not a range: build one with store.AllScope() or "+
+		"store.RunScope(id) with a positive id; refusing to use it", s)
 }
 
 // CountScope 数出这个范围下四张表各有多少行，不动任何数据。
@@ -46,21 +103,25 @@ func CountScope(db *sql.DB, sc Scope) (map[string]int64, error) {
 	if err := sc.validate(); err != nil {
 		return nil, err
 	}
-	return countScoped(db, sc.RunID)
+	return countScoped(db, sc)
 }
 
 // PurgeScope 删除这个范围内的数据（四张表，见 purgeTableOrder），返回自报结果。
 //
-// runID 不存在时不算错误：四张表都删 0 行，报告如实写 0。这是**库层面**的决定：清空命令要能
-// 被重复执行，而"这个 id 已经没有数据可删"与"这次删除失败"是两件事。呈现层负起另一半责任：
-// `vhk purge --run N` 在删除之前先问 RunExists，不存在的范围会被报成"no run with id N exists"
-// 并返回非零退出码——那不是在重复这里的判断，而是在回答一个库层回答不了的问题：
-// "操作者是不是打错了"。
+// 范围不存在时不算错误：四张表都删 0 行，报告如实写 0。这是**库层面**的决定：清空命令要能
+// 被重复执行，而"这个 id 已经没有数据可删"与"这次删除失败"是两件事。
+//
+// 无效范围（零值、RunScope 的非正 id）不是"范围不存在"：它在删任何一行之前就被 validate
+// 拒绝，返回的错误里带着那个值。
+//
+// 呈现层负起另一半责任：`vhk purge --run N` 在删除之前先问 RunExists，不存在的范围会被报成
+// "no run with id N exists" 并返回非零退出码——那不是在重复这里的判断，而是在回答一个库层
+// 回答不了的问题："操作者是不是打错了"。
 func PurgeScope(db *sql.DB, sc Scope) (PurgeReport, error) {
 	if err := sc.validate(); err != nil {
 		return PurgeReport{}, err
 	}
-	return purge(db, sc.RunID)
+	return purge(db, sc)
 }
 
 // freedTolerance 是"自报的释放字节数"与"两次独立测量之差"允许的偏差。

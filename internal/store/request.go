@@ -67,6 +67,16 @@ func RunExists(db *sql.DB, runID int64) (bool, error) {
 	return true, nil
 }
 
+// RawRefInline 是本 build 写进 request.raw_ref 的唯一值。
+//
+// 它是**常量**，因为 M1 不归档原始报文（C2/M2 才做）：没有可指向的外部对象，编一个引用会
+// 被读成一个能解析的地址，而它解析不到任何东西。所以 "inline" 的意思是"这一行的证据就在
+// 这一行里"，不是一个包引用。upsertRequestSQL 里那段"跟着有无话要说的观测移动 raw_ref"的
+// CASE 因此对**本 build 写下的每一行**都没有可观察效果（值永远还是 "inline"）；它被保留是
+// 因为列在合并契约里，而 store 层测试用一个真实引用（"raw/1"）驱动它——生产路径上没有任何
+// 代码走过那条规则。读 raw_ref 时不要把它当成溯源信息。
+const RawRefInline = "inline"
+
 // upsertRequestSQL 落一条请求：首次观测插入，再次观测合并。
 //
 // 合并语义（合并 = 同一个请求又观测到一次）：
@@ -82,16 +92,16 @@ func RunExists(db *sql.DB, runID int64) (bool, error) {
 //     "没抓到体"与"没有体"从此不可区分——那是把证据抹掉，不是更新。
 //     分列谓词之后，一条后到的观测只会替换它真的带来的东西，其余原样保留。
 //   - raw_ref 跟着"这一列有东西要说"走：三列里**任何一列**这次有话要说（状态非 0、头部非空、
-//     体非 NULL），raw_ref 就换成这次观测的包引用。注意判据是"有没有话要说"，**不是"值有没有
-//     变"**：一条再次报出同一个状态 200 的观测照样把 raw_ref 指过来，尽管库里那一格一个字节
-//     都没变。也就是说 raw_ref 记的是"最后一位发言人"，不是"最后一位改变了什么的人"。
+//     体非 NULL），raw_ref 就被换成这次观测传进来的引用。注意判据是"有没有话要说"，**不是
+//     "值有没有变"**：一条再次报出同一个状态 200 的观测照样把 raw_ref 指过来，尽管库里那一格
+//     一个字节都没变。
 //
-// **raw_ref 与三列并不保证出自同一个包，也不保证指向"当前值的主人"。** 分列谓词之后，一行里的
-// 响应证据可以是多次观测的并集（状态来自 B、响应头与响应体来自 A），而 raw_ref 只有一个，它
-// 指向**最近一次声称有响应证据的观测**——那个包可能只贡献了一个与旧值相同的状态，也可能只
-// 贡献了一行响应头。这是"不销毁没被替换的证据"与"一行只有一个包引用"这两条一起带来的结果，
-// 不是疏漏：要说清"这段体现在是哪一包抓的"时，raw_ref 只是一个上界（不早于它）；要逐列溯源
-// 就得给每列各存一个包引用（M2/M3 的话题），M1 不做。
+// **这段规则在本 build 的生产路径上没有可观察效果，别把它读成溯源。** pipeline.Ingest 是唯一
+// 的生产调用方，它永远传 store.RawRefInline（常量 "inline"），所以每一行的 raw_ref 都是同一个
+// 字符串，"移动"看不见。这段 CASE 被保留是因为 raw_ref 在合并契约里、而 store 层的测试用一个
+// 真实引用驱动它（例：TestRawRefMovesEvenWhenTheNewValueEqualsTheOld 传 "raw/2"）；一旦有
+// 第二个调用方传入真引用，它才会开始有内容。M1 不提供逐列溯源——那要给每列各存一个包引用，
+// 是 M2/M3 的话题。
 //
 // 属性测试与这条规则逐字对应：TestMergePropertyNeverLosesCapturedEvidence 的判据是
 // "contributed > 0 则 raw_ref = 这次的引用"，而 contributed 数的是"这一列有没有话要说"
@@ -115,9 +125,10 @@ func RunExists(db *sql.DB, runID int64) (bool, error) {
 // CASE 的 ELSE 分支用不带前缀的列名——在 upsert 的 DO UPDATE 里它指**原行**，
 // 而 excluded. 前缀指"这次想插入的那一行"。
 //
-// 这套分列谓词之外还有一道机械守卫：schema_v1.sql 里的 request_evidence_never_cleared
+// 这套分列谓词之外还有一道机械守卫：schema_v1.sql 里的 response_evidence_never_cleared
 // 触发器。它按列判定（任何一列从"有"退回"没有"就 ABORT），所以当有人把这四个 CASE 合并回
-// 一个组谓词、或干脆写成无条件刷新时，SQLite 会在写入前报错而不是安静地抹掉证据。
+// 一个组谓词、或干脆写成无条件刷新时，SQLite 会在写入前报错而不是安静地抹掉证据。名字里
+// 写的是 "response"：请求侧的列不在它的守卫之内（见 schema_v1.sql 里那一行说明）。
 const upsertRequestSQL = `INSERT INTO request(run_id, source, method, scheme, scheme_captured,
         host_key, path, query_keys, url_raw, request_line, req_headers, req_body,
         resp_status, resp_headers, resp_body, dedup_key, hit_count, first_seen, last_seen, raw_ref)
@@ -174,14 +185,93 @@ const upsertRequestSQL = `INSERT INTO request(run_id, source, method, scheme, sc
 // 请求头不参与去重键，所以同一个 POST 带着不同的 Cookie 仍算同一个请求、走合并路径；
 // 落库保留的是首次那份请求证据（见 upsertRequestSQL），最新一次的响应则被记下。
 func InsertOrMergeRequest(db *sql.DB, runID int64, source string, rec httpreq.Record, rawRef string) (id int64, merged bool, err error) {
-	if err := validateEvidence(rec); err != nil {
+	dedup, err := prepareRequest(rec)
+	if err != nil {
 		return 0, false, err
 	}
-	dedup := httpreq.DedupKey(rec.Method, rec.URLNormalized(), rec.ReqBody.Bytes())
+	return insertOrMerge(db, runID, source, rec, dedup, rawRef, now())
+}
 
+// InsertOrMergeIntoDefaultRun 把一条请求写进"库里最近的一批"，一批都没有时在**同一个事务里**
+// 建一条，并把那一批的 id 一起交回来。
+//
+// # 为什么必须与插入在同一个事务里
+//
+// 实测过的形状：一个空库上，两个句柄各自读到 `MAX(id) = 0`，于是各建了一条 run，两条请求分别
+// 落在两个批次里，而 store.LatestRunID 只看得见其中一个——报告与查询会说"只有一条"，另一条
+// 是一个静默的谎。`vhk serve` + `vhk mcp` 同时开在一个新库上就是这种组合（文档支持的同时运行
+// 方式），所以"先查后建"在这里不是理论上的窗口。
+//
+// 现在没有窗口：
+//
+//   - 事务的**第一条语句是一句写**（`INSERT … SELECT … WHERE NOT EXISTS (SELECT 1 FROM run)`），
+//     不是读。deferred 事务的第一条读会建立快照，之后再升级成写者在 WAL 下会立刻得到
+//     SQLITE_BUSY_SNAPSHOT（这个码不走 busy handler）；而第一条就写的事务先去拿写锁，DSN 里的
+//     busy_timeout（5000 ms）因此生效——第二个写者等第一个提交，然后看见它建的那条 run，
+//     条件插入落空。
+//   - run 的 id 在同一事务里读回，紧跟着的 upsert 用的就是它；两者之间没有别的进程能插进来。
+//   - 提交是唯一的分界线：中途任何失败都回滚，一条请求与一条 run 都不会留下。
+//
+// 事务的第一条语句是那句条件插入，所以"一批都没有"与"已经有一批"走的是同一个事务形状，没有
+// 两个分支各自去查一次。
+//
+// 这件事只能由**跨句柄/跨进程**的并发证伪：一个 store 连接池只有一条连接（见 open），单进程
+// 内同一时刻只有一个事务。用例见 TestTwoHandlesIngestingIntoAnEmptyDatabaseShareOneRun。
+func InsertOrMergeIntoDefaultRun(db *sql.DB, seedValue, source string, rec httpreq.Record, rawRef string) (requestID, runID int64, merged bool, err error) {
+	dedup, err := prepareRequest(rec)
+	if err != nil {
+		return 0, 0, false, err
+	}
 	ts := now()
-	var hitCount int
-	err = db.QueryRow(
+	tx, err := db.Begin()
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("begin the default-run transaction: %w", err)
+	}
+	// 提交成功后再 Rollback 是空操作；这里只兜失败的路径。
+	defer func() { _ = tx.Rollback() }()
+
+	// 第一条语句必须是写（理由见函数注释）。
+	if _, err := tx.Exec(`INSERT INTO run(seed_kind, seed_value, started_at)
+		SELECT 'session', ?, ? WHERE NOT EXISTS (SELECT 1 FROM run)`, seedValue, ts); err != nil {
+		return 0, 0, false, fmt.Errorf("create the default run: %w", err)
+	}
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM run`).Scan(&runID); err != nil {
+		return 0, 0, false, fmt.Errorf("read the run to write into: %w", err)
+	}
+	if runID == 0 {
+		// 上面那句插入保证至少有一行；走到这里说明"保证"不成立，那就明说，而不是带着 0 继续写。
+		return 0, 0, false, errors.New("no default run exists right after creating one: refusing to " +
+			"write a request with run id 0")
+	}
+	requestID, merged, err = insertOrMerge(tx, runID, source, rec, dedup, rawRef, ts)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, false, fmt.Errorf("commit the ingested request (nothing was written): %w", err)
+	}
+	return requestID, runID, merged, nil
+}
+
+// prepareRequest 是两条写入路径共用的前半步：校验证据、算去重键。校验在任何写入之前，所以
+// 一个被拒绝的记录连事务都不会开。
+func prepareRequest(rec httpreq.Record) (string, error) {
+	if err := validateEvidence(rec); err != nil {
+		return "", err
+	}
+	return httpreq.DedupKey(rec.Method, rec.URLNormalized(), rec.ReqBody.Bytes()), nil
+}
+
+// insertOrMerge 执行那条 upsert 语句并回报 (id, 是否合并过)。
+//
+// 它收 queryRower（*sql.DB 与 *sql.Tx 都有 QueryRow），所以"写进指定批次"与"写进默认批次"
+// 用的是同一条语句、同一组列序，而不是两份手抄的参数列表。
+func insertOrMerge(q queryRower, runID int64, source string, rec httpreq.Record, dedup, rawRef, ts string) (int64, bool, error) {
+	var (
+		id       int64
+		hitCount int
+	)
+	err := q.QueryRow(
 		upsertRequestSQL,
 		runID, source, rec.Method, rec.Scheme, boolToInt(rec.SchemeCaptured),
 		rec.HostKey, rec.Path, rec.QueryKeys,

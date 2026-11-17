@@ -563,8 +563,8 @@ func TestUnknownArgumentNamesTheAcceptedOnes(t *testing.T) {
 			t.Errorf("%s(%s) accepted an unknown argument; the answer would silently use the default run", c.name, c.args)
 			continue
 		}
-		if !strings.Contains(err.Error(), "unknown argument") {
-			t.Errorf("%s(%s) error = %q, want it to name the unknown argument", c.name, c.args, err)
+		if !strings.Contains(err.Error(), "unknown field") {
+			t.Errorf("%s(%s) error = %q, want it to name the unknown field", c.name, c.args, err)
 		}
 		if !strings.Contains(err.Error(), c.wantAccepted) {
 			t.Errorf("%s(%s) error = %q, want it to list the accepted arguments (%s)", c.name, c.args, err, c.wantAccepted)
@@ -606,9 +606,9 @@ func TestArgumentTypeErrorsArePlainEnglish(t *testing.T) {
 	run := seedRun(t, db, "seed")
 	seedRequest(t, db, run, "a.example", "/x")
 	cases := []struct{ name, args, want string }{
-		{"query.findings", `{"severity":5}`, `argument "severity" must be a string, got number`},
-		{"query.assets", `{"run_id":"one"}`, `argument "run_id" must be an integer, got string`},
-		{"report.export", `{"run_id":1.5}`, `argument "run_id" must be an integer, got number 1.5`},
+		{"query.findings", `{"severity":5}`, `field "severity" must be a string, got number`},
+		{"query.assets", `{"run_id":"one"}`, `field "run_id" must be an integer, got string`},
+		{"report.export", `{"run_id":1.5}`, `field "run_id" must be an integer, got number 1.5`},
 	}
 	for _, c := range cases {
 		_, err := runToolText(t, db, c.name, c.args)
@@ -775,8 +775,11 @@ func decodeIngest(t *testing.T, text string) ingestText {
 
 // TestIngestToolRequiresRaw 少一个必填参数必须是一个能照做的错误，而且一行都不写。
 //
-// schema 里的 required 不是执行体：有的客户端不校验它。所以工具自己也要拒绝，并且**在
-// 建批次之前**拒绝——一条空的导入不该在库里留下一个空批次。
+// schema 里的 required 不是执行体：有的客户端不校验它。所以**实现**（pipeline.Ingest）也要
+// 拒绝，并且在建批次之前拒绝——被拒的导入不在库里留下空批次，也不留下批次。
+//
+// 这句话由实现说，而不是工具自己说：HTTP 的 /api/import 收到同一个空 raw 时得到逐字相同的
+// 错误（parity 用例的 "empty raw" 那一条钉着），两个门对同一件事不会各说一句。
 func TestIngestToolRequiresRaw(t *testing.T) {
 	db := newDB(t)
 	for _, args := range []string{`{}`, `{"raw":"   "}`, `{"source":"replay"}`} {
@@ -784,8 +787,8 @@ func TestIngestToolRequiresRaw(t *testing.T) {
 		if err == nil {
 			t.Fatalf("ingest.request(%s) was accepted, it returned %s", args, text)
 		}
-		if !strings.Contains(err.Error(), "raw") || !strings.Contains(err.Error(), "required") {
-			t.Fatalf("ingest.request(%s) error = %q, want it to say raw is required", args, err)
+		if !strings.Contains(err.Error(), "the input is empty") {
+			t.Fatalf("ingest.request(%s) error = %q, want it to say the input is empty", args, err)
 		}
 	}
 	if rows := mustCount(t, db, `SELECT COUNT(*) FROM run`); rows != 0 {

@@ -12,7 +12,9 @@ package pipeline
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/analyzer"
@@ -47,10 +49,38 @@ const upsertFindingSQL = `INSERT INTO finding(run_id, request_id, analyzer, titl
         detail     = excluded.detail,
         updated_at = excluded.updated_at`
 
+// ErrInvalidArgument 标记"调用方要求的这件事不可能成立"：request_id 不是正数、分析器名字为空
+// 或未注册。它必须是 400 级的（HTTP 用 errors.Is 判它，MCP 原样把错误文本交回去），与
+// "请求不存在"（404）和"库出错"（500）分开。
+//
+// 判据是 errors.Is，不是字符串匹配：错误文本是给人读的，它会改。
+var ErrInvalidArgument = errors.New("invalid argument")
+
+// AnalyzeRequest 是一门分析请求的线上形状：POST /api/analyze 的 JSON 体与 analyze.run 的
+// arguments 都解进这个结构（都走 DecodeStrict），所以两个门接受的字段集合不可能是两份。
+//
+// 两个门都不自己做参数校验：request_id 与 analyzer 的合法性由 RunOne 一处判定，错误文本因此
+// 逐字相同——从错误里看不出这次调用走的是哪个门。以前 HTTP 说 "request_id must be a positive
+// number"、MCP 说 "argument \"request_id\" is required and must be a positive integer (...)"，
+// 而 MCP 还会把分析器名字去掉首尾空白、HTTP 不会（同一个 " secret " 在一个门上成功、在另一个
+// 门上 400）。
+type AnalyzeRequest struct {
+	RequestID int64  `json:"request_id"`
+	Analyzer  string `json:"analyzer"`
+}
+
+// NormalizeAnalyzerName 是分析器名字的**唯一**归一化：去掉首尾空白，别的都不动。
+//
+// 大小写与内部空格不改：分析器名是注册表里的键，不是给人猜的标签，"改一点让它匹配"会让
+// 两个不同的名字指向同一个分析器，而那种归一是没有上界的。
+func NormalizeAnalyzerName(name string) string { return strings.TrimSpace(name) }
+
 // RunOne 对单条已落库的请求跑一个具名分析器，把结论写入 finding 并按分析器的返回顺序
 // 原样返回它们（重复执行不新增行，见 upsertFindingSQL）。
 //
-// 三条契约：
+// 四条契约：
+//   - 参数校验只有这一处：request_id 必须为正、analyzer 归一化后不能为空且必须已注册。两类
+//     失败都包着 ErrInvalidArgument，HTTP 因此回 400、MCP 把同一句话交回去。
 //   - 分析器 panic 不拖垮进程，但**不许把故障伪装成结论**：safeAnalyze 把 panic 变成一个
 //     显式错误，RunOne 原样上抛，一行 finding 都不写。把"分析器跑挂了"写成一条
 //     title="分析器内部错误" 的 finding，等于往漏洞报告里塞基础设施故障——
@@ -63,9 +93,17 @@ const upsertFindingSQL = `INSERT INTO finding(run_id, request_id, analyzer, titl
 //
 // 多条结论写在一个事务里：分析器返回 3 条时不会因为第 3 条失败而留下 2 条已提交的碎片。
 func RunOne(db *sql.DB, reg *analyzer.Registry, requestID int64, analyzerName string) ([]analyzer.Result, error) {
-	a, ok := reg.Get(analyzerName)
+	if requestID <= 0 {
+		return nil, fmt.Errorf("%w: request_id must be a positive request id (the one ingest returned "+
+			"for a stored request), got %d", ErrInvalidArgument, requestID)
+	}
+	name := NormalizeAnalyzerName(analyzerName)
+	if name == "" {
+		return nil, fmt.Errorf("%w: analyzer is required: name exactly one registered analyzer", ErrInvalidArgument)
+	}
+	a, ok := reg.Get(name)
 	if !ok {
-		return nil, fmt.Errorf("unknown analyzer %q", analyzerName)
+		return nil, fmt.Errorf("%w: unknown analyzer %q", ErrInvalidArgument, name)
 	}
 	rec, runID, err := loadRecord(db, requestID)
 	if err != nil {
@@ -78,7 +116,7 @@ func RunOne(db *sql.DB, reg *analyzer.Registry, requestID int64, analyzerName st
 	if len(results) == 0 {
 		return results, nil
 	}
-	if err := validateResults(analyzerName, results); err != nil {
+	if err := validateResults(name, results); err != nil {
 		return nil, err
 	}
 
@@ -97,7 +135,7 @@ func RunOne(db *sql.DB, reg *analyzer.Registry, requestID int64, analyzerName st
 			runID, requestID, r.Analyzer, r.Title, verdictSuspected,
 			r.Confidence, r.Severity, r.Detail, ts, ts,
 		); err != nil {
-			return nil, fmt.Errorf("upsert finding %q of analyzer %q: %w", r.Title, analyzerName, err)
+			return nil, fmt.Errorf("upsert finding %q of analyzer %q: %w", r.Title, name, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {

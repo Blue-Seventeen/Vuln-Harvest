@@ -352,7 +352,7 @@ func TestPurgeVerificationSeparatesScopeEmptyFromComplement(t *testing.T) {
 	orig := purgeFn
 	purgeFn = func(db *sql.DB, scope store.Scope) (store.PurgeReport, error) {
 		// 注入：不管调用方说的是哪个范围，删另一个（行数相同的那一批）。
-		return store.PurgeScope(db, store.RunScope(scope.RunID+1))
+		return store.PurgeScope(db, store.RunScope(scope.RunID()+1))
 	}
 	t.Cleanup(func() { purgeFn = orig })
 
@@ -607,8 +607,9 @@ func TestPurgeVerificationFailsWhenSchemaVersionDisappearsDuringThePurge(t *test
 // 一个 "freed bytes" 数字，零行被删。一个脚本没法把它与一次真正的清空区分开——而这正是
 // "工具说了不真实的话"这一类缺陷里最危险的一种：它让自动化以为数据没了。
 //
-// 库层面的空操作行为**不变**（store.PurgeRun 仍然四张表各删 0 行且不报错，见
-// TestPurgeRunOfAMissingRunDeletesNothing）；变的是呈现与退出码。
+// 库层面的空操作行为**不变**（store.PurgeScope(db, store.RunScope(id)) 仍然四张表各删 0 行
+// 且不报错，见 internal/store 的 TestPurgeRunOfAMissingRunIsAStoreLevelNoOp）；变的是呈现与
+// 退出码。
 func TestPurgeMissingRunIsRefused(t *testing.T) {
 	dir := t.TempDir()
 	withDataDir(t, dir)
@@ -645,9 +646,9 @@ func TestPurgeMissingRunIsRefused(t *testing.T) {
 // 下面是 C-1 的夹具：三种"外来库"的形状。以前只造了回滚日志那一种，而真正会被探针改写的
 // 是第三种——WAL 模式、且 -wal 里还有没 checkpoint 的帧（写者死了，例如另一个工具的取证库）。
 //
-// 关键在于**我们的进程从不打开原件**：ProbeSchemaOnCopy 把 db + -wal + (-shm) 复制进临时
-// 目录再探测，所以原件的字节与伴生文件不该有任何变化。这三条测试比较指纹（尺寸 + sha256）
-// 与伴生文件的存在性/内容。
+// 关键在于**我们的进程不写原件**：probe 的两条路都不写它——没有伴生文件时用
+// mode=ro&immutable=1 原地只读地读一遍，有伴生文件时把 db + -wal + (-shm) 复制进临时目录再
+// 探测。这三条测试比较指纹（尺寸 + sha256）与伴生文件的存在性/内容。
 
 // foreignDBShape 描述一种外来库的形状。
 type foreignDBShape struct {

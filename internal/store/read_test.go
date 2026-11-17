@@ -217,6 +217,44 @@ func TestLoadRequestsIsScopedToTheRun(t *testing.T) {
 	}
 }
 
+// TestLoadRequestsTreatsZeroAsNoRunNotAsEverything 把读侧与删除侧**相反**的 0 约定钉在一起。
+//
+// 两个约定都在这个包里，所以必须说清它们不是同一个东西：
+//   - 读侧：runID 是裸 int64，0 表示"库里没有这一批"（空库上 store.LatestRunID 返回 0，
+//     HTTP 列表端点把它原样交给 LoadRequests）。过滤 run_id=0 的结果是空页——一个只读的
+//     "没有"，从来不表示"全部"。
+//   - 删除侧：范围是 store.Scope，它的零值是**无效**，而"整库"只能由 store.AllScope() 造。
+//
+// 这条用例在**库里有行**的前提下断言 LoadRequests(db, 0) 是空页：哪天有人把 0 也解释成
+// "全部"，这条会红，而那一刻一个空库的列表会突然显示整个库的行（而"空库"正是 0 唯一
+// 该表示的东西）。
+func TestLoadRequestsTreatsZeroAsNoRunNotAsEverything(t *testing.T) {
+	f := newReadFixture(t)
+	run, err := EnsureRun(f.db, "session", "seed")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	f.request(run, "a.example", "/x")
+	f.request(run, "a.example", "/y")
+
+	all, err := LoadRequests(f.db, run)
+	if err != nil {
+		t.Fatalf("LoadRequests(%d): %v", run, err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("LoadRequests(%d) = %d rows, want the 2 seeded ones", run, len(all))
+	}
+
+	none, err := LoadRequests(f.db, 0)
+	if err != nil {
+		t.Fatalf("LoadRequests(0): %v", err)
+	}
+	if len(none) != 0 {
+		t.Fatalf("LoadRequests(0) returned %d rows; in the read layer 0 means \"no run\", never "+
+			"\"every run\" (the delete layer's 0 is an invalid scope, see store.Scope)", len(none))
+	}
+}
+
 // TestLoadHostsIsSortedByHostKey 钉住资产表的全序：host_key 升序（BINARY collation）。
 func TestLoadHostsIsSortedByHostKey(t *testing.T) {
 	f := newReadFixture(t)

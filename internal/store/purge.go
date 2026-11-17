@@ -25,7 +25,7 @@ var purgeTableOrder = []string{"finding_event", "finding", "request", "run"}
 //   - Committed：删除事务是否真的提交了。为 false 时 DeletedRows 一定是空的——
 //     没提交的事务什么都没删（回滚了），此时报出任何行数都是编造。
 //   - Compacted/CompactErr：压缩有没有做成（没做成不等于没删成）。
-//   - FreedBytes 只有当 PurgeRun/PurgeAll 返回 nil 错误时才有意义：尺寸测量失败时
+//   - FreedBytes 只有当 PurgeScope 返回 nil 错误时才有意义：尺寸测量失败时
 //     这个字段是 0，含义是"没量到"，不是"没释放"。调用方不能用 0 当结论。
 //
 // FreedBytes 由**真实文件尺寸**的差得出，不是 page_count * page_size；统计的是
@@ -48,49 +48,16 @@ type PurgeReport struct {
 // 两边必须数同一组文件。
 func durableBytes(s DBSizes) int64 { return s.DB + s.WAL }
 
-// PurgeRun 删除某个 run 及其全部下级数据：finding_event → finding → request → run。
+// 清空的入口只有一个：PurgeScope(db, sc)。以前这里还有 PurgeRun / PurgeAll / CountRun /
+// CountAll 四个具名包装，它们没有任何生产调用方（CLI 与测试都用 Scope），而"一个动作两个名字"
+// 让 read-side 的写库守卫列着两个已经死掉的名字、漏掉了真正会被调用的那一个。删掉之后，
+// "会删数据的 store 入口"在源码里只有一个名字，守卫（internal/httpapi/reads_test.go 的
+// storeWriters）指的也就是它。
 //
-// 它是 PurgeScope(RunScope(id)) 的具名形式（供"范围已经是这个 run"的调用方用）。范围定义的
-// 唯一实现是 scopeWhere，本函数与 PurgeScope 都在它上面。
-//
-// runID 不存在时不算错误：四张表都删 0 行，报告如实写 0。这是**库层面**的决定：清空命令要能
-// 被重复执行，而"这个 id 已经没有数据可删"与"这次删除失败"是两件事。
-//
-// 呈现层负起另一半责任：`vhk purge --run N` 在删除之前先问 RunExists，不存在的范围会被报成
-// "no run with id N exists: nothing was deleted" 并返回非零退出码。那不是在重复这里的判断，
-// 而是在回答一个库层回答不了的问题——"操作者是不是打错了"。以前只有这里的一半，于是
-// `purge --run 999 --yes` 会 exit 0 并打出一份成功形状的报告。
-func PurgeRun(db *sql.DB, runID int64) (PurgeReport, error) {
-	if runID <= 0 {
-		return PurgeReport{}, fmt.Errorf("purge run: run id must be positive, got %d", runID)
-	}
-	return PurgeScope(db, RunScope(runID))
-}
-
-// PurgeAll 清空四张数据表，保留 meta（见 purgeTableOrder）。
-//
-// 它**不删任何文件**：数据目录里可能躺着用户自己的东西，本产品只拥有自己建的表。
-// <data>/raw 下的条目由 Inspect 报出来，交给人处理。
-//
-// 另外两张由 SQLite 自己维护的表刻意不动：meta（schema_version 必须活着）与
-// sqlite_sequence（AUTOINCREMENT 的计数器）。后者不含任何采集内容，只是一串行号上限；
-// 留着它的后果是清空之后 id 继续往前走，而不是从 1 重新发号。这比"顺手清掉它"更安全：
-// 复用旧的 run id 会让旧报告里的 run_id 指向一个完全不同的批次。
-func PurgeAll(db *sql.DB) (PurgeReport, error) {
-	return PurgeScope(db, AllScope())
-}
-
-// CountRun 数出某个 run 范围下四张表各有多少行，不动任何数据。
-// 它服务于 -yes 之前的"将要删除什么"：操作者必须先看见数字，再决定要不要确认。
-func CountRun(db *sql.DB, runID int64) (map[string]int64, error) {
-	if runID <= 0 {
-		return nil, fmt.Errorf("count run: run id must be positive, got %d", runID)
-	}
-	return CountScope(db, RunScope(runID))
-}
-
-// CountAll 数出整库四张表的行数，不动任何数据。
-func CountAll(db *sql.DB) (map[string]int64, error) { return CountScope(db, AllScope()) }
+// 那两张"清空时不动"的表因此只在这里说一次：meta（schema_version 必须活着，见
+// purgeTableOrder）与 sqlite_sequence（AUTOINCREMENT 的计数器）。后者不含任何采集内容，
+// 只是一串行号上限；留着它的后果是清空之后 id 继续往前走，而不是从 1 重新发号。这比
+// "顺手清掉它"更安全：复用旧的 run id 会让旧报告里的 run_id 指向一个完全不同的批次。
 
 // measureFiles 量出主库文件与两个伴生文件的尺寸（PRAGMA database_list → FileSizes）。
 //
@@ -98,21 +65,22 @@ func CountAll(db *sql.DB) (map[string]int64, error) { return CountScope(db, AllS
 // 分支——行已经不在了、无法撤销，而报告必须仍然说出这件事实。测试不能并行跑（会共享这个变量）。
 var measureFiles = mainFileSizes
 
-// purge 是 PurgeRun/PurgeAll 的共同实现：量尺寸 → 在一个事务里删 → 压缩 → 再量尺寸。
+// purge 是 PurgeScope 的实现：量尺寸 → 在一个事务里删 → 压缩 → 再量尺寸。
 //
 // 提交是唯一的分界线。提交之前的任何失败都意味着"一行都没删"（事务回滚），此时返回的
 // PurgeReport 里 Committed=false、DeletedRows 为空；提交之后行就真的没了，从那一刻起的
 // 任何失败都**带着**已提交的计数一起返回，绝不把证据丢掉。
 //
-// runID == 0 表示不限范围（整库）。这一个哨兵值只活在包内部，对调用方是两个具名函数。
-func purge(db *sql.DB, runID int64) (PurgeReport, error) {
+// 它收的是已经 validate 过的 Scope：范围到 SQL 条件的翻译只发生在 scopeWhere 一处，而那里
+// 对无效范围返回错误而不是"不加 WHERE"。
+func purge(db *sql.DB, sc Scope) (PurgeReport, error) {
 	var rep PurgeReport
 
 	before, err := measureFiles(db)
 	if err != nil {
 		return rep, fmt.Errorf("measure before purge (nothing was deleted): %w", err)
 	}
-	deleted, err := deleteScoped(db, runID)
+	deleted, err := deleteScoped(db, sc)
 	if err != nil {
 		// deleteScoped 只在 Commit 成功之后才交回计数，所以这里 rep 保持"没删"。
 		return rep, err
@@ -138,7 +106,7 @@ func purge(db *sql.DB, runID int64) (PurgeReport, error) {
 // 两个约束都在保护同一件事：报告不能声称删掉了被回滚的行。
 //   - 计数先收在本地 map 里，Commit 成功才 return（中途失败就什么都没交回去）；
 //   - 一个事务覆盖四张表：半途失败时不会有"finding 没了但 request 还在"的中间态落盘。
-func deleteScoped(db *sql.DB, runID int64) (map[string]int64, error) {
+func deleteScoped(db *sql.DB, sc Scope) (map[string]int64, error) {
 	tx, err := db.Begin()
 	if err != nil {
 		return nil, fmt.Errorf("begin purge: %w", err)
@@ -148,7 +116,10 @@ func deleteScoped(db *sql.DB, runID int64) (map[string]int64, error) {
 
 	counts := make(map[string]int64, len(purgeTableOrder))
 	for _, table := range purgeTableOrder {
-		where, args := scopeWhere(table, runID)
+		where, args, err := scopeWhere(table, sc)
+		if err != nil {
+			return nil, err
+		}
 		res, err := tx.Exec("DELETE FROM "+table+where, args...)
 		if err != nil {
 			return nil, fmt.Errorf("purge %s: %w", table, err)
@@ -167,10 +138,13 @@ func deleteScoped(db *sql.DB, runID int64) (map[string]int64, error) {
 
 // countScoped 与 deleteScoped 共用同一份范围映射：数的和删的必须是同一个范围，
 // 否则"计划里说要删 3 行、实际删了 2 行"这种偏差会无声地发生。
-func countScoped(db *sql.DB, runID int64) (map[string]int64, error) {
+func countScoped(db *sql.DB, sc Scope) (map[string]int64, error) {
 	out := make(map[string]int64, len(purgeTableOrder))
 	for _, table := range purgeTableOrder {
-		where, args := scopeWhere(table, runID)
+		where, args, err := scopeWhere(table, sc)
+		if err != nil {
+			return out, err
+		}
 		var n int64
 		if err := db.QueryRow("SELECT COUNT(*) FROM "+table+where, args...).Scan(&n); err != nil {
 			return out, fmt.Errorf("count %s: %w", table, err)
@@ -184,19 +158,26 @@ func countScoped(db *sql.DB, runID int64) (map[string]int64, error) {
 //
 // 表名只来自 purgeTableOrder 这个内部常量列表，永远不会是外部输入，
 // 所以这里可以用字符串拼接；参数一律走占位符。
-func scopeWhere(table string, runID int64) (string, []any) {
-	if runID == 0 {
-		return "", nil
+//
+// 它返回错误而不是一个"空条件"来表达"这个范围是什么都不删"：以前 `runID == 0` 直接返回
+// 空 WHERE，于是零值 Scope 等于整库。整库现在只有一个来源（AllScope），由 kind 判断；
+// 无效范围在这里显式失败，绝不会退化成"删掉每张表的每一行"。
+func scopeWhere(table string, sc Scope) (string, []any, error) {
+	switch sc.kind {
+	case scopeAll:
+		return "", nil, nil
+	case scopeRun:
+		switch table {
+		case "finding_event":
+			// finding_event 没有 run_id 列：它的范围由所属 finding 决定。
+			return " WHERE finding_id IN (SELECT id FROM finding WHERE run_id=?)", []any{sc.runID}, nil
+		case "run":
+			return " WHERE id=?", []any{sc.runID}, nil
+		default:
+			return " WHERE run_id=?", []any{sc.runID}, nil
+		}
 	}
-	switch table {
-	case "finding_event":
-		// finding_event 没有 run_id 列：它的范围由所属 finding 决定。
-		return " WHERE finding_id IN (SELECT id FROM finding WHERE run_id=?)", []any{runID}
-	case "run":
-		return " WHERE id=?", []any{runID}
-	default:
-		return " WHERE run_id=?", []any{runID}
-	}
+	return "", nil, fmt.Errorf("purge scope: refusing to build a WHERE clause for %s", sc)
 }
 
 // compact 回收空间：wal_checkpoint(TRUNCATE) → VACUUM → wal_checkpoint(TRUNCATE)。
@@ -246,7 +227,7 @@ func checkpoint(db *sql.DB) error {
 
 // mainFileSizes 找出主库文件的真实路径（PRAGMA database_list），再量三个文件的尺寸。
 //
-// 不接收路径参数是刻意的：PurgeRun/PurgeAll 的签名里只有 *sql.DB，而"到底在量哪个文件"
+// 不接收路径参数是刻意的：PurgeScope 的签名里只有 *sql.DB，而"到底在量哪个文件"
 // 必须由这条连接自己回答，不能由调用方猜——猜错就会去量一个无关文件，报出一个看似合理的假数字。
 func mainFileSizes(db *sql.DB) (DBSizes, error) {
 	rows, err := db.Query(`PRAGMA database_list`)

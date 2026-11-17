@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/analyzer"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/httpapi"
+	"github.com/Blue-Seventeen/vuln-harvest/internal/pipeline"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
 )
 
@@ -204,6 +206,14 @@ func allRows(t *testing.T, db *sql.DB, query string) []string {
 //   - 存下来的行（request 全表、run 的种子）逐列相同；
 //   - 失败用例里两个门的错误**逐字**相同，而且两个库都还是空的（被拒的导入不落任何行，
 //     也不留下一条空批次）。
+//
+// # 后半张表是"分歧形状"的输入，而不是又一批合法输入
+//
+// 只喂合法输入的一致性用例只能证明"在合法输入上一致"，而两个门的分歧恰好发生在边缘：
+// 拼错的键、多一个字段、范围外的状态码、空的 raw、空白的分析器名。这些用例就是评审实测出
+// 分歧的那几种形状——以前 HTTP 用裸 decoder（未知键被静默忽略，于是存下一条**没有响应证据**
+// 的请求并返回 200），而 MCP 拒绝同一个负载。现在两个门解同一个结构、用同一个解码器，所以
+// 这里断言的是"同一个判决 + 同一句话"，而不是"都能用"。
 func TestHTTPImportAndMCPIngestStoreTheSameRows(t *testing.T) {
 	const rawA = "GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n"
 	cases := []struct {
@@ -239,6 +249,18 @@ func TestHTTPImportAndMCPIngestStoreTheSameRows(t *testing.T) {
 			times: 2,
 		},
 		{
+			// 0 是"没抓到状态"的哨兵，必须照常被接受（与省略这个字段同效）。
+			name:  "resp_status 0 (the \"not captured\" sentinel)",
+			in:    map[string]any{"raw": rawA, "resp_status": 0},
+			times: 1,
+		},
+		{
+			// 上界之内（999）也要被接受：范围检查只该挡住"这不是一个状态码"。
+			name:  "resp_status at the accepted upper bound",
+			in:    map[string]any{"raw": rawA, "resp_status": 999},
+			times: 1,
+		},
+		{
 			name:  "both evidence forms for one field",
 			in:    map[string]any{"raw": rawA, "resp_body": "abc", "resp_body_b64": "YWJj"},
 			times: 1,
@@ -259,6 +281,53 @@ func TestHTTPImportAndMCPIngestStoreTheSameRows(t *testing.T) {
 		{
 			name:  "invalid base64",
 			in:    map[string]any{"raw": rawA, "resp_body_b64": "not*base64"},
+			times: 1,
+			bad:   true,
+		},
+		// —— 分歧形状 ——
+		{
+			// 评审实测的那一条：resp_body_64 是 resp_body_b64 的拼写错误。以前 HTTP 回 200 并
+			// 存下一条**没有响应证据**的请求，MCP 回 unknown argument。
+			name:  "a misspelled evidence field",
+			in:    map[string]any{"raw": rawA, "resp_body_64": "/v5B"},
+			times: 1,
+			bad:   true,
+		},
+		{
+			// 以前 HTTP 的 DTO 有这个键、MCP 没有：同一个负载在一个门上成功、在另一个门上
+			// unknown argument。现在它不在任何一边。
+			name:  "a field that only one door used to accept",
+			in:    map[string]any{"raw": rawA, "seed_value": "https://example.com"},
+			times: 1,
+			bad:   true,
+		},
+		{
+			name:  "empty raw",
+			in:    map[string]any{"raw": "   "},
+			times: 1,
+			bad:   true,
+		},
+		{
+			name:  "no raw at all",
+			in:    map[string]any{"source": "replay"},
+			times: 1,
+			bad:   true,
+		},
+		{
+			name:  "resp_status below the HTTP range",
+			in:    map[string]any{"raw": rawA, "resp_status": -7},
+			times: 1,
+			bad:   true,
+		},
+		{
+			name:  "resp_status above the accepted range",
+			in:    map[string]any{"raw": rawA, "resp_status": 1000},
+			times: 1,
+			bad:   true,
+		},
+		{
+			name:  "a wrongly typed field",
+			in:    map[string]any{"raw": rawA, "resp_status": "200"},
 			times: 1,
 			bad:   true,
 		},
@@ -348,17 +417,26 @@ func TestHTTPAnalyzeAndMCPAnalyzeRunTheSameAnalyzer(t *testing.T) {
 	}
 	mcpReq := decodeIngestResult(t, mcpText).RequestID
 
-	httpAnalyze := func() string {
-		payload, _ := json.Marshal(map[string]any{"request_id": httpReq, "analyzer": "secret"})
+	// httpAnalyzeRaw 发一次分析请求，把状态码与正文原样交回：错误类别（400 与"工具报错"）
+	// 与错误文本都要能比较，而不只是"成功的响应一样"。
+	httpAnalyzeRaw := func(requestID int64, analyzer string) (int, string) {
+		payload, err := json.Marshal(map[string]any{"request_id": requestID, "analyzer": analyzer})
+		if err != nil {
+			t.Fatalf("encode the analyze payload: %v", err)
+		}
 		req := httptest.NewRequest(http.MethodPost, "/api/analyze", bytes.NewReader(payload))
 		req.Host = "127.0.0.1:18080"
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		srv.Handler.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("POST /api/analyze = %d (%s)", rec.Code, rec.Body.String())
+		return rec.Code, rec.Body.String()
+	}
+	httpAnalyze := func() string {
+		code, body := httpAnalyzeRaw(httpReq, "secret")
+		if code != http.StatusOK {
+			t.Fatalf("POST /api/analyze = %d (%s)", code, body)
 		}
-		return rec.Body.String()
+		return body
 	}
 	mcpAnalyze := func() string {
 		text, err := mcpCall(t, mcpDB, "analyze.run", map[string]any{"request_id": mcpReq, "analyzer": "secret"})
@@ -402,6 +480,95 @@ func TestHTTPAnalyzeAndMCPAnalyzeRunTheSameAnalyzer(t *testing.T) {
 	}
 	if rows := findingRows(t, mcpDB); len(rows) != first.Count {
 		t.Fatalf("re-running the analyzer through MCP produced %d rows, want %d", len(rows), first.Count)
+	}
+
+	// —— 名字的归一化：两个门都必须去首尾空白 ——
+	//
+	// 归一化在 pipeline.RunOne 里（唯一实现），所以 " secret " 在两个门上都是 secret。
+	// 以前 MCP 自己 TrimSpace、HTTP 把原样交给注册表：同一个名字一个门成功、另一个门 400，
+	// 而调用方看不出原因。
+	code, paddedHTTP := httpAnalyzeRaw(httpReq, " secret ")
+	if code != http.StatusOK {
+		t.Fatalf("HTTP rejected the padded analyzer name (%d: %s): both doors trim it in RunOne", code, paddedHTTP)
+	}
+	paddedMCP, err := mcpCall(t, mcpDB, "analyze.run",
+		map[string]any{"request_id": mcpReq, "analyzer": " secret "})
+	if err != nil {
+		t.Fatalf("analyze.run rejected the padded analyzer name: %v", err)
+	}
+	if !sameJSON(t, paddedMCP, paddedHTTP) {
+		t.Fatalf("the two doors disagree about a padded analyzer name:\nHTTP: %s\n MCP: %s", paddedHTTP, paddedMCP)
+	}
+
+	// —— 坏参数：判决与错误文本都必须相同 ——
+	//
+	// 从错误里不该能看出这次调用走的是哪个门。参数校验只有一处（RunOne），所以两边的文本
+	// 逐字相同；HTTP 用 400，MCP 用"工具执行失败"，两个都是"调用方传错了"这一类。
+	for _, c := range []struct {
+		name      string
+		requestID int64
+		analyzer  string
+	}{
+		{"an unknown analyzer", mcpReq, "nope"},
+		{"a blank analyzer", mcpReq, "   "},
+		{"a non-positive request id", 0, "secret"},
+	} {
+		code, body := httpAnalyzeRaw(c.requestID, c.analyzer)
+		if code != http.StatusBadRequest {
+			t.Fatalf("%s: HTTP = %d (%s), want 400", c.name, code, body)
+		}
+		_, mcpErr := mcpCall(t, mcpDB, "analyze.run",
+			map[string]any{"request_id": c.requestID, "analyzer": c.analyzer})
+		if mcpErr == nil {
+			t.Fatalf("%s: analyze.run accepted what the HTTP door rejected", c.name)
+		}
+		if got, want := mcpErr.Error(), errorOf(t, body); got != want {
+			t.Fatalf("%s: the two doors report different reasons:\n MCP: %s\nHTTP: %s", c.name, got, want)
+		}
+	}
+}
+
+// TestToolSchemasMatchTheSharedInputStructs 把"两个门的字段集合真的一样"钉到 schema 上。
+//
+// 解出来的字段集合由 pipeline.IngestInput / pipeline.AnalyzeRequest 决定（两个门都解这两个
+// 结构），而 tools/list 对外公布的 properties 是手写的：两份清单漂开的结果是"客户端看不到
+// 某个字段"或"schema 里有、解出来却报 unknown field"。这条用例逐名比较它们，并钉住
+// ingest.request 的 required 只有 raw。
+//
+// 它挡的是评审发现的那一类：HTTP 的 DTO 多一个 seed_value，而 MCP 的 schema 没有——同一个
+// 动作在两个门上接受的键不同，而没有任何机械检查会红。
+func TestToolSchemasMatchTheSharedInputStructs(t *testing.T) {
+	for _, c := range []struct {
+		tool string
+		dst  any
+		want []string // required
+	}{
+		{"ingest.request", pipeline.IngestInput{}, []string{"raw"}},
+		{"analyze.run", pipeline.AnalyzeRequest{}, []string{"request_id", "analyzer"}},
+	} {
+		tl, ok := findTool(c.tool)
+		if !ok {
+			t.Fatalf("tool %q is not registered", c.tool)
+		}
+		props, ok := tl.InputSchema["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s: the inputSchema has no properties", c.tool)
+		}
+		declared := make([]string, 0, len(props))
+		for name := range props {
+			declared = append(declared, name)
+		}
+		sort.Strings(declared)
+		decoded := append([]string(nil), pipeline.JSONFieldNames(c.dst)...)
+		sort.Strings(decoded)
+		if !equalStrings(declared, decoded) {
+			t.Fatalf("%s: tools/list declares %v but the decoder accepts %v; the two lists must be one list",
+				c.tool, declared, decoded)
+		}
+		required, _ := tl.InputSchema["required"].([]string)
+		if !equalStrings(required, c.want) {
+			t.Fatalf("%s: required = %v, want %v", c.tool, required, c.want)
+		}
 	}
 }
 

@@ -45,6 +45,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/analyzer"
+	"github.com/Blue-Seventeen/vuln-harvest/internal/pipeline"
 )
 
 // Version 是 serverInfo 里报告的版本号，也就是 `vhk version` 打印的那个版本。
@@ -275,9 +276,10 @@ func idOf(line []byte) json.RawMessage {
 //
 // 不转述 Go 自己的错误文本（"json: cannot unmarshal number into Go struct field
 // request.method of type string"）：那串东西把内部类型名漏给客户端，而且既没说清哪个
-// 字段、也没说清应该是什么。
+// 字段、也没说清应该是什么。措辞来自 pipeline.DescribeTypeMismatch——工具参数那条路用的
+// 是同一个函数，所以两类输入（信封字段、工具参数）不会对同一件事说两句不同的话。
 func describeMalformedRequest(err error) string {
-	if field, reason, ok := fieldTypeMismatch(err); ok {
+	if field, reason, ok := pipeline.DescribeTypeMismatch(err); ok {
 		return fmt.Sprintf("field %q %s", field, reason)
 	}
 	return "a field has the wrong JSON type"

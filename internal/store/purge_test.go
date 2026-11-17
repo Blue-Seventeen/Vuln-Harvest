@@ -91,7 +91,7 @@ func TestPurgeRunOfAMissingRunIsAStoreLevelNoOp(t *testing.T) {
 	}
 	seedRun(t, db, runID, "/exists")
 
-	rep, err := PurgeRun(db, runID+1000)
+	rep, err := PurgeScope(db, RunScope(runID+1000))
 	if err != nil {
 		t.Fatalf("PurgeRun of a missing run must not fail at the store level: %v", err)
 	}
@@ -128,7 +128,7 @@ func TestPurgeRunRemovesOnlyThatRun(t *testing.T) {
 	seedRun(t, db, keep, "/keep")
 	seedRun(t, db, drop, "/drop")
 
-	rep, err := PurgeRun(db, drop)
+	rep, err := PurgeScope(db, RunScope(drop))
 	if err != nil {
 		t.Fatalf("purge run %d: %v", drop, err)
 	}
@@ -196,7 +196,7 @@ func TestPurgeAllEmptiesDataAndKeepsSchemaVersion(t *testing.T) {
 		seedRun(t, db, runID, fmt.Sprintf("/p%d", i))
 	}
 
-	rep, err := PurgeAll(db)
+	rep, err := PurgeScope(db, AllScope())
 	if err != nil {
 		t.Fatalf("purge all: %v", err)
 	}
@@ -279,7 +279,7 @@ func TestPurgeAllReclaimsFileSpace(t *testing.T) {
 		t.Fatalf("fixture too small to measure: %d bytes (want >= 1 MiB)", before.Total())
 	}
 
-	rep, err := PurgeAll(db)
+	rep, err := PurgeScope(db, AllScope())
 	if err != nil {
 		t.Fatalf("purge all: %v", err)
 	}
@@ -373,7 +373,7 @@ func TestPurgeAllReclaimsSpaceWithoutAutoVacuum(t *testing.T) {
 		t.Fatalf("fixture too small to measure: %d bytes", before.Total())
 	}
 
-	rep, err := PurgeAll(db)
+	rep, err := PurgeScope(db, AllScope())
 	if err != nil {
 		t.Fatalf("purge all: %v", err)
 	}
@@ -420,7 +420,7 @@ func TestPurgeAllReportsCommittedRowsWhenMeasurementFails(t *testing.T) {
 	}
 	t.Cleanup(func() { measureFiles = orig })
 
-	rep, err := PurgeAll(db)
+	rep, err := PurgeScope(db, AllScope())
 	if err == nil {
 		t.Fatalf("want an error from the post-commit measurement, got nil")
 	}
@@ -474,7 +474,7 @@ func TestPurgeAllRolledBackDeletesAreNotReported(t *testing.T) {
 		t.Fatalf("create trigger: %v", err)
 	}
 
-	rep, err := PurgeAll(db)
+	rep, err := PurgeScope(db, AllScope())
 	if err == nil {
 		t.Fatalf("want the delete to fail, got nil")
 	}
@@ -543,7 +543,7 @@ func TestPurgeAllReportsCompactionFailure(t *testing.T) {
 		t.Fatalf("reader sees %d requests, want 1", seen)
 	}
 
-	rep, err := PurgeAll(db)
+	rep, err := PurgeScope(db, AllScope())
 	if err != nil {
 		t.Fatalf("purge must not fail just because compaction cannot run: %v", err)
 	}
@@ -668,7 +668,7 @@ func TestInspectAfterPurgeReportsZerosAndRealSizes(t *testing.T) {
 	}
 	seedRun(t, db, runID, "/gone")
 
-	if _, err := PurgeAll(db); err != nil {
+	if _, err := PurgeScope(db, AllScope()); err != nil {
 		t.Fatalf("purge all: %v", err)
 	}
 	if err := db.Close(); err != nil {
@@ -855,7 +855,7 @@ func TestPurgeAllLeavesFilesItDoesNotOwn(t *testing.T) {
 		}
 	}
 
-	if _, err := PurgeAll(db); err != nil {
+	if _, err := PurgeScope(db, AllScope()); err != nil {
 		t.Fatalf("purge all: %v", err)
 	}
 
@@ -903,10 +903,10 @@ func TestPurgeAllIsIdempotent(t *testing.T) {
 	}
 	seedRun(t, db, runID, "/twice")
 
-	if _, err := PurgeAll(db); err != nil {
+	if _, err := PurgeScope(db, AllScope()); err != nil {
 		t.Fatalf("purge all #1: %v", err)
 	}
-	rep2, err := PurgeAll(db)
+	rep2, err := PurgeScope(db, AllScope())
 	if err != nil {
 		t.Fatalf("purge all #2: %v", err)
 	}

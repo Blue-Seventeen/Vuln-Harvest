@@ -90,7 +90,7 @@ type InspectReport struct {
 // inspectTables 是要数行的表：四张数据表 + meta。
 //
 // meta 不在清空的删除范围内，但它必须活下来（schema_version）——把它一起数出来，
-// "保留"这件事才有独立证据，而不只是靠 PurgeAll 的注释保证。
+// "保留"这件事才有独立证据，而不只是靠 purge 的注释保证。
 var inspectTables = []string{"request", "finding", "finding_event", "run", "meta"}
 
 // Inspect 按路径自己打开数据库，数每张表的行（整库与这个范围各一份）、读回 schema_version、
@@ -158,7 +158,10 @@ func Inspect(dbPath, dataDir string, sc Scope) (InspectReport, error) {
 	}
 	// 范围内的行数走与删除同一份范围定义（scopeWhere）；meta 没有范围，不在其中。
 	for _, table := range purgeTableOrder {
-		where, args := scopeWhere(table, sc.RunID)
+		where, args, err := scopeWhere(table, sc)
+		if err != nil {
+			return rep, err
+		}
 		var n int64
 		if err := db.QueryRow("SELECT COUNT(*) FROM "+table+where, args...).Scan(&n); err != nil {
 			return rep, fmt.Errorf("inspect: count %s in scope: %w", table, err)
@@ -183,11 +186,18 @@ func Inspect(dbPath, dataDir string, sc Scope) (InspectReport, error) {
 	return rep, nil
 }
 
-// openWithoutPragmas 开一条**无连接级 PRAGMA** 的裸路径连接，给清空后的独立核对（Inspect）用。
+// openWithoutPragmas 开一条**无连接级 PRAGMA** 的连接，给清空后的独立核对（Inspect）用。
 //
 // 为什么不用 Open：Open 会给每条连接下发 _journal_mode=WAL，而**设置 WAL 是对文件的持久变更**。
 // 拿它去核对一个回滚日志模式的老库，就会顺手把那个库改成 WAL——核对动作的契约是"没有副作用"。
-// 调用方已经先 stat 过文件（Inspect 自己拒绝不存在的库），所以这里用裸路径不会创建文件。
+//
+// DSN 走 fileURI（`file:…?mode=rw`），不是裸路径 + 查询串：
+//   - 裸路径里的 `?`/`#` 仍然被 SQLite 当成查询串/fragment 的起点，于是路径会被**截断成另一个
+//     文件**（fileURI 的注释里记着那次实测：`…\acme?2026\vh.db` 被打开成了 `…\acme`）。在
+//     Windows 上 `?` 不是合法目录字符，所以 CLI 走不到；但 Inspect 在 POSIX 上会被编译并运行，
+//     那时它会去核对（并创建）错的那个文件。
+//   - mode=rw 让"这条连接不创建库"由 SQLite 自己保证，不再只靠调用方先 stat 过：缺文件时
+//     得到的是一个显式错误（SQLITE_CANTOPEN），不是磁盘上多出来的一个空库。
 //
 // 启动时的 schema 探测（RequireSchemaAt）走的是另一种 DSN：它比这里更早，不能假设文件存在，
 // 所以用 file: URI + mode=rw（不创建）且同样不下发 PRAGMA。
@@ -196,7 +206,11 @@ func Inspect(dbPath, dataDir string, sc Scope) (InspectReport, error) {
 // 代价是没有 busy_timeout：库被占用时立刻报错，而不是等 5 秒——对"这件事没做成"，
 // 早说比晚说好。
 func openWithoutPragmas(dbPath string) (*sql.DB, error) {
-	return open(dbPath, dbPath)
+	dataSource, err := fileURI(dbPath, "mode=rw")
+	if err != nil {
+		return nil, err
+	}
+	return open(dbPath, dataSource)
 }
 
 // OpenBare 是 openWithoutPragmas 的导出形态，给"只看不改"的**计划**路径用。
@@ -205,7 +219,8 @@ func openWithoutPragmas(dbPath string) (*sql.DB, error) {
 // 时把 _journal_mode=WAL 写进文件头（对一个回滚日志模式的老库是一次持久变更），而计划阶段连
 // 删除都还没发生——一份"将要失去什么"的报告没有理由先改写那个文件。
 //
-// 它**不创建**库（调用方必须先确认文件存在），也不给自己加 busy_timeout：只读计数被占用时
+// 它**不创建**库：DSN 是 file:<转义后的路径>?mode=rw，缺文件时 SQLite 直接报 SQLITE_CANTOPEN
+// （由驱动保证，不是靠调用方先 stat）。它也不给自己加 busy_timeout：只读计数被占用时
 // 立刻报错，比等 5 秒再报错好。真正的清空仍然走 store.Open：secure_delete / auto_vacuum
 // 那套 PRAGMA 是删除契约的一部分，不能省。
 func OpenBare(dbPath string) (*sql.DB, error) {

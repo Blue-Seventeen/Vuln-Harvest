@@ -79,7 +79,8 @@ type HostRow struct {
 // RequestID 是**这条结论挂在哪一条请求上**，也是"两条发现看起来一样、其实来自不同的包"
 // 时唯一能把它们分开的东西：path 列存的是解码后的路径，于是被捕获为 `/a%2Fb` 与 `/a/b`
 // 的两条 request 会显示成同一个位置（wave 1 把它们正确地拆成了两行，报告却分不出来）。
-// 有了 request id，读者可以顺着它回到库里的那一行（以及它的 raw_ref）。
+// 有了 request id，读者可以顺着它回到库里的那一行。它的 raw_ref 在本 build 里对每一行都是
+// 常量 "inline"（没有外部原文归档，见 store.RawRefInline），所以那不是一条可追的路径。
 type FindingRow struct {
 	ID         int64  `json:"id"`
 	RequestID  int64  `json:"request_id"`
@@ -218,6 +219,10 @@ func LoadFindings(db *sql.DB, runID int64) ([]FindingRow, error) {
 //
 // runID == 0（库里一批都没有）时返回空集合而不是错误：一个空库在界面上是"还没有导入"，
 // 不是一次读失败。调用方（HTTP 列表端点）靠 store.LatestRunID 拿到这个 0。
+//
+// **这是读侧的 0，与删除侧的 0 不是一件事。** 删除侧的范围是 store.Scope：它的零值是**无效**
+// 范围，而"整库"只能由 store.AllScope() 构造（见 verify.go 上 Scope 的说明）。读侧的 0 是
+// "没有这一批"，只读、只影响这一页；把它读成"全部"会让一个空库的列表显示整个库的行。
 func LoadRequests(db *sql.DB, runID int64) ([]RequestRow, error) {
 	rows, err := db.Query(
 		`SELECT id, method, host_key, path, resp_status, hit_count, last_seen

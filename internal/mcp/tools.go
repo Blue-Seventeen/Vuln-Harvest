@@ -24,7 +24,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/pipeline"
@@ -95,11 +94,14 @@ var tools = []tool{
 			"Arguments: raw (required, see below), source (a label for where it came from, default " +
 			"\"import\"), scheme (\"http\" or \"https\": only for a raw request whose request-target has no " +
 			"scheme, e.g. `GET /p HTTP/1.1`; a target that already carries a scheme contradicts a " +
-			"different scheme and is rejected), resp_status, and the response evidence in one of two " +
-			"forms per field: resp_headers / resp_body (text; only lossless for UTF-8) or " +
-			"resp_headers_b64 / resp_body_b64 (standard base64, padding optional; byte-exact). Sending " +
-			"both forms of the same field is an error, and omitting a response field means \"this " +
-			"observation did not capture it\" (an existing value is kept). " +
+			"different scheme and is rejected), resp_status (0 to 999; 0 means \"no status was " +
+			"captured\"), and the response evidence in one of two forms per field: resp_headers / " +
+			"resp_body (text; only lossless for UTF-8) or resp_headers_b64 / resp_body_b64 (standard " +
+			"base64, padding optional; byte-exact). Sending both forms of the same field is an error, " +
+			"and omitting a response field means \"this observation did not capture it\" (an existing " +
+			"value is kept). An argument this tool does not know is an error, not ignored - a " +
+			"misspelled key would otherwise import the request without the evidence it was meant to " +
+			"carry. These are exactly the fields the web UI's import endpoint accepts. " +
 			"The run is not an argument: the request goes into the most recent run, and when the " +
 			"database holds no runs at all one is created - the same default the read tools use, so a " +
 			"query.assets/query.findings call without run_id reads exactly what this call wrote.",
@@ -123,7 +125,8 @@ var tools = []tool{
 			"new ones - it is idempotent per (request_id, analyzer, title), and the run id, the row id, " +
 			"created_at and verdict are left alone by a re-run. " +
 			"Arguments: request_id (required, the id ingest.request or the UI returned) and analyzer " +
-			"(required, one of this server's analyzer names). Returns {count, results:[{analyzer, " +
+			"(required, one of this server's analyzer names; surrounding spaces are ignored, the name " +
+			"itself is matched as given). Returns {count, results:[{analyzer, " +
 			"title, severity, confidence, detail}]} in the analyzer's own order. An analyzer that is " +
 			"not registered, or a request that does not exist, is an error; an analyzer that fails " +
 			"internally is an error too and writes nothing - a broken analyzer is never turned into a " +
@@ -225,81 +228,21 @@ func toolNames() []string {
 	return names
 }
 
-// decodeArgs 严格解开 arguments，并把人写错的参数变成一句能照做的话。
+// decodeArgs 严格解开 arguments。它只是 pipeline.DecodeStrict 的一层薄包装：**两个门共用
+// 那一个解码器**，所以同一个坏参数（未知键、类型不对、空体）在两个门上得到逐字相同的文本。
 //
-// 三个决定：
-//   - args 为空（调用方没给 arguments）按空对象处理：此时缺 required 字段由各工具自己报错
-//     （"raw is required"），因为 schema 不是执行体，光靠它挡不住一个不校验的客户端；
-//   - 未知键**报错**而不是忽略。一个把 run_id 拼成 runs_id 的客户端，如果键被静默丢掉，
-//     工具会照默认范围回答，于是"查第 11 批"变成一个自信的错答案——比报错糟得多，
-//     因为没有人会去复查一个看起来正常的回答；
-//   - 类型错误说人话（`argument "run_id" must be an integer, got string`），不漏
-//     Go 的结构体名与 json 包的措辞：这些字会进模型的眼睛，而且它们既没说清哪个字段、
-//     也没说清应该是什么。
-func decodeArgs(args json.RawMessage, dst any, accepted ...string) error {
+// 唯一的差别是这里的"没有 arguments"（调用方没给这个字段）：按空对象处理，缺 required 字段
+// 由各工具自己报错（"raw is required"），因为 schema 不是执行体，光靠它挡不住一个不校验的
+// 客户端。
+//
+// 为什么未知键必须报错：一个把 run_id 拼成 runs_id 的客户端，如果键被静默丢掉，工具会照默认
+// 范围回答，于是"查第 11 批"变成一个自信的错答案——比报错糟得多，因为没有人会去复查一个
+// 看起来正常的回答。
+func decodeArgs(args json.RawMessage, dst any) error {
 	if len(args) == 0 {
 		return nil
 	}
-	dec := json.NewDecoder(bytes.NewReader(args))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		if name, ok := unknownField(err); ok {
-			return fmt.Errorf("unknown argument %q; this tool accepts: %s", name, strings.Join(accepted, ", "))
-		}
-		if field, reason, ok := fieldTypeMismatch(err); ok {
-			return fmt.Errorf("argument %q %s", field, reason)
-		}
-		return errors.New("the arguments must be an object matching this tool's inputSchema")
-	}
-	return nil
-}
-
-// unknownField 认出 encoding/json 的"未知字段"错误，并取出字段名。
-//
-// json 包没有为这一种错误导出类型，只有一句固定措辞；与其依赖"只要解码失败就当未知字段"，
-// 不如把这句措辞验一遍，配上 HasPrefix 与引号剥除，认不出就退回通用消息。
-func unknownField(err error) (string, bool) {
-	const prefix = `json: unknown field `
-	msg := err.Error()
-	if !strings.HasPrefix(msg, prefix) {
-		return "", false
-	}
-	name := strings.TrimPrefix(msg, prefix)
-	return strings.Trim(name, `"`), true
-}
-
-// fieldTypeMismatch 把 json 的类型错误折成"哪个字段 + 应该是什么"。
-func fieldTypeMismatch(err error) (field, reason string, ok bool) {
-	var typeErr *json.UnmarshalTypeError
-	if !errors.As(err, &typeErr) || typeErr.Field == "" {
-		return "", "", false
-	}
-	return typeErr.Field, fmt.Sprintf("must be %s, got %s", jsonTypeArticle(typeErr.Type), typeErr.Value), true
-}
-
-// jsonTypeArticle 描述一个 Go 类型在 JSON 里对应的东西。只覆盖本包 schema 用到的
-// （integer、string），其余给一句不猜的兜底。
-func jsonTypeArticle(t reflect.Type) string {
-	if t == nil {
-		return "of the right type"
-	}
-	switch t.Kind() {
-	case reflect.String:
-		return "a string"
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return "an integer"
-	case reflect.Float32, reflect.Float64:
-		return "a number"
-	case reflect.Bool:
-		return "a boolean"
-	case reflect.Slice, reflect.Array:
-		return "an array"
-	case reflect.Struct, reflect.Map:
-		return "an object"
-	default:
-		return "of the right type"
-	}
+	return pipeline.DecodeStrict(bytes.NewReader(args), dst)
 }
 
 // marshalText 把结果编成工具正文。缩进是刻意的：读它的是模型和在终端里看日志的人，
@@ -329,37 +272,18 @@ func safeRun(t tool, deps Deps, args json.RawMessage) (text string, err error) {
 
 // runIngestRequest 是 ingest.request 的执行体：解参数 → pipeline.Ingest → 把结果编成正文。
 //
-// 它自己**不解析、不解 base64、不开批次**：那些都在 pipeline.Ingest 里，与 HTTP 的
-// POST /api/import 是同一份。正文就是 pipeline.IngestResult 的 JSON，所以两个门的响应同形。
+// 它自己**不解析、不解 base64、不开批次、不校验参数**：那些都在 pipeline.Ingest 里，与 HTTP
+// 的 POST /api/import 是同一份；参数结构也是同一个（pipeline.IngestInput），所以两个门接受的
+// 字段集合不可能是两份。正文就是 pipeline.IngestResult 的 JSON，所以两个门的响应同形。
+//
+// 空的 raw 不在这里单独拦：pipeline.Ingest 会以"the input is empty"拒绝它，而 HTTP 那一侧
+// 得到的是同一句话——一句由实现说的错误，比两个门各说一句更不容易漂。
 func runIngestRequest(deps Deps, args json.RawMessage) (string, error) {
-	var a struct {
-		Raw            string  `json:"raw"`
-		Source         string  `json:"source"`
-		Scheme         string  `json:"scheme"`
-		RespStatus     *int    `json:"resp_status"`
-		RespHeaders    *string `json:"resp_headers"`
-		RespHeadersB64 *string `json:"resp_headers_b64"`
-		RespBody       *string `json:"resp_body"`
-		RespBodyB64    *string `json:"resp_body_b64"`
-	}
-	if err := decodeArgs(args, &a, "raw", "source", "scheme", "resp_status",
-		"resp_headers", "resp_headers_b64", "resp_body", "resp_body_b64"); err != nil {
+	var in pipeline.IngestInput
+	if err := decodeArgs(args, &in); err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(a.Raw) == "" {
-		return "", errors.New(`argument "raw" is required: pass the captured request as text ` +
-			"(a raw HTTP request, or a curl command using only -X, -H and -d)")
-	}
-	res, err := pipeline.Ingest(deps.DB, pipeline.DefaultRun(deps.DB, ""), pipeline.IngestInput{
-		Raw:            a.Raw,
-		Source:         a.Source,
-		Scheme:         a.Scheme,
-		RespStatus:     a.RespStatus,
-		RespHeaders:    a.RespHeaders,
-		RespHeadersB64: a.RespHeadersB64,
-		RespBody:       a.RespBody,
-		RespBodyB64:    a.RespBodyB64,
-	})
+	res, err := pipeline.Ingest(deps.DB, in)
 	if err != nil {
 		return "", err
 	}
@@ -368,28 +292,20 @@ func runIngestRequest(deps Deps, args json.RawMessage) (string, error) {
 
 // runAnalyzeRun 是 analyze.run 的执行体：解参数 → pipeline.RunOne → pipeline.AnalyzeResponse。
 //
-// 与 HTTP 的 POST /api/analyze 调的是同一个 RunOne，返回的是同一个形状，所以幂等规则
-// （(request_id, analyzer, title) 上更新而不是新增）不可能在两边各说一套。
+// 与 HTTP 的 POST /api/analyze 调的是同一个 RunOne、解的是同一个结构
+// （pipeline.AnalyzeRequest），返回的是同一个形状，所以幂等规则
+// （(request_id, analyzer, title) 上更新而不是新增）与参数校验（request_id 为正、analyzer
+// 非空且已注册、名字去掉首尾空白）都不可能两边各说一套。
 func runAnalyzeRun(deps Deps, args json.RawMessage) (string, error) {
-	var a struct {
-		RequestID *int64  `json:"request_id"`
-		Analyzer  *string `json:"analyzer"`
-	}
-	if err := decodeArgs(args, &a, "request_id", "analyzer"); err != nil {
+	var in pipeline.AnalyzeRequest
+	if err := decodeArgs(args, &in); err != nil {
 		return "", err
-	}
-	if a.RequestID == nil || *a.RequestID <= 0 {
-		return "", errors.New(`argument "request_id" is required and must be a positive integer ` +
-			"(the id ingest.request or the web UI returned for a stored request)")
-	}
-	if a.Analyzer == nil || strings.TrimSpace(*a.Analyzer) == "" {
-		return "", errors.New(`argument "analyzer" is required: name exactly one registered analyzer`)
 	}
 	if deps.Reg == nil {
 		return "", errors.New("this server was started without an analyzer registry, so no analyzer can run: " +
 			"start it with `vhk mcp`, which wires the same registry `vhk serve` uses")
 	}
-	results, err := pipeline.RunOne(deps.DB, deps.Reg, *a.RequestID, strings.TrimSpace(*a.Analyzer))
+	results, err := pipeline.RunOne(deps.DB, deps.Reg, in.RequestID, in.Analyzer)
 	if err != nil {
 		return "", err
 	}
@@ -400,7 +316,7 @@ func runQueryAssets(deps Deps, args json.RawMessage) (string, error) {
 	var a struct {
 		RunID *int64 `json:"run_id"`
 	}
-	if err := decodeArgs(args, &a, "run_id"); err != nil {
+	if err := decodeArgs(args, &a); err != nil {
 		return "", err
 	}
 	runID, err := resolveRun(deps.DB, a.RunID)
@@ -419,7 +335,7 @@ func runQueryFindings(deps Deps, args json.RawMessage) (string, error) {
 		RunID    *int64  `json:"run_id"`
 		Severity *string `json:"severity"`
 	}
-	if err := decodeArgs(args, &a, "run_id", "severity"); err != nil {
+	if err := decodeArgs(args, &a); err != nil {
 		return "", err
 	}
 	runID, err := resolveRun(deps.DB, a.RunID)
@@ -457,7 +373,7 @@ func runReportExport(deps Deps, args json.RawMessage) (string, error) {
 	var a struct {
 		RunID *int64 `json:"run_id"`
 	}
-	if err := decodeArgs(args, &a, "run_id"); err != nil {
+	if err := decodeArgs(args, &a); err != nil {
 		return "", err
 	}
 	runID, err := resolveRun(deps.DB, a.RunID)
