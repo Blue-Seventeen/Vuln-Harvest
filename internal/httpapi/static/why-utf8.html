@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>为什么文本框不是逐字节保真的 · Vuln-Harvest</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body data-page="why">
+<div id="chrome"></div>
+<main class="main">
+<div class="container">
+  <div id="scope-warnings"></div>
+  <div class="page-head">
+    <h1>为什么文本框不是逐字节保真的</h1>
+    <span class="sub">导入页那条提示的完整解释（正文也写在 README 的「证据保真」一节里）。</span>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">一句话</div>
+    <div class="panel-body">
+      <p>导入框走的是 JSON：<b>JSON 的字符串只能是 Unicode 文本</b>。抓到的字节如果不是合法 UTF-8
+         （GBK / GB18030 网页、二进制响应、被截断的报文），它们在到达服务端之前就已经变成了 U+FFFD（替换字符），
+         存下来的不再是抓到的字节。要逐字节保真，用 API 的 <code>resp_body_b64</code> 字段。</p>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">坏在哪两步</div>
+    <div class="panel-body">
+      <ol>
+        <li><b>浏览器序列化</b>：页面把文本框的内容放进 <code>JSON.stringify</code>，非 UTF-8 的字节在这一步
+            无法表达，于是被替换成 U+FFFD。</li>
+        <li><b>服务端反序列化</b>：<code>encoding/json</code> 再把 JSON 字符串解成 Go 的 string 时，非法 UTF-8
+            的转义序列同样被换成 U+FFFD。所以即使客户端绕过浏览器直接发一段带非法字节的 JSON，也会在服务端被改写。</li>
+      </ol>
+      <p>注意边界：只有<b>非法 UTF-8 的原始字节</b>会被换掉；<code>\ufffe</code> 这种"看起来像替换字符"的
+         合法转义不会被改写。所以这条限制伤的是"非 UTF-8 的响应体"，不是"所有中文"。</p>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">怎么办</div>
+    <div class="panel-body">
+      <p>用 HTTP API 的 base64 通道：</p>
+      <pre class="message">POST /api/import
+{"raw":"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n","resp_status":200,"resp_body_b64":"6K+05piO77yM5L2g5aW9"}</pre>
+      <p><code>resp_body_b64</code> 是标准 base64（补不补 <code>=</code> 都接受）。它与 <code>resp_body</code>
+         互斥：同一字段的两种形态同时出现会被拒绝，因为"这段文本"与"这些字节"同时声称代表响应体时，
+         保存哪一份是一个不该由解析顺序决定的问题。</p>
+      <p>这条限制与产品的关系：证据必须是抓到的字节，不是重新渲染的结果（约束 C1、不变式 I3）。
+         所以文本通道被明确标注为"有损"，而不是假装它无损。</p>
+    </div>
+  </div>
+
+  <p class="statusline"><a href="/requests">← 回到请求记录</a></p>
+</div>
+</main>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

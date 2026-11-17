@@ -25,34 +25,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/report"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
 )
 
-// handleIndex 把内嵌首页写到 "/" 上；其余未匹配路径 404。
-func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	if !allow(w, r) {
-		return
-	}
-	if r.URL.Path != "/" {
-		writeErr(w, http.StatusNotFound, "not found")
-		return
-	}
-	page, err := staticFS.ReadFile(indexPage)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "embedded index page unreadable: "+err.Error())
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(page) // 响应已经开始写了，失败无处可报，显式丢弃
-}
-
-// currentRunID 是列表端点的范围：库里最近的一批，与报告端点、MCP 的默认 run 同一条规则。
+// 页面（HTML）的路由在 pages.go：这一层不负责"哪个 URL 给哪张页面"。
 //
-// 库里一批都没有时返回 0（不是错误）：那是一个空库，页面上该写"还没有导入"，而不是一次
-// 读失败。真正的读库故障照样上抛，由 handler 变成 500。
-func (s *Server) currentRunID() (int64, error) { return store.LatestRunID(s.db) }
+// 列表端点现在的范围是**两个参数**：项目（决定默认批次）与批次（?run=N，缺省 = 该项目最新
+// 一批）。以前只有一个"库里最近一批"，于是范围条上换成另一批之后，列表显示的还是原来那批
+// ——一个点了什么都不会发生的下拉框。规则的实现只有一处（runFromQuery，见 scope.go）。
 
 // handleRequests 列出本批次的请求。
 //
@@ -62,12 +45,26 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
 	}
-	runID, err := s.currentRunID()
+	projectID, err := s.defaultProjectID()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	rows, err := store.LoadRequests(s.db, runID)
+	runID, err := s.runFromQuery(r, projectID)
+	if err != nil {
+		writeRunErr(w, err)
+		return
+	}
+	// ?host= 是资产侦察页跳过来的落点（"这一批里这台主机的请求"）。空串等于不过滤；
+	// 过滤在 SQL 里做，不是在页面里筛已经截断的 200 条——那样"共 M 条"会变成"显示出来的
+	// 那几条里有多少条"，而截断本来就是这一层最容易被读错的地方。
+	host := strings.TrimSpace(r.URL.Query().Get("host"))
+	var rows []store.RequestRow
+	if host == "" {
+		rows, err = store.LoadRequests(s.db, runID)
+	} else {
+		rows, err = store.LoadRequestsOfHost(s.db, runID, host)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -83,9 +80,14 @@ func (s *Server) handleFindings(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
 	}
-	runID, err := s.currentRunID()
+	projectID, err := s.defaultProjectID()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	runID, err := s.runFromQuery(r, projectID)
+	if err != nil {
+		writeRunErr(w, err)
 		return
 	}
 	rows, err := store.LoadFindings(s.db, runID)
@@ -129,11 +131,12 @@ func (s *Server) handleReportMarkdown(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "GET only")
 		return
 	}
-	runID, err := store.LatestRunID(s.db)
+	// 范围：?run=N 指定批次（报告导出页会把它带上，于是下载的文件与看到的预览是同一批）；
+	// 缺省是**整库最近一批**（store.LatestRunID）——这是报告与 MCP 的默认范围，也是这个端点
+	// 一直以来的语义。项目参数传 0 显式表示"不按项目取默认"。
+	runID, err := s.runFromQuery(r, 0)
 	if err != nil {
-		// 原样上报而不是给一篇空报告：一次真实的读库失败不能伪装成"这个批次没有结论"，
-		// 也不能伪装成"库里还没有批次"。
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeRunErr(w, err)
 		return
 	}
 	var md string

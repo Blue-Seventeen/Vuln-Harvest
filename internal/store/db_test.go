@@ -78,21 +78,35 @@ func TestSecureDeleteIsOn(t *testing.T) {
 	}
 }
 
-// assertSchema 断言 schema 版本与 v1 的五张表都在。
+// assertSchema 断言 schema 版本是本 build 写的那个，v2 的六张表都在，且 run 带 project_id。
+//
+// 版本号从常量读，不再写死 "1"：上一轮把版本升到 2 时，写死字面量的用例只会以一句
+// "want schema_version=1, got \"2\"" 变红，看起来像迁移坏了，其实是被测对象换了。
 func assertSchema(t *testing.T, db *sql.DB) {
 	t.Helper()
 	var version string
 	if err := db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version); err != nil {
 		t.Fatalf("schema_version: %v", err)
 	}
-	if version != "1" {
-		t.Fatalf("want schema_version=1, got %q", version)
+	if version != schemaVersion {
+		t.Fatalf("want schema_version=%s, got %q", schemaVersion, version)
 	}
-	for _, name := range []string{"meta", "run", "request", "finding", "finding_event"} {
+	for _, name := range []string{"meta", "project", "run", "request", "finding", "finding_event"} {
 		var got string
 		if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&got); err != nil {
 			t.Fatalf("table %s missing: %v", name, err)
 		}
+	}
+	if err := requireRunColumns(db); err != nil {
+		t.Fatalf("run table is not the v2 shape: %v", err)
+	}
+	// 默认项目必须真的在：run 的 project_id 是 NOT NULL，一行为空的项目表等于"库建好了但没地方挂"。
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM project`).Scan(&n); err != nil {
+		t.Fatalf("count projects: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("default project rows = %d, want exactly 1 (Migrate creates 默认项目 on first start)", n)
 	}
 }
 
@@ -167,7 +181,9 @@ func TestMigrateIsIdempotentOnExistingDB(t *testing.T) {
 func TestForeignKeysAreEnforced(t *testing.T) {
 	db := openTestDB(t)
 
-	res, err := db.Exec(`INSERT INTO run(seed_kind, seed_value, started_at) VALUES('cidr', '10.0.0.0/30', '2026-01-01T00:00:00Z')`)
+	// v2：run 必须挂在一个项目下。Migrate 建出了默认项目（id 1），这里显式用它。
+	res, err := db.Exec(`INSERT INTO run(project_id, seed_kind, seed_value, started_at)
+		VALUES(1, 'cidr', '10.0.0.0/30', '2026-01-01T00:00:00Z')`)
 	if err != nil {
 		t.Fatalf("insert run: %v", err)
 	}
@@ -610,9 +626,12 @@ func TestImmutableDSNWouldReadAStaleDatabase(t *testing.T) {
 	if err := stale.Close(); err != nil {
 		t.Fatalf("close immutable: %v", err)
 	}
-	if version != "1" {
+	// 主库文件里的版本必须是**本 build 写的那个**，WAL 里是 "0"：要证明的是"immutable 读不到 WAL"，
+	// 所以两个值必须不同，而且验的是"它读到了主库那份"。
+	if version != schemaVersion {
 		t.Fatalf("the immutable connection read version %q; this test exists because it reads the stale "+
-			"value \"1\" while the WAL holds \"0\" — if that changed, re-measure before trusting it", version)
+			"value %q while the WAL holds \"0\" — if that changed, re-measure before trusting it",
+			version, schemaVersion)
 	}
 
 	// 今天的探测读 WAL，拒绝它。RequireSchemaAt 会顺手 checkpoint 这份夹具（它打开的是原件），

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>报告导出 · Vuln-Harvest</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body data-page="report">
+<div id="chrome"></div>
+<main class="main">
+<div class="container">
+  <div id="scope-warnings"></div>
+  <div class="page-head">
+    <h1>报告导出</h1>
+    <span class="sub">下面渲染的是这一批的交付物本身，不是 Markdown 源码。</span>
+    <span class="spacer"></span>
+    <a class="btn btn-primary" id="download" href="/api/report.md" download>下载 Markdown</a>
+  </div>
+
+  <p class="statusline" id="report-status">加载中…</p>
+  <p class="message-note" id="time-note"></p>
+
+  <div class="panel">
+    <div class="panel-head">渲染预览<span class="hint">（sandbox iframe：报告里的文本不进本页 DOM）</span></div>
+    <div class="panel-body tight">
+      <iframe class="report-frame" id="preview" sandbox="" title="报告预览"></iframe>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">MCP 连接信息<span class="hint">（AI 侧能调的五个工具，与界面是同一份实现）</span></div>
+    <div class="panel-body">
+      <div id="mcp">加载中…</div>
+    </div>
+  </div>
+
+  <div class="answers">
+    <section class="answer">
+      <h2>报告里现在有什么</h2>
+      <p>批次元数据、资产概览（主机 + 请求数）、发现清单（严重度 / 标题 / 结论 / 分析器 / 位置 / 详情）。
+         正文只有库里已有的记录，没有"已清理 / 无残留 / 风险评分"这类工具没有观测到的东西。</p>
+    </section>
+    <section class="answer">
+      <h2>还没有的章节</h2>
+      <p>证据章节（请求/响应原文）与参数、知识库的覆盖情况。前者缺的是原始报文归档（<code>raw_ref</code>
+         现在是常量 <code>inline</code>），后者缺的是那些表本身。</p>
+    </section>
+    <section class="answer">
+      <h2>下载与预览的关系</h2>
+      <p>下载按钮给的是<b>同一批</b>的 Markdown（<code>/api/report.md?run=N</code>），预览是把它渲染出来的结果。
+         两者读同一个 run、同一个 renderer，所以不会出现"预览里有、下载的文件里没有"。</p>
+    </section>
+  </div>
+</div>
+</main>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

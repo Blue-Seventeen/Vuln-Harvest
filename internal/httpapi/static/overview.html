@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>项目概览 · Vuln-Harvest</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body data-page="overview">
+<div id="chrome"></div>
+<main class="main">
+<div class="container">
+  <div id="scope-warnings"></div>
+  <div class="page-head">
+    <h1>项目概览</h1>
+    <span class="sub">当前批次的四个数字，全部来自库里的行，不做推断。</span>
+  </div>
+
+  <div class="stats" id="stats"></div>
+  <p class="statusline" id="list-status">加载中…</p>
+
+  <div class="answers">
+    <section class="answer">
+      <h2>这一页将来放什么</h2>
+      <p>一个项目级的视图：批次时间线、资产规模变化、每批新增的结论、以及「这一轮做了什么」的摘要。</p>
+    </section>
+    <section class="answer">
+      <h2>现在为什么只有四个数字</h2>
+      <p>这四个数字是能对得上的：它们分别来自 <code>store.LoadRequests</code> / <code>LoadHosts</code> /
+         <code>LoadFindings</code> 的 <code>total</code>，与报告、MCP 用的是同一批行、同一个范围。</p>
+      <p>没有时间线，是因为 M1 的批次概念只有"最近一批"（导入总是写进包里最新那一批）：
+         同一份数据画一条线，线上一共一个点，那不是趋势而是装饰。</p>
+    </section>
+    <section class="answer">
+      <h2>缺什么才能有</h2>
+      <ul>
+        <li>多批次管理：新建批次、切换、命名（现在只有自动产生的那一批）</li>
+        <li>参数视图与知识视图的读模型（spec §10 的后两行）</li>
+        <li>主动探测面：没有发包就没有端口/指纹，概览里也就没有那一块</li>
+      </ul>
+    </section>
+  </div>
+</div>
+</main>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

@@ -74,24 +74,44 @@ func scanForWrites(t *testing.T, name, src string) []string {
 	return hits
 }
 
-func TestReadSideCannotWriteToTheDatabase(t *testing.T) {
-	src, err := os.ReadFile("lists.go")
-	if err != nil {
-		t.Fatalf("read lists.go: %v", err)
-	}
-	text := string(src)
-
-	// 下限一：真的读到了那个文件，而且它确实有读路径（否则这条守卫可能在看一个空文件或
-	// 别的文件）。条数来源在 W3-2 从"这里自己写 SELECT"换成了 store 的三个 loader：
-	// 读路径变成了函数调用，这条下限跟着换成"它真的在调那些 loader"。
-	for _, want := range []string{
+// readSideFiles 是**读侧**的全部文件。它是清单而不是通配：加一个读端点时把文件加到这里，
+// 于是"这个文件不写库"这句话就有了守卫，而不是靠人记得。
+//
+// scope.go 是这一轮新增的（范围条、请求详情、主机清单、报告预览）。它一开始就是读端点，
+// 所以从第一天起就在守卫之内——上一轮的缺陷正是"新增的读端点没人扫"。
+var readSideFiles = map[string][]string{
+	"lists.go": {
+		// 下限：这些名字必须真的在这个文件里，否则守卫可能在看一个空文件。
 		"func (s *Server) handleReportMarkdown",
-		"store.LatestRunID",
 		"store.LoadRequests",
 		"store.LoadFindings",
-	} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("lists.go no longer contains %q: the guard is looking at the wrong file", want)
+	},
+	"scope.go": {
+		"func (s *Server) handleScope",
+		"func (s *Server) handleRequestDetail",
+		"func (s *Server) handleReportPreview",
+		"store.LoadRequestDetail",
+		"store.LoadProjects",
+		"store.LatestRunID", // runFromQuery 的缺省范围（项目参数为 0 时）
+	},
+}
+
+func TestReadSideCannotWriteToTheDatabase(t *testing.T) {
+	texts := make(map[string]string, len(readSideFiles))
+	for name, want := range readSideFiles {
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		text := string(src)
+		texts[name] = text
+		// 下限一：真的读到了那个文件，而且它确实有读路径（否则这条守卫可能在看一个空文件或
+		// 别的文件）。条数来源在 W3-2 从"这里自己写 SELECT"换成了 store 的 loader：
+		// 读路径变成了函数调用，这条下限跟着换成"它真的在调那些 loader"。
+		for _, needle := range want {
+			if !strings.Contains(text, needle) {
+				t.Fatalf("%s no longer contains %q: the guard is looking at the wrong file", name, needle)
+			}
 		}
 	}
 
@@ -131,9 +151,11 @@ func f(db *sql.DB) {
 			"irreversibly; a read-side handler could call it and this guard would stay green: %v", hits)
 	}
 
-	// 主角：lists.go 一处都不许有。
-	if hits := scanForWrites(t, "lists.go", text); len(hits) > 0 {
-		t.Fatalf("lists.go writes to the database (%d site(s)): the read side must not create or modify "+
-			"anything, not even a run for a report.\n%s", len(hits), strings.Join(hits, "\n"))
+	// 主角：读侧的每一个文件一处都不许有。
+	for name, text := range texts {
+		if hits := scanForWrites(t, name, text); len(hits) > 0 {
+			t.Fatalf("%s writes to the database (%d site(s)): the read side must not create or modify "+
+				"anything, not even a run for a report.\n%s", name, len(hits), strings.Join(hits, "\n"))
+		}
 	}
 }

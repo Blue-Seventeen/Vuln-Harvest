@@ -1,170 +1,65 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><title>请求 · Vuln-Harvest</title>
-<style>
-body{font:14px system-ui;margin:24px;max-width:1100px}
-nav{margin-bottom:16px}
-a{color:#06c}
-table{border-collapse:collapse;width:100%}
-td,th{border-bottom:1px solid #ddd;padding:6px;text-align:left}
-pre{background:#f6f6f6;padding:8px;white-space:pre-wrap}
-.err{color:#a00;font-size:12px;margin:2px 0 6px}
-</style>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>请求记录 · Vuln-Harvest</title>
+<link rel="stylesheet" href="/static/app.css">
 </head>
-<body>
-<h1>请求</h1>
-<nav><a href="/">首页</a> · <a href="/static/requests.html">请求</a> · <a href="/static/findings.html">发现</a> · <a href="/api/report.md" target="_blank">导出 Markdown 报告</a></nav>
-<p>分析器 <select id="analyzer"></select> <button id="reload">刷新</button></p>
-<p id="anerr" class="err"></p>
-<table>
-<thead><tr><th>ID</th><th>方法</th><th>主机</th><th>路径</th><th>状态</th><th>命中</th><th>最近</th><th>操作</th></tr></thead>
-<tbody id="rows"></tbody>
-</table>
-<pre id="out">等待加载…</pre>
-<script>
-const $ = (id) => document.getElementById(id);
-const cell = (tr, text) => {
-  const td = document.createElement('td');
-  td.textContent = String(text);
-  tr.appendChild(td);
-};
-// getJSON 发一次 GET 并**区分三种结局**：网络没通（throw）、服务端拒绝（非 2xx）、成功但
-// 形状不对。三种都会把话说出来；没有任何一种会退化成"空列表"。列表页最坏的失败模式就是
-// 把自己的失败显示成"0 条"——读的人会以为这个库是空的，而事实是请求根本没成功。
-async function getJSON(url) {
-  let res;
-  try {
-    res = await fetch(url);
-  } catch (err) {
-    throw new Error('请求没有发出去：' + err);
-  }
-  let data = null;
-  try {
-    data = await res.json();
-  } catch (err) {
-    data = null;
-  }
-  if (!res.ok) {
-    throw new Error(res.status + ' ' + ((data && data.error) ? data.error : '服务端返回的不是 JSON，没有给出原因'));
-  }
-  if (!data) {
-    throw new Error(res.status + ' 的响应不是 JSON');
-  }
-  return data;
-}
-// 分析器列表的失败写在**它自己那一行**（#anerr），不写在 #out：load() 紧接着就会用加载状态
-// 覆盖 #out，于是那条消息会在一瞬间消失，留下的只是一个莫名其妙的下拉框。
-async function loadAnalyzers() {
-  $('anerr').textContent = '';
-  let data;
-  try {
-    data = await getJSON('/api/analyzers');
-  } catch (err) {
-    $('anerr').textContent = '分析器列表加载失败：' + err.message;
-    return;
-  }
-  if (!Array.isArray(data.items)) {
-    $('anerr').textContent = '分析器列表加载失败：响应里没有 items 数组';
-    return;
-  }
-  for (const name of data.items) {
-    const opt = document.createElement('option');
-    opt.value = name;
-    opt.textContent = name;
-    $('analyzer').appendChild(opt);
-  }
-  if (data.items.length === 0) {
-    $('anerr').textContent = '服务端没有注册任何分析器：按“分析”会被服务端以 400 拒绝。';
-  }
-}
-// describe 是列表页共用的那一句"这一批有多少条、显示了几条"。
-//
-// 条数不来自 len(items)：服务端把列表截到上限时（truncated）会同时给出 total，页面必须写
-// "显示 N / 共 M"——以前那句"已加载 N 条请求"把显示出来的那 N 条当成了整批，于是"还有 57 条
-// 没显示"变成一句看不见的话。
-function describe(data, noun) {
-  if (data.run_id === 0) {
-    return '这个数据库里还没有任何批次：导入一条请求之后再刷新（列表按批次统计）。';
-  }
-  const shown = data.items.length;
-  const total = (typeof data.total === 'number') ? data.total : shown;
-  let text = '显示 ' + shown + ' / 共 ' + total + ' 条' + noun + '（批次 ' + data.run_id + '）';
-  if (data.truncated || total > shown) {
-    text += '：列表上限已截断，剩下的 ' + (total - shown) + ' 条没有显示';
-  } else if (total === 0) {
-    text += '：这个批次里还没有' + noun;
-  }
-  return text;
-}
-async function load() {
-  $('out').textContent = '加载中…';
-  let data;
-  try {
-    data = await getJSON('/api/requests');
-  } catch (err) {
-    $('rows').textContent = '';
-    $('out').textContent = '请求列表加载失败：' + err.message;
-    return;
-  }
-  if (!Array.isArray(data.items)) {
-    $('rows').textContent = '';
-    $('out').textContent = '请求列表加载失败：响应里没有 items 数组';
-    return;
-  }
-  const rows = $('rows');
-  rows.textContent = '';
-  for (const it of data.items) {
-    const tr = document.createElement('tr');
-    cell(tr, it.id); cell(tr, it.method); cell(tr, it.host); cell(tr, it.path);
-    cell(tr, it.status); cell(tr, it.hits); cell(tr, it.last_seen);
-    const td = document.createElement('td');
-    const btn = document.createElement('button');
-    btn.textContent = '分析';
-    btn.onclick = () => analyze(it.id);
-    td.appendChild(btn);
-    tr.appendChild(td);
-    rows.appendChild(tr);
-  }
-  $('out').textContent = describe(data, '请求');
-}
-async function analyze(id) {
-  const analyzer = $('analyzer').value;
-  if (analyzer === '') {
-    // 没有分析器就不要发请求：发出去只会得到一个与服务端状态有关的 400，
-    // 而真正的原因（列表没加载出来）写在上面那一行里。
-    $('out').textContent = '无法分析请求 ' + id + '：没有可用的分析器（见上方提示）。';
-    return;
-  }
-  $('out').textContent = '分析请求 ' + id + ' 中…';
-  let res, data = null;
-  try {
-    res = await fetch('/api/analyze', {
-      method: 'POST',
-      headers: {'content-type': 'application/json'},
-      body: JSON.stringify({request_id: id, analyzer: analyzer})
-    });
-  } catch (err) {
-    $('out').textContent = '分析失败（请求没有发出去）：' + err;
-    return;
-  }
-  try {
-    data = await res.json();
-  } catch (err) {
-    data = null;
-  }
-  if (!res.ok) {
-    $('out').textContent = '分析失败 ' + res.status + '：' +
-      ((data && data.error) ? data.error : '服务端返回的不是 JSON，没有给出原因');
-    return;
-  }
-  const resultMsg = '分析完成：' + ((data && typeof data.count === 'number') ? data.count + ' 条结论' : '响应里没有 count');
-  // load() 会把"已加载 N 条"写进 #out，所以先让它写，再把这次分析的结果补在前面：
-  // 先写后加载会让分析结果在同一帧里被覆盖掉，等于什么都没显示。
-  await load();
-  $('out').textContent = resultMsg + '；' + $('out').textContent;
-}
-$('reload').onclick = () => { loadAnalyzers(); load(); };
-loadAnalyzers();
-load();
-</script>
-</body></html>
+<body data-page="requests">
+<div id="chrome"></div>
+<main class="main">
+<div class="container">
+  <div id="scope-warnings"></div>
+  <div class="page-head">
+    <h1>请求记录</h1>
+    <span class="sub">本批次入库的 HTTP 事务；点任意一行打开证据抽屉。</span>
+  </div>
+  <div id="filter-note"></div>
+
+  <details class="panel">
+    <summary>导入原始包 / curl</summary>
+    <div class="panel-body">
+      <label class="mono" for="import-raw">原始请求（Burp / Yakit 复制出来的报文，或一条只用 -X / -H / -d 的 curl 命令）</label>
+      <textarea class="input" id="import-raw" rows="8" placeholder="GET /a HTTP/1.1&#10;Host: example.com"></textarea>
+      <p class="message-note">
+        两种形态都收；导入之后会显示用的是哪个解析器。这个文本框只收 UTF-8 文本——抓到的非 UTF-8
+        字节在这里会被改写成 U+FFFD，要逐字节保真请用 API 的 <code>resp_body_b64</code> 字段。
+        <a href="/why/utf8">为什么</a>
+      </p>
+      <div class="toolbar">
+        <label for="import-status">响应状态码（可选）</label>
+        <input class="input" id="import-status" type="number" min="0" max="999" size="4">
+        <label for="import-body">响应体（可选，落库并被分析器扫描）</label>
+      </div>
+      <textarea class="input" id="import-body" rows="4"></textarea>
+      <div class="toolbar">
+        <button class="btn btn-primary" id="import-go" type="button">导入</button>
+        <span class="message-note">导入写进本批次的同一个 run（范围条上的那一批）。</span>
+      </div>
+      <pre class="message" id="import-out">等待导入…</pre>
+    </div>
+  </details>
+
+  <div class="toolbar">
+    <label for="analyzer">分析器</label>
+    <select class="input" id="analyzer"></select>
+    <span class="message-note" id="analyzer-note">选一条请求，点行尾的「分析」。</span>
+    <span class="spacer"></span>
+    <button class="btn" id="reload" type="button">刷新</button>
+  </div>
+
+  <table class="grid">
+    <thead>
+      <tr>
+        <th>ID</th><th>方法</th><th>主机</th><th>路径</th><th>状态</th><th>命中</th><th>最近</th><th>操作</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <p class="statusline" id="list-status">加载中…</p>
+</div>
+</main>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

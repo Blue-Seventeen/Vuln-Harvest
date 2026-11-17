@@ -1,91 +1,44 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><title>发现 · Vuln-Harvest</title>
-<style>
-body{font:14px system-ui;margin:24px;max-width:1100px}
-nav{margin-bottom:16px}
-a{color:#06c}
-table{border-collapse:collapse;width:100%}
-td,th{border-bottom:1px solid #ddd;padding:6px;text-align:left}
-pre{background:#f6f6f6;padding:8px;white-space:pre-wrap}
-</style>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>漏洞发现 · Vuln-Harvest</title>
+<link rel="stylesheet" href="/static/app.css">
 </head>
-<body>
-<h1>发现</h1>
-<nav><a href="/">首页</a> · <a href="/static/requests.html">请求</a> · <a href="/static/findings.html">发现</a> · <a href="/api/report.md" target="_blank">导出 Markdown 报告</a></nav>
-<p><button id="reload">刷新</button></p>
-<table>
-<thead><tr><th>ID</th><th>请求</th><th>分析器</th><th>标题</th><th>严重度</th><th>判定</th><th>置信度</th></tr></thead>
-<tbody id="rows"></tbody>
-</table>
-<pre id="out">等待加载…</pre>
-<script>
-const $ = (id) => document.getElementById(id);
-const cell = (tr, text) => {
-  const td = document.createElement('td');
-  td.textContent = String(text);
-  tr.appendChild(td);
-};
-// "加载失败"与"没有发现"必须是两句不同的话。以前这里把缺失的 items 折成空列表再打印
-// 长度，于是一次 500 会显示成 "500 0 条"——正是这个代码库自己说最糟的那种失败：把故障
-// 说成"确实没有"。现在的每一支都把原因说出来，一个都不吞。
-//
-// 条数也不再来自 len(items)：列表被服务端截断时（truncated），页面必须写"显示 N / 共 M"，
-// 而不是把显示出来的那 N 条当成这一批的全部。三个数（items / total / truncated）由服务端
-// 一处算出（store.NewListPage），页面只负责念出来。
-// describe 是列表页共用的那一句"这一批有多少条、显示了几条"。
-function describe(data, noun) {
-  if (data.run_id === 0) {
-    return '这个数据库里还没有任何批次：导入一条请求之后再刷新（' + noun + '按批次统计）。';
-  }
-  const shown = data.items.length;
-  const total = (typeof data.total === 'number') ? data.total : shown;
-  let text = '显示 ' + shown + ' / 共 ' + total + ' 条' + noun + '（批次 ' + data.run_id + '）';
-  if (data.truncated || total > shown) {
-    text += '：列表上限已截断，剩下的 ' + (total - shown) + ' 条没有显示';
-  } else if (total === 0) {
-    text += '：这个批次里还没有' + noun;
-  }
-  return text;
-}
-async function load() {
-  $('out').textContent = '加载中…';
-  let res;
-  try {
-    res = await fetch('/api/findings');
-  } catch (err) {
-    $('rows').textContent = '';
-    $('out').textContent = '发现列表加载失败（请求没有发出去）：' + err;
-    return;
-  }
-  let data = null;
-  try {
-    data = await res.json();
-  } catch (err) {
-    data = null;
-  }
-  if (!res.ok) {
-    $('rows').textContent = '';
-    $('out').textContent = '发现列表加载失败 ' + res.status + '：' +
-      ((data && data.error) ? data.error : '服务端返回的不是 JSON，没有给出原因');
-    return;
-  }
-  if (!data || !Array.isArray(data.items)) {
-    $('rows').textContent = '';
-    $('out').textContent = '发现列表加载失败：' + res.status + ' 的响应里没有 items 数组';
-    return;
-  }
-  const rows = $('rows');
-  rows.textContent = '';
-  for (const it of data.items) {
-    const tr = document.createElement('tr');
-    cell(tr, it.id); cell(tr, it.request_id); cell(tr, it.analyzer); cell(tr, it.title);
-    cell(tr, it.severity); cell(tr, it.verdict); cell(tr, it.confidence);
-    rows.appendChild(tr);
-  }
-  $('out').textContent = describe(data, '发现');
-}
-$('reload').onclick = load;
-load();
-</script>
-</body></html>
+<body data-page="findings">
+<div id="chrome"></div>
+<main class="main">
+<div class="container">
+  <div id="scope-warnings"></div>
+  <div class="page-head">
+    <h1>漏洞发现</h1>
+    <span class="sub">分析器给出的结论；点请求号打开那一包的证据抽屉。</span>
+  </div>
+
+  <div class="notice is-quiet">
+    <strong>为什么这里没有「确认 / 忽略」按钮：</strong>结论的状态机（待验证 → 疑似 → 已确认 → 误报）
+    需要写 <code>finding_event</code> 表，而这张表<b>目前没有任何写入者</b>——M1 没有人工判定入口，
+    也没有 AI 判定入口。做一个按下去什么都不写的按钮，比没有按钮更糟：它会让报告里出现一个
+    "已确认"的状态，而库里没有任何一行能解释它是谁在什么时候确认的。
+  </div>
+
+  <div class="toolbar">
+    <button class="btn" id="reload" type="button">刷新</button>
+    <span class="message-note">规则出处一列写的是「分析器 + 命中规则名」；规则本身在 Go 代码里（internal/analyzer），还没有 YAML 规则库。</span>
+  </div>
+
+  <table class="grid">
+    <thead>
+      <tr>
+        <th>ID</th><th>请求</th><th>分析器</th><th>标题</th><th>严重度</th><th>判定</th><th>置信度</th><th>规则出处（detail）</th><th>位置</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <p class="statusline" id="list-status">加载中…</p>
+</div>
+</main>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

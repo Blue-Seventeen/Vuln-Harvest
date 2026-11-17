@@ -33,7 +33,7 @@ CREATE TABLE oops (;`
 	if err == nil {
 		t.Fatal("a schema with a syntax error migrated successfully")
 	}
-	if !strings.Contains(err.Error(), "apply schema v1") {
+	if !strings.Contains(err.Error(), "apply schema") {
 		t.Errorf("the error must say which step failed, got: %v", err)
 	}
 

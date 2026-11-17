@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Blue-Seventeen/vuln-harvest/internal/capability"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/pipeline"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/report"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
@@ -33,12 +34,16 @@ import (
 
 // 工具名。点点分节是 spec §9 的写法，不是 Go 的命名习惯——它是协议，客户端的内置提示词
 // 会按名字引用这些工具，所以名字被 tools_test.go 逐字钉住。
+//
+// 五个名字本身在 internal/capability 里（界面的"报告导出"页也要列同一份清单，而界面不能
+// import 本包：本包的 parity 用例 import 了界面，会成环）。这里只做别名，于是工具表、
+// 未知工具的错误消息与界面上的那一份清单不可能各说一套。
 const (
-	toolIngestRequest = "ingest.request"
-	toolAnalyzeRun    = "analyze.run"
-	toolQueryAssets   = "query.assets"
-	toolQueryFindings = "query.findings"
-	toolReportExport  = "report.export"
+	toolIngestRequest = capability.IngestRequest
+	toolAnalyzeRun    = capability.AnalyzeRun
+	toolQueryAssets   = capability.QueryAssets
+	toolQueryFindings = capability.QueryFindings
+	toolReportExport  = capability.ReportExport
 )
 
 // runIDParam 是三个读工具共用的可选参数。描述是一条对模型可见的契约：省略时的默认行为必须
@@ -227,6 +232,12 @@ func toolNames() []string {
 	}
 	return names
 }
+
+// ToolNames 是这个包执行体认识的工具名清单（顺序 = tools 表 = spec §9）。
+//
+// 界面**不**调它（界面用 internal/capability，见那个包上的说明）；它留着是为了让本包的用例
+// 能核对"执行体认识的工具"与"协议词汇表"是同一批名字。
+func ToolNames() []string { return toolNames() }
 
 // decodeArgs 严格解开 arguments。它只是 pipeline.DecodeStrict 的一层薄包装：**两个门共用
 // 那一个解码器**，所以同一个坏参数（未知键、类型不对、空体）在两个门上得到逐字相同的文本。

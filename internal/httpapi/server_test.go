@@ -445,14 +445,22 @@ func TestReportMarkdownExportFailureIsAnError(t *testing.T) {
 	}
 }
 
-// 首页必须有一个能点开报告的链接：没有入口的生成器不算交付。
-func TestIndexPageLinksToTheReport(t *testing.T) {
+// 报告导出页必须有一个真能下载的链接：没有入口的生成器不算交付。
+//
+// 它以前查的是首页（那时首页就是导出入口）。现在导出有自己的页面（/report），链接就在那里，
+// 而且 href 在 HTML 里写死为 /api/report.md——JS 只负责把 ?run= 补上去。写死是刻意的：
+// 一个由脚本注入 href 的下载按钮，在脚本失败时就是一个点不动的按钮。
+func TestReportPageOffersTheDownload(t *testing.T) {
 	srv, _ := newTestServer(t)
-	body := getPath(t, srv, "/").Body.String()
+	body := getPath(t, srv, "/report").Body.String()
 	if !strings.Contains(body, `href="/api/report.md"`) {
-		t.Fatalf("index page has no link to /api/report.md:\n%s", body)
+		t.Fatalf("the report page has no link to /api/report.md:\n%s", body)
 	}
-	if !strings.Contains(body, "导出 Markdown 报告") {
-		t.Fatalf("index page link has no user-visible label:\n%s", body)
+	if !strings.Contains(body, "下载 Markdown") {
+		t.Fatalf("the report page's download link has no user-visible label:\n%s", body)
+	}
+	// 预览必须在一个 sandbox 的 iframe 里：报告正文里每一个字都可能来自被扫目标。
+	if !strings.Contains(body, `sandbox=""`) || !strings.Contains(body, `id="preview"`) {
+		t.Fatalf("the report preview must live in a sandboxed iframe:\n%s", body)
 	}
 }

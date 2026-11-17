@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>知识中心 · Vuln-Harvest</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body data-page="kb">
+<div id="chrome"></div>
+<main class="main">
+<div class="container">
+  <div id="scope-warnings"></div>
+  <div class="page-head">
+    <h1>知识中心</h1>
+    <span class="sub">指纹、检测规则、字典、模板——"可持续累积"的那一半。</span>
+  </div>
+
+  <div class="answers">
+    <section class="answer">
+      <h2>这一页将来放什么</h2>
+      <p>知识库的目录与覆盖情况：有哪些指纹、哪些规则命中了多少次、哪些字典值有用（spec §10 的"知识视图"）。
+         知识库本身是<b>外挂目录</b>（YAML / Markdown 为准，数据库只做索引，可重建），不进二进制（spec D8、C3）。</p>
+    </section>
+    <section class="answer">
+      <h2>现在为什么是空的</h2>
+      <p>spec §8 列了四张表：<code>kb_fingerprint</code> / <code>kb_rule</code> / <code>kb_template</code> /
+         <code>kb_wordlist</code>。当前 schema 里<b>一张都没有</b>——知识库整体在 M2。</p>
+      <p>现在能跑的三条凭据规则是 Go 代码里的正则（<code>internal/analyzer/secret.go</code>），它们不是知识库条目：
+         改规则要改代码、重新编译。这就是"M1 有分析器但没有知识库"的准确形状。</p>
+    </section>
+    <section class="answer">
+      <h2>缺什么才能有</h2>
+      <ul>
+        <li>目录布局与外挂文件的格式（以及"文件为准、库为索引"的一致性规则）</li>
+        <li>四张索引表 + 导入导出（导入是加法，导出要能重建）</li>
+        <li><code>kb.search</code> 这个 MCP 工具（spec §9 的第五个缺口：没有库可查时它没有意义）</li>
+        <li>评分与筛选：库会长满低价值条目，这件事比"能存下来"更该先定</li>
+      </ul>
+    </section>
+  </div>
+</div>
+</main>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

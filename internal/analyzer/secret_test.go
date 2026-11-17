@@ -65,19 +65,72 @@ func TestSecretAnalyzerScansRequestHeaders(t *testing.T) {
 	}
 }
 
-// TestSecretAnalyzerIgnoresRequestBody 钉住刻意收窄的扫描面：请求体不扫。
-// 几乎所有登录表单都带 password=，扫请求体会让绝大多数请求都报一条，真正的信号被淹没。
-// 代价是"只出现在请求体里的凭据"会被漏掉——这是已知的假阴性，本测试把这条取舍固定下来，
-// 万一将来有人"顺手"把 ReqBody 加进扫描面，这条断言会先变红并提醒他改报告。
-func TestSecretAnalyzerIgnoresRequestBody(t *testing.T) {
+// TestSecretAnalyzerScansRequestBody 钉住本轮修掉的第一个缺陷：**请求体在扫描范围内**。
+//
+// 上一版这里的用例叫 TestSecretAnalyzerIgnoresRequestBody，把"不扫请求体"当成刻意取舍固定了
+// 下来。那个取舍丢掉的正是登录口令、client_secret、refresh_token——它们几乎只出现在请求体里，
+// 而请求体是库里保留得最完整的一份证据。所以这条用例跟着反过来了：一条表单登录必须报出来，
+// 并且要说清是在请求体里命中的。
+func TestSecretAnalyzerScansRequestBody(t *testing.T) {
 	a := NewSecretAnalyzer()
 	rec := httpreq.Record{
 		ReqHeaders: rawText("Host: example.com\nContent-Type: application/x-www-form-urlencoded\n"),
 		ReqBody:    rawText("user=alice&password=hunter2hunter2"),
 		RespBody:   rawText("<html>login failed</html>"),
 	}
-	if got := a.Analyze(rec); len(got) != 0 {
-		t.Fatalf("request body must not be scanned, got %+v", got)
+	got := a.Analyze(rec)
+	if len(got) != 1 {
+		t.Fatalf("want exactly 1 result for a credential in the request body, got %d: %+v", len(got), got)
+	}
+	if !strings.Contains(got[0].Detail, "请求体") {
+		t.Fatalf("Detail = %q must say the match was in the request body", got[0].Detail)
+	}
+	if strings.Contains(got[0].Detail, "hunter2") {
+		t.Fatalf("Detail = %q repeats the credential value", got[0].Detail)
+	}
+	// 结论的形状不变：仍然是 suspected 起、Confidence 60、High —— 请求体命中不因此更"确定"。
+	if got[0].Severity != "High" || got[0].Confidence != 60 {
+		t.Fatalf("result = %+v, want High/60 like every other shape match", got[0])
+	}
+}
+
+// TestSecretAnalyzerScansResponseHeaders 钉住第二个补齐的扫描面：响应头。
+//
+// Set-Cookie 的会话令牌、Location 里带 token 的回跳、X-Debug-* 里的调试口令都在这里。
+func TestSecretAnalyzerScansResponseHeaders(t *testing.T) {
+	a := NewSecretAnalyzer()
+	rec := httpreq.Record{
+		RespStatus:  200,
+		RespHeaders: rawText("Set-Cookie: session=abc; HttpOnly\nX-Debug-Password: hunter2hunter2\n"),
+		RespBody:    rawText("<html>ok</html>"),
+	}
+	got := a.Analyze(rec)
+	if len(got) != 1 {
+		t.Fatalf("want exactly 1 result for a credential in the response headers, got %d: %+v", len(got), got)
+	}
+	if !strings.Contains(got[0].Detail, "响应头") {
+		t.Fatalf("Detail = %q must say the match was in the response headers", got[0].Detail)
+	}
+}
+
+// TestSecretAnalyzerReportsOneResultPerRuleAcrossSurfaces 钉住"同一条规则多处命中只报一条"：
+// 一条请求的响应体和请求体里都有 password=，只该有一条「明文口令」结论。
+//
+// 它守的是结论数量的稳定性：不去重的话，同一条请求会因为"命中了几个面"而产出几条一模一样的
+// finding（唯一键是 request_id + analyzer + title，第二条会被 upsert 吃掉，但 Detail 会指向
+// 另一个面——报告里就会出现一条说不清是哪里命中的结论）。
+func TestSecretAnalyzerReportsOneResultPerRuleAcrossSurfaces(t *testing.T) {
+	a := NewSecretAnalyzer()
+	rec := httpreq.Record{
+		RespBody: rawText(`{"password":"hunter2hunter2"}`),
+		ReqBody:  rawText("password=hunter2hunter2"),
+	}
+	got := a.Analyze(rec)
+	if len(got) != 1 {
+		t.Fatalf("want 1 result (one rule, two surfaces), got %d: %+v", len(got), got)
+	}
+	if !strings.Contains(got[0].Detail, "响应体") {
+		t.Fatalf("Detail = %q must name the first surface in scan order (响应体)", got[0].Detail)
 	}
 }
 

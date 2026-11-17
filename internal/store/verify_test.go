@@ -267,8 +267,8 @@ func TestInspectCountsScopeAndSchemaVersion(t *testing.T) {
 	if insp.ScopeRows["run"] != 1 || insp.ScopeRows["request"] != 1 {
 		t.Fatalf("scoped rows = %v, want 1 run and 1 request (the scope is run %d)", insp.ScopeRows, f.runs[1])
 	}
-	if insp.SchemaVersion != "1" {
-		t.Fatalf("SchemaVersion = %q, want \"1\"", insp.SchemaVersion)
+	if insp.SchemaVersion != schemaVersion {
+		t.Fatalf("SchemaVersion = %q, want the version this build writes (%q)", insp.SchemaVersion, schemaVersion)
 	}
 	if insp.Rows["meta"] != 1 {
 		t.Fatalf("meta rows = %d, want 1", insp.Rows["meta"])

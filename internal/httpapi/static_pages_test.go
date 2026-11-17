@@ -1,23 +1,75 @@
 package httpapi
 
 import (
+	"regexp"
+	"sort"
 	"strings"
 	"testing"
 )
 
-// 本文件是 A4 的机械守卫：三张内嵌页面必须能把"空"与"失败"说成两句不同的话。
+// 本文件是界面的机械守卫。没有浏览器可跑（零构建、无 npm），所以能机械检查的是**源码形状**，
+// 而形状在这里恰好很能说明问题：
 //
-// 它们是纯 HTML + 极少的 JS（spec C7：零构建、无框架），所以这里没有可以在 Go 里跑的单元
-// 测试——能机械检查的是**源码形状**：每一个 fetch **调用点**都在 try/catch 里、每一次响应
-// 都先看 res.ok、每一条失败分支都有话说、列表页报告它**真的收到**了多少条。这比"肉眼看一遍"
-// 强得多：它会在有人加第二个没包 try 的 fetch、或者把缺失的 items 折成空列表的时候变红。
+//   - 页面里不许有 <style>、不许有内联 <script>：样式与 JS 只能来自 /static/app.css 与
+//     /static/app.js。上一版每张页面各带一份 <style>，三份样式已经开始各自漂，十张页面时
+//     那会变成十份。
+//   - 全站不许出现 innerHTML：页面上每一个值都可能来自被扫目标。
+//   - app.js 里每一个 fetch **调用点**都必须在 try/catch 里，并且先看 res.ok。
+//   - 导航里的每一条路径都必须有一张页面文件（URL 与文件两处清单不许漂）。
+//   - 六张"还没有功能"的页面必须把三件事写全：将来放什么 / 现在为什么是空的 / 缺什么才能有；
+//     并且不许出现"敬请期待"这类话。
 //
-// 它不是浏览器测试，也不假装是：真正渲染出来的行为仍要人打开页面看一次（见报告里的
-// "未验证路径"）。
+// 这些都不假装是浏览器测试：真正渲染出来的行为仍要人打开页面看一次（截图见交付报告）。
+
+// pageSources 读出全部内嵌页面（以 pages.go 的 pageFiles 为准）与两份共用资源。
+//
+// 输入是**生产代码的那张表**，不是测试里手抄的文件名列表：上一版手抄了三个文件名，于是加
+// 第四页时这条守卫静静地少看了一页。
+func pageSources(t *testing.T) map[string]string {
+	t.Helper()
+	out := make(map[string]string, len(pageFiles)+2)
+	for path, name := range pageFiles {
+		b, err := staticFS.ReadFile("static/" + name)
+		if err != nil {
+			t.Fatalf("read embedded page %s (URL %s): %v", name, path, err)
+		}
+		if len(b) == 0 {
+			t.Fatalf("embedded page %s is empty", name)
+		}
+		out[name] = string(b)
+	}
+	for _, name := range []string{"app.css", "app.js"} {
+		b, err := staticFS.ReadFile("static/" + name)
+		if err != nil {
+			t.Fatalf("read embedded asset %s: %v", name, err)
+		}
+		if len(b) == 0 {
+			t.Fatalf("embedded asset %s is empty", name)
+		}
+		out[name] = string(b)
+	}
+	return out
+}
+
+// pageFilesUnderTest 是"页面文件"这一侧的名字集合（不含两份共用资源）。
+func pageFilesUnderTest(t *testing.T) []string {
+	t.Helper()
+	seen := map[string]bool{}
+	var names []string
+	for _, name := range pageFiles {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
 
 // unguardedFetches 返回所有**没有被 try/catch 包住**的 fetch 调用点（字节下标）。
 //
-// 判据是逐个调用点，而不是"文件里出现过 try 与 catch"：后者对一个页面里**第二个**没被包住的
+// 判据是逐个调用点，而不是"文件里出现过 try 与 catch"：后者对一个文件里**第二个**没被包住的
 // fetch 一无所知，而那正是这一层要防的形态。做法是给每个调用点找三样东西：
 //   - 它之前最近的 "try {"（prevTry）与最近的函数边界（prevFunc）；
 //   - 它之后最近的 "} catch"（nextCatch）与最近的函数边界（nextFunc）。
@@ -64,47 +116,73 @@ func unguardedFetches(src string) []int {
 	return bad
 }
 
-// pageSources 读出三张内嵌页面的源码，并要求"扫到了东西"，否则这个守卫什么都不证明。
-func pageSources(t *testing.T) map[string]string {
-	t.Helper()
-	want := []string{"index.html", "requests.html", "findings.html"}
-	out := make(map[string]string, len(want))
-	for _, name := range want {
-		b, err := staticFS.ReadFile("static/" + name)
-		if err != nil {
-			t.Fatalf("read embedded page %s: %v", name, err)
+// TestEveryPageUsesTheSharedStyleAndScript 钉住"一份样式、一份 JS"。
+//
+// 它同时是页面集合的完整性检查：pageFiles 里每一个 URL 都必须真的有一张页面文件，而每张页面
+// 都必须引用那两个共用资源。少引一处，那页就会以裸 HTML 的样子出现在浏览器里——那正是这一轮
+// 开始时"界面都没渲染过"的形状。
+func TestEveryPageUsesTheSharedStyleAndScript(t *testing.T) {
+	pages := pageSources(t)
+	for _, name := range pageFilesUnderTest(t) {
+		src := pages[name]
+		if !strings.Contains(src, `href="/static/app.css"`) {
+			t.Errorf("%s does not link /static/app.css", name)
 		}
-		if len(b) == 0 {
-			t.Fatalf("embedded page %s is empty", name)
+		if !strings.Contains(src, `src="/static/app.js"`) {
+			t.Errorf("%s does not load /static/app.js", name)
 		}
-		out[name] = string(b)
+		if strings.Contains(src, "<style") {
+			t.Errorf("%s carries its own <style> block: styles live in app.css only", name)
+		}
+		// 内联脚本也要禁止：它会是第二份不受 app.js 守卫约束的 JS。
+		if regexp.MustCompile(`(?s)<script(?:\s[^>]*)?>\s*[^\s<]`).MatchString(src) {
+			t.Errorf("%s carries an inline <script>: all JS lives in app.js", name)
+		}
+		if !strings.Contains(src, `id="chrome"`) {
+			t.Errorf("%s has no #chrome container: the top scope bar and the two nav rows are rendered there", name)
+		}
+		if !strings.Contains(src, "data-page=") {
+			t.Errorf("%s does not name its page (data-page): app.js dispatches on it", name)
+		}
 	}
-	if len(out) != len(want) {
-		t.Fatalf("scanned %d pages, want %d", len(out), len(want))
+	if len(pageFilesUnderTest(t)) < 10 {
+		t.Fatalf("only %d page files were checked: the guard is looking at too little", len(pageFilesUnderTest(t)))
 	}
-	return out
 }
 
-// TestPagesDoNotTurnFailuresIntoEmptyResults 是这条守卫的主体。
-func TestPagesDoNotTurnFailuresIntoEmptyResults(t *testing.T) {
+// TestPagesWriteTextNotHTML 钉住"用 textContent 而不是 innerHTML"：标题、路径、主机、报文原文
+// 都来自被扫目标（攻击者能影响的文本），把它们塞进 innerHTML 等于在操作者浏览器里执行目标的脚本。
+func TestPagesWriteTextNotHTML(t *testing.T) {
 	pages := pageSources(t)
-
-	// 每一个 fetch **调用点**都必须包在 try/catch 里：一个没被 catch 的 fetch 会让页面停在
-	// 上一句话上，"连接断了"与"没有数据"从此同形。
+	// 判据是**赋值/取值**（`x.innerHTML = ...`、`x.innerHTML += ...`），不是字符串出现过：
+	// 注释里写"不许用 innerHTML"不该让守卫红，而真正危险的东西只有一个形状——往这个属性里写。
+	assignment := regexp.MustCompile(`\.(?:innerHTML|outerHTML|insertAdjacentHTML)\s*\+?=`)
 	for name, src := range pages {
-		if !strings.Contains(src, "fetch(") {
-			t.Errorf("%s: no fetch call at all, so there is nothing to guard (and this check is vacuous)", name)
-			continue
-		}
-		for _, at := range unguardedFetches(src) {
-			line := 1 + strings.Count(src[:at], "\n")
-			t.Errorf("%s:%d has a fetch that is not inside try/catch: an unguarded fetch leaves the page "+
-				"frozen on the previous message", name, line)
+		if assignment.MatchString(src) {
+			t.Errorf("%s assigns to innerHTML/outerHTML: every value rendered there comes from a captured packet", name)
 		}
 	}
+	// reports 页把服务端渲染好的报告塞进 iframe 的 srcdoc：那是**另一个文档**，而且 iframe 带
+	// sandbox=""。这一条断言它确实带着 sandbox ——否则 srcdoc 就成了一个逃逸口。
+	if !strings.Contains(pages["report.html"], `sandbox=""`) {
+		t.Error("report.html renders the report preview without sandbox=\"\": srcdoc would run in this origin")
+	}
+}
 
-	// 探测器自己的下限：一段"第二个 fetch 没包 try"的源码必须被抓到，否则上面那句"全部包住了"
-	// 只说明探测器瞎了。
+// TestEveryFetchIsGuarded 钉住"每一次网络请求都有话说"：一个没被 catch 的 fetch 会让页面停在
+// 上一句话上，"连接断了"与"没有数据"从此同形。
+func TestEveryFetchIsGuarded(t *testing.T) {
+	pages := pageSources(t)
+	js := pages["app.js"]
+	if !strings.Contains(js, "fetch(") {
+		t.Fatal("app.js has no fetch call at all, so there is nothing to guard (and this check is vacuous)")
+	}
+	for _, at := range unguardedFetches(js) {
+		line := 1 + strings.Count(js[:at], "\n")
+		t.Errorf("app.js:%d has a fetch that is not inside try/catch", line)
+	}
+
+	// 探测器自己的下限：一段"第二个 fetch 没包 try"的源码必须被抓到。
 	const sample = `async function a() {
   try { await fetch('/x'); } catch (e) { report(e); }
   await fetch('/y');
@@ -112,94 +190,162 @@ func TestPagesDoNotTurnFailuresIntoEmptyResults(t *testing.T) {
 	if got := unguardedFetches(sample); len(got) != 1 {
 		t.Fatalf("the fetch guard found %d unguarded call sites in a sample with exactly one: %v", len(got), got)
 	}
+}
 
-	// 列表页：读状态码、区分"空"与"失败"、报告实际收到的条数。
-	for _, name := range []string{"requests.html", "findings.html"} {
-		src := pages[name]
-		for _, want := range []string{
-			"res.ok",            // 非 2xx 是失败，不是"0 条"
-			"加载失败",              // 失败要有话说
-			"data.items.length", // 报告的条数必须来自真正收到的那一份
-			"Array.isArray",     // 200 但形状不对同样是失败
-			// W3-2：条数必须说"显示 N / 共 M"。data.total 来自服务端（store.NewListPage），
-			// 不是 len(items)；truncated 说明列表被上限截过。少了这两个词，页面会重新把
-			// 显示出来的那 N 条当成整批——那正是"LIMIT 200 当成总数"的界面版本。
-			"data.total",
-			"truncated",
-			"共 ",
-		} {
+// TestListPagesDistinguishEmptyFromFailed 钉住列表页的三件事：读状态码、区分"空"与"失败"、
+// 报告实际收到的条数与总数（"显示 N / 共 M"）。
+func TestListPagesDistinguishEmptyFromFailed(t *testing.T) {
+	js := pageSources(t)["app.js"]
+	for _, want := range []string{
+		"res.ok",            // 非 2xx 是失败，不是"0 条"
+		"加载失败",              // 失败要有话说
+		"data.items.length", // 报告的条数必须来自真正收到的那一份
+		"Array.isArray",     // 200 但形状不对同样是失败
+		"data.total",        // 分母来自服务端，不是 len(items)
+		"truncated",         // 列表被上限截过时必须说出来
+		"共 ",                // 页面写"显示 N / 共 M"
+		"describeList",      // 上面那条话只有一份实现
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js is missing %q: a list page must distinguish \"empty\" from \"failed\" in words", want)
+		}
+	}
+	// 这条是原先的缺陷本身：把"响应里没有 items"折成空列表，然后打印长度。
+	if strings.Contains(js, "data.items || []") {
+		t.Error("app.js still folds a malformed response into an empty list (`data.items || []`)")
+	}
+}
+
+// TestStatusZeroIsNeverShownAsZero 钉住本轮修的那个缺陷：没抓到响应时显示 "—"，不是 "0"。
+//
+// 判据是"状态列只读 status_text"：页面若从 it.status 自己格式化，就会把 0 原样打出来，而那
+// 一行会被读成"服务器回了状态码 0"（HTTP 没有 0 号状态，schema 里 0 是"没抓到"的哨兵）。
+func TestStatusZeroIsNeverShownAsZero(t *testing.T) {
+	js := pageSources(t)["app.js"]
+	if !strings.Contains(js, "it.status_text") {
+		t.Error("app.js does not render the request status through status_text: the display form belongs to the server")
+	}
+	if !strings.Contains(js, "'status-absent'") {
+		t.Error("app.js has no distinct style for \"no response captured\": 0 and a real status must look different")
+	}
+	if strings.Contains(js, "String(it.status)") || strings.Contains(js, "it.status +") {
+		t.Error("app.js formats it.status itself: that is how 0 got displayed as a status code")
+	}
+	// 抽屉里的状态行同样必须说明 0 是哨兵，而不是把它显示成 "0"。
+	if !strings.Contains(js, "没有抓到响应") {
+		t.Error("the request drawer does not say \"没有抓到响应\" for resp_status = 0")
+	}
+	// 时间同理：本地时间由服务端折好（*_text），不许在这里 new Date(...).toLocaleString。
+	if !strings.Contains(js, "it.last_seen_text") {
+		t.Error("app.js does not render last_seen_text: the UI must show local time, not raw UTC")
+	}
+	if strings.Contains(js, "toLocaleString") || strings.Contains(js, "new Date(") {
+		t.Error("app.js formats timestamps itself: the display form belongs to the server (store.LocalTimeText)")
+	}
+}
+
+// TestNavigationAndPagesAgree 钉住两层导航与页面清单的一致性。
+//
+// 导航写在 app.js（GLOBAL_PAGES / PROJECT_PAGES），页面路由写在 pages.go（pageFiles）。两处
+// 清单漂了就意味着一半的导航链接会 404——而那是最典型的"点了什么都没发生"。
+func TestNavigationAndPagesAgree(t *testing.T) {
+	js := pageSources(t)["app.js"]
+	paths := regexp.MustCompile(`\{\s*path:\s*'([^']+)'`).FindAllStringSubmatch(js, -1)
+	if len(paths) < 10 {
+		t.Fatalf("app.js declares %d nav entries, want at least 10 (four global + six project pages)", len(paths))
+	}
+	for _, m := range paths {
+		path := m[1]
+		if _, ok := pageFiles[path]; !ok {
+			t.Errorf("the nav links to %s but pages.go has no page for it", path)
+		}
+	}
+	// 反方向：pageFiles 里除首页与说明页之外，每个路径都必须出现在导航里，否则那一页没有入口。
+	for path := range pageFiles {
+		if path == "/" || path == "/why/utf8" {
+			continue
+		}
+		if !strings.Contains(js, "'"+path+"'") {
+			t.Errorf("page %s exists but no navigation entry points at it: an unreachable page is a dead end", path)
+		}
+	}
+	// 两层导航的标签必须是四个汉字（架构决定的），而且不许出现"敬请期待"式的占位。
+	if regexp.MustCompile(`label:\s*'[^']{5,}'`).MatchString(js) {
+		t.Errorf("a nav label is longer than four characters; the two nav rows are fixed to four-character labels")
+	}
+	for name, src := range pageSources(t) {
+		if strings.Contains(src, "敬请期待") || strings.Contains(src, "coming soon") {
+			t.Errorf("%s says \"敬请期待\": a page must say what is missing, not when it will arrive", name)
+		}
+	}
+}
+
+// honestPages 是这一轮**没有实现功能**的六页：它们必须把三件事说全，而不是留一句占位。
+var honestPages = []string{"projects.html", "plugins.html", "models.html", "kb.html", "overview.html", "scope.html"}
+
+// TestHonestPagesAnswerThreeQuestions 钉住"诚实页"的内容要求。
+//
+// 三件事是同一句话的三个部分：这一页将来放什么、现在为什么是空的、缺什么才能有。少一段，
+// 页面就会读成"界面还没做完"（读者只能猜）或者"功能已经没了"（读者会以为数据丢了）。
+func TestHonestPagesAnswerThreeQuestions(t *testing.T) {
+	pages := pageSources(t)
+	for _, name := range honestPages {
+		src, ok := pages[name]
+		if !ok {
+			t.Fatalf("%s is not embedded: the honest-page list points at a file that does not exist", name)
+		}
+		for _, want := range []string{"这一页将来放什么", "现在为什么", "缺什么才能有"} {
 			if !strings.Contains(src, want) {
-				t.Errorf("%s: missing %q: a list page must distinguish \"empty\" from \"failed\" in words", name, want)
+				t.Errorf("%s does not answer %q", name, want)
 			}
 		}
-		// 这条是原先的缺陷本身：`data.items || []` 把"响应里没有 items"和"确实 0 条"
-		// 折成同一个空列表，然后打印长度。
-		if strings.Contains(src, "data.items || []") {
-			t.Errorf("%s still folds a malformed response into an empty list (`data.items || []`)", name)
+		// 灰色假按钮：看得见、点不动、也不解释。
+		if strings.Contains(src, "<button") && strings.Contains(src, "disabled") {
+			t.Errorf("%s ships a disabled button: either it does something or it is not there", name)
 		}
-		// describe 必须以 total 为分母：直接拿 len(items) 当总数的写法会在这里被抓到。
-		if strings.Contains(src, "'已加载 ' + data.items.length") {
-			t.Errorf("%s still prints len(items) as the total", name)
-		}
-	}
-
-	// 首页：导入的失败分支与"用了哪个解析器"都必须可见。
-	index := pages["index.html"]
-	for _, want := range []string{"导入失败", "data.parser", "res.ok"} {
-		if !strings.Contains(index, want) {
-			t.Errorf("index.html: missing %q (the page must show which parser read the input, and say why an import failed)", want)
-		}
-	}
-	// 文本通道的有损性必须写在用户看得见的地方，而不是只写在 Go 注释里。
-	if !strings.Contains(index, "resp_body_b64") {
-		t.Error("index.html does not mention resp_body_b64: the page still implies the text box is byte-faithful")
 	}
 }
 
-// TestListPageMessagesSurviveARefresh 钉住一个真实的交互缺陷（复盘 item 11）。
-//
-// 两个消息互相覆盖：分析器列表加载失败被写进 #out，紧接着 load() 把自己的"加载中…/已加载 N 条"
-// 写进同一个元素，于是那条失败消息通常一闪而过，留下的只是一个空下拉框；而分析完成的消息
-// 也被 analyze() 末尾的 load() 覆盖，用户永远看不到"分析出了几条"。
-//
-// 判据只能到源码形状这一层（没有 JS 运行时）：
-//   - 分析器列表的失败必须有自己的落点（#anerr），不写 #out；
-//   - 分析结果必须在 load() 之后拼上去，而不是之前；
-//   - 没有可选分析器时不要发那个注定 400 的请求。
-func TestListPageMessagesSurviveARefresh(t *testing.T) {
-	src := pageSources(t)["requests.html"]
-
-	if !strings.Contains(src, `id="anerr"`) || !strings.Contains(src, "$('anerr').textContent") {
-		t.Error("requests.html: the analyzer-list failure needs its own sink (#anerr); writing it to #out " +
-			"means load() overwrites it in the same tick")
+// TestImportPanelSaysWhatTheTextChannelLoses 钉住"文本框不是逐字节保真"这件事写在用户看得见的
+// 地方，而不是只写在 Go 注释里，并且那个"为什么"链接真的指向一个存在的页面。
+func TestImportPanelSaysWhatTheTextChannelLoses(t *testing.T) {
+	pages := pageSources(t)
+	requests := pages["requests.html"]
+	if !strings.Contains(requests, "resp_body_b64") {
+		t.Error("requests.html does not mention resp_body_b64: the page still implies the text box is byte-faithful")
 	}
-	if strings.Contains(src, "$('out').textContent = '分析器列表加载失败") {
-		t.Error("requests.html still writes the analyzer-list failure into #out, which load() overwrites")
+	if !strings.Contains(requests, "/why/utf8") {
+		t.Error("requests.html has no link to the explanation page")
 	}
-	if !strings.Contains(src, "if (analyzer === '')") {
-		t.Error("requests.html posts analyzer: \"\" when the dropdown is empty, which produces an unrelated 400")
+	why := pages["why-utf8.html"]
+	for _, want := range []string{"U+FFFD", "resp_body_b64", "UTF-8"} {
+		if !strings.Contains(why, want) {
+			t.Errorf("why-utf8.html does not explain %q", want)
+		}
 	}
-
-	resultAt := strings.Index(src, "const resultMsg")
-	loadAt := strings.Index(src, "await load();")
-	composeAt := strings.Index(src, "resultMsg + ")
-	if resultAt < 0 || loadAt < 0 || composeAt < 0 {
-		t.Fatalf("requests.html no longer builds/refreshes/composes the analyze result (resultMsg=%d load=%d compose=%d)",
-			resultAt, loadAt, composeAt)
-	}
-	if !(resultAt < loadAt && loadAt < composeAt) {
-		t.Errorf("the analyze result must be composed **after** load() refreshes the list; otherwise "+
-			"load() overwrites it and the user never sees the outcome (resultMsg=%d, await load=%d, compose=%d)",
-			resultAt, loadAt, composeAt)
+	// 导入的失败分支与"用了哪个解析器"必须在 JS 里可见（导入面板已从首页搬到请求记录页）。
+	js := pages["app.js"]
+	for _, want := range []string{"导入失败", "data.parser"} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js is missing %q (the import panel must say which parser read the input, and why an import failed)", want)
+		}
 	}
 }
 
-// TestPagesWriteTextNotHTML 钉住"用 textContent 而不是 innerHTML"：标题、路径、主机都来自
-// 被扫目标（攻击者能影响的文本），把它们塞进 innerHTML 等于在操作者浏览器里执行目标的脚本。
-func TestPagesWriteTextNotHTML(t *testing.T) {
-	for name, src := range pageSources(t) {
-		if strings.Contains(src, "innerHTML") {
-			t.Errorf("%s uses innerHTML: every value rendered there comes from a captured packet", name)
-		}
+// TestANALYZERFAILUREHASITSOWNSINK 钉住一个真实的交互缺陷（复盘 item 11）：分析器列表加载失败
+// 被写进状态行，紧接着列表加载把它覆盖掉，于是用户只看到一个空下拉框。
+func TestAnalyzerFailureHasItsOwnSink(t *testing.T) {
+	js := pageSources(t)["app.js"]
+	if !strings.Contains(js, "$('analyzer-note').textContent") {
+		t.Error("the analyzer-list failure needs its own sink (#analyzer-note); writing it to #list-status " +
+			"means the list load overwrites it in the same tick")
+	}
+	if !strings.Contains(js, "if (!analyzer)") {
+		t.Error("app.js posts analyzer: \"\" when the dropdown is empty, which produces an unrelated 400")
+	}
+	// 分析结果必须在 load() 之后再拼上去，否则会被列表加载覆盖。
+	loadAt := strings.Index(js, "await load();\n    setStatus(status, '分析完成")
+	if loadAt < 0 {
+		t.Error("the analyze result must be composed **after** load() refreshes the list")
 	}
 }

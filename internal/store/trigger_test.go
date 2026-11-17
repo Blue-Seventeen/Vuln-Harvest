@@ -242,19 +242,35 @@ BEGIN SELECT RAISE(ABORT, 'refusing to blank captured response evidence'); END;`
 	if _, err := db.Exec(oldTrigger); err != nil {
 		t.Fatalf("install the old trigger: %v", err)
 	}
-	if got := triggerNames(t, db); len(got) != 1 || got[0] != "request_evidence_never_cleared" {
-		t.Fatalf("fixture is not the old shape: triggers = %v", got)
+	if got := evidenceTriggers(t, db); len(got) != 1 || got[0] != "request_evidence_never_cleared" {
+		t.Fatalf("fixture is not the old shape: evidence triggers = %v", got)
 	}
 
 	if err := Migrate(db); err != nil {
 		t.Fatalf("re-run the migration on a database that carries the old trigger name: %v", err)
 	}
 
-	got := triggerNames(t, db)
+	got := evidenceTriggers(t, db)
 	if len(got) != 1 || got[0] != "response_evidence_never_cleared" {
 		t.Fatalf("after re-running the migration the database carries %v; want only "+
 			"response_evidence_never_cleared (the old name reads wider than what it guards)", got)
 	}
+}
+
+// evidenceTriggers 只返回"守证据"的那一族触发器（名字里带 evidence_never_cleared）。
+//
+// 不能再用"库里只有一个触发器"当判据：v2 多了两条 run_project_must_exist_*（升级上来的库
+// 没有 project_id 外键，靠它们守）。把这条断言收窄到本用例真正关心的那一族，比放宽成
+// "至少有一个"强——后者会让"新旧两个证据触发器同时存在"这件事悄悄过关。
+func evidenceTriggers(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	var out []string
+	for _, name := range triggerNames(t, db) {
+		if strings.Contains(name, "evidence_never_cleared") {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // TestTriggerExists 在 schema 层面也钉一次：删掉触发器（无论是有意还是被一次糟糕的迁移丢掉），

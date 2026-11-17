@@ -21,7 +21,9 @@ func now() string { return time.Now().UTC().Format(time.RFC3339) }
 //
 // 一次 CLI 运行就是一个 run：request/finding 全部挂在它下面（ON DELETE CASCADE），
 // 所以这里没有"复用今天已有的 run"之类的逻辑——每次调用都新开一条。
-// scope_json 与 status 交给 schema 的默认值（'{}' / 'running'），本函数只管种子。
+// status 交给 schema 的默认值（'running'），本函数只管种子；project_id 绑到**最早的那个项目**
+// 上——Migrate 保证至少有一个项目（首次启动建"默认项目"），所以这里的子查询不会拿到 NULL，
+// 拿不到时触发器 run_project_must_exist_insert 会显式拒绝，而不是写进一行 project_id=0。
 //
 // 生产路径上没有它的调用方（写入只有一个入口：InsertOrMergeIntoDefaultRun 在写事务里自己
 // 建那一批）。它留在这里是因为**夹具**需要一个"显式开一批"的原语：store 自己的用例与
@@ -30,7 +32,8 @@ func now() string { return time.Now().UTC().Format(time.RFC3339) }
 // 本轮在默认批次上关掉的那扇门。
 func EnsureRun(db *sql.DB, seedKind, seedValue string) (int64, error) {
 	res, err := db.Exec(
-		`INSERT INTO run(seed_kind, seed_value, started_at) VALUES(?,?,?)`,
+		`INSERT INTO run(project_id, seed_kind, seed_value, started_at)
+		 SELECT (SELECT MIN(id) FROM project), ?, ?, ?`,
 		seedKind, seedValue, now(),
 	)
 	if err != nil {
@@ -243,9 +246,11 @@ func InsertOrMergeIntoDefaultRun(db *sql.DB, seedValue, source string, rec httpr
 	// 提交成功后再 Rollback 是空操作；这里只兜失败的路径。
 	defer func() { _ = tx.Rollback() }()
 
-	// 第一条语句必须是写（理由见函数注释）。
-	if _, err := tx.Exec(`INSERT INTO run(seed_kind, seed_value, started_at)
-		SELECT 'session', ?, ? WHERE NOT EXISTS (SELECT 1 FROM run)`, seedValue, ts); err != nil {
+	// 第一条语句必须是写（理由见函数注释）。project_id 取最早的那个项目：Migrate 保证它存在
+	// （首次启动建"默认项目"），取不到时触发器会把这次写入显式拒掉，而不是留下一行 0。
+	if _, err := tx.Exec(`INSERT INTO run(project_id, seed_kind, seed_value, started_at)
+		SELECT (SELECT MIN(id) FROM project), 'session', ?, ?
+		WHERE NOT EXISTS (SELECT 1 FROM run)`, seedValue, ts); err != nil {
 		return 0, 0, false, fmt.Errorf("create the default run: %w", err)
 	}
 	if err := tx.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM run`).Scan(&runID); err != nil {

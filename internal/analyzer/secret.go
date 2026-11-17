@@ -8,21 +8,20 @@ import (
 
 // secretAnalyzer 是内置的敏感信息分析器（注册名 "secret"）。
 //
-// # 扫描面：只扫响应体与请求头，刻意不扫请求体
+// # 扫描面：四处都扫（响应体、响应头、请求体、请求头）
 //
-// 扫描面是**故意**这么窄的，不是遗漏：
-//   - 响应体：服务端把自己的密钥/配置回吐给客户端，是最典型、最值钱的泄漏面；
-//   - 请求头：Authorization、Cookie、X-Api-Key、以及调试头里的口令，都会原样留在证据里。
+// 上一版只扫响应体与请求头，理由是"扫请求体会让每一条登录请求都报一条 High"。那个判断是错的，
+// 而且错在最贵的方向：
+//   - **登录口令、client_secret、refresh_token 几乎只出现在请求体里**。只扫响应体等于对
+//     "我方主动提交了什么凭据"这件事完全失明，而那份证据恰恰是库里最完整的一份——请求体是
+//     逐字节保留下来的；
+//   - 响应头同样是最典型的外泄面之一：Set-Cookie 的会话令牌、Location 里带 token 的回跳、
+//     `X-Debug-*` 头部里的调试口令。把它排除在外的唯一理由是"误报多"，而误报多的处置是
+//     **让人复核**（verdict 从 suspected 起、Confidence 只有 60），不是"不看"。
 //
-// 不扫**请求体**：几乎所有登录/改密/注册表单都写着 password=，扫请求体会让绝大多数请求
-// 都报一条 High，真实信号被淹没，报告也就没人看了。
-// 代价是已知的假阴性：**只出现在请求体里的凭据**（例如用户提交的测试口令、被导出到请求体
-// 里的配置、以及后续任务里攻击者用请求体投递的凭据）一条都不会报。这类证据仍然完整留在
-// request.req_body 里，将来要补这一面，请作为一个独立的分析器（另一个注册名）去做，
-// 而不是把这一个的扫描面放大——两者的噪音特征完全不同。
-//
-// 也不扫**响应头**：Set-Cookie、Location、ETag 大量天然带"看起来像凭据"的值，
-// 单独做才有意义。所以本分析器只声明它对两个面负责。
+// 噪音因此由三件事分担，而不是由"少扫一个面"分担：结论全部是 suspected、置信度统一 60、
+// Detail 只写规则名与位置（不回抄命中原文）。一个"宁可少报也不多看"的分析器在取证工具里是
+// 更坏的错误：没报的东西不会有人去复核。
 //
 // # 结论形状
 //
@@ -57,47 +56,74 @@ func NewSecretAnalyzer() Analyzer {
 	return &secretAnalyzer{rules: []secretRule{
 		{
 			name:  "私钥块",
-			title: "响应或请求头中出现私钥块",
+			title: "响应或请求中出现私钥块",
 			// 只有 PEM 头，不含正文：私钥体（base64）在缺失头部时无法与噪声区分，硬扫会满屏误报。
 			re: regexp.MustCompile(`-----BEGIN (RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----`),
 		},
 		{
 			name:  "AWS Access Key",
-			title: "响应或请求头中出现 AWS Access Key",
+			title: "响应或请求中出现 AWS Access Key",
 			// (?i) 也作用于字符类，所以 [A-Z0-9] 实际连小写一起吃，这一条因此比字面宽松：
 			// 它只求"看起来像 key 的赋值"，不保证是合法的 AWS key。宁可多报一条让人复核，
 			// 也不要因为大小写严格化漏掉真 key——finding 的 verdict 本来就是 suspected。
-			re: regexp.MustCompile(`(?i)\baws_access_key_id\b\s*[:=]\s*["']?[A-Z0-9]{16,}`),
+			// 键名后面那个 `["']?` 是补上的：JSON 里写的是 `"aws_access_key_id": "AKIA…"`，
+			// 键名被引号包着，而上一版的正则要求冒号紧跟键名——于是**JSON 形态一条都匹配不到**，
+			// 只有 `aws_access_key_id=AKIA…` 这种 ini/env 写法会命中。扫请求体之后这个缺口最贵：
+			// 配置文件与接口请求体里几乎全是 JSON。
+			re: regexp.MustCompile(`(?i)\baws_access_key_id\b["']?\s*[:=]\s*["']?[A-Z0-9]{16,}`),
 		},
 		{
 			name:  "明文口令",
-			title: "响应或请求头中出现明文口令",
+			title: "响应或请求中出现明文口令",
 			// 名字后面必须跟 : 或 = 再跟至少 6 个非空白字符：把"password"这个词本身
 			// （提示文案、字段标签、帮助文档）排除掉，只留"确实在赋值"的形态。
-			re: regexp.MustCompile(`(?i)\bpassword\b\s*[:=]\s*["']?[^\s"']{6,}`),
+			// 这一条正是"请求体也要扫"的主要动机：`user=alice&password=...` 与 JSON 里的
+			// `"password":"..."` 都长这个形状——后者要求键名后面允许一个收尾引号，见
+			// aws_access_key_id 那条规则上的说明（同一个缺口，同一个补法）。
+			re: regexp.MustCompile(`(?i)\bpassword\b["']?\s*[:=]\s*["']?[^\s"']{6,}`),
 		},
 	}}
 }
 
 func (*secretAnalyzer) Name() string { return secretAnalyzerName }
 
-// Analyze 在响应体与请求头上逐条规则匹配，按规则注册顺序返回结论（见类型注释的扫描面说明）。
+// surfaces 是扫描顺序，也是"同一条规则多处命中时报哪一处"的优先级。
 //
-// 同一条规则两个面都命中时只报一条，Detail 写先命中的那个面（响应体优先）：
-// 对"这条请求泄漏了凭据"这个判断来说，两处都有并不会让它更严重，只会让报告更长。
-func (s *secretAnalyzer) Analyze(rec httpreq.Record) []Result {
+// 响应侧在前：服务端把自己的凭据回吐给客户端，比"我们把口令发给对方"更值得先看一眼。
+// 顺序固定，Detail 才会稳定，finding 才能按 (request_id, analyzer, title) 幂等。
+func secretSurfaces(rec httpreq.Record) []struct {
+	name string
+	text string
+} {
 	// 证据字段是 httpreq.Raw：这里要的是字节本身（逐字节取自抓到的报文），不是某个解析视图。
-	body := rec.RespBody.String()
+	return []struct {
+		name string
+		text string
+	}{
+		{"响应体", rec.RespBody.String()},
+		{"响应头", rec.RespHeaders.String()},
+		{"请求体", rec.ReqBody.String()},
+		{"请求头", rec.ReqHeaders.String()},
+	}
+}
+
+// Analyze 在四处证据面上逐条规则匹配，按规则注册顺序返回结论。
+//
+// 同一条规则多处命中时只报一条，Detail 写先命中的那个面（响应体 → 响应头 → 请求体 → 请求头）：
+// 对"这条请求泄漏了凭据"这个判断来说，多处都有并不会让它更严重，只会让报告更长。
+func (s *secretAnalyzer) Analyze(rec httpreq.Record) []Result {
+	surfaces := secretSurfaces(rec)
 	var out []Result
 	for _, rule := range s.rules {
-		var where string
-		switch {
-		case rule.re.MatchString(body):
-			where = "响应体"
-		case rule.re.MatchString(rec.ReqHeaders.String()):
-			where = "请求头"
-		default:
-			continue // 这一条规则没命中，看下一条；命中不打断循环，每条规则各自成一条结论
+		where := ""
+		for _, surface := range surfaces {
+			if rule.re.MatchString(surface.text) {
+				where = surface.name
+				break
+			}
+		}
+		if where == "" {
+			continue // 这一条规则没命中；命中不打断循环，每条规则各自成一条结论
 		}
 		out = append(out, Result{
 			Analyzer:   secretAnalyzerName,

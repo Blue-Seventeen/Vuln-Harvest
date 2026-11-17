@@ -16,6 +16,15 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// schemaV2 是本 build 写入的 schema（v2：项目 + 批次两层，见 schema_v2.sql）。
+//
+//go:embed schema_v2.sql
+var schemaV2 string
+
+// schemaV1 是**上一版**的 schema，现在只作为升级夹具的定义留在这里：migrate_test.go 用它造一个
+// 真实的 v1 库，再要求 Migrate 把它升到 v2（见 TestMigrateUpgradesAV1DatabaseInPlace）。
+// 生产路径从不执行它——升级走的是 migrateSchema 里的加表/加列/挪字段，而不是重放 v1。
+//
 //go:embed schema_v1.sql
 var schemaV1 string
 
@@ -23,7 +32,17 @@ var schemaV1 string
 //
 // Migrate 写它、RequireSchema 校验它：两处共用同一个常量，否则"写进去的版本"与"要求的版本"
 // 会各自漂，而漂了没有任何编译错误。
-const schemaVersion = "1"
+//
+// v2 是一个**可升级**的版本：v1 的库不再需要删掉重建，`vhk serve` 会在启动时把它升上来
+// （见 migrateSchema 里那句 upgrade）。
+const schemaVersion = "2"
+
+// schemaPreviousVersion 是 Migrate 认得、并且**能升级**的上一个版本号。
+//
+// 只有它一个：更早的版本（"0"、或者没有任何 schema 行）没有可走的升级路径，两道闸门都拒绝，
+// 拒绝文本由 versionMismatch 统一生成。把老版本号一个个列进来会让人以为"保留了很多兼容区间"，
+// 而实际上只有 v1 的形状被真正测过。
+const schemaPreviousVersion = "1"
 
 // pragmaParams 是不带前导 '?' 的 PRAGMA 参数串，两条 DSN 构造共用。
 //
@@ -174,10 +193,23 @@ func RequireSchemaAt(dbPath string) error {
 		return fmt.Errorf("%w (run `vhk serve` once if this file is not ours)", err)
 	}
 	defer db.Close()
-	if err := requireSchema(db); err != nil {
+	if err := requireSchemaMeta(db); err != nil {
 		return err
 	}
-	return requireRequestColumns(db)
+	// 列核对排在版本之前：一个连 request 列都不全的库（早于 v1 的形状）**升级也救不了**，它该
+	// 得到"删库重建"，而那正是 Migrate 的 pre-flight 给它的同一句话。反过来（先报版本、再让
+	// "跑一次 vhk serve"失败）就是一条照做也没用的建议。
+	if err := requireRequestColumns(db); err != nil {
+		return err
+	}
+	// v1 的库在这里被拦下，但它得到的是"跑一次 vhk serve 就能就地升级"——本命令只读，做不到
+	// 那件事，所以它拒绝而不是硬读一个自己看不懂的形状。
+	if err := requireVersionMatches(db); err != nil {
+		return err
+	}
+	// v2 的 run 表必须带 project_id：一个"版本写着 2、run 却是 v1 形状"的库是一次失败的升级
+	// 留下的半截库，比一个明说自己是 v1 的库更危险（它看起来是新的）。
+	return requireRunColumns(db)
 }
 
 // ProbeSchemaWithoutWriting 是两道启动闸门与 purge 拒绝路径**唯一**该用的入口：它在不改动
@@ -464,10 +496,16 @@ func requireSchemaImmutable(dbPath string) error {
 		return fmt.Errorf("%w (run `vhk serve` once if this file is not ours)", err)
 	}
 	defer db.Close()
-	if err := requireSchema(db); err != nil {
+	if err := requireSchemaMeta(db); err != nil {
 		return immutableNote(err, dbPath)
 	}
 	if err := requireRequestColumns(db); err != nil {
+		return immutableNote(err, dbPath)
+	}
+	if err := requireVersionMatches(db); err != nil {
+		return immutableNote(err, dbPath)
+	}
+	if err := requireRunColumns(db); err != nil {
 		return immutableNote(err, dbPath)
 	}
 	return nil
@@ -685,19 +723,14 @@ func copyFile(src, dst string) error {
 	return out.Close()
 }
 
-// requireSchema 是 RequireSchemaAt 的探测本体，单独拆出来是为了让"读什么"与"怎么打开"分开。
+// requireSchemaMeta 回答"这个文件是不是我们的库"：meta 表在、schema_version 行在。
 //
-// 它与 Migrate 的分工，也就是"两道启动闸门"的全部内容，说得准一点是这样：
-//   - 两边必须对同一个库给同一个**判定**，而且拒绝时逐字同一条消息——对**列缺失**与**版本
-//     不符**这两类成立：列核对是同一段代码 + 同一份清单（Migrate 在写入之前先跑），版本文本
-//     由 versionMismatch 统一生成。
-//   - 有一类刻意不同：request 表**根本不存在**时，Migrate 会把它补出来（CREATE TABLE IF NOT
-//     EXISTS 对缺失的表确实有效），所以它接受并修复；本函数只报告"跑一次 vhk serve 就能补上"。
-//     差别不是遗漏：本函数从不写库，它的补救只能是"让另一个入口去修"，而那句话在这个形状上
-//     确实管用（这正是它与"delete the data directory"的区别）。
-func requireSchema(db *sql.DB) error {
+// 它**不判断版本**：版本判断在 requireVersionMatches，两者分开是因为"这是不是我们的库"与
+// "这个 build 认不认它"是两件事——一个 v1 的库是我们的（该升级），一个没有 meta 的文件不是
+// 我们的（没有任何补救能把它变成我们的）。
+func requireSchemaMeta(q queryRower) error {
 	var version string
-	err := db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version)
+	err := q.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version)
 	if errors.Is(err, sql.ErrNoRows) {
 		return errors.New("this database has no schema of ours (meta.schema_version is missing): " +
 			"run `vhk serve` once to create it")
@@ -708,6 +741,18 @@ func requireSchema(db *sql.DB) error {
 				"run `vhk serve` once to create it")
 		}
 		return fmt.Errorf("probe the database schema (run `vhk serve` once if this file is not ours): %w", err)
+	}
+	return nil
+}
+
+// requireVersionMatches 回答"这个 build 认不认这个库的版本"。
+//
+// v1 在这里得到的是**一条能照做的建议**（跑一次 vhk serve 就地升级），其它版本得到的是
+// "删库重建"——两条话都由 versionMismatch 生成，Migrate 用的是同一个函数。
+func requireVersionMatches(q queryRower) error {
+	var version string
+	if err := q.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version); err != nil {
+		return fmt.Errorf("read schema_version: %w", err)
 	}
 	if version != schemaVersion {
 		return versionMismatch(version)
@@ -720,13 +765,24 @@ func requireSchema(db *sql.DB) error {
 // 以前 requireSchema 与 requireVersion 各写一份措辞不同的文本，而注释里写着"拒绝时逐字同一
 // 条消息"——那句话只在列缺失那一类上成立。文本收在一处之后，声明才对得上实现。
 //
-// 补救办法必须是真的能做到的那一个：Migrate 用的是 INSERT OR IGNORE，它**不会**改写一个
-// 已经存在的版本行，所以"run vhk serve once to migrate it"对这个库永远不成立。
+// 补救办法必须是真的能做到的那一个，所以它分两种版本说：
+//   - v1 → v2 是**有升级路径**的（migrateSchema 里的 upgrade 段落），补救就是"跑一次 vhk serve"；
+//   - 其它版本（"0"、或者别的数字）没有升级路径，Migrate 会拒绝它，所以只能删库重建。
+//
+// 以前这里对两种版本说同一句"delete the data directory"——在 v1 上那句话是过重的（数据本来
+// 保得住），而在"0"上是唯一能照做的一句。
 func versionMismatch(found string) error {
-	return fmt.Errorf("this database records schema version %q and this build writes %q; a version row "+
-		"is never rewritten (INSERT OR IGNORE leaves an existing one alone), so `vhk serve` cannot "+
-		"upgrade it either: delete the data directory and run `vhk serve` once to create a fresh database",
-		found, schemaVersion)
+	if found == schemaPreviousVersion {
+		return fmt.Errorf("this database records schema version %q and this build writes %q: run "+
+			"`vhk serve` once and it upgrades this database in place (v1 → v2 adds the project table "+
+			"and run.project_id, and keeps every captured request). `vhk mcp` is read-only and does not "+
+			"migrate, so it refuses instead of serving a database it cannot read",
+			found, schemaVersion)
+	}
+	return fmt.Errorf("this database records schema version %q and this build writes %q; there is no "+
+		"upgrade path from %q to %q, so `vhk serve` cannot open it either: delete the data directory "+
+		"and run `vhk serve` once to create a fresh database",
+		found, schemaVersion, found, schemaVersion)
 }
 
 // Migrate 建表并记录 schema 版本。可重复调用：DDL 全是 IF NOT EXISTS，
@@ -750,7 +806,7 @@ func versionMismatch(found string) error {
 // 两类例外的说明：表根本不存在时两边刻意不同，因为 Migrate 会把它补出来）。
 //
 // 事务之后的核对保留着：它是"写完之后这个库确实可用"的最后一道自检，代价只有一次
-// pragma_table_info。版本也在这里读回来核对——INSERT OR IGNORE 不会覆盖已有的版本行。
+// pragma_table_info。版本也在这里读回来核对（升级路径会改写版本行，见 recordVersion）。
 //
 // 关于"回滚等于什么都没发生"，这句话到这里为止要说得准一点：**没有任何 schema 对象被写进去**
 // （触发器、索引、版本行、新增的表，全在同一个事务里回滚）。但文件本身不是一字节未动：
@@ -760,7 +816,7 @@ func versionMismatch(found string) error {
 // 事务里避免——想"探测一个库而不动它"的调用方必须走 ProbeSchemaOnCopy：在本函数这条路径上，
 // "打开"已经发生了。
 func Migrate(db *sql.DB) error {
-	return migrateSchema(db, schemaV1, requiredRequestColumns)
+	return migrateSchema(db, schemaV2, requiredRequestColumns)
 }
 
 // migrateSchema 应用一份 schema、写版本、核对必须存在的列，三步在同一个事务里。
@@ -770,9 +826,14 @@ func Migrate(db *sql.DB) error {
 // 表示"这份夹具没有 request 表，不需要核对"（TestMigrateAcceptsSemicolonsInLiteralsAndComments）。
 // 生产路径只有 Migrate 一个调用方，参数是内嵌的 schemaV1 与 requiredRequestColumns。
 func migrateSchema(db *sql.DB, schema string, requiredColumns []string) error {
+	// ours 判据与 pre-flight 用的是同一个：requiredColumns 非空 = 这是**我们的** schema
+	// （生产路径传 requiredRequestColumns），为空 = 测试注入的夹具。夹具不走版本门、不走
+	// project 那套升级步骤——它连 meta 都不一定有。
+	ours := len(requiredColumns) > 0
+
 	// pre-flight：只在 request 表**已经存在**时核对列（新库还没有这张表，没有东西可查）。
 	// 它在任何写入之前，所以一个被拒绝的旧库连一行都不会被写。
-	if len(requiredColumns) > 0 {
+	if ours {
 		if err := requireColumnsIfTableExists(db, "request", requiredColumns); err != nil {
 			return err
 		}
@@ -785,11 +846,34 @@ func migrateSchema(db *sql.DB, schema string, requiredColumns []string) error {
 	// 提交成功后 Rollback 是空操作；这里只兜失败的路径。
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.Exec(schema); err != nil {
-		return fmt.Errorf("apply schema v1: %w", err)
+	// upgrade：版本门 → 改 run 的表形状。两步都在 schema 之前，因为它们要判断的是"这个库
+	// **现在**长什么样"，而 schema 一执行就会把缺失的表都建出来，那时候就分不清"本来没有"
+	// 与"刚建好"了。
+	if ours {
+		if err := requireUpgradableVersion(tx); err != nil {
+			return err
+		}
+		if err := prepareRunTableForV2(tx); err != nil {
+			return err
+		}
 	}
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)`, schemaVersion); err != nil {
-		return fmt.Errorf("record schema_version: %w", err)
+
+	if _, err := tx.Exec(schema); err != nil {
+		return fmt.Errorf("apply schema: %w", err)
+	}
+
+	// 建表之后才谈得上"这批 run 属于哪个项目"：project 表刚刚才被 schema 建出来。
+	if ours {
+		if err := ensureDefaultProject(tx); err != nil {
+			return err
+		}
+		if err := bindOrphanRuns(tx); err != nil {
+			return err
+		}
+	}
+
+	if err := recordVersion(tx); err != nil {
+		return err
 	}
 	if err := requireVersion(tx); err != nil {
 		return err
@@ -797,18 +881,169 @@ func migrateSchema(db *sql.DB, schema string, requiredColumns []string) error {
 	if err := requireColumns(tx, "request", requiredColumns); err != nil {
 		return err
 	}
+	if ours {
+		if err := requireColumns(tx, "run", requiredRunColumns); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit schema migration: %w", err)
 	}
 	return nil
 }
 
+// requireUpgradableVersion 在写入之前判断"这个库的版本是不是我能处理的"，并且**只在 v1 上放行
+// 一次升级**：
+//   - 没有 meta 表、或者 meta 里没有 schema_version 行：这是一个新库（或者是"半迁移"——建表
+//     之前就失败了）。都不是拒绝的理由，后面的 DDL 与 recordVersion 会把它补好；
+//   - "1"（v1）：升级路径存在，放行，由 prepareRunTableForV2 加列/挪字段，最后由 recordVersion
+//     把版本改成 "2"；
+//   - "2"：已经是本 build 的形状，重放 DDL 即可；
+//   - 别的任何值：versionMismatch 拒绝（与 RequireSchemaAt 逐字同一条消息）。
+//
+// 它必须在**任何写入之前**跑：一个被拒绝的库一个字节都不许变，这条与 pre-flight 的判据相同。
+func requireUpgradableVersion(q queryRower) error {
+	var version string
+	err := q.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil
+	case err != nil:
+		if strings.Contains(err.Error(), "no such table") {
+			return nil // 还没有 meta 表：新库
+		}
+		return fmt.Errorf("read schema_version: %w", err)
+	}
+	if version == schemaVersion || version == schemaPreviousVersion {
+		return nil
+	}
+	return versionMismatch(version)
+}
+
+// prepareRunTableForV2 把一个 v1 的 run 表改成 v2 的形状：加 project_id、去掉 scope_json。
+//
+// 新库上它什么都不做（run 表还不存在，schema 会按 v2 直接建出来）。
+//
+// # 为什么是 ALTER 而不是"重建表"
+//
+// 重建（CREATE run_v2 / 复制 / DROP run / RENAME）会丢掉所有已捕获的请求，两条路都实测过：
+//   - 直接 DROP 父表：SQLite 对 DROP TABLE 做一次隐式 DELETE，request.run_id 的 ON DELETE
+//     CASCADE 因此真的级联删掉了请求（实测 2 行 → 0 行）；
+//   - 先 ALTER TABLE run RENAME 再建新表：SQLite 3.54 在重命名时**无条件**改写其它表的
+//     REFERENCES 子句（把 request.run_id 改成指向新名字），于是随后 DROP 旧名又把请求级联删掉
+//     一次，并且剩下的请求指向一张不存在的表。legacy_alter_table=ON、foreign_keys=OFF 都没能
+//     阻止这次改写（都实测过）。而 SQLite 也不允许用 ALTER 加一个"带 REFERENCES 的 NOT NULL
+//     列"（Cannot add a REFERENCES column with non-NULL default value）。
+//
+// 所以升级路径只能加列。代价是**升级上来的库**里 project_id 上没有外键，取而代之由
+// schema_v2.sql 里的 run_project_must_exist_insert/update 两条触发器守着；新库里那个外键仍然在，
+// 两条守卫因此同时存在（行为一致，拒绝它的是谁取决于库的出身）。这句话写在 schema_v2.sql 里，
+// 两处说法必须一致。
+//
+// scope_json 用的是 ALTER TABLE ... DROP COLUMN（SQLite 3.35+）。v1 里没有任何代码写过这一列，
+// 所以丢掉的只可能是 '{}' 这个默认值；它挪到 project 之后，"授权剩 N 天"才有唯一的来源。
+func prepareRunTableForV2(tx *sql.Tx) error {
+	cols, err := tableColumns(tx, "run")
+	if err != nil {
+		return err
+	}
+	if cols == nil {
+		return nil // 还没有 run 表：新库，交给 schema
+	}
+	if !cols["project_id"] {
+		// DEFAULT 0 是给"加列这一刻"用的占位：bindOrphanRuns 随后会把每一行改到默认项目上。
+		// 不能写成 DEFAULT 1 再指望它——默认项目确实是 id 1（ensureDefaultProject 显式写入），
+		// 但那是一条"两个地方各自假设"的规则，而这里已经有一步真的去绑定了。
+		if _, err := tx.Exec(`ALTER TABLE run ADD COLUMN project_id INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("upgrade v1 → v2: add run.project_id: %w", err)
+		}
+	}
+	if cols["scope_json"] {
+		if _, err := tx.Exec(`ALTER TABLE run DROP COLUMN scope_json`); err != nil {
+			return fmt.Errorf("upgrade v1 → v2: drop run.scope_json (it moved to project): %w", err)
+		}
+	}
+	return nil
+}
+
+// tableColumns 读出 table 的列集合；表不存在时返回 (nil, nil)。
+//
+// 用 sqlite_master 判"在不在"，而不是 pragma_table_info 得到 0 行——后者对"表不存在"与
+// "表存在但没有列"给同一个答案，而这里两种情况的处置不同（新库 vs 坏库）。
+func tableColumns(q columnReader, table string) (map[string]bool, error) {
+	var name string
+	err := q.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("look up table %s: %w", table, err)
+	}
+	return columnSet(q, table)
+}
+
+// DefaultProjectName 是首次启动时自动建的那一个项目的名字。
+//
+// 一个项目都没有的库在界面上会是一片空白，而"项目"这一层本来是给操作者组织批次用的；
+// 先给一个默认项目，`vhk serve` 首次启动之后 run 就有地方挂了。多项目的管理还没实现
+// （见 UI 的项目管理页写着缺什么）。
+const DefaultProjectName = "默认项目"
+
+// ensureDefaultProject 在 project 表为空时建出默认项目，id 显式为 1。
+//
+// 显式 id 不是洁癖：从 v1 升级上来的库用 ALTER 加的 project_id 列带 DEFAULT 0（见
+// prepareRunTableForV2），随后的 bindOrphanRuns 把它改到 MIN(project.id) 上；把默认项目的 id
+// 钉成 1 让"那个 DEFAULT 0 的占位"与"唯一那个项目"之间的关系不依赖 AUTOINCREMENT 的实现细节。
+func ensureDefaultProject(tx *sql.Tx) error {
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM project`).Scan(&n); err != nil {
+		return fmt.Errorf("count projects: %w", err)
+	}
+	if n > 0 {
+		return nil
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO project(id, name, status, scope_json, created_at, notes) VALUES(1, ?, 'active', '{}', ?, '')`,
+		DefaultProjectName, now(),
+	); err != nil {
+		return fmt.Errorf("create the default project: %w", err)
+	}
+	return nil
+}
+
+// bindOrphanRuns 把"没有项目、或者指向一个不存在的项目"的 run 绑到最早的那个项目上。
+//
+// 升级路径上它做的是全部的工作（v1 的每一行 project_id 都是那个 DEFAULT 0 占位）；新库上它
+// 一行都不碰。NULL 也要算进来：列在升级路径上是 NOT NULL，但一个手工改过的库可能不是。
+func bindOrphanRuns(tx *sql.Tx) error {
+	if _, err := tx.Exec(`UPDATE run SET project_id = (SELECT MIN(id) FROM project)
+		WHERE project_id IS NULL OR project_id NOT IN (SELECT id FROM project)`); err != nil {
+		return fmt.Errorf("bind existing runs to the default project: %w", err)
+	}
+	return nil
+}
+
+// recordVersion 写 schema_version。
+//
+// 与以前那句 INSERT OR IGNORE 的差别是**升级**这一件事：v1 的库里已经有一行 '1'，而
+// INSERT OR IGNORE 不会改写它，于是"迁移成功、版本还是 1"会让两道闸门从此一直拒绝这个库，
+// 而每一次启动都"成功"地重新迁移一遍。所以这里用 upsert：本 build 跑完之后，版本行只能是
+// 它写的那个值。
+func recordVersion(tx *sql.Tx) error {
+	if _, err := tx.Exec(`INSERT INTO meta(key, value) VALUES('schema_version', ?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, schemaVersion); err != nil {
+		return fmt.Errorf("record schema_version: %w", err)
+	}
+	return nil
+}
+
 // requireVersion 在事务里读回 schema_version，要求它真的等于本 build 写的版本。
 //
-// 少了这一步，一个 meta 里写着别的版本的库会被 Migrate **放行**：INSERT OR IGNORE 什么都不写，
-// 而 Migrate 从不回头看一眼，于是"我迁移好了"是一句没核对过的话。发现这个缺陷的形状是
-// schema_version = "0"：Migrate 接受、RequireSchemaAt 拒绝，而 RequireSchemaAt 给的补救
-// （"run vhk serve once to migrate it"）永远做不到。
+// 少了这一步，一个 meta 里写着别的版本的库会被 Migrate 当成"我已经迁过了"：历史上这里用的是
+// INSERT OR IGNORE，它对已存在的版本行什么都不写，而 Migrate 又不回头看一眼，于是那句
+// "我迁移好了"是一句没核对过的话。发现这个缺陷的形状是 schema_version = "0"：Migrate 接受、
+// RequireSchemaAt 拒绝，而 RequireSchemaAt 给的补救永远做不到。现在版本行由 recordVersion
+// 写成"本 build 的版本"，这里读回来核对，两边对同一个库给同一个答案。
 func requireVersion(q queryRower) error {
 	var version string
 	err := q.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version)
@@ -844,28 +1079,37 @@ func requireColumnsIfTableExists(q rowsQuerier, table string, wanted []string) e
 	return requireColumns(q, table, wanted)
 }
 
-// requiredRequestColumns 是 schema v1 里 request 表的**全部**列，用来回答"这个库是不是我们的"。
+// requiredRequestColumns 是 schema v2 里 request 表的**全部**列，用来回答"这个库是不是我们的"。
 //
 // 为什么要单独校验：CREATE TABLE IF NOT EXISTS 对**已经存在**的表什么都不做，它不会给旧表补列。
-// 于是一个早于本次 schema 的库会一路"迁移成功"（版本还是 1、表都在），直到第一次 INSERT 才报
-// 一句 no such column。那既不是可照做的错误，也把一个 schema 问题伪装成了导入问题。
+// 于是一个早于本次 schema 的库会一路"迁移成功"，直到第一次 INSERT 才报一句 no such column。
+// 那既不是可照做的错误，也把一个 schema 问题伪装成了导入问题。
 //
 // 为什么是全部列而不是"后加的那几列"：清单短一列，两条闸门就可能在同一个库上给出不同的
 // 判定。实测形状是一个缺 dedup_key 的 request 表——旧的清单里没有它，于是 RequireSchemaAt
 // 接受，而 Migrate 在建唯一索引 ux_request_dedup 时以 "no such column: dedup_key" 失败。
-// 清单必须是 schema_v1.sql 的列集合本身，加列时两边一起加（schema 文件与这里只隔几十行）。
+// 清单必须是 schema 文件的列集合本身，加列时两边一起加（schema 文件与这里只隔几百行）。
 //
-// M1 尚未发布、没有任何需要保留的数据，所以处置就是删掉数据目录重建；但这句话必须在启动时
-// 说，而不是等到用户导入了半天才出现。
+// 这份清单**跨版本是稳定的**：v2 没有动 request 表，所以它同时就是 v1 的列集合，也就是
+// pre-flight 能在升级之前用同一份判据判断"这个库的 request 表是不是我们的"的原因。
 //
-// 版本号因此不需要动：两条闸门（Migrate 与 RequireSchemaAt）都跑这段核对，一个停在 "1" 上的
-// 旧库会被两边以同一条消息拒绝。把版本号改成 "2" 更糟——旧库的 schema_version 还是 "1"，
-// 而 Migrate 的 INSERT OR IGNORE 不会把它改成 2（requireVersion 会因此报错，而不是放行）。
+// v1 时代这里写着"版本号因此不需要动，一个停在 1 上的旧库会被两边拒绝"——那是当时没有升级
+// 路径时的事实。现在有了升级路径（migrateSchema 的 upgrade 段落），版本号是 "2"，而一个停在
+// "1" 上的库会被 Migrate 升级、被 RequireSchemaAt 以"跑一次 vhk serve"拒绝（它能做到）。
 var requiredRequestColumns = []string{
 	"id", "run_id", "source", "method", "scheme", "scheme_captured", "host_key", "path",
 	"query_keys", "url_raw", "request_line", "req_headers", "req_body",
 	"resp_status", "resp_headers", "resp_body", "dedup_key", "hit_count",
 	"first_seen", "last_seen", "raw_ref",
+}
+
+// requiredRunColumns 是 v2 里 run 表的全部列。
+//
+// 它只比 request 的清单短一点，但回答的是同一类问题：一个"版本写着 2、run 却没有 project_id"
+// 的库不是我们认识的 v2（那是一次失败的升级之后留下的半截库）。两条闸门都用这份清单，所以
+// 两个入口对同一个坏库说同一句话。
+var requiredRunColumns = []string{
+	"id", "project_id", "seed_kind", "seed_value", "started_at", "status",
 }
 
 // rowsQuerier 是 *sql.DB 与 *sql.Tx 共有的那一条查询方法：列核对既要在迁移事务里跑（Migrate），
@@ -880,9 +1124,46 @@ type queryRower interface {
 	QueryRow(query string, args ...any) *sql.Row
 }
 
+// columnReader 是"既能查多行、也能查一行"的最小接口：*sql.DB 与 *sql.Tx 都满足它，所以
+// tableColumns 在迁移事务里与在测试里（拿着 *sql.DB）用的是同一段代码。
+type columnReader interface {
+	rowsQuerier
+	queryRower
+}
+
 // requireRequestColumns 用生产 schema 的列集合核对 request 表。
 func requireRequestColumns(q rowsQuerier) error {
 	return requireColumns(q, "request", requiredRequestColumns)
+}
+
+// requireRunColumns 用 v2 的列集合核对 run 表（v2 加了 project_id）。
+func requireRunColumns(q rowsQuerier) error {
+	return requireColumns(q, "run", requiredRunColumns)
+}
+
+// columnSet 读出 table 的列集合。调用方自己决定"表不存在"算不算错（requireColumns 把它变成
+// 一句可照做的错误，tableColumns 把它变成 nil）。
+func columnSet(q rowsQuerier, table string) (map[string]bool, error) {
+	rows, err := q.Query(`SELECT name FROM pragma_table_info('` + table + `')`)
+	if err != nil {
+		return nil, fmt.Errorf("read %s columns: %w", table, err)
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("read %s columns: %w", table, err)
+		}
+		have[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("read %s columns: %w", table, err)
+	}
+	// 先关闭再返回：连接池只有一条连接，别把游标留给下一条语句。
+	rows.Close()
+	return have, nil
 }
 
 // requireColumns 核对 table 真的有 wanted 里的每一列；wanted 为空表示这份 schema 不归这里管
@@ -891,25 +1172,10 @@ func requireColumns(q rowsQuerier, table string, wanted []string) error {
 	if len(wanted) == 0 {
 		return nil
 	}
-	rows, err := q.Query(`SELECT name FROM pragma_table_info('` + table + `')`)
+	have, err := columnSet(q, table)
 	if err != nil {
-		return fmt.Errorf("read %s columns: %w", table, err)
+		return err
 	}
-	have := map[string]bool{}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			rows.Close()
-			return fmt.Errorf("read %s columns: %w", table, err)
-		}
-		have[name] = true
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return fmt.Errorf("read %s columns: %w", table, err)
-	}
-	// 先关闭再返回：连接池只有一条连接，别把游标留给下一条语句。
-	rows.Close()
 
 	// 一张表都没有 = **表不存在**，不是"表存在但列不对"。这两种形状的补救不一样：表不存在
 	// 时 `vhk serve` 的 CREATE TABLE IF NOT EXISTS 真的会把它建出来（Migrate 因此会修复它），

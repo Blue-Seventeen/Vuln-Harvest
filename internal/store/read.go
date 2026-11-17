@@ -2,9 +2,14 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 )
 
 // 本文件是读侧的**唯一**实现：报告渲染、MCP 的查询工具、HTTP 的列表端点都从这里取行。
@@ -96,14 +101,21 @@ type FindingRow struct {
 
 // RequestRow 是请求列表的一行。字段名与 HTTP 列表端点的 JSON 键一致（id/method/host/path/
 // status/hits/last_seen）：这个形状存在是为了让端点不用再写自己的 SELECT，而不是为了改协议。
+//
+// 两个 *_text 列是**显示形态**，不是第二份数据：StatusText 把 0 折成 "—"（0 是"没抓到响应"的
+// 哨兵，不是状态码），LastSeenText 把库里的 UTC 时间戳折成本地时间。库里的列原样带着，读的人
+// 因此能同时看到"存的是什么"与"界面该显示什么"——上一版把这两件事都交给页面，于是"0"与
+// "UTC 原样"两个缺陷要在三个页面里各修一次。
 type RequestRow struct {
-	ID       int64  `json:"id"`
-	Method   string `json:"method"`
-	Host     string `json:"host"`
-	Path     string `json:"path"`
-	Status   int64  `json:"status"`
-	Hits     int64  `json:"hits"`
-	LastSeen string `json:"last_seen"`
+	ID           int64  `json:"id"`
+	Method       string `json:"method"`
+	Host         string `json:"host"`
+	Path         string `json:"path"`
+	Status       int64  `json:"status"`
+	StatusText   string `json:"status_text"`
+	Hits         int64  `json:"hits"`
+	LastSeen     string `json:"last_seen"`
+	LastSeenText string `json:"last_seen_text"`
 }
 
 // ListLimit 是 HTTP 列表端点一次最多显示多少行。
@@ -202,14 +214,25 @@ func LoadFindings(db *sql.DB, runID int64) ([]FindingRow, error) {
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate findings: %w", err)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		wi, wj := SeverityRank(out[i].Severity), SeverityRank(out[j].Severity)
+	sortFindings(out)
+	return out, nil
+}
+
+// sortFindings 是发现的**唯一**排序：严重度降序，同档按 id 升序。
+//
+// 它被 LoadFindings（批次清单）与 LoadFindingsOfRequest（一条请求的结论）共用，因为界面上
+// 这两处会把同一批结论显示两次（发现页一行、抽屉里一行）。两处各写一个比较器的话，"同一条
+// 发现在两个地方排第几"会慢慢分叉，而分叉之后没有任何东西会红。
+//
+// 比较器是**全序**（id 唯一），不依赖 sort.Slice 的稳定性。
+func sortFindings(rows []FindingRow) {
+	sort.Slice(rows, func(i, j int) bool {
+		wi, wj := SeverityRank(rows[i].Severity), SeverityRank(rows[j].Severity)
 		if wi != wj {
 			return wi > wj // 严重度降序
 		}
-		return out[i].ID < out[j].ID // 同一档按 id 升序
+		return rows[i].ID < rows[j].ID // 同一档按 id 升序
 	})
-	return out, nil
 }
 
 // LoadRequests 读一个批次的请求列表，按 id 降序（最近落库的在前）。
@@ -224,9 +247,35 @@ func LoadFindings(db *sql.DB, runID int64) ([]FindingRow, error) {
 // 范围，而"整库"只能由 store.AllScope() 构造（见 verify.go 上 Scope 的说明）。读侧的 0 是
 // "没有这一批"，只读、只影响这一页；把它读成"全部"会让一个空库的列表显示整个库的行。
 func LoadRequests(db *sql.DB, runID int64) ([]RequestRow, error) {
-	rows, err := db.Query(
-		`SELECT id, method, host_key, path, resp_status, hit_count, last_seen
-		 FROM request WHERE run_id=? ORDER BY id DESC`, runID)
+	return loadRequests(db, runID, "")
+}
+
+// LoadRequestsOfHost 与 LoadRequests 是**同一条语句**，只多一个 host_key 条件。
+//
+// 资产侦察页每一行的"看这台的请求"落到 /requests?host=…，它需要的是"这一批里这台主机的请求"。
+// 用一条独立的 SELECT 也能做到，但那样两处的列、排序、显示形态会各演化一份——这个包的全部
+// 读侧纪律就是"同一件事只有一处实现"，所以这里只有一个共用的 loader，两个入口。
+//
+// host 为空串时等价于不过滤（调用方不该用它来表达"所有主机"，那是 LoadRequests 的语义）。
+func LoadRequestsOfHost(db *sql.DB, runID int64, host string) ([]RequestRow, error) {
+	if host == "" {
+		return LoadRequests(db, runID)
+	}
+	return loadRequests(db, runID, host)
+}
+
+// loadRequests 是上面两个入口的实现；host 非空时按 host_key 精确过滤（host_key 是归一化后的
+// 聚合键，比较它就是按 BINARY collation 比较字节）。
+func loadRequests(db *sql.DB, runID int64, host string) ([]RequestRow, error) {
+	query := `SELECT id, method, host_key, path, resp_status, hit_count, last_seen
+		 FROM request WHERE run_id=?`
+	args := []any{runID}
+	if host != "" {
+		query += ` AND host_key=?`
+		args = append(args, host)
+	}
+	query += ` ORDER BY id DESC`
+	rows, err := db.Query(query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query requests of run %d: %w", runID, err)
 	}
@@ -237,10 +286,333 @@ func LoadRequests(db *sql.DB, runID int64) ([]RequestRow, error) {
 		if err := rows.Scan(&r.ID, &r.Method, &r.Host, &r.Path, &r.Status, &r.Hits, &r.LastSeen); err != nil {
 			return nil, fmt.Errorf("scan request: %w", err)
 		}
+		r.StatusText = StatusText(r.Status)
+		r.LastSeenText = LocalTimeText(r.LastSeen)
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate requests: %w", err)
 	}
+	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// 界面读模型：项目、批次、请求详情、以及两处"0 与空不是一回事"的显示形态。
+//
+// 与上面的 loader 一样，这些函数**只读**而且只有一份实现：界面上的列表、详情抽屉、范围条
+// 都从这里取行，报告与 MCP 用的是同一批表上的另一组 loader。任何"页面自己拼一段 SQL"的写法
+// 都会让同一批数据在两个出口给出不同答案——那正是本文件开头说的那件事。
+// ---------------------------------------------------------------------------
+
+// StatusText 是 HTTP 状态码的显示形态：0 表示**没有抓到响应**，显示成 "—"。
+//
+// 0 不是状态码（HTTP 没有 0 号状态，schema 里 0 是"这次观测没抓到响应"的哨兵），把它原样
+// 打出来会被读成一个真的状态码 "0"。这与 SeverityText 是同一类函数：显示形态只在一处定义，
+// 列表、详情抽屉、MCP 的 JSON 都用它，谁也不许自己写一遍 String(int)。
+func StatusText(status int64) string {
+	if status == 0 {
+		return "—"
+	}
+	return strconv.FormatInt(status, 10)
+}
+
+// LocalTimeText 把库里的 UTC 时间戳（RFC3339，见 now()）折成本地时间 "2006-01-02 15:04"。
+//
+// **库里仍然存 UTC**：时间列是 TEXT，同一格式的 UTC 串按字典序比较即等于按时间比较（报告要能
+// diff），所以显示层的折算是只读的、发生在读出来之后。以前界面把这一格原样打出来，操作者读到
+// 的是比本地时间早八小时的时刻，而"这条请求是什么时候抓的"恰恰是取证里最常被问的那一格。
+//
+// 解析失败时**原样返回**：一个认不出的时间戳不该被显示成一个看起来正常的时刻（那会让人以为
+// 数据是好的），也不该显示成空（那会让人以为没记录）。
+func LocalTimeText(utc string) string {
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(utc))
+	if err != nil {
+		return utc
+	}
+	return t.In(time.Local).Format("2006-01-02 15:04")
+}
+
+// LocalDateText 与 LocalTimeText 同一条规则，只到日：批次下拉里的"第 N 批 · 日期"用它。
+func LocalDateText(utc string) string {
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(utc))
+	if err != nil {
+		return utc
+	}
+	return t.In(time.Local).Format("2006-01-02")
+}
+
+// ProjectRow 是一个项目在界面上的样子。
+//
+// Batches 是它的采集批次数：一个项目下什么都没有时，这个 0 是真的 0（项目刚建出来），
+// 而不是"没查"。
+type ProjectRow struct {
+	ID            int64  `json:"id"`
+	Name          string `json:"name"`
+	Status        string `json:"status"`
+	CreatedAt     string `json:"created_at"`
+	CreatedAtText string `json:"created_at_text"`
+	Notes         string `json:"notes"`
+	Batches       int64  `json:"batches"`
+}
+
+// LoadProjects 按 id 升序读全部项目。
+func LoadProjects(db *sql.DB) ([]ProjectRow, error) {
+	rows, err := db.Query(
+		`SELECT p.id, p.name, p.status, p.created_at, p.notes,
+		        (SELECT COUNT(*) FROM run WHERE project_id = p.id)
+		 FROM project p ORDER BY p.id`)
+	if err != nil {
+		return nil, fmt.Errorf("query projects: %w", err)
+	}
+	defer rows.Close()
+	out := make([]ProjectRow, 0, 4)
+	for rows.Next() {
+		var p ProjectRow
+		if err := rows.Scan(&p.ID, &p.Name, &p.Status, &p.CreatedAt, &p.Notes, &p.Batches); err != nil {
+			return nil, fmt.Errorf("scan project: %w", err)
+		}
+		p.CreatedAtText = LocalTimeText(p.CreatedAt)
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate projects: %w", err)
+	}
+	return out, nil
+}
+
+// LoadProjectScopeJSON 读一个项目的授权范围原文（不做任何解释）。
+//
+// 原样返回是刻意的：界面上的"目标范围"页要**显示这一格里到底存着什么**，包括它还是 '{}'
+// 这件事。解析归 ReadAuthorization，两件事分开才能各自说清。
+func LoadProjectScopeJSON(db *sql.DB, projectID int64) (string, error) {
+	var scope string
+	err := db.QueryRow(`SELECT scope_json FROM project WHERE id=?`, projectID).Scan(&scope)
+	if err != nil {
+		return "", fmt.Errorf("read scope_json of project %d: %w", projectID, err)
+	}
+	return scope, nil
+}
+
+// BatchRow 是一个采集批次在范围条里的样子。
+//
+// Seq 是**项目内的序号**（第 1 批、第 2 批……），不是 run.id：id 是全局自增的，删过批次之后
+// 直接拿它当"第 N 批"会跳号。Requests 是这个批次里有多少条请求。
+type BatchRow struct {
+	RunID     int64  `json:"run_id"`
+	Seq       int64  `json:"seq"`
+	Label     string `json:"label"`
+	StartedAt string `json:"started_at"`
+	Status    string `json:"status"`
+	Requests  int64  `json:"requests"`
+}
+
+// LoadBatches 读一个项目的全部批次，按 started_at、id 升序编号。
+//
+// 排序用 (started_at, id)：started_at 是秒级 UTC 文本，同一秒内可以有两个批次（两次导入），
+// 所以 id 是第二个键——不然"第几批"会随查询计划变化。编号在 Go 这一侧算：窗口函数能写，
+// 但"第几批"是一个**显示**概念，和 SeverityText 一样属于这一层。
+func LoadBatches(db *sql.DB, projectID int64) ([]BatchRow, error) {
+	rows, err := db.Query(
+		`SELECT r.id, r.started_at, r.status, (SELECT COUNT(*) FROM request WHERE run_id = r.id)
+		 FROM run r WHERE r.project_id = ? ORDER BY r.started_at, r.id`, projectID)
+	if err != nil {
+		return nil, fmt.Errorf("query batches of project %d: %w", projectID, err)
+	}
+	defer rows.Close()
+	out := make([]BatchRow, 0, 8)
+	for rows.Next() {
+		var b BatchRow
+		if err := rows.Scan(&b.RunID, &b.StartedAt, &b.Status, &b.Requests); err != nil {
+			return nil, fmt.Errorf("scan batch: %w", err)
+		}
+		out = append(out, b)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate batches: %w", err)
+	}
+	for i := range out {
+		out[i].Seq = int64(i + 1)
+		// 标签在服务端拼：序号是"项目内"的概念，日期用本地时间（见 LocalDateText）。
+		// 页面只负责把 Label 放进 <option>，不再自己算一遍。
+		out[i].Label = fmt.Sprintf("第 %d 批 · %s", out[i].Seq, LocalDateText(out[i].StartedAt))
+	}
+	return out, nil
+}
+
+// LatestRunOfProject 返回一个项目最近那一批的 id；这个项目还没有批次时返回 0。
+//
+// 与 LatestRunID 的关系：后者是**整库**最近一批（报告导出、MCP 的默认范围用它），前者是范围条
+// 上"当前项目"的默认批次。只有一个项目的 M1 里两者通常是同一个值，但规则不同——所以是两个函数，
+// 而不是给 LatestRunID 加一个"顺便按项目过滤"的参数。
+func LatestRunOfProject(db *sql.DB, projectID int64) (int64, error) {
+	var id int64
+	err := db.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM run WHERE project_id=?`, projectID).Scan(&id)
+	if err != nil {
+		return 0, fmt.Errorf("read the latest run of project %d: %w", projectID, err)
+	}
+	return id, nil
+}
+
+// Authorization 是项目授权范围的显示形态（"授权剩 N 天"）。
+//
+// 它只在 scope_json 里**真的写了** authorized_until 时才存在：没有这个键的项目返回 nil，
+// 界面因此不显示这一格。不显示与"剩余 0 天"是两件不同的事——后者是一句断言，前者是"不知道"。
+type Authorization struct {
+	Until    string `json:"until"`     // YYYY-MM-DD，本地日期
+	DaysLeft int    `json:"days_left"` // 负数表示已经过期；0 表示今天到期
+}
+
+// scopeAuthorizedUntil 是 scope_json 里目前唯一被解释的键。
+const scopeAuthorizedUntil = "authorized_until"
+
+// ReadAuthorization 从 scope_json 里读授权截止日。
+//
+// 三种结局都说得清：
+//   - 没有这个键（包括 '{}'、空串）：返回 (nil, nil) —— "没有授权信息"，界面不显示；
+//   - 有这个键但格式不是 YYYY-MM-DD：返回错误（这是一条坏数据，不该被静默当成"没有"）；
+//   - 有且合法：返回截止日与"从 today 所在的那一天到截止日还有几天"，过期是负数。
+//
+// now 由调用方给：这层不看时钟，于是"同一份数据在同一秒里读两次得到同一个答案"这件事可以被
+// 单元测试钉住。
+func ReadAuthorization(scopeJSON string, now time.Time) (*Authorization, error) {
+	trimmed := strings.TrimSpace(scopeJSON)
+	if trimmed == "" || trimmed == "{}" {
+		return nil, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &fields); err != nil {
+		return nil, fmt.Errorf("project.scope_json is not a JSON object: %w", err)
+	}
+	raw, ok := fields[scopeAuthorizedUntil]
+	if !ok {
+		return nil, nil
+	}
+	var until string
+	if err := json.Unmarshal(raw, &until); err != nil || strings.TrimSpace(until) == "" {
+		return nil, fmt.Errorf("project.scope_json has %s but it is not a non-empty string", scopeAuthorizedUntil)
+	}
+	day, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(until), now.Location())
+	if err != nil {
+		return nil, fmt.Errorf("project.scope_json %s=%q is not a YYYY-MM-DD date: %w",
+			scopeAuthorizedUntil, until, err)
+	}
+	return &Authorization{Until: day.Format("2006-01-02"), DaysLeft: daysBetween(now, day)}, nil
+}
+
+// daysBetween 返回从 now 所在的那一天到 day 所在的那一天相差几个日历日（可能为负）。
+//
+// 用两个"当天零点"相减再四舍五入：直接除 24 小时的话，夏令时切换那天会差一个小时，于是
+// 截断成整数就少一天——"授权剩 0 天"与"还剩 1 天"是两种完全不同的判断。
+func daysBetween(now, day time.Time) int {
+	y, m, d := now.In(now.Location()).Date()
+	today := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
+	target := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, now.Location())
+	return int(math.Round(target.Sub(today).Hours() / 24))
+}
+
+// RequestDetail 是一条请求的**全量证据**，供界面的详情抽屉使用。
+//
+// 六个证据列原样返回（url_raw / request_line / req_headers / req_body / resp_headers /
+// resp_body），不做任何重新渲染：抽屉里给人看的就是库里那几格。体部用 *string：null 表示
+// "没抓到"（BLOB 是 NULL），"" 表示"抓到了、就是空的"——这两种意思在 schema 里就是分开的
+// （见 schema_v2.sql 里 resp_body 的注释），显示层不许把它们折成一个。
+//
+// ReqBodyIsUTF8 / RespBodyIsUTF8 说明这一格能不能当文本显示：抓到的字节可能是 GBK 或二进制，
+// 严格 UTF-8 解码会把它变成 U+FFFD。false 时界面要显示字节数与"不是 UTF-8"这件事，而不是
+// 一段替换字符——那会让人以为证据坏了。
+type RequestDetail struct {
+	ID             int64   `json:"id"`
+	RunID          int64   `json:"run_id"`
+	Source         string  `json:"source"`
+	Method         string  `json:"method"`
+	Scheme         string  `json:"scheme"`
+	HostKey        string  `json:"host_key"`
+	Path           string  `json:"path"`
+	URLRaw         string  `json:"url_raw"`
+	RequestLine    string  `json:"request_line"`
+	ReqHeaders     string  `json:"req_headers"`
+	ReqBody        *string `json:"req_body"`
+	ReqBodyBytes   int64   `json:"req_body_bytes"`
+	ReqBodyIsUTF8  bool    `json:"req_body_is_utf8"`
+	RespStatus     int64   `json:"resp_status"`
+	RespStatusText string  `json:"resp_status_text"`
+	RespHeaders    string  `json:"resp_headers"`
+	RespBody       *string `json:"resp_body"`
+	RespBodyBytes  int64   `json:"resp_body_bytes"`
+	RespBodyIsUTF8 bool    `json:"resp_body_is_utf8"`
+	HitCount       int64   `json:"hit_count"`
+	FirstSeen      string  `json:"first_seen"`
+	FirstSeenText  string  `json:"first_seen_text"`
+	LastSeen       string  `json:"last_seen"`
+	LastSeenText   string  `json:"last_seen_text"`
+	RawRef         string  `json:"raw_ref"`
+}
+
+// LoadRequestDetail 按 id 读一条请求的全部证据列；不存在时返回 sql.ErrNoRows（由调用方折成 404）。
+//
+// 它读的是同一张 request 表、同一批列，与 LoadRequests 的区别只在"多少列"：
+// 列表只要七列，抽屉要全部。两处都不写自己的 SQL 谓词以外的东西。
+func LoadRequestDetail(db *sql.DB, requestID int64) (RequestDetail, error) {
+	var d RequestDetail
+	// 两个体部扫进 sql.NullString：它能把 SQL NULL（没抓到）与零长 BLOB（抓到了、是空的）
+	// 分开，而 string 与 []byte 都不能（前者把 NULL 读成空串，后者把空 BLOB 读成 nil）。
+	var reqNull, respNull sql.NullString
+	err := db.QueryRow(
+		`SELECT id, run_id, source, method, scheme, host_key, path, url_raw, request_line,
+		        req_headers, req_body, resp_status, resp_headers, resp_body,
+		        hit_count, first_seen, last_seen, raw_ref
+		 FROM request WHERE id=?`, requestID,
+	).Scan(&d.ID, &d.RunID, &d.Source, &d.Method, &d.Scheme, &d.HostKey, &d.Path, &d.URLRaw,
+		&d.RequestLine, &d.ReqHeaders, &reqNull, &d.RespStatus, &d.RespHeaders, &respNull,
+		&d.HitCount, &d.FirstSeen, &d.LastSeen, &d.RawRef)
+	if err != nil {
+		return RequestDetail{}, fmt.Errorf("load request %d: %w", requestID, err)
+	}
+	if reqNull.Valid {
+		text := reqNull.String
+		d.ReqBody = &text
+		d.ReqBodyBytes = int64(len(text))
+		d.ReqBodyIsUTF8 = utf8.ValidString(text)
+	}
+	if respNull.Valid {
+		text := respNull.String
+		d.RespBody = &text
+		d.RespBodyBytes = int64(len(text))
+		d.RespBodyIsUTF8 = utf8.ValidString(text)
+	}
+	d.RespStatusText = StatusText(d.RespStatus)
+	d.FirstSeenText = LocalTimeText(d.FirstSeen)
+	d.LastSeenText = LocalTimeText(d.LastSeen)
+	return d, nil
+}
+
+// LoadFindingsOfRequest 读挂在某一条请求上的全部发现，排序与 LoadFindings 相同。
+//
+// 抽屉里"这条请求产生了什么结论"与发现页的清单必须是同一份行：同一份 SQL 列、同一个
+// sortFindings。它不按 run 过滤——request_id 已经是全序里的唯一一行。
+func LoadFindingsOfRequest(db *sql.DB, requestID int64) ([]FindingRow, error) {
+	rows, err := db.Query(
+		`SELECT f.id, f.request_id, f.severity, f.title, f.verdict, f.analyzer, f.confidence, f.detail, r.host_key, r.path
+		 FROM finding f JOIN request r ON r.id = f.request_id
+		 WHERE f.request_id = ?
+		 ORDER BY f.id`, requestID)
+	if err != nil {
+		return nil, fmt.Errorf("query findings of request %d: %w", requestID, err)
+	}
+	defer rows.Close()
+	out := make([]FindingRow, 0, 4)
+	for rows.Next() {
+		var f FindingRow
+		var severityInDB string
+		if err := rows.Scan(&f.ID, &f.RequestID, &severityInDB, &f.Title, &f.Verdict, &f.Analyzer, &f.Confidence, &f.Detail, &f.HostKey, &f.Path); err != nil {
+			return nil, fmt.Errorf("scan finding: %w", err)
+		}
+		f.Severity = SeverityText(severityInDB)
+		out = append(out, f)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate findings: %w", err)
+	}
+	sortFindings(out)
 	return out, nil
 }

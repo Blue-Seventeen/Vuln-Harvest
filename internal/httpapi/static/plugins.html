@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>插件管理 · Vuln-Harvest</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body data-page="plugins">
+<div id="chrome"></div>
+<main class="main">
+<div class="container">
+  <div id="scope-warnings"></div>
+  <div class="page-head">
+    <h1>插件管理</h1>
+    <span class="sub">"插件"在本产品里指分析器（吃一条请求、吐若干结论）与外部工具的适配器。</span>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">当前注册表</div>
+    <div class="panel-body" id="analyzer-list">加载中…</div>
+  </div>
+  <p class="statusline" id="list-status">加载中…</p>
+
+  <div class="answers">
+    <section class="answer">
+      <h2>这一页将来放什么</h2>
+      <p>分析器与外部工具适配器的清单、是否就绪（工具装没装、版本对不对）、开关与优先级。
+         适配器应当是<b>声明式的 YAML</b>：加一个工具只加一个文件，不重新编译（spec D6、§4 的规模目标）。</p>
+    </section>
+    <section class="answer">
+      <h2>现在为什么只有这一个</h2>
+      <p>注册表里现在只有内置的敏感信息分析器：它写死在 Go 代码里（<code>internal/analyzer/secret.go</code>），
+         三条正则规则，没有任何配置面。</p>
+      <p>外部工具适配器<b>一个都没有实现</b>：没有 YAML 解析、没有 <code>upstream</code> 表（spec §8 列了它，
+         schema 里还没有），也没有"工具是否就绪"的探测。界面上不会有它们的条目，因为库里没有可显示的东西。</p>
+    </section>
+    <section class="answer">
+      <h2>缺什么才能有</h2>
+      <ul>
+        <li>适配器格式（YAML）+ 一个真实的复杂工具做第一批验证（spec §11 的第一个风险）</li>
+        <li><code>upstream</code> 表：适配版本、输出格式版本、上次检查时间</li>
+        <li>工具探测：显式登记路径，不扫 PATH（约束 C10）；缺工具时给"未检查（缺 X）"，不是"没有发现"</li>
+      </ul>
+    </section>
+  </div>
+</div>
+</main>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>目标范围 · Vuln-Harvest</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body data-page="scope">
+<div id="chrome"></div>
+<main class="main">
+<div class="container">
+  <div id="scope-warnings"></div>
+  <div class="page-head">
+    <h1>目标范围</h1>
+    <span class="sub">授权范围存在项目的 <code>scope_json</code> 里；这一页把它原样读给你看。</span>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">当前项目</div>
+    <div class="panel-body">
+      <dl class="kv">
+        <dt>scope_json 原文</dt>
+        <dd><pre class="message" id="scope-json">加载中…</pre></dd>
+        <dt>解释</dt>
+        <dd class="text" id="scope-auth">加载中…</dd>
+      </dl>
+    </div>
+  </div>
+
+  <div class="answers">
+    <section class="answer">
+      <h2>这一页将来放什么</h2>
+      <p>授权范围的编辑器：允许的主机 / CIDR / 域名后缀、授权起止日期、以及「这条目标在不在范围内」的判定结果。
+         它是 spec §9 里 <code>scope.check</code> 这道硬闸门的界面入口。</p>
+    </section>
+    <section class="answer">
+      <h2>现在为什么只能看</h2>
+      <p><code>project.scope_json</code> 这一列存在（schema v2 从 run 挪过来的），读侧只解释一个键：
+         <code>authorized_until</code>（YYYY-MM-DD）→ 范围条上的「授权剩 N 天」。没有这个键就整块不显示。</p>
+      <p><b>没有任何代码写过这一列</b>：没有编辑接口，也没有导入通道。所以这一页的正文通常就是 <code>{}</code>，
+         而范围条上也不会出现授权天数——那是事实，不是没实现完的界面。</p>
+    </section>
+    <section class="answer">
+      <h2>缺什么才能有</h2>
+      <ul>
+        <li>写入接口（PUT /api/scope）与它的校验：日期、CIDR、主机名的规范化</li>
+        <li>范围模型本身：允许目标的集合，而不只是一个截止日期</li>
+        <li><code>scope.check</code>：M1 不主动发包，闸门还没有可判定的对象；主动探测落地时它必须存在且无旁路</li>
+      </ul>
+    </section>
+  </div>
+  <p class="statusline" id="list-status">加载中…</p>
+</div>
+</main>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

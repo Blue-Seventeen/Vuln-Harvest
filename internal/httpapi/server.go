@@ -1,4 +1,9 @@
-// Package httpapi 是 Vuln-Harvest 的第一个可运行界面：一套本地 JSON API 加三张内嵌页面。
+// Package httpapi 是 Vuln-Harvest 的界面层：一套本地 JSON API 加十二张内嵌页面。
+//
+// 页面分两层（见 pages.go 的 pageFiles）：全局四页（项目管理/插件管理/模型管理/知识中心）
+// 与项目内六页（项目概览/目标范围/资产侦察/请求记录/漏洞发现/报告导出），外加首页指向
+// "请求记录"以及一页说明"为什么文本框不是逐字节保真的"。所有页面共用 static/app.css 与
+// static/app.js——样式与 JS 都不许出现在页面自己身上，那是十个页面各漂一份的开始。
 //
 // 这一层只做搬运与整形（解 JSON、决定状态码、写响应），**不做任何解析、证据折合或去重**：
 // 导入调 pipeline.Ingest，分析调 pipeline.RunOne，读侧调 internal/store 的 loader，报告调
@@ -20,14 +25,10 @@ import (
 	"github.com/Blue-Seventeen/vuln-harvest/internal/pipeline"
 )
 
-//go:embed static/*.html
+//go:embed static/*.html static/*.css static/*.js
 var staticFS embed.FS
 
 const (
-	// indexPage 由 handleIndex 直接写到 "/" 上。内嵌 FS 的路径带 static/ 前缀，文件服务器又
-	// 按原路径找文件（真实地址是 /static/<name>.html），所以 "/" 交给文件服务器会 404。
-	indexPage = "static/index.html"
-
 	// maxBodyBytes 只是内存护栏：报文大小的真正上限在 httpreq（8 MiB 体部）。
 	maxBodyBytes = 16 << 20
 )
@@ -50,15 +51,24 @@ func New(db *sql.DB, reg *analyzer.Registry) *Server {
 	mux.HandleFunc("/api/import", s.handleImport)
 	mux.HandleFunc("/api/analyze", s.handleAnalyze)
 	mux.HandleFunc("/api/requests", s.handleRequests)
+	// 详情抽屉：{id} 由 net/http 的模式匹配解析（Go 1.22+），r.PathValue("id") 取出。
+	mux.HandleFunc("/api/requests/{id}", s.handleRequestDetail)
 	mux.HandleFunc("/api/findings", s.handleFindings)
+	mux.HandleFunc("/api/hosts", s.handleHosts)
+	// 顶部范围条（项目 ▾ / 批次 ▾ / 授权剩 N 天）的数据源。
+	mux.HandleFunc("/api/scope", s.handleScope)
 	mux.HandleFunc("/api/analyzers", s.handleAnalyzers)
+	// 报告预览：渲染后的 HTML + 下载入口 + MCP 连接信息。/api/report.md 仍然是那份可下载的
+	// Markdown 本身，两者读的是同一个 run 与同一个 renderer。
+	mux.HandleFunc("/api/report", s.handleReportPreview)
 	// 报告是只读导出——现在这句话是真的：handleReportMarkdown 读 store.LatestRunID，
 	// 没有批次就渲染空报告，一行都不写（以前它会顺手 INSERT 一条 run，于是一个跨站 GET
 	// 就能往库里写）。只读导出让它可以跟其他读端点一样挂在守卫之内（外层 allowed(mux)
 	// 已经覆盖），而 guard 里那条 Sec-Fetch-Site: cross-site → 403 是读端点的第二层。
 	mux.HandleFunc("/api/report.md", s.handleReportMarkdown)
+	// /static/ 现在只服务 app.css 与 app.js：页面本身有干净的 URL（见 pages.go）。
 	mux.Handle("/static/", http.FileServer(http.FS(staticFS)))
-	mux.HandleFunc("/", s.handleIndex)
+	mux.HandleFunc("/", s.handlePage)
 	// 边界在**外层**：mux 自己合成的重定向/错误响应（301、307、400、404）也要过 guard，
 	// 只靠 handler 里的 allow(...) 拦不到它们（见 guard.go）。
 	s.Handler = allowed(mux)

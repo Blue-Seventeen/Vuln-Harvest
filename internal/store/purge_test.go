@@ -222,8 +222,8 @@ func TestPurgeAllEmptiesDataAndKeepsSchemaVersion(t *testing.T) {
 	if err := db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version); err != nil {
 		t.Fatalf("schema_version must survive purge all: %v", err)
 	}
-	if version != "1" {
-		t.Fatalf("schema_version = %q, want \"1\"", version)
+	if version != schemaVersion {
+		t.Fatalf("schema_version = %q, want the version this build writes (%q)", version, schemaVersion)
 	}
 
 	// 独立观察者：重开一次，确认不是本进程的读视图在说谎。
@@ -613,6 +613,11 @@ func TestPurgeTableListsCoverEveryTable(t *testing.T) {
 	survivors := map[string]string{
 		"meta":            "schema_version must survive a purge",
 		"sqlite_sequence": "AUTOINCREMENT counters; holding no captured data and keeping ids from being reused",
+		// project 是**容器**，不是采集内容：清空的是"这些目标上抓到了什么"，不是"这些批次属于谁"。
+		// 把它一起删掉的话，下一次 serve 会重建一个 id 不同的默认项目，而旧报告里的 run 全部
+		// 指向一个不存在的项目——清空动作不该改写归属关系。M1 的 purge 范围只有 run 与整库
+		// （见 verify.go 的 Scope），"按项目清空"是 M2 的话题：那时 project 会进 purgeTableOrder。
+		"project": "the container the runs belong to; purging captures must not rewrite ownership (M1 has no per-project purge)",
 	}
 	purged := make(map[string]bool, len(purgeTableOrder))
 	for _, table := range purgeTableOrder {
