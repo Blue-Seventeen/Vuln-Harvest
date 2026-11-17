@@ -283,7 +283,7 @@ func runMCP(stdin io.Reader, stdout, stderr io.Writer) int {
 	// _journal_mode=WAL（文件头持久变更），而即便是无 PRAGMA 的 mode=rw 连接，打开一个带未
 	// checkpoint -wal 的库也会在关闭时把它折回主库并删掉 -wal/-shm。一个我们要拒绝的库，
 	// 一个字节都不该改——所以它根本不被这个阶段打开。探测通过之后才真正打开来服务。
-	if err := store.ProbeSchemaOnCopy(dbPath); err != nil {
+	if err := store.ProbeSchemaWithoutWriting(dbPath); err != nil {
 		fmt.Fprintf(stderr, "mcp: %s: %v\n", dbPath, err)
 		return 1
 	}
@@ -455,13 +455,14 @@ func runPurge(args []string, stdout, stderr io.Writer) int {
 //
 // 顺序是承重的，而且是这次修复的重点：**先探测（在副本上）、再打开原件**。
 //  1. stat：库不存在就直接拒绝（Open 会创建它，而 purge 不该在磁盘上留下空库）；
-//  2. ProbeSchemaOnCopy：把 <db> 与它现有的 -wal/-shm/-journal 复制进临时目录，在副本上跑
-//     RequireSchemaAt 的同一套核对，然后删掉副本。原件在这个阶段**从未被打开**——这一点是有
-//     代价换来的：一条"无 PRAGMA、mode=rw"的连接并不等于只读，打开一个带未 checkpoint -wal
-//     的库、关闭时就会把 WAL 折回主库并删掉 -wal/-shm（实测三种形状，见 store.RequireSchemaAt）。
-//     所以"拒绝一个库的同时又改了它"这件事只能靠**不打开它**来排除；更便宜的
-//     mode=ro&immutable=1 也不行（它会读一份过期状态，实测能把拒绝变成接受），
-//     测量表在 store.ProbeSchemaOnCopy 的注释里；
+//  2. ProbeSchemaWithoutWriting：先看 `vh.db` 旁边有没有 -wal/-shm/-journal。
+//     没有 → 用 `mode=ro&immutable=1` 只读探测（SQLite 不加锁、不做日志/WAL 恢复、不写文件
+//     与伴生文件），然后**再看一眼**伴生文件：只要冒出来就作废刚才的判决、改在副本上重做。
+//     有（或 stat 出错）→ 直接把库与伴生文件复制进临时目录，在副本上探测，然后删掉副本。
+//     两条路的共同点是**原件一个字节都不会被写**；区别只是快路读得到"没有 WAL 时的真状态"，
+//     而慢路能读 WAL。为什么快路必须挂"没有伴生文件"这个条件：immutable 在带 pending -wal
+//     的库上读的是旧状态，实测能把"拒绝"读成"接受"。实测耗时（48 MiB 库）：immutable 2.5 ms、
+//     复制 464 ms、mode=rw 13.7 ms。表格与理由在 store.ProbeSchemaWithoutWriting 的注释里；
 //  3. FileSizes：尺寸必须在任何打开之前量，否则量到的是探针自己的脚印（-wal/-shm）；
 //  4. 打开原件：--yes 走 store.Open（删除需要 secure_delete 等 PRAGMA），计划路径走
 //     store.OpenBare（**不下发任何 PRAGMA**，所以不会改文件头）。走到这里说明库是我们的，
@@ -483,14 +484,17 @@ func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.
 		return 1
 	}
 	// 我们是不是这个库的主人？这一问必须在**任何形式的打开**之前回答，而且探针自己也不许
-	// 打开原件：打开一个带未 checkpoint -wal 的库，关闭时就会把 WAL 折回主库并删掉 -wal/-shm
-	// （实测见 store.RequireSchemaAt 的注释）。所以拒绝路径上探测的是**副本**：原件从未被本
-	// 进程打开，"没有改动它"由构造保证，而不是由参数挑选保证。
-	if err := store.ProbeSchemaOnCopy(dbPath); err != nil {
+	// 写它：打开一个带未 checkpoint -wal 的库，关闭时就会把 WAL 折回主库并删掉 -wal/-shm
+	// （实测见 store.RequireSchemaAt 的注释）。所以：
+	//   - 库旁边没有伴生文件时，用 immutable=1 只读探测（不锁、不做 WAL 恢复、不写），探测后
+	//     再复查伴生文件，一旦冒出来就作废判决、在副本上重做；
+	//   - 有伴生文件时，直接探测**副本**：原件从未被本进程打开。
+	// 两条路都不写原件，差别只是"读不读得到 WAL"。同一句结论因此由测量支撑，而不是由参数挑选。
+	if err := store.ProbeSchemaWithoutWriting(dbPath); err != nil {
 		fmt.Fprintf(stderr, "purge: refusing to touch %s: %v\n", dbPath, err)
 		fmt.Fprintln(stdout, "nothing was deleted: this database is not one this build can purge, "+
-			"and it was not modified (the schema probe ran on a temporary copy, so this command never "+
-			"opened the original file).")
+			"and it was not modified (the schema probe either opened it read-only with immutable=1 or "+
+			"ran on a temporary copy; nothing was written in either case).")
 		return 1
 	}
 	// 尺寸必须在**任何带 PRAGMA 的打开之前**量（探测是在副本上做的，原件此时还没被打开）。

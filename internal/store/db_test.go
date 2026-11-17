@@ -521,6 +521,20 @@ func TestProbeErrorNamesTheRealDatabase(t *testing.T) {
 	if !strings.Contains(msg, "never opened") {
 		t.Fatalf("the error must still say the original was not opened: %q", msg)
 	}
+
+	// 快路（没有伴生文件 → immutable）也必须点名真实文件，且不许出现临时路径。
+	fastMsg := ""
+	if err := ProbeSchemaWithoutWriting(dbPath); err != nil {
+		fastMsg = err.Error()
+	} else {
+		t.Fatal("ProbeSchemaWithoutWriting accepted a file that is not a SQLite database")
+	}
+	if !strings.Contains(fastMsg, dbPath) {
+		t.Fatalf("the fast path's error must name the real database %q, got %q", dbPath, fastMsg)
+	}
+	if strings.Contains(fastMsg, "vhk-schema-probe-") {
+		t.Fatalf("the fast path must not mention a temporary copy it never made: %q", fastMsg)
+	}
 }
 
 // TestImmutableDSNWouldReadAStaleDatabase 把"为什么不用 mode=ro&immutable=1"钉成可重跑的测量。
@@ -598,6 +612,235 @@ func TestImmutableDSNWouldReadAStaleDatabase(t *testing.T) {
 	}
 	if !strings.Contains(gateErr.Error(), `"0"`) {
 		t.Fatalf("the refusal must quote the version it read, got %v", gateErr)
+	}
+}
+
+// ---------------------------------------------------------------- 条件 1 与条件 2
+//
+// 下面三条把"快路只在没有伴生文件时成立"从注释变成测试。它们看的不只是结论，还有**结论是怎么
+// 得出的**：给 probeRoute 装一个记录器，断言这次探测实际走了哪条路。
+
+// routeRecorder 装上 probeRoute / probeAfterRead 钩子，测试结束时（t.Cleanup）恢复成 nil，
+// 所以别的用例不会被这两个钩子影响。
+func routeRecorder(t *testing.T) *[]string {
+	t.Helper()
+	routes := new([]string)
+	oldRoute, oldAfter := probeRoute, probeAfterRead
+	probeRoute = func(route string) { *routes = append(*routes, route) }
+	t.Cleanup(func() { probeRoute, probeAfterRead = oldRoute, oldAfter })
+	return routes
+}
+
+// buildShapeD 造形状 D：我们的库，主库里是合法的 v1，`-wal` 里是一条尚未 checkpoint 的
+// `UPDATE meta SET value='0'`。
+func buildShapeD(t *testing.T, dst string) {
+	t.Helper()
+	src := filepath.Join(t.TempDir(), "vh.db")
+	writer, err := Open(src)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := Migrate(writer); err != nil {
+		writer.Close()
+		t.Fatalf("migrate: %v", err)
+	}
+	if _, err := writer.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		writer.Close()
+		t.Fatalf("checkpoint: %v", err)
+	}
+	if _, err := writer.Exec(`UPDATE meta SET value='0' WHERE key='schema_version'`); err != nil {
+		writer.Close()
+		t.Fatalf("downgrade: %v", err)
+	}
+	copyTriple(t, src, dst, writer)
+}
+
+// buildShapeE 造形状 E：我们的库，主库文件里还没有 meta，schema 全在 `-wal` 里
+// （`vhk serve` 建完库立刻崩溃）。
+func buildShapeE(t *testing.T, dst string) {
+	t.Helper()
+	src := filepath.Join(t.TempDir(), "vh.db")
+	writer, err := Open(src)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := Migrate(writer); err != nil {
+		writer.Close()
+		t.Fatalf("migrate: %v", err)
+	}
+	copyTriple(t, src, dst, writer) // 不 checkpoint：schema 与版本都还在 WAL 里
+}
+
+// copyTriple 在连接还开着（或已关闭）时把 db 与伴生文件按当前状态复制到 dst。
+func copyTriple(t *testing.T, src, dst string, writer *sql.DB) {
+	t.Helper()
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		b, err := os.ReadFile(src + suffix)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			writer.Close()
+			t.Fatalf("read %s: %v", src+suffix, err)
+		}
+		if err := os.WriteFile(dst+suffix, b, 0o600); err != nil {
+			writer.Close()
+			t.Fatalf("write %s: %v", dst+suffix, err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+// TestConditionalProbePicksTheCopyWhenAWALExists 是**条件 2**：有 -wal 时必须走复制，
+// 并且给出与今天相同的判定（D → 拒绝，E → 接受）。
+//
+// 它挡的是"把规则简化成总是用 immutable"：那样 D 会被**接受**（读到主库里的旧 v1），
+// E 会被**拒绝**（读不到 WAL 里的 schema），两条都会红。
+func TestConditionalProbePicksTheCopyWhenAWALExists(t *testing.T) {
+	cases := []struct {
+		name  string
+		build func(t *testing.T, dst string)
+		want  string // "refuse" / "accept"
+	}{
+		{"D main=v1, WAL says 0", buildShapeD, "refuse"},
+		{"E main empty, WAL holds the schema", buildShapeE, "accept"},
+	}
+	for _, c := range cases {
+		c := c
+		t.Run(c.name, func(t *testing.T) {
+			routes := routeRecorder(t)
+			dbPath := filepath.Join(t.TempDir(), "vh.db")
+			c.build(t, dbPath)
+
+			err := ProbeSchemaWithoutWriting(dbPath)
+			if c.want == "refuse" && err == nil {
+				t.Fatalf("a database whose committed state is invalid must be refused")
+			}
+			if c.want == "accept" && err != nil {
+				t.Fatalf("a healthy database whose schema lives in its -wal must be accepted, got %v", err)
+			}
+			if len(*routes) != 1 || (*routes)[0] != "copy" {
+				t.Fatalf("with a -wal present the probe must take the copy path and nothing else, took %v", *routes)
+			}
+		})
+	}
+}
+
+// newCleanDB 造一个已经 checkpoint、并且**干净关闭**的库：干净关闭会让 SQLite 删掉 -wal/-shm，
+// 所以返回的路径旁边没有伴生文件——正是快路（immutable）成立的那个状态。
+func newCleanDB(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "vh.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := Migrate(db); err != nil {
+		db.Close()
+		t.Fatalf("migrate: %v", err)
+	}
+	if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		db.Close()
+		t.Fatalf("checkpoint: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	return path
+}
+
+// copyMainOnly 只复制主库文件（调用方保证源库旁边没有伴生文件）。
+func copyMainOnly(t *testing.T, src, dst string) {
+	t.Helper()
+	b, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("read %s: %v", src, err)
+	}
+	if err := os.WriteFile(dst, b, 0o600); err != nil {
+		t.Fatalf("write %s: %v", dst, err)
+	}
+}
+
+// TestConditionalProbeDiscardsAVerdictIfASidecarAppears 是**条件 1**：判决做两次，第二次必须赢。
+//
+// 手法：钩子在 immutable 读完、第二次 stat 之前，用一个**保持打开**的第二条连接写一条
+// `UPDATE meta SET value='0'`——于是 WAL 在探测过程中出现。第一次（immutable）读到的是主库里的
+// v1，会"接受"；第二次 stat 看见 -wal，那次判决必须整体作废，改在副本上重做，最终结论是
+// **拒绝**。
+//
+// 断言不只是"结论正确"，还有**结论来自哪条路**（routes == [immutable, copy after an
+// immutable read]）：靠错误路线碰巧得到正确答案，在下一个输入上就是错的。
+func TestConditionalProbeDiscardsAVerdictIfASidecarAppears(t *testing.T) {
+	routes := routeRecorder(t)
+
+	// 干净的起点：合法的 v1，已经 checkpoint 并干净关闭，旁边没有伴生文件。
+	dbPath := filepath.Join(t.TempDir(), "vh.db")
+	copyMainOnly(t, newCleanDB(t), dbPath)
+	if present, err := sidecars(dbPath); err != nil || len(present) != 0 {
+		t.Fatalf("the fixture must start with no sidecars (present=%v err=%v)", present, err)
+	}
+
+	// 时间窗：immutable 已经读完、第二次 stat 还没做。这条连接一直开着。
+	var intruder *sql.DB
+	probeAfterRead = func() {
+		conn, err := Open(dbPath) // 我们的 DSN：会建出 -wal/-shm
+		if err != nil {
+			t.Errorf("the intruder connection could not open: %v", err)
+			return
+		}
+		if _, err := conn.Exec(`UPDATE meta SET value='0' WHERE key='schema_version'`); err != nil {
+			t.Errorf("the intruder could not downgrade the version: %v", err)
+		}
+		intruder = conn
+	}
+	t.Cleanup(func() {
+		if intruder != nil {
+			intruder.Close()
+		}
+	})
+
+	err := ProbeSchemaWithoutWriting(dbPath)
+	if err == nil {
+		t.Fatalf("the verdict formed before the -wal appeared must be discarded; the committed state is " +
+			"invalid, so the answer is a refusal")
+	}
+	if !strings.Contains(err.Error(), `"0"`) {
+		t.Fatalf("the final refusal must come from the copy (which reads the -wal) and quote version 0, got %v", err)
+	}
+	want := []string{"immutable", "copy after an immutable read"}
+	if len(*routes) != len(want) || (*routes)[0] != want[0] || (*routes)[1] != want[1] {
+		t.Fatalf("expected the probe to abandon the immutable verdict and redo the check on a copy, routes = %v", *routes)
+	}
+}
+
+// TestProbeSchemaCopyFailureIsExplicitAndLeavesTheFileAlone 是复制路径的失败分支：复制都做不
+// 出来时必须**显式报错**，不许回退到"打开原件探测"。
+//
+// 夹具：`vh.db` 是真的库文件，而 `vh.db-wal` 是一个**目录**。伴生文件存在 → 走复制 →
+// 复制 -wal 失败 → 报错。
+func TestProbeSchemaCopyFailureIsExplicitAndLeavesTheFileAlone(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "vh.db")
+	copyMainOnly(t, newCleanDB(t), dbPath)
+	if err := os.Mkdir(dbPath+"-wal", 0o755); err != nil {
+		t.Fatalf("make vh.db-wal a directory: %v", err)
+	}
+	before := fileFingerprint(t, dbPath)
+
+	err := ProbeSchemaWithoutWriting(dbPath)
+	if err == nil {
+		t.Fatal("a probe that cannot read the database must fail, not answer")
+	}
+	if !strings.Contains(err.Error(), "copying") || !strings.Contains(err.Error(), "-wal") {
+		t.Fatalf("the error must say the copy failed, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "refusing to open the original") {
+		t.Fatalf("the error must say it refused instead of opening the original, got %v", err)
+	}
+	if after := fileFingerprint(t, dbPath); after != before {
+		t.Fatalf("the failed probe changed vh.db: %s -> %s", before, after)
 	}
 }
 

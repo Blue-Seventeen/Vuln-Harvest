@@ -178,14 +178,139 @@ func RequireSchemaAt(dbPath string) error {
 	return requireRequestColumns(db)
 }
 
+// ProbeSchemaWithoutWriting 是两道启动闸门与 purge 拒绝路径**唯一**该用的入口：它在不改动
+// 原件的条件下回答"这个库是不是我们的"。
+//
+// 两条路，按状态选：
+//
+//  1. **快路**（`vh.db` 旁边没有 -wal/-shm/-journal 时）：`file:…?mode=ro&immutable=1`。
+//     SQLite 把 immutable=1 当作"这个文件不会变"：不加锁、不做日志/WAL 恢复、不写主库，
+//     也不写伴生文件。没有伴生文件时，主库文件就是已提交状态的全部，所以这条路读到的就是
+//     真状态；而一旦有 -wal，它就是**过期**的读法（见下面的表格）。
+//  2. **慢路**（有伴生文件、或 stat 出错、或快路之后又冒出了伴生文件）：ProbeSchemaOnCopy，
+//     把库与伴生文件复制到临时目录再探测。它读得到 WAL，也不碰原件。
+//
+// # 判决要做两次，而且第二次必须赢
+//
+// 快路的正确性依赖"探测期间没有人写"。SQLite 的写者会先建 -wal，所以"探测之后再看一眼
+// 伴生文件"就是那段窗口的观察点。只要第二次 stat 看到任何伴生文件（或它本身报错），
+// **第一次的判决整体作废**：不合并、不"大体相信"，而是在副本上重做一次，并且只采用副本的
+// 结论。在变化的文件上得出的结论不是结论。
+//
+// 于是同一个库在同一条命令里可能被探测两次（先 immutable、再复制）。这是刻意的，也是这条
+// 路径唯一的额外开销；目的就是"快"永远不参与最终判决。
+//
+// # 为什么快路必须挂在这个条件上（实测，48 MiB 证据库、pinned 驱动）
+//
+//	形状                                     mode=rw（旧）        mode=ro&immutable=1
+//	A 外来库，WAL，干净关闭                   不变，拒绝            不变，拒绝
+//	B 外来库，WAL，有未 checkpoint 的 -wal     主库变 + 删 -wal/shm 不变，拒绝
+//	C 外来库，回滚日志                         不变，拒绝            不变，拒绝
+//	D 我们的库：主库 v1，-wal 里 version=0     拒绝（读 WAL）       **接受**（只读主库，过期）
+//	E 我们的库：主库无 meta，schema 全在 WAL   接受（读 WAL）       **拒绝**（只读主库，过期）
+//
+// D 是危险方向：把"拒绝"读成"接受"。E 是它的镜像。两条都只在**有 -wal** 时出现，所以条件
+// 就是"没有伴生文件"——而不是"通常没有"。
+//
+// 耗时（同一次测量）：mode=rw 13.7 ms、mode=ro&immutable=1 2.5 ms、mode=ro 8.9 ms、
+// **复制整库 464 ms**。所以快路把常见情形从 464 ms 降到 2.5 ms，而这笔省下来的钱由上面的
+// 两次判决守着。
+func ProbeSchemaWithoutWriting(dbPath string) error {
+	present, err := sidecars(dbPath)
+	if err != nil || len(present) > 0 {
+		// 不确定，或者已知有伴生文件：走向慢而确定的那一边。
+		reportProbeRoute("copy")
+		return ProbeSchemaOnCopy(dbPath)
+	}
+
+	fastErr := requireSchemaImmutable(dbPath)
+	reportProbeRoute("immutable")
+	if probeAfterRead != nil {
+		probeAfterRead()
+	}
+	after, err := sidecars(dbPath)
+	if err != nil || len(after) > 0 {
+		// 快路读过之后才冒出来的伴生文件：那次判决作废，重来一次（这次在副本上）。
+		// 同一个库因此在同一条命令里被探测两次——刻意如此，见上面"判决要做两次"。
+		reportProbeRoute("copy after an immutable read")
+		return ProbeSchemaOnCopy(dbPath)
+	}
+	return fastErr
+}
+
+// sidecars 报告 <db> 旁边存在哪些伴生文件。任何 stat 错误都返回它，由调用方当作"不确定"
+// 处理（走向复制，而不是快路）。
+func sidecars(dbPath string) ([]string, error) {
+	var present []string
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		p := dbPath + suffix
+		switch _, err := os.Stat(p); {
+		case err == nil:
+			present = append(present, p)
+		case os.IsNotExist(err):
+		default:
+			return present, fmt.Errorf("stat %s: %w", p, err)
+		}
+	}
+	return present, nil
+}
+
+// 两个只在测试里赋值的钩子；生产路径上它们是 nil，代价是两次 nil 判断。
+var (
+	// probeAfterRead 在 immutable 读完、第二次 stat 之前调用一次：测试用它在那段窗口里
+	// 制造"有人在写"，从而逼出"判决作废、重来一次"。
+	probeAfterRead func()
+	// probeRoute 记录这次探测实际走过的路（"immutable" / "copy" /
+	// "copy after an immutable read"）：测试用它断言判决来自哪条路，而不只是断言判决本身。
+	probeRoute func(route string)
+)
+
+func reportProbeRoute(route string) {
+	if probeRoute != nil {
+		probeRoute(route)
+	}
+}
+
+// requireSchemaImmutable 是快路的探测本体：`mode=ro&immutable=1`。
+//
+// 它单独出现时**不安全**（有 -wal 时读到的是旧状态），只允许从 ProbeSchemaWithoutWriting
+// 的快路里调用，而且调用方必须在之后复查伴生文件。
+func requireSchemaImmutable(dbPath string) error {
+	dsn, err := fileURI(dbPath, "mode=ro&immutable=1")
+	if err != nil {
+		return err
+	}
+	db, err := open(dbPath, dsn)
+	if err != nil {
+		return fmt.Errorf("%w (run `vhk serve` once if this file is not ours)", err)
+	}
+	defer db.Close()
+	if err := requireSchema(db); err != nil {
+		return immutableNote(err, dbPath)
+	}
+	if err := requireRequestColumns(db); err != nil {
+		return immutableNote(err, dbPath)
+	}
+	return nil
+}
+
+// immutableNote 给快路的错误补一句"这条路做了什么"，并点名真实文件——只读不是"没打开"，
+// 说成"没打开"反而会误导：它被打开了，只是没有写。
+func immutableNote(err error, dbPath string) error {
+	return fmt.Errorf("%s (the schema check opened %s read-only with immutable=1: no locks, no journal "+
+		"or WAL recovery, no writes)", err, dbPath)
+}
+
 // ProbeSchemaOnCopy 与 RequireSchemaAt 回答同一个问题，但**保证不打开被探测的文件**：
 // 它先把 <db>（以及存在时的 -wal / -shm / -journal）复制进一个临时目录，在副本上跑同一个
 // 探测，然后删掉副本。原件从来没被这个进程打开过，所以"没有改动它"由构造保证，不靠参数挑选。
 //
-// # 为什么不用 mode=ro&immutable=1（实测过，被否决）
+// 它是 ProbeSchemaWithoutWriting 的**慢路**：有伴生文件时走这里，因为只有副本能同时做到
+// "读得到 WAL"与"不碰原件"。没有伴生文件时那条路径走 immutable 快路（测量与理由在
+// ProbeSchemaWithoutWriting 的注释里，包含 mode=rw / immutable / copy 的耗时）。
 //
-// 那条 DSN 确实**不改任何文件**，也确实几乎不花时间——但它会读**过期状态**，而且在两个方向上
-// 都会改判定。实测（48 MiB 证据库、pinned 驱动；形状与数字见下）：
+// 一条"只在没有伴生文件时才用 immutable"的规则为什么必须存在（实测，48 MiB 证据库、
+// pinned 驱动）：
 //
 //	形状                                    mode=rw（旧的）      mode=ro&immutable=1
 //	A 外来库，WAL，干净关闭                  不变，拒绝            不变，拒绝
@@ -194,15 +319,9 @@ func RequireSchemaAt(dbPath string) error {
 //	D 我们的库：主库 v1，-wal 里写着 version=0 拒绝（读到 0）      **接受**（只读到主库的 1）
 //	E 我们的库：主库还没有 meta，-wal 里有 schema 接受            **拒绝**（只读到主库）
 //
-// D 是唯一危险的方向：一次过期读把"拒绝"变成"接受"，而这个闸门存在的全部意义就是不接受
-// 一个我们读不懂的库。E 是它的镜像：一次崩溃（写者死在建库之后）会让 immutable 拒绝一个
-// `vhk serve` 明明能用的库。两个方向都说明：只要还有 -wal 没被 checkpoint，主库文件就不是
-// 全貌，而"只读主库"无法知道 WAL 里有什么。
-//
-// 代价（实测，同一个 48 MiB 库）：探测 mode=rw 13.7 ms、mode=ro&immutable=1 2.5 ms、
-// 复制整库 464 ms。所以这个复制是**为"不改动别人的库"付的钱**，不是疏忽；换掉它需要一种
-// 既能读到 WAL、又保证不写原件的构造（例如"只有确认没有 -wal/-shm/-journal 时才用
-// immutable，否则退回复制"——那需要单独评审，本轮不做）。
+// 只要还有 -wal 没被 checkpoint，主库文件就不是全貌，而"只读主库"无法知道 WAL 里有什么：
+// D 会把"拒绝"读成"接受"（这个闸门存在的全部意义就是不接受一个我们读不懂的库），E 会把一个
+// 健康的库读成"不是我们的"。
 //
 // 复制失败（磁盘满、权限、原件本身不可读）时**显式报错，不回退到探测原件**：回退会把
 // "没改过它"重新变成一句要看运气的话。
@@ -230,7 +349,8 @@ func ProbeSchemaOnCopy(dbPath string) error {
 			return fmt.Errorf("probe %s: stat %s: %w", dbPath, src, err)
 		}
 		if err := copyFile(src, probePath+suffix); err != nil {
-			return fmt.Errorf("probe %s: copying %s failed: %w", dbPath, src, err)
+			return fmt.Errorf("probe %s: copying %s failed: %w (refusing to open the original: a copy "+
+				"that is missing a sidecar is not the same database)", dbPath, src, err)
 		}
 	}
 	if err := RequireSchemaAt(probePath); err != nil {

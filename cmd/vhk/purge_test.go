@@ -731,8 +731,8 @@ func TestPurgeLeavesEveryForeignShapeUntouched(t *testing.T) {
 			if !strings.Contains(stderr, "refusing to touch") {
 				t.Fatalf("stderr must say the database was refused, got %q", stderr)
 			}
-			if !strings.Contains(stdout, "never opened the original file") {
-				t.Fatalf("stdout must say the original was never opened:\n%s", stdout)
+			if !strings.Contains(stdout, "not modified") || !strings.Contains(stdout, "nothing was written") {
+				t.Fatalf("stdout must say the database was not modified and that nothing was written:\n%s", stdout)
 			}
 			assertUnchanged(t, shape.name, before, snapshot(t, dbPath))
 
@@ -746,12 +746,13 @@ func TestPurgeLeavesEveryForeignShapeUntouched(t *testing.T) {
 	}
 }
 
-// TestPurgeRefusesWhenItCannotCopyTheDatabase 是 C-1 的失败路径：副本都做不出来时，必须
-// **显式报错**，不许回退到探测原件。
+// TestPurgeRefusesADatabaseItCannotProbe 是 C-1 的失败路径在 CLI 这一层的形状：探针读不动
+// 这个"库"时，purge 必须**显式拒绝**，不得回退到"打开原件写一写看看"。
 //
-// 夹具：<data>/vh.db 是一个目录。stat 成功、复制失败，正是"原件读不了"的形状。此时若代码
-// 回退到"直接打开原件探测"，它就会去 open 一个目录并以另一句话失败——两种结局必须分得开。
-func TestPurgeRefusesWhenItCannotCopyTheDatabase(t *testing.T) {
+// 夹具：<data>/vh.db 是一个目录。快路（immutable）与慢路（复制）都动不了它，两条都不许
+// 悄悄换成第三种做法。副本自身复制失败的**逐字**证据在 store 层：
+// TestProbeSchemaCopyFailureIsExplicitAndLeavesTheFileAlone。
+func TestPurgeRefusesADatabaseItCannotProbe(t *testing.T) {
 	dir := t.TempDir()
 	withDataDir(t, dir)
 	dbPath := filepath.Join(dir, "vh.db")
@@ -761,10 +762,10 @@ func TestPurgeRefusesWhenItCannotCopyTheDatabase(t *testing.T) {
 
 	code, stdout, stderr := runPurgeCLI(t, "--all", "--yes")
 	if code == 0 {
-		t.Fatalf("purge must fail when it cannot copy the database, got exit 0 (stdout %q)", stdout)
+		t.Fatalf("purge must fail when it cannot probe the database, got exit 0 (stdout %q)", stdout)
 	}
-	if !strings.Contains(stderr, "refusing to open the original") {
-		t.Fatalf("stderr must say it refused instead of probing the original, got %q", stderr)
+	if !strings.Contains(stderr, "refusing to touch") || !strings.Contains(stderr, dbPath) {
+		t.Fatalf("stderr must refuse and name the real database, got %q", stderr)
 	}
 	if _, err := os.Stat(dbPath); err != nil {
 		t.Fatalf("the refused path changed on disk: %v", err)
