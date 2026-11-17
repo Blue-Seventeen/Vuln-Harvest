@@ -159,6 +159,19 @@ func openWithoutPragmas(dbPath string) (*sql.DB, error) {
 	return open(dbPath, dbPath)
 }
 
+// OpenBare 是 openWithoutPragmas 的导出形态，给"只看不改"的**计划**路径用。
+//
+// `vhk purge` 没有 --yes 时只报计划：那个动作不该改被观察的对象。用 store.Open 会在连接建立
+// 时把 _journal_mode=WAL 写进文件头（对一个回滚日志模式的老库是一次持久变更），而计划阶段连
+// 删除都还没发生——一份"将要失去什么"的报告没有理由先改写那个文件。
+//
+// 它**不创建**库（调用方必须先确认文件存在），也不给自己加 busy_timeout：只读计数被占用时
+// 立刻报错，比等 5 秒再报错好。真正的清空仍然走 store.Open：secure_delete / auto_vacuum
+// 那套 PRAGMA 是删除契约的一部分，不能省。
+func OpenBare(dbPath string) (*sql.DB, error) {
+	return openWithoutPragmas(dbPath)
+}
+
 // rawLeftovers 列出 <data>/raw 下的直接条目。它不递归、不删除、不动任何东西。
 //
 // 这个目录 M1 还不创建（原始留档属于 C2/M2），所以通常不存在——不存在就是零残留，

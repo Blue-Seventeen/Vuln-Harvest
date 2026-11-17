@@ -46,6 +46,10 @@ const usageText = `usage:
                           --run and --all are mutually exclusive and exactly one is required.
                           Without --yes it only prints the plan (rows per table, file
                           sizes, resolved paths) and exits non-zero; it deletes nothing.
+                          A --run id that does not exist is an error: purge says so, deletes
+                          nothing and exits non-zero (a typo must not look like a successful
+                          purge to a script). A database this build does not recognise is
+                          refused before anything is opened for writing.
                           Stop 'vhk serve' first: a running server holds its session
                           run id in memory, so after a purge its next import fails on
                           the foreign key.
@@ -308,15 +312,33 @@ var dataDirFn = resolveDataDir
 const purgeStopServerNote = "note: stop 'vhk serve' before purging. A running server keeps its session run id in " +
 	"memory, and after a purge that id is gone, so its next import fails on the foreign key."
 
-// purgeBoundaryNote 说明这次清空**做到**了什么、**没有**承诺什么。
+// purgeBoundaryOutside 是每条清空路径都要说的那一半：本产品对数据目录之外的东西没有能力。
+const purgeBoundaryOutside = "What happens to copies outside that directory - volume shadow copies, " +
+	"the USN journal, antivirus quarantine, the pagefile, SSD wear levelling - is outside this " +
+	"program's control and is not claimed here."
+
+// purgeBoundaryDeleted 说明这次清空**做到**了什么、**没有**承诺什么（真的删了的路径）。
 //
 // 设计与全局约束都要求把边界写在输出里：本产品只负责自己库里的行与自己目录下的文件，
 // 对操作系统层面的副本（卷影、USN 日志、杀软隔离区、页面文件、SSD 磨损均衡）没有任何能力，
 // 因此不作任何承诺。措辞上刻意避开"彻底/不可恢复/无残留"——那些是做不到的承诺，
 // 写出来就是把风险转嫁给相信它的人。
-const purgeBoundaryNote = "boundary: this command deleted rows from the database above and reports files under the " +
-	"data dir. What happens to copies outside that directory - volume shadow copies, the USN journal, antivirus " +
-	"quarantine, the pagefile, SSD wear levelling - is outside this program's control and is not claimed here."
+const purgeBoundaryDeleted = "boundary: this command deleted the rows reported above from the database " +
+	"file, and reports files under the data dir. " + purgeBoundaryOutside
+
+// purgeBoundaryNothingDeleted 是**没有删除任何东西**的三条路径（计划、回滚、范围不存在）共用的边界。
+//
+// 它与上面那条必须分开。以前两条路径共用一句"this command deleted rows from the database above"，
+// 于是计划路径的输出是自相矛盾的两行：
+//
+//	no rows were deleted: this is the plan, and an irreversible command needs --yes.
+//	boundary: this command deleted rows from the database above …
+//
+// 那段输出是操作者事后唯一的凭据（这个代码库自己这么说），而它在同一个屏幕里既说"没删"又说
+// "删了"。措辞必须跟着实际发生的事走：没删的那几条路径说的是"这一行数字描述的是库里现在
+// 有什么"，而不是"我删了什么"。
+const purgeBoundaryNothingDeleted = "boundary: this command deleted no rows and no files: the numbers " +
+	"above describe what the database holds right now. " + purgeBoundaryOutside
 
 // purgeScope 是这次清空的范围：整库，还是单个 run。
 type purgeScope struct {
@@ -413,10 +435,21 @@ func runPurge(args []string, stdout, stderr io.Writer) int {
 // purgeDataDir 是 purge 的序列本身。退出码约定：
 //
 //	0  删了，而且两道核对（行数、字节数）都对得上，压缩也做成了
-//	1  拒绝执行（没有 -yes）、库不存在、出错，或者核对/压缩没通过
+//	1  拒绝执行（没有 -yes）、库不存在、库不是我们的、范围不存在、出错，或者核对/压缩没通过
 //	2  用法错误（由 runPurge 返回，不会走到这里）
 //
 // 核对没通过也返回 1：报告照实打印，但退出码要能让脚本知道"这次清理没有得到确认"。
+//
+// 顺序是承重的，而且是这次修复的重点：**先探测、再打开**。
+//  1. stat：库不存在就直接拒绝（Open 会创建它，而 purge 不该在磁盘上留下空库）；
+//  2. RequireSchemaAt：一条**无 PRAGMA、mode=rw** 的连接，只读 schema_version 与列集合。
+//     它在任何 store.Open 之前回答"这个库是不是我们的"，所以一个别人的库在被拒绝时
+//     一个字节都没变。以前 purge 直接 store.Open（DSN 带 _journal_mode=WAL），于是一个
+//     回滚日志模式的外来库会被**改成 WAL 再被拒绝**——`vhk mcp` 的同一个缺陷在 4bafe1f
+//     修过，purge 当时漏了（实测：sha256 变了、journal_mode 读成 wal）；
+//  3. FileSizes：尺寸必须在任何打开之前量，否则量到的是探针自己的脚印（-wal/-shm）；
+//  4. 打开：--yes 走 store.Open（删除需要 secure_delete 等 PRAGMA），计划路径走
+//     store.OpenBare（**不下发任何 PRAGMA**，所以不会改文件头）。
 func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.Writer) int {
 	dbPath := filepath.Join(dataDir, "vh.db")
 	rawDir := filepath.Join(dataDir, "raw")
@@ -433,6 +466,13 @@ func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.
 		fmt.Fprintf(stderr, "purge: %v\n", err)
 		return 1
 	}
+	// 我们是不是这个库的主人？这一问必须在任何会写文件头的打开之前回答。
+	if err := store.RequireSchemaAt(dbPath); err != nil {
+		fmt.Fprintf(stderr, "purge: refusing to touch %s: %v\n", dbPath, err)
+		fmt.Fprintln(stdout, "nothing was deleted: this database is not one this build can purge, "+
+			"and it was not modified (the probe uses a connection with no PRAGMAs).")
+		return 1
+	}
 	// 尺寸必须在**打开之前**量。store.Open 会给每条连接下发 _journal_mode=WAL：对回滚日志
 	// 模式的老库那是一次持久变更，而且打开本身会立刻建出 -wal/-shm（≈32 KiB）。
 	// "你将要毁掉的东西"这一栏里的数字必须是对象的状态，不能是探针自己的脚印——
@@ -442,7 +482,14 @@ func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.
 		fmt.Fprintf(stderr, "purge: %v\n", err)
 		return 1
 	}
-	db, err := store.Open(dbPath)
+	var db *sql.DB
+	if yes {
+		// 真正的清空要连接级 PRAGMA（secure_delete=ON 是删除契约的一部分）。
+		db, err = store.Open(dbPath)
+	} else {
+		// 计划路径不打开带 PRAGMA 的连接：一份"将要失去什么"的报告没有理由先改写那个文件。
+		db, err = store.OpenBare(dbPath)
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "purge: %v\n", err)
 		return 1
@@ -467,13 +514,37 @@ func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.
 	}
 	printPlan(stdout, before, sizes, dbPath, rawDir)
 
+	// 范围不存在是一种**错误的输入**，不是一次成功的空操作。
+	//
+	// 以前 `purge --run 999 --yes` 会打一句 "deletions: committed (irreversible)"、一个
+	// "freed bytes" 数字，然后 exit 0——一个脚本没法把它与一次真正的清空区分开。库层面
+	// 仍然是空操作（四张表各删 0 行，见 store.PurgeRun），变的是**呈现与退出码**：
+	// 说清不存在，并返回非零。计划路径同样要说，否则"计划里的 0"会被读成"范围是空的"。
+	if !scope.all {
+		exists, err := store.RunExists(db, scope.runID)
+		if err != nil {
+			db.Close()
+			fmt.Fprintf(stderr, "purge: %v\n", err)
+			return 1
+		}
+		if !exists {
+			closeErr := db.Close()
+			fmt.Fprintf(stdout, "no run with id %d exists in %s: nothing was deleted.\n", scope.runID, dbPath)
+			fmt.Fprintln(stdout, purgeBoundaryNothingDeleted)
+			if closeErr != nil {
+				fmt.Fprintf(stderr, "purge: close %s: %v\n", dbPath, closeErr)
+			}
+			return 1
+		}
+	}
+
 	if !yes {
 		// 没有 --yes：把"将要失去什么"全部打出来，然后什么都不删。
 		// 句柄也要在这里关掉：Windows 上留着句柄连数据目录都删不掉，
 		// 而"拒绝执行"本来就不该留下任何占用。
 		closeErr := db.Close()
 		fmt.Fprintln(stdout, "no rows were deleted: this is the plan, and an irreversible command needs --yes.")
-		fmt.Fprintln(stdout, purgeBoundaryNote)
+		fmt.Fprintln(stdout, purgeBoundaryNothingDeleted)
 		if closeErr != nil {
 			fmt.Fprintf(stderr, "purge: close %s: %v\n", dbPath, closeErr)
 		}
@@ -492,7 +563,7 @@ func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.
 		} else {
 			fmt.Fprintln(stderr, "purge: internal error: the purge reported success without a committed transaction")
 		}
-		fmt.Fprintln(stdout, purgeBoundaryNote)
+		fmt.Fprintln(stdout, purgeBoundaryNothingDeleted)
 		return 1
 	}
 	// 走到这里，行已经真的没了、且不可撤销。**不管后面出什么错，已提交的计数都必须打出来**：
@@ -514,13 +585,13 @@ func purgeDataDir(dataDir string, scope purgeScope, yes bool, stdout, stderr io.
 		for _, table := range sortedTables(insp.Rows) {
 			fmt.Fprintf(stdout, "  %-14s %d\n", table, insp.Rows[table])
 		}
-		fmt.Fprintln(stdout, purgeBoundaryNote)
+		fmt.Fprintln(stdout, purgeBoundaryDeleted)
 		return 1
 	}
 
 	rowsAgree := printReadBack(stdout, insp, total, rep.DeletedRows, dbPath, rawDir)
 	freedAgree := printFreedCrossCheck(stdout, rep, sizes, insp, purgeErr == nil)
-	fmt.Fprintln(stdout, purgeBoundaryNote)
+	fmt.Fprintln(stdout, purgeBoundaryDeleted)
 
 	if purgeErr != nil || closeErr != nil || !rowsAgree || !freedAgree || !rep.Compacted {
 		return 1
@@ -564,7 +635,16 @@ func printPurgeReport(w io.Writer, rep store.PurgeReport, before store.DBSizes, 
 		fmt.Fprintln(w, "compaction: ok (wal_checkpoint(TRUNCATE) + VACUUM + wal_checkpoint(TRUNCATE), outside any transaction)")
 		return
 	}
-	fmt.Fprintf(w, "compaction: FAILED, space was not reclaimed: %s\n", rep.CompactErr)
+	// 压缩失败**不是**"空间没回收"这么轻的一句话。实测的形状：另一个连接持着读快照时，
+	// 删除只存在于 WAL 里，主库文件里那串抓到的标记字符串还在（TestPurgeAllReportsCompactionFailure
+	// 走的就是这条路径）。此时说"行没了、只是空间没回收"，等于告诉操作者"数据已经不在了"——
+	// 而 spec §14 的删除契约要求的是"删除区域已被覆写"，这一条并没有做到。
+	// 所以这里说三件真事：行没了、字节可能还在文件里、这是一次失败的销毁（退出码非零）。
+	fmt.Fprintln(w, "compaction: FAILED - the deletions committed, but this is a FAILED destruction, not a completed one.")
+	fmt.Fprintf(w, "  the rows are gone from the database, but the captured bytes may still be present in the database file: %s\n",
+		rep.CompactErr)
+	fmt.Fprintln(w, "  an uncheckpointed WAL or pages this run could not reclaim still hold them, so the deletion "+
+		"contract (\"the deleted area has been overwritten\") is NOT met.")
 }
 
 // printReadBack 打印独立核对，并回报"自报数与重读结果是否一致"。

@@ -27,6 +27,13 @@ func (e guardError) Error() string { return e.reason }
 
 // guard 判定这个请求是不是"从本机界面上发的"。
 //
+//  0. request-target 必须是 origin-form（`/api/...`）。绝对形式（`GET http://host/path HTTP/1.1`）
+//     一律拒绝：Go 的 net/http 在 absolute-form 下会用 URI 里的 authority 覆盖 r.Host 并
+//     **丢弃 Host 头**，于是第 1 步校验的其实是攻击者自己写的那一段。实测（真实 socket）：
+//     `GET http://127.0.0.1:PORT/api/requests` 配 `Host: evil.example` → 200，而同一个请求
+//     用 origin-form 发就 403。一个本地浏览器或页面永远发不出 absolute-form，代理与本地进程
+//     才会——而这一层在 wave 3 的 HTTP 传输上还要继续承重，所以判据写在边界上，不写在某个
+//     handler 里。
 //  1. Host 必须是回环名字或地址。只绑回环端口不够：DNS rebinding 能让外部页面把
 //     evil.example 解析到 127.0.0.1 后当同源地址去读 /api/findings 里的证据；
 //     校验请求自带的 Host 才是这一层的实质，读请求同样要校验。
@@ -40,6 +47,13 @@ func (e guardError) Error() string { return e.reason }
 //     缺席不代表跨站：curl、脚本、以及不支持这个头的旧浏览器都不会发它，而它们本来就不受
 //     同源策略约束——这一层拦的是浏览器里的第三方页面，不是本机进程。
 func guard(r *http.Request) error {
+	if hasSchemePrefix(r.RequestURI) {
+		return guardError{http.StatusForbidden,
+			"absolute-form request targets are rejected: send an origin-form target such as " +
+				`GET /api/requests HTTP/1.1 with a Host header. Go takes r.Host from the URI and drops ` +
+				"the Host header for absolute-form, so the host check would validate the caller's own " +
+				"target instead of the header; only a proxy or a local process sends this form"}
+	}
 	if !loopbackHost(r.Host) {
 		return guardError{http.StatusForbidden, fmt.Sprintf(
 			"host %q is not a loopback host: this API only answers to 127.0.0.1, [::1] and localhost", r.Host)}
@@ -54,6 +68,31 @@ func guard(r *http.Request) error {
 			`content-type must be "application/json": form posts are rejected because this API grants no CORS`}
 	}
 	return nil
+}
+
+// hasSchemePrefix 报告一个 request-target 是否以 `scheme://` 开头（absolute-form）。
+//
+// 判据照 RFC 3986 的 scheme 写法（ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )），而不是找
+// "://" 或者第一个 ':'：origin-form 的路径里完全可能出现 `://`（`/redirect?to=https://x`
+// 是合法路径），把那种请求拒掉会误伤正常的取证数据。空 target、相对路径、`*` 都不算。
+func hasSchemePrefix(target string) bool {
+	i := strings.Index(target, "://")
+	if i <= 0 {
+		return false
+	}
+	scheme := target[:i]
+	for j := 0; j < len(scheme); j++ {
+		c := scheme[j]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+			// 字母在任何位置都合法。
+		case j > 0 && (c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.'):
+			// 数字与 + - . 只能出现在第一个字符之后。
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // allow 是每个 handler 的第一行：策略在 guard 里，这里只负责把拒绝写成响应。

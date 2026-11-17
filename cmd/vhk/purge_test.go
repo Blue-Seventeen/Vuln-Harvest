@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -129,6 +130,76 @@ func TestPurgeScopeFlagsAreExclusive(t *testing.T) {
 	// 用法错误之后数据必须原封不动。
 	if got := inspectRows(t, dir).Rows["request"]; got != 1 {
 		t.Fatalf("after usage errors request = %d, want 1", got)
+	}
+}
+
+// TestPurgeReportsAFailedCompactionAsAFailedDestruction 钉住 B3 的措辞。
+//
+// 实测的形状（另一个连接持着读快照）：删除只存在于 WAL 里，主库文件里那串抓到的标记字符串
+// 还在，而工具打印的是 "deletions: committed (irreversible)" 加一句"空间没回收"。那两句话
+// 加在一起会让操作者以为"数据已经不在了，只是磁盘没瘦"——而 spec §14 的删除契约要求
+// "删除区域已被覆写"，这一条并没有做到。
+//
+// 所以这条测试要的不是"输出了某个词"，而是**两种结局被说成两句不同的话**：
+// 压缩成功说"行没了、页已经还给文件系统"，压缩失败说"行没了，但字节可能还在文件里，
+// 这是一次失败的销毁"。退出码也必须非零。
+func TestPurgeReportsAFailedCompactionAsAFailedDestruction(t *testing.T) {
+	dir := t.TempDir()
+	withDataDir(t, dir)
+	seedCLIDB(t, dir, 2)
+
+	orig := purgeFn
+	purgeFn = func(db *sql.DB, scope purgeScope) (store.PurgeReport, error) {
+		rep, err := scope.purge(db)
+		if err != nil {
+			return rep, err
+		}
+		// 真实的并发读快照就是这样：删除提交了，checkpoint 却 busy。这里直接注入它的形状，
+		// store 层那条真实路径由 TestPurgeAllReportsCompactionFailure 守着。
+		rep.Compacted = false
+		rep.CompactErr = "wal checkpoint: database is busy (busy=1, log=4, checkpointed=0): " +
+			"another connection is using it, so the WAL was not truncated"
+		return rep, nil
+	}
+	t.Cleanup(func() { purgeFn = orig })
+
+	code, stdout, _ := runPurgeCLI(t, "--all", "--yes")
+	if code == 0 {
+		t.Fatalf("a failed compaction must exit non-zero (it is a failed destruction):\n%s", stdout)
+	}
+	for _, want := range []string{
+		"FAILED destruction",
+		"the rows are gone from the database, but the captured bytes may still be present in the database file",
+		`the deletion contract ("the deleted area has been overwritten") is NOT met`,
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("the failed-compaction wording is missing %q:\n%s", want, stdout)
+		}
+	}
+	// 它不能说成"行还在"（那是另一种谎），也不能把失败说成"只是空间没回收"。
+	if strings.Contains(stdout, "compaction: ok") {
+		t.Fatalf("a failed compaction was reported as ok:\n%s", stdout)
+	}
+	if !strings.Contains(stdout, "committed (irreversible)") {
+		t.Fatalf("the committed deletion counts must still be reported:\n%s", stdout)
+	}
+
+	// 反向对照：同一个命令在压缩做得成的时候，说的是另一句话。
+	purgeFn = orig
+	okDir := t.TempDir()
+	withDataDir(t, okDir)
+	seedCLIDB(t, okDir, 2)
+	code, okOut, _ := runPurgeCLI(t, "--all", "--yes")
+	if code != 0 {
+		t.Fatalf("purge --all --yes exit = %d (stdout %q)", code, okOut)
+	}
+	if !strings.Contains(okOut, "compaction: ok") {
+		t.Fatalf("a successful compaction must say so:\n%s", okOut)
+	}
+	for _, mustNot := range []string{"FAILED destruction", "may still be present in the database file"} {
+		if strings.Contains(okOut, mustNot) {
+			t.Fatalf("a successful purge carries the failure wording %q:\n%s", mustNot, okOut)
+		}
 	}
 }
 
@@ -387,12 +458,15 @@ func TestPurgeReportsNotCommittedWhenTheTransactionFails(t *testing.T) {
 	}
 }
 
-// TestPurgeVerificationFailsWhenSchemaVersionIsGone 把"meta 必须活下来"从测试约定变成
-// 运行期的核对项：库里的 meta 已经被清空时，全清之后的 read-back 必须判失败。
+// TestPurgeRefusesADatabaseWithoutSchemaVersion 钉住"meta 不许空"的更早一道闸门。
 //
-// 之前这一行只会打印 "(never purged)" 并照常 exit 0——最贵的一条约束（下次 serve 不能
-// 看到一个没有版本的库）只由测试守着，运行期假装没看见。
-func TestPurgeVerificationFailsWhenSchemaVersionIsGone(t *testing.T) {
+// 以前这条路径走的是清空后的独立核对（read-back 里 meta=0 → DISAGREEMENT）。现在它更早：
+// RequireSchemaAt 在任何 store.Open 之前就拒绝一个没有 schema_version 的库，于是四张数据表
+// 一行都没被碰过。这比事后发现好——事后发现时，删除已经提交、不可撤销了。
+//
+// read-back 那条分支本身仍然由 TestPurgeVerificationFailsWhenSchemaVersionDisappearsDuringThePurge
+// 守着（那是唯一还能让它发生的形状：核对之前有人把 meta 删了）。
+func TestPurgeRefusesADatabaseWithoutSchemaVersion(t *testing.T) {
 	dir := t.TempDir()
 	withDataDir(t, dir)
 	dbPath := seedCLIDB(t, dir, 1)
@@ -408,6 +482,53 @@ func TestPurgeVerificationFailsWhenSchemaVersionIsGone(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
+	before := fingerprint(t, dbPath)
+
+	code, stdout, stderr := runPurgeCLI(t, "--all", "--yes")
+	if code == 0 {
+		t.Fatalf("a database without schema_version must be refused (stdout %q)", stdout)
+	}
+	if !strings.Contains(stderr, "refusing to touch") {
+		t.Fatalf("the refusal must say it refused, got %q", stderr)
+	}
+	if !strings.Contains(stdout, "nothing was deleted") {
+		t.Fatalf("the output must say nothing was deleted:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "committed (irreversible)") {
+		t.Fatalf("a refused purge must not report a commit:\n%s", stdout)
+	}
+	// 拒绝一个库的同时不许改它。
+	if after := fingerprint(t, dbPath); after != before {
+		t.Fatalf("purge rewrote the database it refused: %s -> %s", before, after)
+	}
+	if insp := inspectRows(t, dir); insp.Rows["request"] != 1 {
+		t.Fatalf("the refused purge deleted rows: %+v", insp.Rows)
+	}
+}
+
+// TestPurgeVerificationFailsWhenSchemaVersionDisappearsDuringThePurge 走的是 read-back 那条分支：
+// 删除已提交，但紧接着 schema_version 不见了（注入：真实清空之后再删 meta，模拟"核对之前
+// 有人动过这个库"）。此时核对必须判失败并点名，而不是打一句 "(never purged)" 然后 exit 0。
+//
+// 最贵的一条约束（下次 serve 不能看到一个没有版本的库）不能只由测试守着。
+func TestPurgeVerificationFailsWhenSchemaVersionDisappearsDuringThePurge(t *testing.T) {
+	dir := t.TempDir()
+	withDataDir(t, dir)
+	seedCLIDB(t, dir, 1)
+
+	orig := purgeFn
+	purgeFn = func(db *sql.DB, scope purgeScope) (store.PurgeReport, error) {
+		rep, err := scope.purge(db)
+		if err != nil {
+			return rep, err
+		}
+		// 删除已经提交；在核对之前 meta 被清掉（这是注入，不是生产行为）。
+		if _, err := db.Exec(`DELETE FROM meta`); err != nil {
+			return rep, fmt.Errorf("inject deleting meta: %w", err)
+		}
+		return rep, nil
+	}
+	t.Cleanup(func() { purgeFn = orig })
 
 	code, stdout, _ := runPurgeCLI(t, "--all", "--yes")
 	if code == 0 {
@@ -421,28 +542,172 @@ func TestPurgeVerificationFailsWhenSchemaVersionIsGone(t *testing.T) {
 	}
 }
 
-// TestPurgeMissingRunIsANoOp 钉住一个刻意的决定：--run 指向不存在的 run 时，
-// 四张表都删 0 行、退出码 0（可重复执行优先于"手误保护"，因为计划已经先把 0 打给操作者看了）。
+// TestPurgeMissingRunIsRefused 钉住 B4：范围不存在是**错误的输入**，不是一次成功的空操作。
 //
-// 这不是"随便写写"的行为——它决定了一个 typo 是静默成功还是显式报错。钉住它，
-// 将来谁要改成 error，就必须先改这条测试，而不是悄悄改掉线上语义。
-func TestPurgeMissingRunIsANoOp(t *testing.T) {
+// 实测过的旧行为：`purge --run 999 --yes` → exit 0、`deletions: committed (irreversible)`、
+// 一个 "freed bytes" 数字，零行被删。一个脚本没法把它与一次真正的清空区分开——而这正是
+// "工具说了不真实的话"这一类缺陷里最危险的一种：它让自动化以为数据没了。
+//
+// 库层面的空操作行为**不变**（store.PurgeRun 仍然四张表各删 0 行且不报错，见
+// TestPurgeRunOfAMissingRunDeletesNothing）；变的是呈现与退出码。
+func TestPurgeMissingRunIsRefused(t *testing.T) {
 	dir := t.TempDir()
 	withDataDir(t, dir)
 	seedCLIDB(t, dir, 2)
 
-	code, stdout, stderr := runPurgeCLI(t, "--run", "999", "--yes")
-	if code != 0 {
-		t.Fatalf("purging a missing run is a documented no-op, exit = %d (stdout %q, stderr %q)", code, stdout, stderr)
-	}
-	assertLabelledCount(t, stdout, "request", 0)
-	assertLabelledCount(t, stdout, "run", 0)
-	if !strings.Contains(stdout, "committed (irreversible)") {
-		t.Fatalf("an empty purge still commits an (empty) transaction:\n%s", stdout)
+	for _, args := range [][]string{
+		{"--run", "999", "--yes"},
+		{"--run", "999"}, // 计划路径同样要说清"这个范围不存在"，否则 0 会被读成"范围是空的"
+	} {
+		code, stdout, _ := runPurgeCLI(t, args...)
+		if code == 0 {
+			t.Fatalf("%v: a missing run must exit non-zero, got 0 (stdout %q)", args, stdout)
+		}
+		if !strings.Contains(stdout, "no run with id 999 exists") {
+			t.Fatalf("%v: the output must say the run does not exist:\n%s", args, stdout)
+		}
+		if !strings.Contains(stdout, "nothing was deleted") {
+			t.Fatalf("%v: the output must say nothing was deleted:\n%s", args, stdout)
+		}
+		if strings.Contains(stdout, "committed (irreversible)") {
+			t.Fatalf("%v: a missing run must not produce a success-shaped report:\n%s", args, stdout)
+		}
+		if strings.Contains(stdout, "freed bytes") {
+			t.Fatalf("%v: a missing run has no freed-bytes figure:\n%s", args, stdout)
+		}
 	}
 	// 别的 run 一行不少。
 	insp := inspectRows(t, dir)
 	if insp.Rows["request"] != 2 || insp.Rows["run"] != 2 {
-		t.Fatalf("purging a missing run touched other runs: %+v", insp.Rows)
+		t.Fatalf("refusing a missing run touched other runs: %+v", insp.Rows)
+	}
+}
+
+// TestPurgeRefusesAForeignDatabaseWithoutTouchingIt 是 B1 的回归点，也是本轮最锋利的一条。
+//
+// purgeDataDir 以前在发现"这个库不是我们的"之前就调了 store.Open——而 Open 的 DSN 带
+// _journal_mode=WAL，那是文件头上的**持久变更**。实测：一个外来 journal_mode=delete 的库，
+// `purge --all`（连 --yes 都不给）就 exit 1，同时文件 sha256 变了、journal_mode 读成 wal。
+// 这与 4bafe1f 为 `vhk mcp` 修的是同一个缺陷，purge 当时漏了。
+//
+// 判据是文件指纹（尺寸 + sha256）与"没有留下 -wal/-shm"：一条"拒绝一个库"的路径不许留下
+// 任何字节的改动。
+func TestPurgeRefusesAForeignDatabaseWithoutTouchingIt(t *testing.T) {
+	dir := t.TempDir()
+	withDataDir(t, dir)
+	dbPath := filepath.Join(dir, "vh.db")
+
+	foreign, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	var mode string
+	if err := foreign.QueryRow(`PRAGMA journal_mode=DELETE`).Scan(&mode); err != nil {
+		foreign.Close()
+		t.Fatalf("switch to rollback journal: %v", err)
+	}
+	if _, err := foreign.Exec(`CREATE TABLE theirs(x)`); err != nil {
+		foreign.Close()
+		t.Fatalf("create a foreign table: %v", err)
+	}
+	if err := foreign.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if strings.EqualFold(mode, "wal") {
+		t.Fatalf("the fixture is not in rollback-journal mode (journal_mode=%q)", mode)
+	}
+	before := fingerprint(t, dbPath)
+
+	for _, args := range [][]string{{"--all"}, {"--all", "--yes"}, {"--run", "1", "--yes"}} {
+		code, stdout, stderr := runPurgeCLI(t, args...)
+		if code == 0 {
+			t.Fatalf("%v on a foreign database must fail, got exit 0 (stdout %q)", args, stdout)
+		}
+		if !strings.Contains(stderr, "refusing to touch") {
+			t.Fatalf("%v: stderr must say the database was refused, got %q", args, stderr)
+		}
+		if !strings.Contains(stdout, "not modified") {
+			t.Fatalf("%v: stdout must say the database was not modified:\n%s", args, stdout)
+		}
+		if after := fingerprint(t, dbPath); after != before {
+			t.Fatalf("%v rewrote the database it refused: %s -> %s", args, before, after)
+		}
+		for _, suffix := range []string{"-wal", "-shm"} {
+			if _, err := os.Stat(dbPath + suffix); !os.IsNotExist(err) {
+				t.Fatalf("%v left %s behind (stat error: %v)", args, dbPath+suffix, err)
+			}
+		}
+	}
+}
+
+// TestPurgeBoundaryNoteMatchesWhatHappened 钉住 B2：边界声明必须跟着**实际发生的事**走。
+//
+// 以前 purgeBoundaryNote 是一个常量，里面写着 "this command deleted rows from the database
+// above"，三条路径（计划、回滚、提交）都原样打印。实测的计划输出因此自相矛盾：
+//
+//	no rows were deleted: this is the plan, and an irreversible command needs --yes.
+//	boundary: this command deleted rows from the database above …
+//
+// 两行相邻、一句说没删、一句说删了，而这段输出是操作者事后唯一的凭据。
+func TestPurgeBoundaryNoteMatchesWhatHappened(t *testing.T) {
+	dir := t.TempDir()
+	withDataDir(t, dir)
+	seedCLIDB(t, dir, 2)
+
+	// 1) 计划路径：没删。
+	_, planOut, _ := runPurgeCLI(t, "--all")
+	if !strings.Contains(planOut, "deleted no rows and no files") {
+		t.Fatalf("the plan path must say it deleted nothing:\n%s", planOut)
+	}
+	if strings.Contains(planOut, "deleted the rows reported above") {
+		t.Fatalf("the plan path claims it deleted rows:\n%s", planOut)
+	}
+
+	// 2) 回滚路径：事务没提交，一行都没删。
+	dbPath := filepath.Join(dir, "vh.db")
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TRIGGER t9_block_run_delete BEFORE DELETE ON run
+		BEGIN SELECT RAISE(ABORT, 'injected: run delete blocked'); END`); err != nil {
+		db.Close()
+		t.Fatalf("create trigger: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	_, rollbackOut, _ := runPurgeCLI(t, "--all", "--yes")
+	if !strings.Contains(rollbackOut, "NOT committed") {
+		t.Fatalf("fixture: the purge should have rolled back:\n%s", rollbackOut)
+	}
+	if !strings.Contains(rollbackOut, "deleted no rows and no files") {
+		t.Fatalf("the rolled-back path must say it deleted nothing:\n%s", rollbackOut)
+	}
+	if strings.Contains(rollbackOut, "deleted the rows reported above") {
+		t.Fatalf("the rolled-back path claims it deleted rows:\n%s", rollbackOut)
+	}
+
+	// 3) 提交路径：删了。
+	clean, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if _, err := clean.Exec(`DROP TRIGGER t9_block_run_delete`); err != nil {
+		clean.Close()
+		t.Fatalf("drop trigger: %v", err)
+	}
+	if err := clean.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	code, doneOut, _ := runPurgeCLI(t, "--all", "--yes")
+	if code != 0 {
+		t.Fatalf("purge --all --yes exit = %d (stdout %q)", code, doneOut)
+	}
+	if !strings.Contains(doneOut, "deleted the rows reported above") {
+		t.Fatalf("the committed path must say it deleted the rows:\n%s", doneOut)
+	}
+	if strings.Contains(doneOut, "deleted no rows and no files") {
+		t.Fatalf("the committed path claims it deleted nothing:\n%s", doneOut)
 	}
 }

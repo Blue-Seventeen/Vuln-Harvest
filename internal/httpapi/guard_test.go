@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -238,6 +239,82 @@ func TestJSONContentTypeWithCharsetIsAccepted(t *testing.T) {
 	}
 }
 
+// TestAbsoluteFormRequestTargetsAreRejected 是 B5 的回归点。
+//
+// 实测的旁路（真实 socket）：`GET http://127.0.0.1:PORT/api/requests` 配 `Host: evil.example`
+// → **200**；同一个请求换成 origin-form → 403。原因是 Go 的 net/http 在 absolute-form 下用
+// URI 里的 authority 覆盖 r.Host 并丢弃 Host 头，于是"校验 Host"校验的是调用方自己写的那一段。
+// 一个浏览器页面发不出 absolute-form（它总是 origin-form），所以这个形状的来源只有代理或
+// 本地进程——而这两者恰恰是这一层要区分的东西。
+func TestAbsoluteFormRequestTargetsAreRejected(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	// 形状一：absolute-form + 回环 authority + 一个外站 Host 头。Host 头在 Go 里被丢弃，
+	// 所以修复前这一条会 200（正是实测的那次）。
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080/api/requests", nil)
+	req.Host = "127.0.0.1:18080" // net/http 就是这么填的：来自 URI，不是 Host 头
+	req.Header.Set("Host", "evil.example")
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("absolute-form target -> %d, want 403 (the Host check cannot see the real Host header here); body = %s",
+			rec.Code, rec.Body.String())
+	}
+	if msg := errorMessage(t, rec); !strings.Contains(msg, "absolute-form") {
+		t.Fatalf("the refusal must name the form it rejected, got %q", msg)
+	}
+
+	// 形状二：absolute-form 指向一个外站 authority —— 修复前这里就已经是 403（Host 校验生效），
+	// 但理由不同；现在两条都走同一条判据。
+	for _, target := range []string{
+		"http://evil.example/api/requests",
+		"https://127.0.0.1:18080/api/report.md",
+	} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("absolute-form target %q -> %d, want 403; body = %s", target, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 反向对照：origin-form 必须照常工作（否则这条修复等于把整个界面关掉）。
+	if rec := send(t, srv, http.MethodGet, "/api/requests", testHost, "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("origin-form GET /api/requests -> %d, want 200; body = %s", rec.Code, rec.Body.String())
+	}
+	// 路径里含 "://" 的 origin-form 不是 absolute-form：它必须被接受，不能被这条判据误伤
+	// （`/redirect?to=https://x` 是一种完全正常的取证 URL）。
+	if rec := send(t, srv, http.MethodGet, "/?to=https://example.com", testHost, "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("origin-form target with an embedded scheme -> %d, want 200; body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestHasSchemePrefixMatchesOnlyAbsoluteForm 是上面那条判据的下限测试：一个永远返回 true
+// （或永远 false）的实现必须在这里红。
+func TestHasSchemePrefixMatchesOnlyAbsoluteForm(t *testing.T) {
+	cases := []struct {
+		target string
+		want   bool
+	}{
+		{"http://h/p", true},
+		{"https://h:8443/p?q=1", true},
+		{"ftp://h/p", true},
+		{"h2+c://h/p", true},
+		{"/api/requests", false},
+		{"/?to=https://example.com", false}, // origin-form，路径里带 ://
+		{"/a:b/c", false},
+		{"*", false},
+		{"", false},
+		{"1http://h/p", false}, // scheme 不能以数字开头
+		{":://h/p", false},
+	}
+	for _, c := range cases {
+		if got := hasSchemePrefix(c.target); got != c.want {
+			t.Errorf("hasSchemePrefix(%q) = %v, want %v", c.target, got, c.want)
+		}
+	}
+}
+
 // TestCrossSiteRequestsAreRejected 钉住 guard 的第三层：浏览器说这是跨站请求就拒绝。
 //
 // 被拦的具体形状是 <img src="http://127.0.0.1:PORT/api/report.md"> 与一次
@@ -297,9 +374,13 @@ func TestCrossSiteRequestsAreRejected(t *testing.T) {
 	}
 }
 
-// TestMuxSynthesizedResponsesAreGuarded ServeMux 自己合成的响应（301 补斜杠、301 路径清理、404、400）根本不进 handler，
-// 所以边界必须在外层：allowed(mux) 让它们同样先过 Host 校验。否则"该拦的都拦了"就退化成
-// 一张需要人工维护的清单，下一个新路由忘了写 allow 就是静默放行。
+// TestMuxSynthesizedResponsesAreGuarded ServeMux 自己合成的响应（301 补斜杠、301 路径清理、
+// 404、400）根本不进 handler，所以边界必须在外层：allowed(mux) 让它们同样先过 Host 校验。
+// 否则"该拦的都拦了"就退化成一张需要人工维护的清单，下一个新路由忘了写 allow 就是静默放行。
+//
+// 每一条都用 **origin-form** 的 request-target 构造（不再借 absolute-form 的绝对 URL 来
+// 触发补斜杠/清理）：absolute-form 现在被 guard 的 0 号判据直接拒绝，那样测到的是那条判据，
+// 而不是"mux 合成的响应在不在边界之内"。
 func TestMuxSynthesizedResponsesAreGuarded(t *testing.T) {
 	srv, _ := newTestServer(t)
 	cases := []struct {
@@ -308,13 +389,13 @@ func TestMuxSynthesizedResponsesAreGuarded(t *testing.T) {
 		target string
 	}{
 		{"trailing-slash redirect", http.MethodGet, "/static"},
-		{"repeated-slash redirect", http.MethodGet, "http://127.0.0.1:18080//api/requests"},
-		{"dot-segment redirect", http.MethodGet, "http://127.0.0.1:18080/api/./import"},
+		{"repeated-slash redirect", http.MethodGet, "//api/requests"},
+		{"dot-segment redirect", http.MethodGet, "/api/./import"},
 		{"options to the page", http.MethodOptions, "/"},
 		{"unregistered path", http.MethodGet, "/not-registered"},
 	}
 	for _, c := range cases {
-		rec := send(t, srv, c.method, c.target, "evil.example", "", "")
+		rec := rawTargetRequest(t, srv, c.method, c.target, "evil.example")
 		if rec.Code != http.StatusForbidden {
 			t.Errorf("%s (%s %s) with Host evil.example -> %d, want 403 (a mux-synthesized response must not escape the guard); body = %s",
 				c.name, c.method, c.target, rec.Code, rec.Body.String())
@@ -330,4 +411,29 @@ func TestMuxSynthesizedResponsesAreGuarded(t *testing.T) {
 	if rec := send(t, srv, http.MethodGet, "/", testHost, "", ""); rec.Code != http.StatusOK {
 		t.Fatalf("GET / with a loopback Host -> %d, want 200; body = %s", rec.Code, rec.Body.String())
 	}
+}
+
+// rawTargetRequest 按**线上形态**构造一个请求：RequestURI 是原样的 origin-form target，
+// URL 由 ParseRequestURI 解析。httptest.NewRequest 对相对 target 会走 URL 解析（"//x" 会被
+// 当成 scheme 相对地址），测不到 ServeMux 看到的那个形状。
+func rawTargetRequest(t *testing.T, srv *Server, method, target, host string) *httptest.ResponseRecorder {
+	t.Helper()
+	u, err := url.ParseRequestURI(target)
+	if err != nil {
+		t.Fatalf("ParseRequestURI(%q): %v", target, err)
+	}
+	req := &http.Request{
+		Method:     method,
+		URL:        u,
+		RequestURI: target,
+		Host:       host,
+		Proto:      "HTTP/1.1",
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+		Header:     http.Header{},
+		RemoteAddr: "127.0.0.1:12345",
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	return rec
 }

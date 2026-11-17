@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -51,7 +52,10 @@ func TestFileURIIsAuthorityFree(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			dsn := fileURI(c.path, "mode=rw")
+			dsn, err := fileURI(c.path, "mode=rw")
+			if err != nil {
+				t.Fatalf("fileURI(%q): %v", c.path, err)
+			}
 			u, err := url.Parse(dsn)
 			if err != nil {
 				t.Fatalf("the DSN %q is not parseable as a URI: %v", dsn, err)
@@ -116,6 +120,100 @@ func TestOpenExistingResolvesTheIntendedFile(t *testing.T) {
 				t.Fatalf("OpenExisting created %q (stat error: %v)", missing, err)
 			}
 		})
+	}
+}
+
+// TestOpenResolvesAPathWithAQuestionMark 钉住 B6：Open 的 DSN 也要走 fileURI。
+//
+// 以前 Open 拼的是 `路径 + "?" + PRAGMA 串`。SQLite 只在名字以 `file:` 开头时才按 URI 解析，
+// 但裸路径里的 `?` 仍然是查询串的起点，于是路径里带 `?` 的目录会把目标截断成**另一个文件**：
+// 实测 `…\acme?2026\vh.db` 被打开并迁移进了 `…\acme`。Open 的调用链是 `vhk serve`（建库/
+// 迁移）与 `vhk purge`（不可逆删除），静默换掉目标文件是这里最贵的缺陷。
+//
+// 两半判据，因为 `?` 在 Windows 上不是合法的目录名字符，没法真的建出那个目录：
+//   - 编码层：fileURI 必须把路径里的 `?` 转义掉，整条 DSN 里只有一个 `?`（即 query 的起点；
+//     路径里那个已经是 %3F）；
+//   - 行为层：对一个带 `?` 的路径调 Open，绝**不**许在截断之后的位置留下任何文件。
+//     修复前它会成功地建出 `…\acme`（一个数据库文件），修复后它只会报一个找不到目录的错误。
+func TestOpenResolvesAPathWithAQuestionMark(t *testing.T) {
+	base := t.TempDir()
+	dbPath := filepath.Join(base, "acme?2026", "vh.db")
+
+	dsn, err := fileURI(dbPath, pragmaParams)
+	if err != nil {
+		t.Fatalf("fileURI(%q): %v", dbPath, err)
+	}
+	if strings.Count(dsn, "?") != 1 {
+		t.Fatalf("DSN %q has more than one '?': the path's own '?' was not escaped", dsn)
+	}
+	if !strings.Contains(dsn, "acme%3F2026") {
+		t.Fatalf("DSN %q does not percent-escape the '?' in the path", dsn)
+	}
+	if !strings.HasSuffix(dsn, "?"+pragmaParams) {
+		t.Fatalf("DSN %q does not end with the query %q", dsn, pragmaParams)
+	}
+
+	if db, err := Open(dbPath); err == nil {
+		db.Close()
+		t.Fatalf("Open(%q) succeeded even though the directory does not exist", dbPath)
+	}
+	// 截断之后的那个文件（`…\acme`）一个字节都不该出现。
+	if _, err := os.Stat(filepath.Join(base, "acme")); !os.IsNotExist(err) {
+		t.Fatalf("Open created the truncated path %q (stat error: %v)", filepath.Join(base, "acme"), err)
+	}
+
+	// 正向对照：同一个库放进一个真实存在的目录（带空格与 `#`）时，Open 打开的确实是它。
+	realDir := filepath.Join(base, "build #3")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatalf("mkdir %q: %v", realDir, err)
+	}
+	realPath := filepath.Join(realDir, "vh.db")
+	db, err := Open(realPath)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", realPath, err)
+	}
+	if err := Migrate(db); err != nil {
+		db.Close()
+		t.Fatalf("migrate: %v", err)
+	}
+	var seq int
+	var name, resolved string
+	if err := db.QueryRow(`PRAGMA database_list`).Scan(&seq, &name, &resolved); err != nil {
+		db.Close()
+		t.Fatalf("PRAGMA database_list: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if !samePath(resolved, realPath) {
+		t.Fatalf("Open(%q) opened %q", realPath, resolved)
+	}
+}
+
+// TestFileURIRejectsRelativePaths 钉住 wave-1 留下的另一件事：fileURI 以前把相对路径当盘根
+// （`"vh.db"` → `file:///vh.db`）。从 CLI 今天走不到，但"静默换了目标文件"是这条工具链里
+// 最不该有的行为——所以它现在显式报错，并且一个文件都不创建。
+func TestFileURIRejectsRelativePaths(t *testing.T) {
+	for _, relative := range []string{"vh.db", `data\vh.db`, ".", ""} {
+		if _, err := fileURI(relative, "mode=rw"); err == nil {
+			t.Errorf("fileURI(%q) accepted a non-absolute path", relative)
+		} else if !strings.Contains(err.Error(), "absolute") {
+			t.Errorf("fileURI(%q): the error must say the path has to be absolute, got %v", relative, err)
+		}
+	}
+	// 两条打开路径都在碰磁盘之前就拒绝，而且不留文件。
+	const probe = "vh-relative-probe.db"
+	for name, open := range map[string]func(string) (*sql.DB, error){
+		"Open":         Open,
+		"OpenExisting": OpenExisting,
+	} {
+		if db, err := open(probe); err == nil {
+			db.Close()
+			t.Fatalf("%s(%q) opened a relative path", name, probe)
+		}
+		if _, err := os.Stat(probe); !os.IsNotExist(err) {
+			t.Fatalf("%s(%q) created a file (stat error: %v)", name, probe, err)
+		}
 	}
 }
 

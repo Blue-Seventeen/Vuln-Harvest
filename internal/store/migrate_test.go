@@ -168,7 +168,16 @@ func TestMigrateRefusesAnOldDatabaseWithoutTouchingIt(t *testing.T) {
 	if err == nil {
 		t.Fatal("Migrate accepted a database whose request table predates the current schema")
 	}
-	for _, want := range []string{"request.request_line is missing", "delete the data directory", "vhk serve"} {
+	if !strings.Contains(err.Error(), "predates schema v1") {
+		t.Errorf("the refusal %q must say the database predates schema v1", err)
+	}
+	// 消息必须点名一个**真的缺了**的列（pre-wave-1 的表没有 request_line 与 scheme_captured），
+	// 而不是点一个它其实有的列——那会让人去改错东西。
+	if !strings.Contains(err.Error(), "request.request_line is missing") &&
+		!strings.Contains(err.Error(), "request.scheme_captured is missing") {
+		t.Errorf("the refusal %q must name a column the old table actually lacks", err)
+	}
+	for _, want := range []string{"delete the data directory", "vhk serve"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal %q must mention %q", err, want)
 		}
