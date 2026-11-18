@@ -107,7 +107,7 @@ func TestHUDShellIsFixedAndPanelsScroll(t *testing.T) {
 			`id="chrome"`,
 			`id="rail"`,
 			`class="main"`,
-			`class="side"`,
+			`class="side`, // requests 页是 class="side detail-drawer"：窄屏抽屉仍是同一个 side 容器
 			`id="statusbar"`,
 		} {
 			if !strings.Contains(src, want) {

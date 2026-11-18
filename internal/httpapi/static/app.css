@@ -854,6 +854,33 @@ a {
   background: rgba(14, 10, 26, .6);
 }
 
+/* 窄屏详情抽屉的关闭按钮与遮罩：宽屏不存在（关闭按钮 display:none，遮罩 display:none）。 */
+.drawer-close {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
+  margin-left: 6px;
+  padding: 0;
+  border: 1px solid var(--line-2);
+  border-radius: 2px;
+  background: transparent;
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.drawer-close:hover {
+  border-color: var(--red);
+  color: var(--red);
+}
+
+.scrim { display: none; }
+
 .panel {
   border: 1px solid var(--line);
   border-radius: 2px;
@@ -1823,10 +1850,81 @@ textarea.input {
 @media (max-width: 1180px) {
   .body { grid-template-columns: 184px minmax(0, 1fr); }
   .side { display: none; }
+
+  /* 请求详情：窄屏不藏死，改成右侧抽屉；点「详情」才出现。 */
+  .side.detail-drawer {
+    display: flex;
+    position: fixed;
+    top: 46px;
+    right: 0;
+    bottom: 26px;
+    z-index: 60;
+    width: min(420px, 92vw);
+    padding: 12px;
+    border-left: 1px solid var(--line-2);
+    background: var(--panel);
+    box-shadow: -18px 0 40px rgba(0, 0, 0, .45);
+    overflow: hidden;
+    transform: translateX(100%);
+    visibility: hidden;
+    transition: transform .18s ease, visibility .18s ease;
+  }
+
+  .side.detail-drawer.open {
+    transform: none;
+    visibility: visible;
+  }
+
+  .side.detail-drawer > .panel {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .drawer-close { display: inline-flex; }
+
+  .scrim {
+    display: block;
+    position: fixed;
+    top: 46px;
+    right: 0;
+    bottom: 26px;
+    left: 0;
+    z-index: 55;
+    background: rgba(4, 3, 9, .62);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity .18s ease, visibility .18s ease;
+  }
+
+  .scrim.on {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+
+  /* 操作列钉在右边：表格横向滚动时「详情」也不会被切掉。 */
+  .req-grid th:last-child,
+  .req-grid td:last-child {
+    position: sticky;
+    right: 0;
+    z-index: 1;
+    background: var(--panel);
+    white-space: nowrap;
+  }
+
+  .req-grid thead th:last-child {
+    z-index: 3;
+    background: rgba(18, 13, 34, .98);
+  }
 }
 
 @media (max-width: 900px) {
   .body { grid-template-columns: 164px minmax(0, 1fr); }
   .hero { grid-template-columns: 200px minmax(0, 1fr); }
   .pick .k { display: none; }
+
+  /* 窄屏「最近」列整列隐藏：时间在抽屉的 detail-sub 里，不再挤成三行。 */
+  .req-grid th:nth-child(7),
+  .req-grid td:nth-child(7) { display: none; }
 }

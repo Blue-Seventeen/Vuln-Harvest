@@ -75,7 +75,7 @@
 </details>
 
 <div class="tablewrap fill">
-  <table class="grid">
+  <table class="grid req-grid">
     <thead>
       <tr>
         <th>ID</th><th>方法</th><th>主机</th><th>路径</th><th>状态</th><th>命中</th><th>最近</th><th>操作</th>
@@ -86,9 +86,9 @@
 </div>
 <p class="statusline" id="list-status">加载中…</p>
 </main>
-<aside class="side" aria-label="请求详情">
+<aside class="side detail-drawer" id="detail-drawer" aria-label="请求详情">
   <section class="panel fill corner" aria-label="请求详情">
-    <div class="h">请求详情<span class="r" id="detail-id">未选择</span></div>
+    <div class="h">请求详情<span class="r" id="detail-id">未选择</span><button class="drawer-close" id="drawer-close" type="button" aria-label="关闭详情">×</button></div>
     <div id="detail-head"></div>
     <div class="tabs" id="detail-tabs" role="tablist" aria-label="请求详情页签">
       <button class="tab" type="button" role="tab" aria-selected="true" data-tab="raw">原文</button>
@@ -107,6 +107,7 @@
 </div>
 <footer class="status" id="statusbar"></footer>
 </div>
+<div class="scrim" id="drawer-scrim" aria-hidden="true"></div>
 <script src="/static/app.js" defer></script>
 </body>
 </html>

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /* ============================================================================
-   scripts/ui-audit.mjs —— Vuln-Harvest 界面门禁（CDP 驱动真浏览器，1440×900）
+   scripts/ui-audit.mjs —— Vuln-Harvest 界面门禁（CDP 驱动真浏览器，1440×900 + 窄屏详情抽屉）
    ----------------------------------------------------------------------------
    跑法（推荐走同一目录下的包装脚本，它会先检查 node 在不在）：
 
@@ -481,6 +481,128 @@ async function main(argv) {
       await sleep(400); // 给过渡与布局一点收尾时间（不测动画，只是别在帧里量）
     };
 
+    /* 窄屏详情抽屉：≤1180 藏掉右栏之后，点「详情」必须真的出现一个抽屉，
+       遮罩/Esc 都能关，焦点回到触发行；1440 必须还是常驻右栏、无遮罩。
+       这条检查直接量 getBoundingClientRect().width 与 computed visibility，
+       不是看 CSS 里有没有那一行规则。 */
+    const runNarrowDrawer = async () => {
+      const widths = [
+        { width: 1024, height: 900 },
+        { width: 768, height: 900 },
+        { width: 960, height: 900 },
+        { width: 390, height: 844 }
+      ];
+      const results = [];
+      const violations = [];
+      for (const vp of widths) {
+        await cdp.send('Emulation.setDeviceMetricsOverride', {
+          width: vp.width, height: vp.height, deviceScaleFactor: 1, mobile: false
+        });
+        await cdp.send('Page.navigate', { url: base + '/requests' });
+        await settle();
+        const r = await cdp.evaluate(`(async () => {
+          const side = document.querySelector('.side.detail-drawer') || document.querySelector('.side');
+          const row = document.querySelector('tbody tr.is-clickable');
+          const btn = row && row.querySelector('button');
+          if (!side || !row || !btn) return { ok: false, reason: 'missing side/row/detail button' };
+          const before = {
+            width: side.getBoundingClientRect().width,
+            visibility: getComputedStyle(side).visibility,
+            display: getComputedStyle(side).display
+          };
+          btn.click();
+          await new Promise(r => setTimeout(r, 500));
+          const scrim = document.querySelector('#drawer-scrim');
+          const scs = scrim ? getComputedStyle(scrim) : null;
+          const close = document.querySelector('#drawer-close');
+          const after = {
+            width: side.getBoundingClientRect().width,
+            left: side.getBoundingClientRect().left,
+            right: side.getBoundingClientRect().right,
+            visibility: getComputedStyle(side).visibility,
+            display: getComputedStyle(side).display,
+            open: side.classList.contains('open'),
+            viewport: innerWidth,
+            scrimVisible: !!scrim && scs.display !== 'none' && scs.visibility !== 'hidden' && parseFloat(scs.opacity) > 0.5,
+            closeVisible: !!close && getComputedStyle(close).display !== 'none'
+          };
+          const scrimEl = document.querySelector('#drawer-scrim');
+          if (scrimEl) scrimEl.click();
+          await new Promise(r => setTimeout(r, 350));
+          const closedByScrim = !side.classList.contains('open') && getComputedStyle(side).visibility === 'hidden';
+          const focusByScrim = document.activeElement === btn || row.contains(document.activeElement);
+          btn.click();
+          await new Promise(r => setTimeout(r, 350));
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+          await new Promise(r => setTimeout(r, 350));
+          const closedByEsc = !side.classList.contains('open') && getComputedStyle(side).visibility === 'hidden';
+          const focusByEsc = document.activeElement === btn || row.contains(document.activeElement);
+          btn.click();
+          await new Promise(r => setTimeout(r, 350));
+          const closeEl = document.querySelector('#drawer-close');
+          if (closeEl) closeEl.click();
+          await new Promise(r => setTimeout(r, 350));
+          const closedByButton = !side.classList.contains('open') && getComputedStyle(side).visibility === 'hidden';
+          const focusByButton = document.activeElement === btn || row.contains(document.activeElement);
+          return { before, after, closedByScrim, focusByScrim, closedByEsc, focusByEsc, closedByButton, focusByButton };
+        })()`);
+        const want = Math.min(420, Math.floor(vp.width * 0.92));
+        const ok = !!r && !!r.after &&
+          r.after.width > 0 && r.after.visibility !== 'hidden' &&
+          r.after.open && r.after.scrimVisible && r.after.closeVisible &&
+          r.closedByScrim && r.focusByScrim && r.closedByEsc && r.focusByEsc &&
+          r.closedByButton && r.focusByButton &&
+          Math.abs(r.after.width - want) <= 2;
+        results.push({ viewportWidth: vp.width, height: vp.height, want, ok, ...r });
+        if (!ok) {
+          violations.push({
+            type: 'narrow-drawer',
+            page: 'requests',
+            state: 'narrow-' + vp.width,
+            selector: '.side.detail-drawer',
+            text: JSON.stringify(r)
+          });
+        }
+      }
+
+      // 1440：必须回到常驻右栏、无遮罩、无关闭按钮
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: VIEWPORT.width, height: VIEWPORT.height, deviceScaleFactor: 1, mobile: false
+      });
+      await cdp.send('Page.navigate', { url: base + '/requests' });
+      await settle();
+      const wide = await cdp.evaluate(`(() => {
+        const side = document.querySelector('.side.detail-drawer') || document.querySelector('.side');
+        const scrim = document.querySelector('#drawer-scrim');
+        const close = document.querySelector('#drawer-close');
+        if (!side) return { ok: false, reason: 'missing side' };
+        const cs = getComputedStyle(side);
+        const scs = scrim ? getComputedStyle(scrim) : null;
+        return {
+          width: side.getBoundingClientRect().width,
+          visibility: cs.visibility,
+          position: cs.position,
+          display: cs.display,
+          open: side.classList.contains('open'),
+          scrimVisible: !!scrim && scs.display !== 'none' && scs.visibility !== 'hidden' && parseFloat(scs.opacity) > 0.5,
+          closeVisible: !!close && getComputedStyle(close).display !== 'none'
+        };
+      })()`);
+      const wideOk = !!wide && wide.width > 0 && wide.visibility !== 'hidden' &&
+        wide.position !== 'fixed' && !wide.open && !wide.scrimVisible && !wide.closeVisible;
+      results.push({ viewportWidth: VIEWPORT.width, height: VIEWPORT.height, wide: true, ok: wideOk, ...wide });
+      if (!wideOk) {
+        violations.push({
+          type: 'narrow-drawer',
+          page: 'requests',
+          state: 'wide-1440',
+          selector: '.side',
+          text: JSON.stringify(wide)
+        });
+      }
+      return { results, violations };
+    };
+
     const results = [];
     for (const page of PAGES) {
       const states = page.states || [{ name: 'default', actions: [] }];
@@ -520,14 +642,21 @@ async function main(argv) {
     });
     await cdp.send('Emulation.setEmulatedMedia', { features: [] });
 
+    /* ---- 5.5 窄屏详情抽屉：1024 / 768 / 960 / 390 打开与关闭，1440 常驻 ---- */
+    const narrow = await runNarrowDrawer();
+
     /* ---- 6. 汇总 ---- */
-    const byType = { contrast: 0, clipping: 0, alignment: 0, 'horizontal-scroll': 0, 'reduced-motion': 0, 'font-size': 0 };
+    const byType = { contrast: 0, clipping: 0, alignment: 0, 'horizontal-scroll': 0, 'reduced-motion': 0, 'font-size': 0, 'narrow-drawer': 0 };
     const allViolations = [];
     for (const r of results) {
       for (const v of r.violations) {
         byType[v.type] = (byType[v.type] || 0) + 1;
         allViolations.push({ page: r.page, state: r.state, ...v });
       }
+    }
+    for (const v of narrow.violations) {
+      byType[v.type] = (byType[v.type] || 0) + 1;
+      allViolations.push(v);
     }
     const motionViolations = [];
     if (reduceResult) {
@@ -568,9 +697,11 @@ async function main(argv) {
         alignment: 'main content edge, headings, panels, tables and section heads share one left x (±0.5px); left/right margins equal',
         horizontalScroll: 'documentElement.scrollWidth ≤ innerWidth',
         reducedMotion: 'a prefers-reduced-motion media query exists AND stops every animation/transition when emulated',
-        fontSize: 'no text below ' + THRESHOLDS.minFontSize + 'px'
+        fontSize: 'no text below ' + THRESHOLDS.minFontSize + 'px',
+        narrowDrawer: 'requests at 1024/768/960/390: detail opens as a right drawer (width>0, visibility visible), backdrop, Escape and the close button all close it, focus returns to the trigger; at 1440 the side stays a persistent panel with no scrim or close button'
       },
       pages: results,
+      narrowDrawer: narrow.results,
       reducedMotionPass: reduceResult ? reduceResult.reducedMotion : null,
       violations: allViolations,
       diagnostics: {
@@ -592,6 +723,7 @@ async function main(argv) {
         results.reduce((n, r) => n + r.checkedTextElements, 0) + ' text nodes measured');
       log('[ui-audit] violations: ' + allViolations.length + '  ' +
         Object.entries(byType).filter(([, n]) => n > 0).map(([k, n]) => k + '=' + n).join(' ') || '(none)');
+      log('[ui-audit] narrow drawer: ' + narrow.results.map((r) => (r.viewportWidth + 'px=' + (r.ok ? 'ok' : 'FAIL'))).join(' '));
       for (const v of allViolations.slice(0, 30)) {
         log('  - [' + v.type + '] ' + v.page + '/' + v.state + ' ' + v.selector +
           (v.ratio !== undefined ? ' ratio=' + v.ratio + ' (need ' + v.need + ')' : '') +

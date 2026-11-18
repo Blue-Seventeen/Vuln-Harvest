@@ -1328,6 +1328,55 @@ async function bootRequests() {
   let selectedId = 0;
   let host = queryParam('host');
 
+  // 窄屏详情是右侧抽屉：≤1180 时 `.side.detail-drawer` 用 fixed + transform 藏/现，
+  // 遮罩/关闭按钮/Esc 都能关；≥1181 时这些规则不生效，右栏仍是常驻面板。
+  const drawer = $('detail-drawer');
+  const scrim = $('drawer-scrim');
+  const closeBtn = $('drawer-close');
+  const narrowQuery = (typeof window !== 'undefined' && typeof window.matchMedia === 'function')
+    ? window.matchMedia('(max-width: 1180px)')
+    : null;
+  let lastDetailTrigger = null;
+
+  function isNarrow() {
+    if (narrowQuery) return narrowQuery.matches;
+    if (typeof window !== 'undefined' && typeof window.innerWidth === 'number') return window.innerWidth <= 1180;
+    return false;
+  }
+
+  function openDrawer(trigger) {
+    lastDetailTrigger = trigger || null;
+    if (!isNarrow() || !drawer) return;
+    drawer.classList.add('open');
+    if (scrim) scrim.classList.add('on');
+    // 打开后把焦点送进抽屉，键盘用户下一次 Tab 从关闭按钮开始。
+    if (closeBtn) closeBtn.focus();
+  }
+
+  function closeDrawer() {
+    if (!drawer) return;
+    drawer.classList.remove('open');
+    if (scrim) scrim.classList.remove('on');
+    // 关闭后焦点回到触发的那一行/那个「详情」按钮，键盘不会掉到 body。
+    const back = lastDetailTrigger;
+    lastDetailTrigger = null;
+    if (back && typeof back.focus === 'function') back.focus();
+  }
+
+  if (closeBtn) closeBtn.addEventListener('click', closeDrawer);
+  if (scrim) scrim.addEventListener('click', closeDrawer);
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && drawer && drawer.classList.contains('open')) {
+      ev.preventDefault();
+      closeDrawer();
+    }
+  });
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', () => {
+      if (!isNarrow() && drawer && drawer.classList.contains('open')) closeDrawer();
+    });
+  }
+
   for (const btn of document.querySelectorAll('#detail-tabs .tab')) {
     btn.addEventListener('click', () => selectTab(btn.getAttribute('data-tab')));
   }
@@ -1490,8 +1539,9 @@ async function bootRequests() {
     renderDetail(req, data.findings);
   }
 
-  async function openDetail(id) {
+  async function openDetail(id, trigger) {
     selectedId = Number(id) || 0;
+    openDrawer(trigger || null);
     for (const tr of rows.querySelectorAll('tr')) {
       if (tr.getAttribute('data-id') === String(selectedId)) tr.classList.add('is-selected');
       else tr.classList.remove('is-selected');
@@ -1548,6 +1598,7 @@ async function bootRequests() {
     for (const it of shown) {
       const tr = el('tr', 'is-clickable' + (it.id === selectedId ? ' is-selected' : ''));
       tr.setAttribute('data-id', String(it.id));
+      tr.tabIndex = -1; // 抽屉关闭后可以把焦点还回这一行
       tr.appendChild(el('td', 'num', it.id));
       tr.appendChild(el('td', 'mono-cell', it.method));
       // 主机可以省略，但必须带 title；路径是证据的一部分，完整显示，表格宁可横向滚动。
@@ -1569,17 +1620,18 @@ async function bootRequests() {
       statusCell.appendChild(statusNode);
       tr.appendChild(statusCell);
       tr.appendChild(el('td', 'num', it.hits));
-      tr.appendChild(el('td', 'mono-cell', it.last_seen_text));
+      // 窄屏会整列隐藏「最近」；宽屏也让它单行，避免 2026- / 11-17 / 17:22 折成三行。
+      tr.appendChild(el('td', 'mono-cell nowrap', it.last_seen_text));
       const actions = el('td');
       const detail = el('button', 'btn-link', '详情');
       detail.type = 'button';
       detail.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        openDetail(it.id);
+        openDetail(it.id, detail);
       });
       actions.appendChild(detail);
       tr.appendChild(actions);
-      tr.addEventListener('click', () => openDetail(it.id));
+      tr.addEventListener('click', () => openDetail(it.id, tr));
       rows.appendChild(tr);
     }
     setText('req-meta', 'BATCH-' + padRun(meta ? meta.run_id : 0) + ' · ' + (meta ? meta.total : all.length) + ' REQUESTS');
