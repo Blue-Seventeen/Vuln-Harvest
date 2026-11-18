@@ -95,6 +95,12 @@ const PROJECT_ID = (function projectFromPath() {
   return m ? Number(m[1]) : 0;
 })();
 
+// projectsPage 判断当前是否项目管理页（/projects 或 /）。这一页的主区已经有一条汇总带，
+// 左栏底栏不再重复同一组库总数（见 appendRailFoot 的注释）。
+function projectsPage() {
+  return !inProject() && (here() === '/projects' || here() === '/');
+}
+
 function inProject() {
   return PROJECT_ID > 0;
 }
@@ -496,7 +502,7 @@ function fillRailFoot(nav) {
       setFootValue('rf-requests', '—', why, true);
       setFootValue('rf-findings', '—', why, true);
     }
-  } else {
+  } else if (!projectsPage()) {
     const items = nav.projects && !nav.projects.error && Array.isArray(nav.projects.items)
       ? nav.projects.items : null;
     if (items) {
@@ -710,24 +716,29 @@ function renderRail() {
 }
 
 // appendRailFoot 画左栏底部的钉住区。它先画 "—" 占位，真正的数字由 fillRailFoot 在
-// /api/projects 与 /api/meta 回来后填；两处用的是同一组 id。全局区与项目区的字段不同：
-// 全局是"库概况"（项目/请求/发现），项目内是"本项目"（批次/请求/发现）。
+// /api/projects 与 /api/meta 回来后填；两处用的是同一组 id。
+//
+// 全局页的"库概况"（项目/请求/发现）在项目管理页上**不画**：那一页的主区已经有汇总带，
+// 同一组数字出现两次正是用户报的重复。项目管理页的底栏只留工具就绪与运行时（schema /
+// 构建 / 数据目录）；其它全局页仍画库概况，项目内页画"本项目"。
 function appendRailFoot(rail) {
   const foot = el('div', 'rail-foot');
   foot.id = 'rail-foot';
-  foot.appendChild(el('div', 'rail-foot-h', inProject() ? '本项目' : '库概况'));
+  if (!projectsPage()) {
+    foot.appendChild(el('div', 'rail-foot-h', inProject() ? '本项目' : '库概况'));
 
-  const rows = inProject()
-    ? [['批次', 'rf-runs'], ['请求', 'rf-requests'], ['发现', 'rf-findings']]
-    : [['项目', 'rf-projects'], ['请求', 'rf-requests'], ['发现', 'rf-findings']];
-  for (const [label, id] of rows) {
-    const row = el('div', 'rf-row');
-    row.appendChild(el('span', 'k', label));
-    const v = el('span', 'v', '—');
-    v.id = id;
-    v.title = '加载中…';
-    row.appendChild(v);
-    foot.appendChild(row);
+    const rows = inProject()
+      ? [['批次', 'rf-runs'], ['请求', 'rf-requests'], ['发现', 'rf-findings']]
+      : [['项目', 'rf-projects'], ['请求', 'rf-requests'], ['发现', 'rf-findings']];
+    for (const [label, id] of rows) {
+      const row = el('div', 'rf-row');
+      row.appendChild(el('span', 'k', label));
+      const v = el('span', 'v', '—');
+      v.id = id;
+      v.title = '加载中…';
+      row.appendChild(v);
+      foot.appendChild(row);
+    }
   }
 
   const tools = el('div', 'rf-row is-wide');
@@ -2402,20 +2413,6 @@ async function bootProjects() {
     }
   }
 
-  // 右栏底部两行：运行时压缩为 schema / 表数 / 构建 + 数据目录。
-  function renderRuntime(meta) {
-    const note = $('runtime-note');
-    if (!note) return;
-    if (!meta || meta.error) {
-      note.textContent = '运行时读不到';
-      return;
-    }
-    const tables = metaTables(meta);
-    const schema = meta.schema_version ? 'v' + meta.schema_version : '—';
-    note.textContent = 'schema ' + schema + ' · 表 ' + (tables ? Object.keys(tables).length : '—')
-      + ' · 构建 ' + (meta.version || '—') + '\n数据目录 ' + (meta.data_dir || '—');
-  }
-
   async function load() {
     setStatus(status, '加载中…', false);
     let data;
@@ -2467,13 +2464,12 @@ async function bootProjects() {
         return;
       }
       form.reset();
-      setNote('已新建项目「' + created.name + '」（#' + created.id + '）。点卡片上的「进入」开始。', false);
+      setNote('已新建项目「' + created.name + '」（#' + created.id + '）。点表格里的「进入」开始。', false);
       await load();
     });
   }
 
   await load();
-  renderRuntime(await loadMeta());
 }
 
 // ---------------------------------------------------------------- 页面：插件管理

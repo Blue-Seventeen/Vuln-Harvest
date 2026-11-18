@@ -99,7 +99,7 @@ node scripts/ui-audit.mjs 2>$null | node -e "let s='';process.stdin.on('data',d=
 | `narrow-drawer` | 1024/768/960/390 下 `/p/{id}/requests` 点「详情」后抽屉 `width > 0` 且 `visibility != hidden`；遮罩、Esc、关闭按钮都能关；关闭后焦点回到触发行/按钮；1440 下 `.side` 不是 `fixed`、无遮罩、无关闭按钮 | 抽屉宽 = `min(420px, 92vw)`，容差 ±2px |
 | `nav-layer` | 全局页（4 页）的左栏里没有项目内六项，顶栏没有授权胶囊；项目页（6 页）的左栏里没有插件/模型/知识中心（页面名与功能名都查），顶栏有「← 项目管理」与一格授权读数 | 读的是真实 DOM 的 `textContent`，不是源码 |
 | `vertical-fill` | 2560×1528 与 1920×1080 下，每页的 `.rail` / `.main` / `.side` 里**最低的有边框/非页面底色面板**底边必须满足 `innerHeight - bottom ≤ 60`；`lastTextGap`（最后一处带文字元素的底边）同时输出，但只作报告，不硬断言 | 三列分别量，取最低面板的最大 gap；拉伸的包裹层不算面板；空页与数据页的 text gap 天然不同 |
-| `real-data` | 模型页中间栏是 `capability.Tools()` 的五个点分工具名、右边是 `model_config`/`model_audit` 的真实状态与 schema；KB/插件显示真实表与缺失表；项目页的汇总四格有真实数字、项目表格一行一项目（项目/最近活动/备注/进入）、右栏近期动态有真实活动行；404 与两个左栏底栏有真实计数、schema v2、构建版本、数据目录 | 工具名必须带点（`ingest.request`），写成下划线会红；0 行必须伴随「未建」，不能写成「0 条记录」 |
+| `real-data` | 模型页中间栏是 `capability.Tools()` 的五个点分工具名、右边是 `model_config`/`model_audit` 的真实状态与 schema；KB/插件显示真实表与缺失表；项目页的汇总四格有真实数字、项目表格一行一项目（项目/最近活动/备注/进入）、右栏近期动态有真实活动行、运行时只留在左栏底部（右栏不许有 `#runtime-note`，左栏也不许再出现 `#rf-projects/#rf-requests/#rf-findings` 这组库总数）；404 与两个左栏底栏有真实计数、schema v2、构建版本、数据目录 | 工具名必须带点（`ingest.request`），写成下划线会红；0 行必须伴随「未建」，不能写成「0 条记录」 |
 
 两条**刻意的豁免**（都是"量不了"，不是"不合格"）：
 

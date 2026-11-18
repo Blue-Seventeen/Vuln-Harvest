@@ -625,7 +625,7 @@ a {
 /* 大屏纵向填充：每页最后一个内容 section 吃掉剩余高度，短内容页不再只占顶部一条。
    1440×900 也生效，但只有空间富余时才会长高；内容超过一屏时按原样滚动。 */
 .main > section.page-fill {
-  flex: 1 0 auto;
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -1283,17 +1283,7 @@ a {
   color: var(--ink-2);
 }
 
-/* 右栏"近期动态"面板的底部：动态清单与两行运行时之间的一条细线。 */
-.side-sep {
-  margin: 10px 0 6px;
-  border-top: 1px solid var(--line);
-  padding-top: 8px;
-}
-
-#runtime-note {
-  white-space: pre-line;
-  word-break: break-all;
-}
+/* 右栏"近期动态"里每行右侧的请求数与时间，见 .task。运行时只留在左栏底部。 */
 
 /* ---------- 通用表格 ---------- */
 .grid {
@@ -1721,6 +1711,7 @@ textarea.input {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px 10px;
+  min-height: 46px;
   padding: 10px 11px;
   border: 1px solid var(--line);
   border-radius: 0;

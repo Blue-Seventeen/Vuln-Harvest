@@ -911,12 +911,16 @@ async function main(argv) {
           rowText: t('#project-rows'),
           headers: t('.proj-grid thead'),
           activity: t('#recent-activity'),
-          runtime: t('#runtime-note')
+          rail: { schema: t('#rf-schema'), version: t('#rf-version'), data: t('#rf-data'), tools: t('#rf-tools') },
+          dupCounts: ['#rf-projects', '#rf-requests', '#rf-findings'].filter((s) => document.querySelector(s)).length,
+          dupRuntime: document.querySelector('#runtime-note') ? 1 : 0
         };
       })()`);
       /* 项目列表是**表格**（一行一项目），所以「最近活动」是表头里的列名，不在 tbody 的
          行文本里——断言必须查表头。顺带把用户要求删掉的「授权」列也钉住：它一旦回来，
-         这条就红。 */
+         这条就红。运行时只在左栏底部（#rf-*）：右栏的 #runtime-note 与左栏的库概况
+         （#rf-projects/#rf-requests/#rf-findings）都不许出现在 /projects 上，否则同一组
+         数字/同一组运行时事实又出现两次。 */
       add('projects', !!(projects
         && projects.tiles.every((v) => /^\d+$/.test(v))
         && projects.rows >= 1
@@ -925,7 +929,11 @@ async function main(argv) {
         && /进入/.test(projects.rowText)
         && /20\d\d-/.test(projects.rowText)
         && /20\d\d-/.test(projects.activity)
-        && /v2/.test(projects.runtime)),
+        && /^v2$/.test(projects.rail.schema)
+        && projects.rail.version === '0.1.0-m1'
+        && projects.rail.data !== '' && projects.rail.data.indexOf('—') !== 0
+        && /MCP/.test(projects.rail.tools)
+        && projects.dupCounts === 0 && projects.dupRuntime === 0),
       projects || {});
 
       await visit('/no-such-page');
@@ -1177,7 +1185,7 @@ async function main(argv) {
         fontSize: 'no text below ' + THRESHOLDS.minFontSize + 'px',
         narrowDrawer: 'requests at 1024/768/960/390: detail opens as a right drawer (width>0, visibility visible), backdrop, Escape and the close button all close it, focus returns to the trigger; at 1440 the side stays a persistent panel with no scrim or close button',
         verticalFill: 'at 2560x1528 and 1920x1080, every page\'s rail, main and side: the lowest bordered/non-page-background panel ends within ' + THRESHOLDS.panelFillGap + 'px of the viewport bottom (hard); the last text-bearing element gap is reported as lastTextGap (not asserted: data pages and empty pages differ)',
-        realData: 'models shows the 5 capability.Tools() names (dotted protocol names) and the real model_config/model_audit state + schema; kb/plugins show their real tables and missing tables; projects shows the real summary tiles, one table row per project (name/#id, recent activity, notes, enter), the activity panel and runtime; 404 and both rail footers show real counts, schema v2, build version and the data dir',
+        realData: 'models shows the 5 capability.Tools() names (dotted protocol names) and the real model_config/model_audit state + schema; kb/plugins show their real tables and missing tables; projects shows the real summary tiles, one table row per project (name/#id, recent activity, notes, enter) and the activity panel, with runtime only in the left rail footer and no duplicate counts there; 404 and both rail footers show real counts, schema v2, build version and the data dir',
         navLayer: 'the rail of a global page (4 pages) contains none of the six project items and its top bar carries no authorization pill; the rail of a project page (6 pages) contains none of the global-only entries (plugin/model/kb, by page name or by feature name) and its top bar carries "← 项目管理" plus an authorization reading',
         projectIsolation: 'a second, empty project renders an empty request table (no clickable rows, the honest empty-state line) - the seeded project\'s requests must not appear there'
       },
