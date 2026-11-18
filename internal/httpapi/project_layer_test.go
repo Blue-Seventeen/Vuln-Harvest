@@ -409,15 +409,18 @@ func TestProjectPageRoutes(t *testing.T) {
 	}
 }
 
-// TestProjectsPageIsARealPage 钉住项目管理页的 DOM 形状：项目表格（一行一项目的容器）、
-// 新建表单的三个字段，以及一句诚实的空态引导。
+// TestProjectsPageIsARealPage 钉住项目管理页的 DOM 形状：Yakit 式抬头（标题 + 总数 + 搜索）、
+// 表格上方的新建按钮与内联表单、一行一项目的表格容器，以及一句诚实的空态引导。
 //
 // 它是**全局页**：所以它的静态 HTML 里没有项目内那六页的入口（左栏由 app.js 按层画，
 // 见 TestRailIsTwoLayered 与 ui-audit 的 nav-layer 检查）。
 func TestProjectsPageIsARealPage(t *testing.T) {
 	body := getPath(t, mustServer(t), "/projects").Body.String()
 	for _, want := range []string{
-		`id="project-rows"`, // 一行一项目的表格容器
+		`id="project-count"`,  // 抬头里的「共 N 个」
+		`id="project-search"`, // 抬头右侧的客户端搜索
+		`id="toggle-new"`,     // 表格上方的「＋ 新建项目」
+		`id="project-rows"`,   // 一行一项目的表格容器
 		`id="project-form"`,
 		`id="new-name"`,  // 名称（必填）
 		`id="new-until"`, // 授权到期日
@@ -427,6 +430,12 @@ func TestProjectsPageIsARealPage(t *testing.T) {
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("projects.html is missing %q", want)
+		}
+	}
+	// 用户明确要求删掉的「汇总」区块（四块 tile）不许偷偷回来：它在别的页面没有用途。
+	for _, banned := range []string{`id="sum-projects"`, `class="tiles`, "汇总"} {
+		if strings.Contains(body, banned) {
+			t.Errorf("projects.html still contains %q: the summary band was removed on purpose", banned)
 		}
 	}
 	// 空态那句话写在 app.js 里（它是渲染出来的），源码里必须存在且说得具体。

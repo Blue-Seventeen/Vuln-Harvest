@@ -757,15 +757,6 @@ a {
   gap: 10px;
 }
 
-/* 项目管理页的汇总带：四块横排，2560 下一起拉伸；窄屏落成 2×2。 */
-.sum-tiles {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-
-@media (max-width: 1100px) {
-  .sum-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-
 .tile {
   position: relative;
   display: flex;
@@ -1667,10 +1658,52 @@ textarea.input {
   color: var(--teal);
 }
 
-/* ---------- 项目管理：项目表格 + 新建表单 ----------
-   「项目」区是一行一项目的表格（用户要求：不用方框卡片）。列与全站表格同一套
-   样式（.grid / .tablewrap），授权读数不在这张表里——它只在项目内的顶栏胶囊与
-   「目标范围」页出现。空态是一行提示，不是一张占位卡。 */
+/* ---------- 项目管理：抬头 + 操作行 + 内联新建 + 项目表格 ----------
+   组织方式照 Yakit：抬头只放标题、总数与搜索；「＋ 新建项目」紧贴抬头下方，点开后在操作行
+   与表格之间展开表单；项目本身是一行一项目的表格。没有汇总区块——汇总带抄的就是表格里
+   已有的逐项目数字，用户说"有和没有差不多"。 */
+
+.proj-head .sec-h { min-height: 34px; }
+
+.proj-head .cnt {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: .04em;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.proj-head .input {
+  width: 210px;
+  margin-left: 4px;
+}
+
+.proj-ops {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+}
+
+.proj-ops .btn {
+  min-height: 28px;
+}
+
+.proj-grid th.sortable {
+  cursor: pointer;
+  user-select: none;
+}
+
+.proj-grid th.sortable:hover,
+.proj-grid th.sortable:focus-visible {
+  color: var(--teal);
+}
+
+.proj-grid th.sortable .ar {
+  margin-left: 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--teal);
+}
 
 .proj-name {
   display: inline-flex;
@@ -1696,9 +1729,9 @@ textarea.input {
   color: var(--ink-4);
 }
 
-/* 授权列删掉了：授权读数只在项目内的顶栏胶囊与「目标范围」页出现。
-   但备注列可能很短（大多没有备注），给它一个最小宽度，行不至于把"进入"挤到换行。 */
-.proj-grid td:nth-child(3) {
+/* 备注列可能很短（大多没有备注）：给它一个最小宽度，行不至于把「进入」挤到换行。
+   第 5 列是备注（1 项目 / 2 批次 / 3 请求 / 4 发现 / 5 备注 / 6 最近活动 / 7 操作）。 */
+.proj-grid td:nth-child(5) {
   min-width: 220px;
 }
 
@@ -1766,7 +1799,8 @@ textarea.input {
 @media (max-width: 1000px) {
   .boundary { grid-template-columns: 1fr; }
   .notfound-nav { grid-template-columns: 1fr; }
-  .sum-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .proj-head .sec-h { flex-wrap: wrap; }
+  .proj-head .input { width: 100%; margin-left: 0; }
   .proj-form .input { width: 100%; }
   .proj-form .btn { margin-left: 0; }
 }
@@ -1983,6 +2017,10 @@ textarea.input {
   padding: 26px 14px !important;
   text-align: center;
   white-space: normal;
+}
+
+.empty-cell.is-error {
+  color: var(--red);
 }
 
 .empty-title {

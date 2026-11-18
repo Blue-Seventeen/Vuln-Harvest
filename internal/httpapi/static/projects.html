@@ -14,54 +14,20 @@
 <main class="main">
 <h1 class="sr-only">项目管理</h1>
 
-<section>
-  <div class="sec-h"><span class="n">汇总</span><span class="l"></span></div>
-  <div class="tiles sum-tiles">
-    <div class="tile corner">
-      <div class="lb">项目</div>
-      <div class="n" id="sum-projects">—</div>
-      <div class="sub">个</div>
-    </div>
-    <div class="tile corner">
-      <div class="lb">批次</div>
-      <div class="n" id="sum-runs">—</div>
-      <div class="sub">个</div>
-    </div>
-    <div class="tile corner">
-      <div class="lb">请求</div>
-      <div class="n" id="sum-requests">—</div>
-      <div class="sub">条</div>
-    </div>
-    <div class="tile corner">
-      <div class="lb">发现</div>
-      <div class="n" id="sum-findings">—</div>
-      <div class="sub">条</div>
-    </div>
+<section class="proj-head">
+  <div class="sec-h">
+    <span class="n">项目管理</span>
+    <span class="cnt" id="project-count">共 — 个</span>
+    <span class="l"></span>
+    <input class="input" id="project-search" type="search" placeholder="请输入项目名称" autocomplete="off" aria-label="搜索项目">
   </div>
 </section>
 
-<section class="page-fill">
-  <div class="sec-h"><span class="n">项目</span><span class="l"></span></div>
-  <div class="tablewrap fill">
-    <table class="grid proj-grid">
-      <thead>
-        <tr>
-          <th>项目</th>
-          <th>最近活动</th>
-          <th>备注</th>
-          <th>操作</th>
-        </tr>
-      </thead>
-      <tbody id="project-rows">
-        <tr><td class="empty-cell" colspan="4">加载中…</td></tr>
-      </tbody>
-    </table>
-  </div>
-  <p class="statusline" id="list-status">加载中…</p>
+<section class="proj-ops">
+  <button class="btn btn-primary" id="toggle-new" type="button" aria-expanded="false" aria-controls="new-project">＋ 新建项目</button>
 </section>
 
-<section>
-  <div class="sec-h"><span class="n">新建项目</span><span class="l"></span><span class="r">名称必填</span></div>
+<section class="proj-new" id="new-project" hidden>
   <form class="proj-form" id="project-form">
     <label for="new-name">名称</label>
     <input class="input" id="new-name" name="name" type="text" maxlength="80" autocomplete="off" placeholder="例：客户 A · 生产环境">
@@ -71,7 +37,29 @@
     <input class="input" id="new-notes" name="notes" type="text" maxlength="200" autocomplete="off" placeholder="例：授权范围见合同附件 2">
     <button class="btn btn-primary" id="project-create" type="submit">新建项目</button>
   </form>
-  <p class="msg-note" id="create-note">新建后进入项目，左栏切换为项目内六页。</p>
+  <p class="msg-note" id="create-note">名称必填；授权到期日与备注可选。</p>
+</section>
+
+<section class="page-fill">
+  <div class="tablewrap fill">
+    <table class="grid proj-grid">
+      <thead>
+        <tr>
+          <th class="sortable" data-sort="name" tabindex="0">项目<span class="ar"></span></th>
+          <th class="sortable" data-sort="runs" tabindex="0">批次<span class="ar"></span></th>
+          <th class="sortable" data-sort="requests" tabindex="0">请求<span class="ar"></span></th>
+          <th class="sortable" data-sort="findings" tabindex="0">发现<span class="ar"></span></th>
+          <th class="sortable" data-sort="notes" tabindex="0">备注<span class="ar"></span></th>
+          <th class="sortable" data-sort="recent" tabindex="0" aria-sort="descending">最近活动<span class="ar">▼</span></th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody id="project-rows">
+        <tr><td class="empty-cell" colspan="7">加载中…</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="statusline" id="list-status">加载中…</p>
 </section>
 </main>
 <aside class="side" aria-label="上下文面板">

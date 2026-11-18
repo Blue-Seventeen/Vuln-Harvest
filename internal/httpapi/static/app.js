@@ -2307,13 +2307,24 @@ async function bootReport() {
 
 // ---------------------------------------------------------------- 页面：项目管理
 // 这是应用的首页（/ 302 到这里）。它是**全局页**：左栏四项、顶栏没有项目名与授权天数。
-// 页面结构是仪表盘：第一行四块汇总（项目/批次/请求/发现，数字只出现这一次）→ 一行一项目的
-// 表格（授权剩余 + 最近活动 + 备注，不再重复总数）→ 新建表单。右栏是近期动态（项目名/
-// 请求数/时间）加两行运行时。所有数字都来自 GET /api/projects 与 /api/meta，页面不自己算。
+// 页面结构照 Yakit：抬头（标题 + 共 N 个 + 搜索）→ 操作行（＋ 新建项目，展开内联表单）→
+// 一行一项目的表格（项目/批次/请求/发现/备注/最近活动/进入）。**不设汇总区块**——抬头抄
+// 一遍列表里已有的总数，就是"有和没有差不多"；这些逐项目数字只在表格行里出现一次。
+// 所有数据都来自 GET /api/projects，搜索与排序只在客户端做，不发新请求。
 async function bootProjects() {
   const status = $('list-status');
   const form = $('project-form');
   const note = $('create-note');
+  const rowsBox = $('project-rows');
+  const panel = $('new-project');
+  const toggle = $('toggle-new');
+  const search = $('project-search');
+
+  let items = [];
+  let query = '';
+  let sortKey = 'recent';
+  let sortDir = 'desc';
+  const collator = new Intl.Collator('zh-Hans', { numeric: true, sensitivity: 'base' });
 
   function setNote(text, isError) {
     if (!note) return;
@@ -2321,41 +2332,119 @@ async function bootProjects() {
     note.className = isError ? 'msg-note is-error' : 'msg-note';
   }
 
-  // renderList 把项目画成**一行一项目**的表格行（用户要求：不用方框卡片，也不放授权列）。
-  // 列：项目（名称+#编号）/ 最近活动 / 备注 / 操作。
-  // 批次、请求、发现的总数只在第一行汇总带出现一次，行里不再重复；授权读数只在
-  // 项目内的顶栏胶囊与「目标范围」页出现（那是它的唯一读位）。
-  function renderList(items) {
-    const rows = $('project-rows');
+  function showForm(open) {
+    if (!panel || !toggle) return;
+    panel.hidden = !open;
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) {
+      const name = $('new-name');
+      if (name) name.focus();
+    }
+  }
+
+  // sortedItems 是这一页唯一的过滤/排序点：名称或备注命中关键词即保留；缺省按最近活动
+  // 倒序，没有活动的项目永远排最后（"没有"不是"最旧"）。数字列按数值比较，不按字符串。
+  function sortedItems() {
+    const q = query.trim().toLowerCase();
+    const visible = items.filter((p) => {
+      if (!q) return true;
+      return (String(p.name || '') + ' ' + String(p.notes || '')).toLowerCase().indexOf(q) >= 0;
+    });
+    visible.sort((a, b) => {
+      if (sortKey === 'recent') {
+        const ae = !a.last_activity_text, be = !b.last_activity_text;
+        if (ae !== be) return ae ? 1 : -1;
+        const r = String(a.last_activity_text || '').localeCompare(String(b.last_activity_text || ''));
+        return sortDir === 'asc' ? r : -r;
+      }
+      if (sortKey === 'name' || sortKey === 'notes') {
+        const av = sortKey === 'name' ? a.name : a.notes;
+        const bv = sortKey === 'name' ? b.name : b.notes;
+        const r = collator.compare(String(av || ''), String(bv || ''));
+        return sortDir === 'asc' ? r : -r;
+      }
+      const field = { runs: 'run_count', requests: 'request_count', findings: 'finding_count' }[sortKey];
+      const r = (Number(a[field]) || 0) - (Number(b[field]) || 0);
+      return sortDir === 'asc' ? r : -r;
+    });
+    return visible;
+  }
+
+  function sortHeader() {
+    for (const th of document.querySelectorAll('.proj-grid th[data-sort]')) {
+      const on = th.dataset.sort === sortKey;
+      th.setAttribute('aria-sort', on ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none');
+      const ar = th.querySelector('.ar');
+      if (ar) ar.textContent = on ? (sortDir === 'asc' ? '▲' : '▼') : '';
+    }
+  }
+
+  // 数字 0 显示 "—"（既有规矩）：0 与"读不到"都不是一个可以拿去做判断的读数。
+  function countCell(value) {
+    const td = el('td', 'num');
+    if (value === null || value === undefined) {
+      td.textContent = '—';
+      td.title = '读不到';
+    } else if (value === 0) {
+      td.textContent = '—';
+      td.title = '0';
+    } else {
+      td.textContent = String(value);
+    }
+    return td;
+  }
+
+  // renderRows 把项目画成**一行一项目**的表格行：项目（名称+#编号）/ 批次 / 请求 / 发现 /
+  // 备注 / 最近活动 / 操作。批次、请求、发现是逐项目数字，只在行里出现一次。
+  function renderRows() {
+    if (!rowsBox) return;
     // 左栏那个计数与这一页是同一份数据：新建之后两边必须一起变，否则会出现"表格 2 行、
     // 左栏写 1"这种看起来像没保存成功的界面。
     setCount('projects', items.length);
-    if (!rows) return;
-    clear(rows);
+    setText('project-count', '共 ' + items.length + ' 个');
+    const visible = sortedItems();
+    sortHeader();
+    clear(rowsBox);
     if (items.length === 0) {
       const tr = el('tr');
-      const td = el('td', 'empty-cell', '还没有项目，在下方新建。');
-      td.colSpan = 4;
+      const td = el('td', 'empty-cell', '还没有项目，点上方「新建项目」开始。');
+      td.colSpan = 7;
       tr.appendChild(td);
-      rows.appendChild(tr);
-      return;
-    }
-    for (const p of items) {
+      rowsBox.appendChild(tr);
+    } else if (visible.length === 0) {
       const tr = el('tr');
-      tr.appendChild(projectCell(p));
-      tr.appendChild(el('td', 'mono-cell nowrap', p.last_activity_text || '—'));
-      const notesCell = el('td');
-      const notes = el('span', 'ellipsis', p.notes || '—');
-      notes.title = p.notes || '没有备注';
-      notesCell.appendChild(notes);
-      tr.appendChild(notesCell);
-      const act = el('td');
-      const enter = el('a', 'btn btn-primary', '进入');
-      enter.href = '/p/' + p.id + '/overview';
-      enter.title = '进入「' + p.name + '」的项目概览（地址是 /p/' + p.id + '/overview）';
-      act.appendChild(enter);
-      tr.appendChild(act);
-      rows.appendChild(tr);
+      const td = el('td', 'empty-cell', '没有匹配的项目。');
+      td.colSpan = 7;
+      tr.appendChild(td);
+      rowsBox.appendChild(tr);
+    } else {
+      for (const p of visible) {
+        const tr = el('tr');
+        tr.appendChild(projectCell(p));
+        tr.appendChild(countCell(p.run_count));
+        tr.appendChild(countCell(p.request_count));
+        tr.appendChild(countCell(p.finding_count));
+        const notesCell = el('td');
+        const notes = el('span', 'ellipsis', p.notes || '—');
+        notes.title = p.notes || '没有备注';
+        notesCell.appendChild(notes);
+        tr.appendChild(notesCell);
+        tr.appendChild(el('td', 'mono-cell nowrap', p.last_activity_text || '—'));
+        const act = el('td');
+        const enter = el('a', 'btn btn-primary', '进入');
+        enter.href = '/p/' + p.id + '/overview';
+        enter.title = '进入「' + p.name + '」的项目概览（地址是 /p/' + p.id + '/overview）';
+        act.appendChild(enter);
+        tr.appendChild(act);
+        rowsBox.appendChild(tr);
+      }
+    }
+    if (items.length === 0) {
+      setStatus(status, '库里一个项目都没有。', false);
+    } else if (query) {
+      setStatus(status, '匹配 ' + visible.length + ' / ' + items.length + ' 个项目。', false);
+    } else {
+      setStatus(status, '表头可排序；点行末「进入」打开项目概览。', false);
     }
   }
 
@@ -2369,20 +2458,6 @@ async function bootProjects() {
     wrap.appendChild(el('span', 'pid', '#' + p.id));
     td.appendChild(wrap);
     return td;
-  }
-
-  // 第一行汇总带：项目 / 批次 / 请求 / 发现，四个数只在这里出现一次。
-  function renderSummaryBand(items) {
-    let runs = 0, reqs = 0, finds = 0;
-    for (const p of items) {
-      runs += p.run_count || 0;
-      reqs += p.request_count || 0;
-      finds += p.finding_count || 0;
-    }
-    setText('sum-projects', items.length);
-    setText('sum-runs', runs);
-    setText('sum-requests', reqs);
-    setText('sum-findings', finds);
   }
 
   // 右栏"近期动态"：每个项目一行（项目名 + 请求数 + 最后活动时间）。全部来自
@@ -2419,24 +2494,65 @@ async function bootProjects() {
     try {
       data = await getJSON('/api/projects');
     } catch (err) {
-      clear(box);
-      const failed = el('div', 'notice is-error', '项目清单加载失败：' + err.message);
-      box.appendChild(failed);
+      items = [];
+      if (rowsBox) {
+        clear(rowsBox);
+        const tr = el('tr');
+        const td = el('td', 'empty-cell is-error', '项目清单加载失败：' + err.message);
+        td.colSpan = 7;
+        tr.appendChild(td);
+        rowsBox.appendChild(tr);
+      }
+      setText('project-count', '共 — 个');
       setStatus(status, '项目清单加载失败：' + err.message, true);
       return;
     }
     if (!Array.isArray(data.items)) {
-      clear(box);
-      box.appendChild(el('div', 'notice is-error', '项目清单加载失败：响应里没有 items 数组'));
+      items = [];
+      if (rowsBox) {
+        clear(rowsBox);
+        const tr = el('tr');
+        const td = el('td', 'empty-cell is-error', '项目清单加载失败：响应里没有 items 数组');
+        td.colSpan = 7;
+        tr.appendChild(td);
+        rowsBox.appendChild(tr);
+      }
+      setText('project-count', '共 — 个');
       setStatus(status, '项目清单加载失败：响应里没有 items 数组', true);
       return;
     }
-    renderList(data.items);
-    renderSummaryBand(data.items);
-    renderActivity(data.items);
-    setStatus(status, data.items.length === 0
-      ? '库里一个项目都没有。'
-      : '点「进入」打开项目概览；最近活动见右栏。', false);
+    items = data.items;
+    renderRows();
+    renderActivity(items);
+  }
+
+  if (toggle) {
+    toggle.addEventListener('click', () => showForm(!panel || panel.hidden));
+  }
+  if (search) {
+    search.addEventListener('input', () => {
+      query = search.value;
+      renderRows();
+    });
+  }
+  for (const th of document.querySelectorAll('.proj-grid th[data-sort]')) {
+    const select = () => {
+      const key = th.dataset.sort;
+      if (sortKey === key) {
+        sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+      } else {
+        sortKey = key;
+        sortDir = (key === 'name' || key === 'notes') ? 'asc' : 'desc';
+      }
+      renderRows();
+    };
+    th.addEventListener('click', select);
+    th.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        select();
+      }
+    });
   }
 
   if (form) {
@@ -2464,14 +2580,14 @@ async function bootProjects() {
         return;
       }
       form.reset();
-      setNote('已新建项目「' + created.name + '」（#' + created.id + '）。点表格里的「进入」开始。', false);
+      showForm(false);
       await load();
+      setStatus(status, '已新建项目「' + created.name + '」（#' + created.id + '）。', false);
     });
   }
 
   await load();
 }
-
 // ---------------------------------------------------------------- 页面：插件管理
 async function bootPlugins() {
   const box = $('analyzer-list');
