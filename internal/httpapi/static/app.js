@@ -64,6 +64,32 @@ const ICONS = {
   report: ['M8 2.5v6.9', 'M5.2 6.6 8 9.4l2.8-2.8', 'M2.5 12.6h11']
 };
 
+// 项目管理页顶部的四个操作块沿用 04 的 1.5px 直角线稿：新建=加号框、临时=闪电、
+// 文件夹=折角夹、导入=向下的箭头落进托盘。
+const ACTION_ICONS = {
+  new: ['M3 3h10v10H3z', 'M8 5.6v4.8', 'M5.6 8h4.8'],
+  temp: ['M8 2.4 13 8l-5 5.6L3 8z', 'M8 5.8v2.8', 'M7.4 9.6h1.2v1.2H7.4z'],
+  folder: ['M2.4 4.2h4.2L8 6h5.6v6.8H2.4z'],
+  import: ['M8 2.4v6.8', 'M5.4 6.6 8 9.2l2.6-2.6', 'M2.4 12.4h11.2v1.2H2.4z']
+};
+
+function actionIcon(name) {
+  const s = svg('svg', {
+    viewBox: '0 0 16 16',
+    width: '18',
+    height: '18',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.5',
+    'stroke-linecap': 'butt',
+    'stroke-linejoin': 'miter',
+    'aria-hidden': 'true',
+    focusable: 'false'
+  });
+  for (const d of (ACTION_ICONS[name] || [])) s.appendChild(svg('path', { d: d }));
+  return s;
+}
+
 function railIcon(name) {
   const wrap = el('span', 'ic');
   const s = svg('svg', {
@@ -343,10 +369,16 @@ async function getJSON(url) {
 
 // postJSON 同理：导入与分析都是写动作，失败必须显式。
 async function postJSON(url, payload) {
+  return writeJSON('POST', url, payload);
+}
+
+// writeJSON 是 PATCH / DELETE 的唯一实现：三个写方法共用同一套"失败显式化"。
+// 错误消息保留状态码与服务端原话（改名撞车是 409、确认名不对是 400）。
+async function writeJSON(method, url, payload) {
   let res;
   try {
     res = await fetch(url, {
-      method: 'POST',
+      method: method,
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload)
     });
@@ -363,6 +395,42 @@ async function postJSON(url, payload) {
     throw new Error(res.status + ' ' + ((data && data.error) ? data.error : '服务端返回的不是 JSON，没有给出原因'));
   }
   return data;
+}
+
+async function patchJSON(url, payload) {
+  return writeJSON('PATCH', url, payload);
+}
+
+async function deleteJSON(url, payload) {
+  return writeJSON('DELETE', url, payload);
+}
+
+// copyText 给"存储路径"的复制按钮用：优先 Clipboard API；不可用时退回临时 textarea。
+// 两条都失败就返回 false，按钮上写"复制失败"——不假装成功。
+async function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (err) {
+      // 落到下面的兜底
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-1000px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch (err) {
+    return false;
+  }
 }
 
 // ---------------------------------------------------------------- 共用数据
@@ -2307,43 +2375,76 @@ async function bootReport() {
 
 // ---------------------------------------------------------------- 页面：项目管理
 // 这是应用的首页（/ 302 到这里）。它是**全局页**：左栏四项、顶栏没有项目名与授权天数。
-// 页面结构照 Yakit：抬头（标题 + 共 N 个 + 搜索）→ 操作行（＋ 新建项目，展开内联表单）→
-// 一行一项目的表格（项目/批次/请求/发现/备注/最近活动/进入）。**不设汇总区块**——抬头抄
-// 一遍列表里已有的总数，就是"有和没有差不多"；这些逐项目数字只在表格行里出现一次。
-// 所有数据都来自 GET /api/projects，搜索与排序只在客户端做，不发新请求。
+// 页面照 Yakit 组织：抬头（标题 + 共 N 个 + 搜索）→ 四个操作块（只有「新建项目」可用，
+// 其余三个明确未实现）→ 可展开的内联新建表单 → 一行一项目的表格（项目 / 项目背景 /
+// 存储路径 / 占用大小 / 最近活动 / 编辑·删除·进入）。
+//
+// 每个项目是一个独立的 SQLite 文件：db_path 与 size_bytes 都是后端实测值，界面只负责
+// 格式化与展开/复制，不自己拼路径、不估算大小。编辑走 PATCH、删除走 DELETE（confirm 是
+// 项目名），两个动作都只改本地这一行，不整页刷新。
 async function bootProjects() {
   const status = $('list-status');
   const form = $('project-form');
   const note = $('create-note');
   const rowsBox = $('project-rows');
   const panel = $('new-project');
-  const toggle = $('toggle-new');
+  const actNew = $('act-new');
   const search = $('project-search');
 
   let items = [];
   let query = '';
-  let sortKey = 'recent';
   let sortDir = 'desc';
-  const collator = new Intl.Collator('zh-Hans', { numeric: true, sensitivity: 'base' });
+  let openRow = null; // { id, kind: 'edit' | 'delete' }
 
-  function setNote(text, isError) {
-    if (!note) return;
-    note.textContent = text;
-    note.className = isError ? 'msg-note is-error' : 'msg-note';
+  // 四个操作块的图标由同一套 04 线稿补上；未实现的块没有事件，disabled 的 click 也不会触发。
+  for (const btn of document.querySelectorAll('.act[data-icon]')) {
+    const box = btn.querySelector('.act-ic');
+    if (box) box.appendChild(actionIcon(btn.dataset.icon));
+  }
+
+  function setNote(node, text, isError) {
+    if (!node) return;
+    node.textContent = text;
+    node.className = isError ? 'msg-note is-error' : 'msg-note';
   }
 
   function showForm(open) {
-    if (!panel || !toggle) return;
+    if (!panel || !actNew) return;
     panel.hidden = !open;
-    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    actNew.setAttribute('aria-expanded', open ? 'true' : 'false');
     if (open) {
       const name = $('new-name');
       if (name) name.focus();
     }
   }
 
-  // sortedItems 是这一页唯一的过滤/排序点：名称或备注命中关键词即保留；缺省按最近活动
-  // 倒序，没有活动的项目永远排最后（"没有"不是"最旧"）。数字列按数值比较，不按字符串。
+  // formatBytes 只做"人读的显示"：B / KB / MB，一位小数；0 与读不到都是 "—"（读不到不是 0）。
+  function formatBytes(n) {
+    if (!Number.isFinite(n) || n <= 0) return '—';
+    if (n < 1024) return n + ' B';
+    const kb = n / 1024;
+    if (kb < 1024) return kb.toFixed(1) + ' KB';
+    return (kb / 1024).toFixed(1) + ' MB';
+  }
+
+  // shortPath 省略中间、保留盘符与文件名；完整路径始终在 title 里。路径从不在这里重拼。
+  function shortPath(full) {
+    if (!full) return '—';
+    if (full.length <= 52) return full;
+    const m = /^([A-Za-z]:)[\\/]/.exec(full);
+    if (!m) return full;
+    const parts = full.split(/[\\/]/);
+    return m[1] + '\\…\\' + parts[parts.length - 1];
+  }
+
+  // recentText 把"没有活动"归一成空串：后端在 last_activity_text 里可能直接给 "—"，
+// 它是给人看的占位，不是一条 1900 年的时间。排序必须把它当"没有"，并且永远排最后。
+  function recentText(p) {
+    const v = p && p.last_activity_text;
+    if (!v || v === '—' || v === '-') return '';
+    return v;
+  }
+
   function sortedItems() {
     const q = query.trim().toLowerCase();
     const visible = items.filter((p) => {
@@ -2351,20 +2452,12 @@ async function bootProjects() {
       return (String(p.name || '') + ' ' + String(p.notes || '')).toLowerCase().indexOf(q) >= 0;
     });
     visible.sort((a, b) => {
-      if (sortKey === 'recent') {
-        const ae = !a.last_activity_text, be = !b.last_activity_text;
-        if (ae !== be) return ae ? 1 : -1;
-        const r = String(a.last_activity_text || '').localeCompare(String(b.last_activity_text || ''));
-        return sortDir === 'asc' ? r : -r;
+      const at = recentText(a), bt = recentText(b);
+      if (!at || !bt) {
+        if (!at && !bt) return 0;
+        return at ? -1 : 1; // "没有活动"永远排最后
       }
-      if (sortKey === 'name' || sortKey === 'notes') {
-        const av = sortKey === 'name' ? a.name : a.notes;
-        const bv = sortKey === 'name' ? b.name : b.notes;
-        const r = collator.compare(String(av || ''), String(bv || ''));
-        return sortDir === 'asc' ? r : -r;
-      }
-      const field = { runs: 'run_count', requests: 'request_count', findings: 'finding_count' }[sortKey];
-      const r = (Number(a[field]) || 0) - (Number(b[field]) || 0);
+      const r = at.localeCompare(bt);
       return sortDir === 'asc' ? r : -r;
     });
     return visible;
@@ -2372,14 +2465,235 @@ async function bootProjects() {
 
   function sortHeader() {
     for (const th of document.querySelectorAll('.proj-grid th[data-sort]')) {
-      const on = th.dataset.sort === sortKey;
+      const on = th.dataset.sort === 'recent';
       th.setAttribute('aria-sort', on ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none');
       const ar = th.querySelector('.ar');
       if (ar) ar.textContent = on ? (sortDir === 'asc' ? '▲' : '▼') : '';
     }
   }
 
-  // 数字 0 显示 "—"（既有规矩）：0 与"读不到"都不是一个可以拿去做判断的读数。
+  function openPanel(id, kind) {
+    if (openRow && openRow.id === id && openRow.kind === kind) {
+      openRow = null;
+    } else {
+      openRow = { id: id, kind: kind };
+    }
+    renderRows();
+  }
+
+  function actionButton(label, act, danger) {
+    const b = el('button', 'btn-link' + (danger ? ' is-danger' : ''), label);
+    b.type = 'button';
+    b.dataset.act = act;
+    return b;
+  }
+
+  // editPanel 是行内展开的编辑表单：预填这一行真实的 name / notes / authorized_until，
+  // 保存走 PATCH，成功只替换本地这一项（不整页刷新）。409 说"项目名已被占用"，原话进 title。
+  function editPanel(p) {
+    const tr = el('tr', 'row-panel');
+    const td = el('td');
+    td.colSpan = 6;
+
+    const f = el('form', 'proj-form row-form');
+    f.id = 'edit-form';
+
+    const name = el('input', 'input');
+    name.id = 'edit-name';
+    name.type = 'text';
+    name.maxLength = 80;
+    name.autocomplete = 'off';
+    name.value = p.name;
+
+    const until = el('input', 'input w-num');
+    until.id = 'edit-until';
+    until.type = 'date';
+    until.value = p.authorized_until || '';
+
+    const notes = el('input', 'input');
+    notes.id = 'edit-notes';
+    notes.type = 'text';
+    notes.maxLength = 200;
+    notes.autocomplete = 'off';
+    notes.value = p.notes || '';
+
+    const save = el('button', 'btn btn-primary', '保存');
+    save.id = 'edit-save';
+    save.type = 'submit';
+    const cancel = el('button', 'btn-link', '取消');
+    cancel.id = 'edit-cancel';
+    cancel.type = 'button';
+
+    // 每个 label+input 包成一个 .fld：flex 换行只可能在字段边界发生，不会把取消按钮挤出面板。
+    function field(labelText, input, id) {
+      const wrap = el('span', 'fld');
+      const label = el('label', '', labelText);
+      label.htmlFor = id;
+      wrap.appendChild(label);
+      wrap.appendChild(input);
+      return wrap;
+    }
+
+    f.appendChild(field('名称', name, 'edit-name'));
+    f.appendChild(field('授权到期日', until, 'edit-until'));
+    f.appendChild(field('备注', notes, 'edit-notes'));
+    f.appendChild(save);
+    f.appendChild(cancel);
+
+    const err = el('p', 'msg-note');
+    err.id = 'edit-note';
+
+    f.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const newName = name.value.trim();
+      if (newName === '') {
+        setNote(err, '名称必填：项目靠名字被指认，空名字的项目在任何列表里都无法被选中。', true);
+        return;
+      }
+      save.disabled = true;
+      save.textContent = '保存中…';
+      // authorized_until 为空 = 清空（API 的 null 语义）；传空串会被服务端当成坏日期。
+      const payload = { name: newName, notes: notes.value.trim(), authorized_until: until.value || null };
+      let updated;
+      try {
+        updated = await patchJSON('/api/projects/' + p.id, payload);
+      } catch (e) {
+        save.disabled = false;
+        save.textContent = '保存';
+        if (/^409/.test(e.message)) {
+          setNote(err, '项目名已被占用（409）。', true);
+          err.title = e.message;
+        } else {
+          setNote(err, '保存失败：' + e.message, true);
+        }
+        return;
+      }
+      items = items.map((it) => (it.id === updated.id ? updated : it));
+      openRow = null;
+      renderRows();
+      renderActivity(items);
+      setStatus(status, '已保存项目「' + updated.name + '」。', false);
+    });
+
+    cancel.addEventListener('click', () => {
+      openRow = null;
+      renderRows();
+    });
+
+    td.appendChild(f);
+    td.appendChild(err);
+    tr.appendChild(td);
+    return tr;
+  }
+
+  // deletePanel 是行内二次确认：必须手动输入项目名才启用删除按钮；警告里写清会连带删掉
+  // 多少批次/请求/发现，以及磁盘上的哪个库文件。DELETE 的 confirm 与输入逐字一致。
+  function deletePanel(p) {
+    const tr = el('tr', 'row-panel');
+    const td = el('td');
+    td.colSpan = 6;
+
+    const box = el('div', 'row-form del-box');
+    box.id = 'delete-panel';
+    const head = el('div', 'del-head');
+    head.appendChild(el('strong', '', '删除项目「' + p.name + '」'));
+    box.appendChild(head);
+
+    const warn = el('p', 'del-warn',
+      '会连同该项目的 ' + p.run_count + ' 个批次 / ' + p.request_count + ' 条请求 / '
+      + p.finding_count + ' 条发现一起删除，不可撤销。该项目的库文件也会从磁盘删除：'
+      + (p.db_path || '路径读不到'));
+    warn.title = warn.textContent;
+    box.appendChild(warn);
+
+    const label = el('label', 'del-label', '输入项目名确认');
+    label.htmlFor = 'del-confirm';
+    const input = el('input', 'input');
+    input.id = 'del-confirm';
+    input.type = 'text';
+    input.autocomplete = 'off';
+    input.placeholder = p.name;
+    const confirm = el('button', 'btn btn-danger', '删除');
+    confirm.id = 'del-do';
+    confirm.type = 'button';
+    confirm.disabled = true;
+    const cancel = el('button', 'btn-link', '取消');
+    cancel.id = 'del-cancel';
+    cancel.type = 'button';
+
+    const err = el('p', 'msg-note');
+    err.id = 'del-note';
+
+    input.addEventListener('input', () => {
+      confirm.disabled = input.value !== p.name;
+    });
+
+    cancel.addEventListener('click', () => {
+      openRow = null;
+      renderRows();
+    });
+
+    confirm.addEventListener('click', async () => {
+      if (input.value !== p.name) return;
+      confirm.disabled = true;
+      confirm.textContent = '删除中…';
+      input.disabled = true;
+      try {
+        await deleteJSON('/api/projects/' + p.id, { confirm: input.value });
+      } catch (e) {
+        confirm.disabled = false;
+        confirm.textContent = '删除';
+        input.disabled = false;
+        setNote(err, '删除失败：' + e.message, true);
+        return;
+      }
+      items = items.filter((it) => it.id !== p.id);
+      openRow = null;
+      renderRows();
+      renderActivity(items);
+      setStatus(status, '已删除项目「' + p.name + '」。', false);
+    });
+
+    const row = el('div', 'del-controls');
+    row.appendChild(label);
+    row.appendChild(input);
+    row.appendChild(confirm);
+    row.appendChild(cancel);
+    box.appendChild(row);
+    box.appendChild(err);
+
+    td.appendChild(box);
+    tr.appendChild(td);
+    return tr;
+  }
+
+  function pathCell(p) {
+    const td = el('td', 'path-cell');
+    const code = el('span', 'p', shortPath(p.db_path));
+    code.title = p.db_path || 'db_path 读不到';
+    td.appendChild(code);
+    if (p.db_path) {
+      const copy = el('button', 'btn-link copy-btn', '复制');
+      copy.type = 'button';
+      copy.dataset.act = 'copy';
+      copy.title = '复制完整路径：' + p.db_path;
+      copy.setAttribute('aria-label', '复制' + p.name + '的存储路径');
+      copy.addEventListener('click', async () => {
+        copy.disabled = true;
+        const ok = await copyText(p.db_path);
+        copy.textContent = ok ? '已复制' : '复制失败';
+        setTimeout(() => {
+          if (copy.isConnected) {
+            copy.textContent = '复制';
+            copy.disabled = false;
+          }
+        }, 1200);
+      });
+      td.appendChild(copy);
+    }
+    return td;
+  }
+
   function countCell(value) {
     const td = el('td', 'num');
     if (value === null || value === undefined) {
@@ -2394,12 +2708,25 @@ async function bootProjects() {
     return td;
   }
 
-  // renderRows 把项目画成**一行一项目**的表格行：项目（名称+#编号）/ 批次 / 请求 / 发现 /
-  // 备注 / 最近活动 / 操作。批次、请求、发现是逐项目数字，只在行里出现一次。
+  // 占用大小用后端实测的 size_bytes 做显示：B / KB / MB，一位小数；0/读不到写 "—"，
+  // title 里保留原始字节数，便于核对"显示的是不是同一个数"。
+  function sizeCell(value) {
+    const td = el('td', 'num');
+    td.textContent = formatBytes(value);
+    if (value === null || value === undefined) {
+      td.title = '读不到';
+    } else if (value <= 0) {
+      td.title = '0 字节';
+    } else {
+      td.title = value + ' 字节';
+    }
+    return td;
+  }
+
+  // renderRows 画一行一项目：项目 / 项目背景 / 存储路径 / 占用大小 / 最近活动 / 操作。
+  // 打开编辑或删除时，在该项目行下面插一行面板；其余行不动。
   function renderRows() {
     if (!rowsBox) return;
-    // 左栏那个计数与这一页是同一份数据：新建之后两边必须一起变，否则会出现"表格 2 行、
-    // 左栏写 1"这种看起来像没保存成功的界面。
     setCount('projects', items.length);
     setText('project-count', '共 ' + items.length + ' 个');
     const visible = sortedItems();
@@ -2408,35 +2735,49 @@ async function bootProjects() {
     if (items.length === 0) {
       const tr = el('tr');
       const td = el('td', 'empty-cell', '还没有项目，点上方「新建项目」开始。');
-      td.colSpan = 7;
+      td.colSpan = 6;
       tr.appendChild(td);
       rowsBox.appendChild(tr);
     } else if (visible.length === 0) {
       const tr = el('tr');
       const td = el('td', 'empty-cell', '没有匹配的项目。');
-      td.colSpan = 7;
+      td.colSpan = 6;
       tr.appendChild(td);
       rowsBox.appendChild(tr);
     } else {
       for (const p of visible) {
         const tr = el('tr');
         tr.appendChild(projectCell(p));
-        tr.appendChild(countCell(p.run_count));
-        tr.appendChild(countCell(p.request_count));
-        tr.appendChild(countCell(p.finding_count));
-        const notesCell = el('td');
-        const notes = el('span', 'ellipsis', p.notes || '—');
-        notes.title = p.notes || '没有备注';
-        notesCell.appendChild(notes);
-        tr.appendChild(notesCell);
-        tr.appendChild(el('td', 'mono-cell nowrap', p.last_activity_text || '—'));
+
+        const bgCell = el('td');
+        const bg = el('span', 'ellipsis', p.notes || '—');
+        bg.title = p.notes || '没有项目背景';
+        bgCell.appendChild(bg);
+        tr.appendChild(bgCell);
+
+        tr.appendChild(pathCell(p));
+        tr.appendChild(sizeCell(p.size_bytes));
+        tr.appendChild(el('td', 'mono-cell nowrap', recentText(p) || '—'));
+
         const act = el('td');
+        const acts = el('div', 'row-acts');
+        const edit = actionButton('编辑', 'edit');
+        edit.addEventListener('click', () => openPanel(p.id, 'edit'));
+        const del = actionButton('删除', 'del', true);
+        del.addEventListener('click', () => openPanel(p.id, 'delete'));
         const enter = el('a', 'btn btn-primary', '进入');
         enter.href = '/p/' + p.id + '/overview';
         enter.title = '进入「' + p.name + '」的项目概览（地址是 /p/' + p.id + '/overview）';
-        act.appendChild(enter);
+        acts.appendChild(edit);
+        acts.appendChild(del);
+        acts.appendChild(enter);
+        act.appendChild(acts);
         tr.appendChild(act);
         rowsBox.appendChild(tr);
+
+        if (openRow && openRow.id === p.id) {
+          rowsBox.appendChild(openRow.kind === 'edit' ? editPanel(p) : deletePanel(p));
+        }
       }
     }
     if (items.length === 0) {
@@ -2444,11 +2785,10 @@ async function bootProjects() {
     } else if (query) {
       setStatus(status, '匹配 ' + visible.length + ' / ' + items.length + ' 个项目。', false);
     } else {
-      setStatus(status, '表头可排序；点行末「进入」打开项目概览。', false);
+      setStatus(status, '点「编辑」「删除」就地操作；最近活动表头可排序。', false);
     }
   }
 
-  // projectCell 是"项目"列：粗体名称 + 弱化的 #编号（编号是行 id，不是标题的一部分）。
   function projectCell(p) {
     const td = el('td');
     const wrap = el('span', 'proj-name');
@@ -2460,8 +2800,6 @@ async function bootProjects() {
     return td;
   }
 
-  // 右栏"近期动态"：每个项目一行（项目名 + 请求数 + 最后活动时间）。全部来自
-  // /api/projects 的 name / request_count / last_activity_text，不另外编数据。
   function renderActivity(items) {
     const act = $('recent-activity');
     if (!act) return;
@@ -2470,8 +2808,7 @@ async function bootProjects() {
       act.appendChild(el('div', 'notice is-quiet', '还没有项目。'));
       return;
     }
-    const sorted = items.slice().sort((a, b) =>
-      String(b.last_activity_text || '').localeCompare(String(a.last_activity_text || '')));
+    const sorted = items.slice().sort((a, b) => recentText(b).localeCompare(recentText(a)));
     for (const p of sorted) {
       const task = el('div', 'task');
       const r1 = el('div', 'r1');
@@ -2481,8 +2818,8 @@ async function bootProjects() {
       r1.appendChild(nm);
       r1.appendChild(el('span', 'req', p.request_count + ' 请求'));
       task.appendChild(r1);
-      const sub = el('div', 'sub', p.last_activity_text || '—');
-      sub.title = p.last_activity_text || '没有活动记录';
+      const sub = el('div', 'sub', recentText(p) || '—');
+      sub.title = recentText(p) || '没有活动记录';
       task.appendChild(sub);
       act.appendChild(task);
     }
@@ -2499,7 +2836,7 @@ async function bootProjects() {
         clear(rowsBox);
         const tr = el('tr');
         const td = el('td', 'empty-cell is-error', '项目清单加载失败：' + err.message);
-        td.colSpan = 7;
+        td.colSpan = 6;
         tr.appendChild(td);
         rowsBox.appendChild(tr);
       }
@@ -2513,7 +2850,7 @@ async function bootProjects() {
         clear(rowsBox);
         const tr = el('tr');
         const td = el('td', 'empty-cell is-error', '项目清单加载失败：响应里没有 items 数组');
-        td.colSpan = 7;
+        td.colSpan = 6;
         tr.appendChild(td);
         rowsBox.appendChild(tr);
       }
@@ -2526,31 +2863,26 @@ async function bootProjects() {
     renderActivity(items);
   }
 
-  if (toggle) {
-    toggle.addEventListener('click', () => showForm(!panel || panel.hidden));
+  if (actNew) {
+    actNew.addEventListener('click', () => showForm(!panel || panel.hidden));
   }
   if (search) {
     search.addEventListener('input', () => {
       query = search.value;
+      openRow = null;
       renderRows();
     });
   }
   for (const th of document.querySelectorAll('.proj-grid th[data-sort]')) {
-    const select = () => {
-      const key = th.dataset.sort;
-      if (sortKey === key) {
-        sortDir = sortDir === 'asc' ? 'desc' : 'asc';
-      } else {
-        sortKey = key;
-        sortDir = (key === 'name' || key === 'notes') ? 'asc' : 'desc';
-      }
+    th.addEventListener('click', () => {
+      sortDir = sortDir === 'asc' ? 'desc' : 'asc';
       renderRows();
-    };
-    th.addEventListener('click', select);
+    });
     th.addEventListener('keydown', (ev) => {
       if (ev.key === 'Enter' || ev.key === ' ') {
         ev.preventDefault();
-        select();
+        sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+        renderRows();
       }
     });
   }
@@ -2560,8 +2892,7 @@ async function bootProjects() {
       ev.preventDefault();
       const name = $('new-name').value.trim();
       if (name === '') {
-        // 名称必填在服务端也是硬规则（400）；这里先拦一次只是为了少一次往返。
-        setNote('名称必填：项目靠名字被指认，空名字的项目在任何列表里都无法被选中。', true);
+        setNote(note, '名称必填：项目靠名字被指认，空名字的项目在任何列表里都无法被选中。', true);
         return;
       }
       const payload = { name: name };
@@ -2569,14 +2900,12 @@ async function bootProjects() {
       if (until) payload.authorized_until = until;
       const notes = $('new-notes').value.trim();
       if (notes) payload.notes = notes;
-      setNote('新建中…', false);
+      setNote(note, '新建中…', false);
       let created;
       try {
         created = await postJSON('/api/projects', payload);
       } catch (err) {
-        // 重名是 409、空名/坏日期是 400：两种情况都把服务端那句话原样显示出来，
-        // 页面不自己编一句"创建失败"把真正的原因盖掉。
-        setNote('新建失败：' + err.message, true);
+        setNote(note, '新建失败：' + err.message, true);
         return;
       }
       form.reset();

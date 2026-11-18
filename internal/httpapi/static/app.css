@@ -1678,14 +1678,82 @@ textarea.input {
   margin-left: 4px;
 }
 
-.proj-ops {
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
+/* 四个操作块：等分一行；可用的是青色描边，未实现的是低饱和灰且真的 disabled。 */
+.proj-actions {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
 }
 
-.proj-ops .btn {
-  min-height: 28px;
+.act {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 56px;
+  padding: 8px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: 0;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.act .act-ic {
+  display: flex;
+  align-items: center;
+  flex: 0 0 18px;
+  color: var(--teal-mid);
+}
+
+.act-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.act-t {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.act-s {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.act.is-live:hover,
+.act.is-live:focus-visible {
+  border-color: var(--teal-dim);
+  background: rgba(78, 200, 220, .07);
+}
+
+.act.is-live:focus-visible {
+  outline: 1px solid var(--teal);
+  outline-offset: 1px;
+}
+
+/* 未实现：没有 hover、没有焦点态、鼠标是默认箭头，文字降到低饱和——不装成能点。 */
+.act:disabled,
+.act[disabled] {
+  border-color: var(--line);
+  background: var(--tile);
+  cursor: default;
+  color: var(--ink-3);
+}
+
+.act:disabled .act-ic,
+.act[disabled] .act-ic {
+  color: var(--ink-4);
+}
+
+.act:disabled .act-s,
+.act[disabled] .act-s {
+  color: var(--ink-4);
 }
 
 .proj-grid th.sortable {
@@ -1729,14 +1797,155 @@ textarea.input {
   color: var(--ink-4);
 }
 
-/* 备注列可能很短（大多没有备注）：给它一个最小宽度，行不至于把「进入」挤到换行。
-   第 5 列是备注（1 项目 / 2 批次 / 3 请求 / 4 发现 / 5 备注 / 6 最近活动 / 7 操作）。 */
-.proj-grid td:nth-child(5) {
-  min-width: 220px;
+/* 备注/背景列可能很短：给它一个最小宽度，行不至于把「编辑/删除/进入」挤到换行。
+   第 2 列是项目背景，第 3 列是存储路径，第 4 列是占用大小，第 5 列是最近活动，第 6 列是操作。 */
+.proj-grid td:nth-child(2) {
+  min-width: 170px;
+}
+
+.proj-grid td:nth-child(3) {
+  min-width: 230px;
 }
 
 .proj-grid td:last-child {
   white-space: nowrap;
+}
+
+.path-cell .p {
+  display: inline-block;
+  max-width: 230px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+.path-cell .copy-btn {
+  margin-left: 7px;
+  font-size: 11px;
+}
+
+.row-acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.row-acts .btn {
+  height: 24px;
+  padding: 0 9px;
+}
+
+.row-acts .btn-link {
+  text-decoration: none;
+}
+
+.btn-link.is-danger {
+  color: var(--amber);
+}
+
+.btn-link.is-danger:hover {
+  color: var(--amber-2);
+}
+
+.btn-link:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+
+.btn-danger {
+  border-color: var(--amber-dim);
+  background: rgba(227, 163, 63, .12);
+  color: var(--amber-2);
+}
+
+.btn-danger:hover {
+  border-color: var(--amber);
+  background: rgba(227, 163, 63, .18);
+}
+
+/* 行内编辑/删除面板：吃掉整行宽度，不另起抽屉。 */
+.row-panel td {
+  padding: 0 !important;
+  white-space: normal;
+  background: rgba(8, 14, 20, .62);
+}
+
+.row-form {
+  border: 0;
+  border-top: 1px solid var(--line-2);
+  background: transparent;
+  padding: 10px 12px;
+}
+
+.row-form .fld {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 1 auto;
+}
+
+.row-form .input {
+  width: 160px;
+}
+
+/* .proj-form 的两条规则在文件里更靠后（208px 输入宽、按钮右推）：这里提高一级特异性，
+   否则编辑行的三个字段加保存/取消会挤出面板右缘。 */
+.proj-form.row-form .input {
+  width: 160px;
+}
+
+.proj-form.row-form .btn {
+  margin-left: 0;
+}
+
+.row-form .btn {
+  margin-left: 0;
+}
+
+.row-form .msg-note {
+  padding: 0 12px 8px;
+}
+
+.del-box {
+  display: block;
+  border-top: 1px solid var(--amber-dim);
+}
+
+.del-head strong {
+  font-size: 12px;
+  color: var(--amber-2);
+}
+
+.del-warn {
+  margin: 5px 0 8px;
+  max-width: 100%;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ink-2);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.del-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.del-label {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.del-controls .input {
+  width: 220px;
 }
 
 .proj-form {
@@ -1799,6 +2008,7 @@ textarea.input {
 @media (max-width: 1000px) {
   .boundary { grid-template-columns: 1fr; }
   .notfound-nav { grid-template-columns: 1fr; }
+  .proj-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .proj-head .sec-h { flex-wrap: wrap; }
   .proj-head .input { width: 100%; margin-left: 0; }
   .proj-form .input { width: 100%; }

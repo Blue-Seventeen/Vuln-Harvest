@@ -905,18 +905,23 @@ async function main(argv) {
       await visit('/projects');
       const projects = await cdp.evaluate(`(() => {
         const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
-        const rows = [...document.querySelectorAll('#project-rows tr')];
-        const cells = rows.length ? [...rows[0].children].map((td) => td.textContent.replace(/\\s+/g, ' ').trim()) : [];
-        const toggle = document.querySelector('#toggle-new');
-        const table = document.querySelector('.proj-grid');
+        const rows = [...document.querySelectorAll('#project-rows > tr:not(.row-panel)')];
+        const cells = rows.length ? [...rows[0].children] : [];
+        const btn = (id) => {
+          const b = document.getElementById(id);
+          return b ? { disabled: b.disabled, aria: b.getAttribute('aria-disabled') } : null;
+        };
         return {
           count: t('#project-count'),
           search: !!document.querySelector('#project-search'),
-          ops: t('#toggle-new'),
-          opsAbove: !!(toggle && table && toggle.getBoundingClientRect().bottom < table.getBoundingClientRect().top),
+          buttons: { new: btn('act-new'), temp: btn('act-temp'), folder: btn('act-folder'), imported: btn('act-import') },
           headers: [...document.querySelectorAll('.proj-grid thead th')].map((th) => th.textContent.replace(/[▲▼\\s]/g, '')),
           rows: rows.length,
-          cells: cells,
+          paths: rows.map((tr) => { const n = tr.querySelector('td.path-cell .p'); return n ? n.textContent.trim() : ''; }),
+          pathTitles: rows.map((tr) => { const n = tr.querySelector('td.path-cell .p'); return n ? n.title : ''; }),
+          sizes: rows.map((tr) => tr.children[3] ? tr.children[3].textContent.trim() : ''),
+          ops: rows.map((tr) => [...tr.querySelectorAll('td:last-child button, td:last-child a')].map((n) => n.textContent.trim())),
+          bg: cells.length > 1 ? cells[1].textContent.trim() : '',
           rowText: t('#project-rows'),
           activity: t('#recent-activity'),
           rail: { schema: t('#rf-schema'), version: t('#rf-version'), data: t('#rf-data'), tools: t('#rf-tools') },
@@ -925,21 +930,29 @@ async function main(argv) {
           summarySection: !!document.querySelector('.sum-tiles') || !!document.querySelector('#sum-projects') || /汇总/.test((document.querySelector('.main') || {}).innerText || '')
         };
       })()`);
-      /* 项目管理页照 Yakit 组织：抬头只有标题 + 共 N 个 + 搜索；＋ 新建项目在表格上方；
-         表头 7 列（项目/批次/请求/发现/备注/最近活动/操作）；行内数字是逐项目的真实读数
-         （0 → —）。用户明确要求删掉的「汇总」区块必须真的不存在（tile 一旦回来就红）。
-         运行时只在左栏底部：右栏 #runtime-note 与左栏库概况（#rf-projects 等）都不许出现。 */
+      /* 项目页照 Yakit 的四个色块操作行 + 六列表格：
+         - 只有「新建项目」可用；临时项目/新建文件夹/导入必须是 disabled + aria-disabled；
+         - 表头必须是 项目 / 项目背景 / 存储路径 / 占用大小 / 最近活动 / 操作，
+           批次/请求/发现三列是用户明确换掉的，出现即红；
+         - 每行路径以盘符开头、大小是格式化数字或 —、操作有 编辑/删除/进入；
+         - 「汇总」区块不许回来；运行时只在左栏底部。 */
+      const absPath = (p) => /^[A-Za-z]:\\/.test(p);
+      const sizeOk = (v) => /^(\d+(\.\d+)? (B|KB|MB)|—)$/.test(v);
+      const opsOk = (arr) => ['编辑', '删除', '进入'].every((x) => arr.includes(x));
       add('projects', !!(projects
         && /^共 \d+ 个$/.test(projects.count)
         && projects.search
-        && /新建项目/.test(projects.ops) && projects.opsAbove
-        && projects.headers.length === 7
-        && ['项目', '批次', '请求', '发现', '备注', '最近活动', '操作'].every((h, i) => projects.headers[i] === h)
+        && projects.buttons.new && !projects.buttons.new.disabled
+        && ['temp', 'folder', 'imported'].every((k) => projects.buttons[k] && projects.buttons[k].disabled && projects.buttons[k].aria === 'true')
+        && projects.headers.length === 6
+        && ['项目', '项目背景', '存储路径', '占用大小', '最近活动', '操作'].every((h, i) => projects.headers[i] === h)
+        && !/批次|请求|发现/.test(projects.headers.join(' '))
         && projects.rows >= 1
-        && projects.cells.length === 7
-        && /^(\d+|—)$/.test(projects.cells[1]) && /^(\d+|—)$/.test(projects.cells[2])
-        && /^(\d+|—)$/.test(projects.cells[3])
-        && /进入/.test(projects.rowText)
+        && projects.paths.length === projects.rows && projects.paths.every(absPath)
+        && projects.pathTitles.length === projects.rows && projects.pathTitles.every(absPath)
+        && projects.sizes.length === projects.rows && projects.sizes.every(sizeOk)
+        && projects.ops.length === projects.rows && projects.ops.every(opsOk)
+        && projects.bg.length > 0
         && /20\d\d-/.test(projects.rowText)
         && /20\d\d-/.test(projects.activity)
         && /^v2$/.test(projects.rail.schema)
@@ -948,11 +961,32 @@ async function main(argv) {
         && /MCP/.test(projects.rail.tools)
         && projects.dupCounts === 0 && projects.dupRuntime === 0
         && !projects.summarySection),
-      projects || {});
+      { count: projects && projects.count, headers: projects && projects.headers, rows: projects && projects.rows, paths: projects && projects.paths, sizes: projects && projects.sizes, ops: projects && projects.ops });
 
-      /* 搜索与排序必须是真的客户端实现，不是两个摆设输入/表头：
-         - 用第一行的项目名搜索，行数必须缩小且每行都命中；清空后恢复。
-         - 点「请求」表头一次是降序、再一次是升序；读单元格数字验证是真的排过。 */
+      /* 三个"未实现"块必须真的什么都不做：点它们之前与之后，URL、新建表单的开合、
+         项目行数都必须一样。 */
+      const beforeClick = await cdp.evaluate(`(() => ({
+        url: location.pathname + location.search,
+        formOpen: !document.querySelector('#new-project').hidden,
+        rows: document.querySelectorAll('#project-rows > tr:not(.row-panel)').length
+      }))()`);
+      await cdp.evaluate(`document.querySelector('#act-temp').click()`);
+      await cdp.evaluate(`document.querySelector('#act-folder').click()`);
+      await cdp.evaluate(`document.querySelector('#act-import').click()`);
+      await settle();
+      const afterClick = await cdp.evaluate(`(() => ({
+        url: location.pathname + location.search,
+        formOpen: !document.querySelector('#new-project').hidden,
+        rows: document.querySelectorAll('#project-rows > tr:not(.row-panel)').length
+      }))()`);
+      add('projects-actions', !!(beforeClick && afterClick
+        && beforeClick.url === afterClick.url
+        && beforeClick.formOpen === afterClick.formOpen && beforeClick.formOpen === false
+        && beforeClick.rows === afterClick.rows),
+      { beforeClick, afterClick });
+
+      /* 搜索与最近活动排序是真实现：搜索后行数缩小且每行都命中，清空后恢复；
+         点「最近活动」表头两次，分别验证升序/降序（— 永远排最后）。 */
       const firstName = await cdp.evaluate(`(() => { const n = document.querySelector('#project-rows tr .pn'); return n ? n.textContent.trim() : ''; })()`);
       const beforeRows = projects ? projects.rows : 0;
       await cdp.evaluate(`(() => {
@@ -962,9 +996,9 @@ async function main(argv) {
       })()`);
       await settle();
       const searched = await cdp.evaluate(`(() => {
-        const rows = [...document.querySelectorAll('#project-rows tr')];
+        const rows = [...document.querySelectorAll('#project-rows > tr:not(.row-panel)')];
         const names = [...document.querySelectorAll('#project-rows tr .pn')].map((n) => n.textContent.trim());
-        return { rows: rows.length, names: names, empty: rows.length === 1 && rows[0].children.length === 1 };
+        return { rows: rows.length, names: names };
       })()`);
       await cdp.evaluate(`(() => {
         const i = document.querySelector('#project-search');
@@ -972,30 +1006,70 @@ async function main(argv) {
         i.dispatchEvent(new Event('input', { bubbles: true }));
       })()`);
       await settle();
-      const restored = await cdp.evaluate(`document.querySelectorAll('#project-rows tr').length`);
-      await cdp.evaluate(`document.querySelector('.proj-grid th[data-sort="requests"]').click()`);
+      const restored = await cdp.evaluate(`document.querySelectorAll('#project-rows > tr:not(.row-panel)').length`);
+      const readDates = `[...document.querySelectorAll('#project-rows > tr:not(.row-panel)')].map((tr) => tr.children[4] ? tr.children[4].textContent.trim() : '')`;
+      await cdp.evaluate(`document.querySelector('.proj-grid th[data-sort="recent"]').click()`);
       await settle();
-      const descReqs = await cdp.evaluate(`[...document.querySelectorAll('#project-rows tr')].map((tr) => Number(tr.children[2].textContent.trim()) || 0)`);
-      await cdp.evaluate(`document.querySelector('.proj-grid th[data-sort="requests"]').click()`);
+      const ascDates = await cdp.evaluate(readDates);
+      await cdp.evaluate(`document.querySelector('.proj-grid th[data-sort="recent"]').click()`);
       await settle();
-      const ascReqs = await cdp.evaluate(`[...document.querySelectorAll('#project-rows tr')].map((tr) => Number(tr.children[2].textContent.trim()) || 0)`);
-      const sortedBy = (arr, dir) => arr.every((v, i) => i === 0 || (dir === 'desc' ? arr[i - 1] >= v : arr[i - 1] <= v));
+      const descDates = await cdp.evaluate(readDates);
+      const dated = (arr) => arr.filter((d) => d !== '—');
+      const sortedBy = (arr, dir) => {
+        const firstEmpty = arr.indexOf('—');
+        if (firstEmpty !== -1 && arr.slice(firstEmpty).some((d) => d !== '—')) return false;
+        const vals = dated(arr);
+        return vals.every((v, i) => i === 0 || (dir === 'asc' ? vals[i - 1] <= v : vals[i - 1] >= v));
+      };
       add('projects-search-sort', !!(
         firstName && beforeRows >= 1
         && searched && searched.rows >= 1 && searched.rows <= beforeRows
-        && (searched.empty || searched.names.every((n) => n.indexOf(firstName) >= 0))
+        && searched.names.every((n) => n.indexOf(firstName) >= 0)
         && restored === beforeRows
-        && descReqs.length >= 1 && sortedBy(descReqs, 'desc')
-        && ascReqs.length === descReqs.length && sortedBy(ascReqs, 'asc')
-      ), { firstName, beforeRows, searched, restored, descReqs, ascReqs });
+        && sortedBy(ascDates, 'asc') && sortedBy(descDates, 'desc')
+      ), { firstName, beforeRows, searched, restored, ascDates, descDates });
 
-      /* 内联表单默认收起；点「＋ 新建项目」后在操作行与表格之间展开。 */
-      await cdp.evaluate(`document.querySelector('#toggle-new').click()`);
+      /* 编辑：点「编辑」出现预填项目名的输入框；取消后表单消失、行恢复。 */
+      await cdp.evaluate(`document.querySelector('#project-rows [data-act="edit"]').click()`);
+      await settle();
+      const editOpen = await cdp.evaluate(`(() => {
+        const input = document.querySelector('#edit-name');
+        return { open: !!input, value: input ? input.value : '', cancel: !!document.querySelector('#edit-cancel') };
+      })()`);
+      await cdp.evaluate(`document.querySelector('#edit-cancel').click()`);
+      await settle();
+      const editClosed = await cdp.evaluate(`!document.querySelector('#edit-form')`);
+      add('projects-edit', !!(editOpen && editOpen.open && editOpen.value === firstName && editOpen.cancel && editClosed), { editOpen, editClosed });
+
+      /* 删除：点「删除」出现二次确认；输入错误名字时确认按钮必须是 disabled；取消后关闭。
+         警告里必须写清会连带删掉多少批次/请求/发现。 */
+      await cdp.evaluate(`document.querySelector('#project-rows [data-act="del"]').click()`);
+      await settle();
+      const delOpen = await cdp.evaluate(`(() => {
+        const input = document.querySelector('#del-confirm');
+        const warn = document.querySelector('.del-warn');
+        return { open: !!input, warn: warn ? warn.textContent : '', disabled: input ? document.querySelector('#del-do').disabled : null };
+      })()`);
+      await cdp.evaluate(`(() => {
+        const i = document.querySelector('#del-confirm');
+        i.value = '__wrong__';
+        i.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      const delWrong = await cdp.evaluate(`document.querySelector('#del-do').disabled`);
+      await cdp.evaluate(`document.querySelector('#del-cancel').click()`);
+      await settle();
+      const delClosed = await cdp.evaluate(`!document.querySelector('#delete-panel')`);
+      add('projects-delete', !!(delOpen && delOpen.open && delOpen.disabled === true
+        && /批次/.test(delOpen.warn) && /请求/.test(delOpen.warn) && /发现/.test(delOpen.warn)
+        && delWrong === true && delClosed), { delOpen, delWrong, delClosed });
+
+      /* 内联新建表单：默认收起；点「新建项目」后在操作行与表格之间展开。 */
+      await cdp.evaluate(`document.querySelector('#act-new').click()`);
       await settle();
       const formOpen = await cdp.evaluate(`(() => {
         const panel = document.querySelector('#new-project');
         const table = document.querySelector('.proj-grid');
-        const toggle = document.querySelector('#toggle-new');
+        const toggle = document.querySelector('#act-new');
         return {
           open: !!panel && !panel.hidden,
           expanded: toggle ? toggle.getAttribute('aria-expanded') : null,
@@ -1003,7 +1077,7 @@ async function main(argv) {
           name: !!document.querySelector('#new-name')
         };
       })()`);
-      await cdp.evaluate(`document.querySelector('#toggle-new').click()`);
+      await cdp.evaluate(`document.querySelector('#act-new').click()`);
       await settle();
       const formClosed = await cdp.evaluate(`document.querySelector('#new-project').hidden`);
       add('projects-inline-form', !!(formOpen && formOpen.open && formOpen.expanded === 'true'
@@ -1258,7 +1332,7 @@ async function main(argv) {
         fontSize: 'no text below ' + THRESHOLDS.minFontSize + 'px',
         narrowDrawer: 'requests at 1024/768/960/390: detail opens as a right drawer (width>0, visibility visible), backdrop, Escape and the close button all close it, focus returns to the trigger; at 1440 the side stays a persistent panel with no scrim or close button',
         verticalFill: 'at 2560x1528 and 1920x1080, every page\'s rail, main and side: the lowest bordered/non-page-background panel ends within ' + THRESHOLDS.panelFillGap + 'px of the viewport bottom (hard); the last text-bearing element gap is reported as lastTextGap (not asserted: data pages and empty pages differ)',
-        realData: 'models shows the 5 capability.Tools() names (dotted protocol names) and the real model_config/model_audit state + schema; kb/plugins show their real tables and missing tables; projects has only the Yakit-style header (项目管理 + 共 N 个 + search), the create button above the table, the 7-column table (project/#id, batches, requests, findings, notes, last activity, enter) with per-row real numbers or —, no 汇总 section, and runtime only in the left rail footer; 404 and both rail footers show real counts, schema v2, build version and the data dir',
+        realData: 'models shows the 5 capability.Tools() names (dotted protocol names) and the real model_config/model_audit state + schema; kb/plugins show their real tables and missing tables; projects has the Yakit header (项目管理 + 共 N 个 + search), four action blocks (only 新建项目 enabled; 临时项目/新建文件夹/导入 disabled + aria-disabled and inert), a 6-column table (project/#id, background, absolute db_path with copy, formatted size_bytes, last activity, edit/delete/enter), no 汇总 section, and runtime only in the left rail footer; 404 and both rail footers show real counts, schema v2, build version and the data dir',
         navLayer: 'the rail of a global page (4 pages) contains none of the six project items and its top bar carries no authorization pill; the rail of a project page (6 pages) contains none of the global-only entries (plugin/model/kb, by page name or by feature name) and its top bar carries "← 项目管理" plus an authorization reading',
         projectIsolation: 'a second, empty project renders an empty request table (no clickable rows, the honest empty-state line) - the seeded project\'s requests must not appear there'
       },

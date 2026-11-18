@@ -413,7 +413,8 @@ func TestProjectPageRoutes(t *testing.T) {
 }
 
 // TestProjectsPageIsARealPage 钉住项目管理页的 DOM 形状：Yakit 式抬头（标题 + 总数 + 搜索）、
-// 表格上方的新建按钮与内联表单、一行一项目的表格容器，以及一句诚实的空态引导。
+// 四个操作块（三个明确未实现且 disabled）、表格上方的新建按钮与内联表单、一行一项目的
+// 表格容器，以及一句诚实的空态引导。
 //
 // 它是**全局页**：所以它的静态 HTML 里没有项目内那六页的入口（左栏由 app.js 按层画，
 // 见 TestRailIsTwoLayered 与 ui-audit 的 nav-layer 检查）。
@@ -422,8 +423,12 @@ func TestProjectsPageIsARealPage(t *testing.T) {
 	for _, want := range []string{
 		`id="project-count"`,  // 抬头里的「共 N 个」
 		`id="project-search"`, // 抬头右侧的客户端搜索
-		`id="toggle-new"`,     // 表格上方的「＋ 新建项目」
-		`id="project-rows"`,   // 一行一项目的表格容器
+		`id="act-new"`,        // 四个操作块里唯一可用的
+		`id="act-temp"`,       // 下面三个是 disabled + aria-disabled 的"未实现"
+		`id="act-folder"`,
+		`id="act-import"`,
+		`disabled aria-disabled="true"`,
+		`id="project-rows"`, // 一行一项目的表格容器
 		`id="project-form"`,
 		`id="new-name"`,  // 名称（必填）
 		`id="new-until"`, // 授权到期日

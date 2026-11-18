@@ -23,8 +23,23 @@
   </div>
 </section>
 
-<section class="proj-ops">
-  <button class="btn btn-primary" id="toggle-new" type="button" aria-expanded="false" aria-controls="new-project">＋ 新建项目</button>
+<section class="proj-actions" aria-label="项目操作">
+  <button class="act is-live" id="act-new" type="button" data-icon="new" aria-expanded="false" aria-controls="new-project">
+    <span class="act-ic"></span>
+    <span class="act-body"><span class="act-t">新建项目</span><span class="act-s">创建独立库文件</span></span>
+  </button>
+  <button class="act" id="act-temp" type="button" data-icon="temp" disabled aria-disabled="true">
+    <span class="act-ic"></span>
+    <span class="act-body"><span class="act-t">临时项目</span><span class="act-s">未实现</span></span>
+  </button>
+  <button class="act" id="act-folder" type="button" data-icon="folder" disabled aria-disabled="true">
+    <span class="act-ic"></span>
+    <span class="act-body"><span class="act-t">新建文件夹</span><span class="act-s">未实现</span></span>
+  </button>
+  <button class="act" id="act-import" type="button" data-icon="import" disabled aria-disabled="true">
+    <span class="act-ic"></span>
+    <span class="act-body"><span class="act-t">导入</span><span class="act-s">未实现</span></span>
+  </button>
 </section>
 
 <section class="proj-new" id="new-project" hidden>
@@ -45,17 +60,16 @@
     <table class="grid proj-grid">
       <thead>
         <tr>
-          <th class="sortable" data-sort="name" tabindex="0">项目<span class="ar"></span></th>
-          <th class="sortable" data-sort="runs" tabindex="0">批次<span class="ar"></span></th>
-          <th class="sortable" data-sort="requests" tabindex="0">请求<span class="ar"></span></th>
-          <th class="sortable" data-sort="findings" tabindex="0">发现<span class="ar"></span></th>
-          <th class="sortable" data-sort="notes" tabindex="0">备注<span class="ar"></span></th>
+          <th>项目</th>
+          <th>项目背景</th>
+          <th>存储路径</th>
+          <th>占用大小</th>
           <th class="sortable" data-sort="recent" tabindex="0" aria-sort="descending">最近活动<span class="ar">▼</span></th>
           <th>操作</th>
         </tr>
       </thead>
       <tbody id="project-rows">
-        <tr><td class="empty-cell" colspan="7">加载中…</td></tr>
+        <tr><td class="empty-cell" colspan="6">加载中…</td></tr>
       </tbody>
     </table>
   </div>
