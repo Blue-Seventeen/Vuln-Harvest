@@ -333,6 +333,7 @@ a {
   overflow: auto;
   padding: 10px 0;
   min-height: 0;
+  height: 100%;
   display: flex;
   flex-direction: column;
 }
@@ -488,7 +489,8 @@ a {
 .main {
   overflow: auto;
   min-height: 0;
-  padding: 12px 16px 10px;
+  height: 100%;
+  padding: 12px 16px 4px;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -954,6 +956,7 @@ a {
   flex-direction: column;
   gap: 12px;
   min-height: 0;
+  height: 100%;
   padding: 12px 12px 16px;
   overflow: auto;
   border-left: 1px solid var(--line);
@@ -1028,15 +1031,16 @@ a {
   overflow: auto;
 }
 
-/* 右栏最后一块面板拉伸到栏底：短内容页留下的不是裸黑，而是一个同边线的区域。 */
-.side > .panel:last-child {
-  flex: 1 0 auto;
+/* 右栏的每一块面板都分配剩余高度：边框一直落到栏底，内容仍顶端对齐、多余的滚动。
+   只拉最后一块会让前两块仍然断在半空；这里让整列的面板一起把栏填满。 */
+.side > .panel {
+  flex: 1 1 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
 }
 
-.side > .panel:last-child > .c {
+.side > .panel > .c {
   flex: 1;
   min-height: 0;
   overflow: auto;

@@ -51,7 +51,7 @@ const THRESHOLDS = {
   largeTextContrast: 3.0,
   minFontSize: 11,
   alignEpsilon: 0.5,
-  verticalFillGap: 300
+  panelFillGap: 60
 };
 
 const VIEWPORT = { width: 1440, height: 900 };
@@ -673,14 +673,16 @@ async function main(argv) {
       return { results, violations };
     };
 
-    /* ---- 5.55 大屏纵向填充：2560×1528 / 1920×1080，三列都要有落点 ----
+    /* ---- 5.55 大屏纵向填充：2560×1528 / 1920×1080，量两样 ----
      *
-     * 用户的原话是"内容只占顶部约 300px，下面 1200px 是纯黑"。所以这条不是只看主区：
-     * 左栏（rail）、主区（main）、右栏（side）各自量最后一个**可见子元素**的下边缘，
-     * 任意一列 `innerHeight - bottom > 300` 就记一条 vertical-fill。
+     * 上一版只量"最后一个子元素"，那会自欺：一个被 flex 拉高的包裹层当然贴到底，但里面
+     * 的文字仍然全在顶部。这里同时量：
+     *   - lastTextGap：最后一处**直接带文字**的可见元素到视口底的距离（报告项，不硬断言；
+     *     数据页和空页天然不同）；
+     *   - lowestPanelGap：最低的**有边框或非页面底色**的面板到视口底的距离（硬断言 ≤60）。
+     * 三列（rail / main / side）分别量；任意一列的 lowestPanelGap 超过 60 就是 vertical-fill。
      *
-     * 只测 2560×1528 与 1920×1080；1440×900 的密度已经过，同一条阈值在那一档没有意义。
-     * 页面清单复用 PAGES（含项目路由与两种 404），请求页只测默认状态，不点开页签。 */
+     * 只测 2560×1528 与 1920×1080；1440×900 的密度已经过。页面清单复用 PAGES（含两种 404）。 */
     const runVerticalFill = async () => {
       const viewports = [
         { width: 2560, height: 1528 },
@@ -694,30 +696,61 @@ async function main(argv) {
           const r = el.getBoundingClientRect();
           return cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 0 && r.height > 0;
         };
-        const last = (root) => {
-          if (!root) return null;
-          const kids = Array.from(root.children).filter(vis);
-          if (!kids.length) return null;
-          let best = kids[0];
-          for (const k of kids) {
-            if (k.getBoundingClientRect().bottom > best.getBoundingClientRect().bottom) best = k;
+        const hasDirectText = (el) => {
+          for (const n of el.childNodes) {
+            if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim() !== '') return true;
           }
-          const r = best.getBoundingClientRect();
-          return {
-            bottom: Math.round(r.bottom * 10) / 10,
-            top: Math.round(r.top * 10) / 10,
-            tag: best.tagName.toLowerCase(),
-            cls: String(best.className || '').slice(0, 80)
-          };
+          return false;
+        };
+        const hasPanelLook = (el) => {
+          const cs = getComputedStyle(el);
+          const border = ['borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth']
+            .map((k) => parseFloat(cs[k]) || 0).some((w) => w > 0);
+          const m = /rgba?\\(([^)]+)\\)/.exec(cs.backgroundColor || '');
+          let alpha = 0;
+          if (m) {
+            const parts = m[1].split(',').map((s) => parseFloat(s));
+            alpha = parts.length > 3 ? parts[3] : 1;
+          }
+          return border || alpha > 0.01;
+        };
+        const column = (root) => {
+          if (!root) return { lastText: null, panel: null };
+          let lastText = null;
+          let panel = null;
+          for (const el of root.querySelectorAll('*')) {
+            if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') continue;
+            if (!vis(el)) continue;
+            const r = el.getBoundingClientRect();
+            if (hasDirectText(el)) {
+              const item = {
+                bottom: Math.round(r.bottom * 10) / 10,
+                tag: el.tagName.toLowerCase(),
+                cls: String(el.className || '').slice(0, 80),
+                text: el.textContent.replace(/\\s+/g, ' ').trim().slice(0, 40)
+              };
+              if (!lastText || item.bottom > lastText.bottom) lastText = item;
+            }
+            if (hasPanelLook(el)) {
+              const item = {
+                bottom: Math.round(r.bottom * 10) / 10,
+                tag: el.tagName.toLowerCase(),
+                cls: String(el.className || '').slice(0, 80),
+                bg: getComputedStyle(el).backgroundColor
+              };
+              if (!panel || item.bottom > panel.bottom) panel = item;
+            }
+          }
+          return { lastText, panel };
         };
         const main = document.querySelector('.main');
         const rail = document.querySelector('.rail');
         const side = document.querySelector('.side');
         return {
           innerHeight: window.innerHeight,
-          main: last(main),
-          rail: last(rail),
-          side: last(side)
+          main: column(main),
+          rail: column(rail),
+          side: column(side)
         };
       })()`;
 
@@ -732,24 +765,31 @@ async function main(argv) {
           await settle();
           const got = await cdp.evaluate(measure);
           if (!got) throw new Error('vertical-fill measurement returned nothing on ' + page.key);
-          const cols = [
-            { key: 'main', bottom: got.main ? got.main.bottom : 0 },
-            { key: 'rail', bottom: got.rail ? got.rail.bottom : 0 },
-            { key: 'side', bottom: got.side ? got.side.bottom : 0 }
-          ];
-          const gaps = {};
-          for (const c of cols) gaps[c.key] = Math.round((got.innerHeight - c.bottom) * 10) / 10;
-          const worst = cols.reduce((a, b) => (gaps[a.key] >= gaps[b.key] ? a : b), cols[0]);
-          const ok = gaps[worst.key] <= THRESHOLDS.verticalFillGap;
+          const cols = ['main', 'rail', 'side'].map((key) => {
+            const col = got[key] || {};
+            const lastTextBottom = col.lastText ? col.lastText.bottom : 0;
+            const panelBottom = col.panel ? col.panel.bottom : 0;
+            return {
+              key,
+              lastTextGap: Math.round((got.innerHeight - lastTextBottom) * 10) / 10,
+              lowestPanelGap: Math.round((got.innerHeight - panelBottom) * 10) / 10,
+              lastText: col.lastText,
+              panel: col.panel
+            };
+          });
+          const worstPanel = cols.reduce((a, b) => (a.lowestPanelGap >= b.lowestPanelGap ? a : b), cols[0]);
+          const worstText = cols.reduce((a, b) => (a.lastTextGap >= b.lastTextGap ? a : b), cols[0]);
+          const ok = worstPanel.lowestPanelGap <= THRESHOLDS.panelFillGap;
           results.push({
             viewport: vp.width + 'x' + vp.height,
             page: page.key,
             state: state.name,
             innerHeight: got.innerHeight,
-            main: got.main, rail: got.rail, side: got.side,
-            gaps,
-            worst: worst.key,
-            worstGap: gaps[worst.key],
+            columns: cols,
+            lowestPanelGap: worstPanel.lowestPanelGap,
+            lowestPanelColumn: worstPanel.key,
+            lastTextGap: worstText.lastTextGap,
+            lastTextColumn: worstText.key,
             ok
           });
           if (!ok) {
@@ -757,10 +797,17 @@ async function main(argv) {
               type: 'vertical-fill',
               page: page.key,
               state: 'vertical-' + vp.width,
-              selector: '.' + worst.key,
-              gap: gaps[worst.key],
-              need: THRESHOLDS.verticalFillGap,
-              text: JSON.stringify({ viewport: vp.width + 'x' + vp.height, gaps, columns: got })
+              selector: '.' + worstPanel.key,
+              gap: worstPanel.lowestPanelGap,
+              need: THRESHOLDS.panelFillGap,
+              text: JSON.stringify({
+                viewport: vp.width + 'x' + vp.height,
+                lowestPanelGap: worstPanel.lowestPanelGap,
+                lowestPanelColumn: worstPanel.key,
+                lastTextGap: worstText.lastTextGap,
+                lastTextColumn: worstText.key,
+                columns: cols
+              })
             });
           }
         }
@@ -1094,7 +1141,7 @@ async function main(argv) {
         reducedMotion: 'a prefers-reduced-motion media query exists AND stops every animation/transition when emulated',
         fontSize: 'no text below ' + THRESHOLDS.minFontSize + 'px',
         narrowDrawer: 'requests at 1024/768/960/390: detail opens as a right drawer (width>0, visibility visible), backdrop, Escape and the close button all close it, focus returns to the trigger; at 1440 the side stays a persistent panel with no scrim or close button',
-        verticalFill: 'at 2560x1528 and 1920x1080, every page\'s rail, main and side end within ' + THRESHOLDS.verticalFillGap + 'px of the viewport bottom: each column\'s last visible child bottom is measured, not the page scrollHeight',
+        verticalFill: 'at 2560x1528 and 1920x1080, every page\'s rail, main and side: the lowest bordered/non-page-background panel ends within ' + THRESHOLDS.panelFillGap + 'px of the viewport bottom (hard); the last text-bearing element gap is reported as lastTextGap (not asserted: data pages and empty pages differ)',
         realData: 'models shows the 5 capability.Tools() names (dotted protocol names) and the real model_config/model_audit state + schema; kb/plugins show their real tables and missing tables; projects shows the real project rows; 404 and both rail footers show real counts, schema v2, build version and the data dir',
         navLayer: 'the rail of a global page (4 pages) contains none of the six project items and its top bar carries no authorization pill; the rail of a project page (6 pages) contains none of the global-only entries (plugin/model/kb, by page name or by feature name) and its top bar carries "← 项目管理" plus an authorization reading',
         projectIsolation: 'a second, empty project renders an empty request table (no clickable rows, the honest empty-state line) - the seeded project\'s requests must not appear there'
@@ -1135,8 +1182,10 @@ async function main(argv) {
       for (const vp of ['2560x1528', '1920x1080']) {
         const rs = vertical.results.filter((r) => r.viewport === vp);
         const bad = rs.filter((r) => !r.ok);
-        const worst = rs.reduce((m, r) => Math.max(m, r.worstGap), 0);
-        log('[ui-audit] vertical fill ' + vp + ': worst=' + worst + 'px, ' + bad.length + ' page(s) over ' + THRESHOLDS.verticalFillGap);
+        const worstPanel = rs.reduce((m, r) => Math.max(m, r.lowestPanelGap), 0);
+        const worstText = rs.reduce((m, r) => Math.max(m, r.lastTextGap), 0);
+        log('[ui-audit] vertical fill ' + vp + ': lowestPanel max=' + worstPanel + 'px, lastText max=' + worstText
+          + 'px, ' + bad.length + ' page(s) over ' + THRESHOLDS.panelFillGap);
       }
       log('[ui-audit] real data: ' + (realData.violations.length === 0 ? 'PASS' : realData.violations.length + ' violation(s)'));
       log('[ui-audit] nav layers: ' + (navLayerViolations.length === 0 ? 'PASS' : navLayerViolations.length + ' violation(s)'));
