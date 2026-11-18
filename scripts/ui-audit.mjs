@@ -903,6 +903,14 @@ async function main(argv) {
       plugins || {});
 
       await visit('/projects');
+      let apiPaths = [];
+      try {
+        const r = await fetch(base + '/api/projects', { signal: AbortSignal.timeout(3000) });
+        const body = await r.json();
+        apiPaths = ((body && body.items) || []).map((p) => p.db_path).filter(Boolean);
+      } catch {
+        apiPaths = [];
+      }
       const projects = await cdp.evaluate(`(() => {
         const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
         const rows = [...document.querySelectorAll('#project-rows > tr:not(.row-panel)')];
@@ -917,8 +925,12 @@ async function main(argv) {
           buttons: { new: btn('act-new'), temp: btn('act-temp'), folder: btn('act-folder'), imported: btn('act-import') },
           headers: [...document.querySelectorAll('.proj-grid thead th')].map((th) => th.textContent.replace(/[▲▼\\s]/g, '')),
           rows: rows.length,
-          paths: rows.map((tr) => { const n = tr.querySelector('td.path-cell .p'); return n ? n.textContent.trim() : ''; }),
+          paths: rows.map((tr) => { const n = tr.querySelector('td.path-cell .p'); return n ? n.textContent : ''; }),
           pathTitles: rows.map((tr) => { const n = tr.querySelector('td.path-cell .p'); return n ? n.title : ''; }),
+          pathFits: rows.map((tr) => {
+            const n = tr.querySelector('td.path-cell .p');
+            return n ? { scroll: n.scrollWidth, client: n.clientWidth } : null;
+          }),
           sizes: rows.map((tr) => tr.children[3] ? tr.children[3].textContent.trim() : ''),
           ops: rows.map((tr) => [...tr.querySelectorAll('td:last-child button, td:last-child a')].map((n) => n.textContent.trim())),
           bg: cells.length > 1 ? cells[1].textContent.trim() : '',
@@ -934,11 +946,15 @@ async function main(argv) {
          - 只有「新建项目」可用；临时项目/新建文件夹/导入必须是 disabled + aria-disabled；
          - 表头必须是 项目 / 项目背景 / 存储路径 / 占用大小 / 最近活动 / 操作，
            批次/请求/发现三列是用户明确换掉的，出现即红；
-         - 每行路径以盘符开头、大小是格式化数字或 —、操作有 编辑/删除/进入；
+         - 存储路径必须**等于 API 的 db_path 全串**（不许前缀匹配、不许出现 …/...），
+           且单元格 scrollWidth 不超过 clientWidth（完整显示，没有裁掉）；
+         - 每行大小是格式化数字或 —、操作有 编辑/删除/进入；
          - 「汇总」区块不许回来；运行时只在左栏底部。 */
       const absPath = (p) => /^[A-Za-z]:\\/.test(p);
+      const noEllipsis = (p) => p.indexOf('…') < 0 && p.indexOf('...') < 0;
       const sizeOk = (v) => /^(\d+(\.\d+)? (B|KB|MB)|—)$/.test(v);
       const opsOk = (arr) => ['编辑', '删除', '进入'].every((x) => arr.includes(x));
+      const sameSet = (a, b) => a.length === b.length && JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
       add('projects', !!(projects
         && /^共 \d+ 个$/.test(projects.count)
         && projects.search
@@ -948,8 +964,11 @@ async function main(argv) {
         && ['项目', '项目背景', '存储路径', '占用大小', '最近活动', '操作'].every((h, i) => projects.headers[i] === h)
         && !/批次|请求|发现/.test(projects.headers.join(' '))
         && projects.rows >= 1
-        && projects.paths.length === projects.rows && projects.paths.every(absPath)
-        && projects.pathTitles.length === projects.rows && projects.pathTitles.every(absPath)
+        && apiPaths.length === projects.rows
+        && projects.paths.length === projects.rows && sameSet(projects.paths, apiPaths)
+        && projects.paths.every((p) => absPath(p) && noEllipsis(p))
+        && projects.pathTitles.length === projects.rows && sameSet(projects.pathTitles, apiPaths)
+        && projects.pathFits.every((f) => f && f.scroll <= f.client + 1)
         && projects.sizes.length === projects.rows && projects.sizes.every(sizeOk)
         && projects.ops.length === projects.rows && projects.ops.every(opsOk)
         && projects.bg.length > 0
@@ -961,7 +980,7 @@ async function main(argv) {
         && /MCP/.test(projects.rail.tools)
         && projects.dupCounts === 0 && projects.dupRuntime === 0
         && !projects.summarySection),
-      { count: projects && projects.count, headers: projects && projects.headers, rows: projects && projects.rows, paths: projects && projects.paths, sizes: projects && projects.sizes, ops: projects && projects.ops });
+      { count: projects && projects.count, headers: projects && projects.headers, rows: projects && projects.rows, paths: projects && projects.paths, apiPaths, pathFits: projects && projects.pathFits, sizes: projects && projects.sizes, ops: projects && projects.ops });
 
       /* 三个"未实现"块必须真的什么都不做：点它们之前与之后，URL、新建表单的开合、
          项目行数都必须一样。 */

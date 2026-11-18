@@ -454,8 +454,9 @@ a {
   font-size: 11px;
   line-height: 1.45;
   color: var(--ink-3);
-  overflow-wrap: anywhere;
-  word-break: break-all;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .rail .rf-path.is-absent {
@@ -1797,46 +1798,75 @@ textarea.input {
   color: var(--ink-4);
 }
 
-/* 备注/背景列可能很短：给它一个最小宽度，行不至于把「编辑/删除/进入」挤到换行。
-   第 2 列是项目背景，第 3 列是存储路径，第 4 列是占用大小，第 5 列是最近活动，第 6 列是操作。 */
-.proj-grid td:nth-child(2) {
-  min-width: 170px;
+/* 备注/背景列可能很短：给它一个最小宽度；路径列拿最大的份额（1440 下约 300px，
+   约 45 字符/行，90 字符的路径折两行），其余列按内容收紧。 */
+.proj-grid th,
+.proj-grid td {
+  padding: 0 8px;
 }
 
+.proj-grid td:nth-child(1) {
+  width: 120px;
+}
+
+.proj-grid td:nth-child(2) {
+  width: 60px;
+  max-width: 60px;
+  overflow: hidden;
+}
+
+.proj-grid td:nth-child(2) .ellipsis {
+  display: block;
+  max-width: 100%;
+}
+
+/* 路径列是用户要看全的主体：1440 下拿约 400px（约 55 字符/行），90 字符的路径两行；
+   2560 下自然更宽，一行就够。 */
 .proj-grid td:nth-child(3) {
-  min-width: 230px;
+  width: 400px;
+}
+
+.proj-grid td:nth-child(4) {
+  width: 55px;
+}
+
+.proj-grid td:nth-child(5) {
+  width: 100px;
 }
 
 .proj-grid td:last-child {
+  width: 90px;
   white-space: nowrap;
 }
 
+/* 存储路径是用户点名要"完整绝对路径"的列：不省略、不换 …，放不下就在单元格内折行。
+   11px 等宽（全站字号下限），行高随内容增长；复制按钮放在路径下方，不再和长路径抢宽度。 */
 .path-cell .p {
-  display: inline-block;
-  max-width: 230px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  vertical-align: middle;
-  white-space: nowrap;
+  display: block;
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: 11px;
+  line-height: 1.5;
   color: var(--ink-2);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 .path-cell .copy-btn {
-  margin-left: 7px;
+  display: inline-block;
+  margin: 2px 0 0;
   font-size: 11px;
 }
 
 .row-acts {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 
 .row-acts .btn {
   height: 24px;
-  padding: 0 9px;
+  padding: 0 6px;
 }
 
 .row-acts .btn-link {
@@ -1849,6 +1879,11 @@ textarea.input {
 
 .btn-link.is-danger:hover {
   color: var(--amber-2);
+}
+
+.btn-link.is-enter {
+  color: var(--teal);
+  font-weight: 600;
 }
 
 .btn-link:disabled {

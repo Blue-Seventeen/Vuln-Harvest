@@ -2427,15 +2427,8 @@ async function bootProjects() {
     return (kb / 1024).toFixed(1) + ' MB';
   }
 
-  // shortPath 省略中间、保留盘符与文件名；完整路径始终在 title 里。路径从不在这里重拼。
-  function shortPath(full) {
-    if (!full) return '—';
-    if (full.length <= 52) return full;
-    const m = /^([A-Za-z]:)[\\/]/.exec(full);
-    if (!m) return full;
-    const parts = full.split(/[\\/]/);
-    return m[1] + '\\…\\' + parts[parts.length - 1];
-  }
+  // 存储路径列**不做任何中间省略**：用户要的是"绝对路径"，省略中间正好抹掉位置信息。
+  // 完整 db_path 原样写进单元格，放不下时单元格内换行；title 仍是完整值。
 
   // recentText 把"没有活动"归一成空串：后端在 last_activity_text 里可能直接给 "—"，
 // 它是给人看的占位，不是一条 1900 年的时间。排序必须把它当"没有"，并且永远排最后。
@@ -2667,11 +2660,27 @@ async function bootProjects() {
     return tr;
   }
 
+  // pathText 把完整路径写成"分隔符后带 <wbr>"的文本节点：浏览器优先在目录边界换行，
+// 而不是把 "VulnHarvest" 从中间劈开。<wbr> 不产生字符，textContent 仍与 db_path 逐字相同。
+  function pathText(full) {
+    const span = el('span', 'p');
+    const segs = String(full).split('\\');
+    for (let i = 0; i < segs.length; i++) {
+      if (i > 0) {
+        span.appendChild(el('wbr'));
+        span.appendChild(document.createTextNode('\\'));
+      }
+      span.appendChild(document.createTextNode(segs[i]));
+    }
+    return span;
+  }
+
   function pathCell(p) {
     const td = el('td', 'path-cell');
-    const code = el('span', 'p', shortPath(p.db_path));
+    const wrap = el('div', 'path-wrap');
+    const code = pathText(p.db_path || '—');
     code.title = p.db_path || 'db_path 读不到';
-    td.appendChild(code);
+    wrap.appendChild(code);
     if (p.db_path) {
       const copy = el('button', 'btn-link copy-btn', '复制');
       copy.type = 'button';
@@ -2689,8 +2698,9 @@ async function bootProjects() {
           }
         }, 1200);
       });
-      td.appendChild(copy);
+      wrap.appendChild(copy);
     }
+    td.appendChild(wrap);
     return td;
   }
 
@@ -2765,7 +2775,7 @@ async function bootProjects() {
         edit.addEventListener('click', () => openPanel(p.id, 'edit'));
         const del = actionButton('删除', 'del', true);
         del.addEventListener('click', () => openPanel(p.id, 'delete'));
-        const enter = el('a', 'btn btn-primary', '进入');
+        const enter = el('a', 'btn-link is-enter', '进入');
         enter.href = '/p/' + p.id + '/overview';
         enter.title = '进入「' + p.name + '」的项目概览（地址是 /p/' + p.id + '/overview）';
         acts.appendChild(edit);
