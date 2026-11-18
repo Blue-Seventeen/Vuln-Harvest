@@ -1558,8 +1558,15 @@ async function bootRequests() {
       tr.appendChild(hostCell);
       tr.appendChild(el('td', 'mono-cell nowrap', it.path));
       // 状态列用服务端给的显示形态：没抓到响应是 "—"，不是 0。
+      // "缺席"靠点状下划线 + 一句说明表达（见 app.css .status-absent），不靠把字压暗：
+      // 压暗到 2.17:1 的写法等于对低视力用户说"这格没有东西可读"。
       const statusCell = el('td', 'num');
-      statusCell.appendChild(el('span', it.status === 0 ? 'status-absent' : '', it.status_text));
+      const statusNode = el('span', it.status === 0 ? 'status-absent' : '', it.status_text);
+      if (it.status === 0) {
+        statusNode.title = '没有抓到响应状态码：这是"未捕获"，不是 0';
+        statusNode.setAttribute('aria-label', '未捕获响应状态码');
+      }
+      statusCell.appendChild(statusNode);
       tr.appendChild(statusCell);
       tr.appendChild(el('td', 'num', it.hits));
       tr.appendChild(el('td', 'mono-cell', it.last_seen_text));

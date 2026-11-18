@@ -1,0 +1,634 @@
+#!/usr/bin/env node
+/* ============================================================================
+   scripts/ui-audit.mjs —— Vuln-Harvest 界面门禁（CDP 驱动真浏览器，1440×900）
+   ----------------------------------------------------------------------------
+   跑法（推荐走同一目录下的包装脚本，它会先检查 node 在不在）：
+
+       node scripts/ui-audit.mjs
+       node scripts/ui-audit.mjs --out ui-audit.json
+       powershell -NoProfile -ExecutionPolicy Bypass -File scripts/ui-audit.ps1
+
+   这份脚本自己起服务、自己起浏览器、自己收尾，不依赖任何外部状态：
+
+     1. go build -o <tmp>/vhk ./cmd/vhk（内嵌的 static/ 是编进二进制的，必须重编）
+     2. 用全新的 VHK_DATA_DIR 起 `vhk serve`，通过 HTTP API 导入一批假数据
+        （含一条没有响应状态码的请求，让"缺席"那套样式真的渲染出来）
+     3. 起 Edge（headless=new）→ CDP 设 1440×900 → 逐页逐状态测量
+     4. 把 JSON 打到 stdout，人读的摘要打到 stderr；有违规 exit 1
+
+   退出码（scripts/README.md 里也写了一份）：
+     0  通过：0 违规
+     1  有违规：对比度 / 截断 / 左边缘对齐 / 横向滚动 / 动效降级 / 字号
+     2  前置条件不满足：没有 go、构建失败、找不到浏览器、服务起不来
+     3  超时或内部错误（测量没跑完 —— 不能当成通过）
+
+   为什么是 Node 而不是纯 PowerShell：CDP 是一套 WebSocket JSON-RPC，
+   Node 24 自带 WebSocket 与 fetch，客户端三十行就写完；PowerShell 5.1 要手搓
+   ClientWebSocket 分帧。仓库本来就有 `node --check internal/httpapi/static/app.js`
+   这类前端检查，Node 不是新引入的依赖。
+
+   这个脚本**不修改任何东西**，只测量。测量逻辑在 scripts/ui-audit-probe.js。
+   ========================================================================== */
+
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import process from 'node:process';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, '..');
+const PROBE_PATH = path.join(HERE, 'ui-audit-probe.js');
+
+const THRESHOLDS = {
+  minContrast: 4.5,
+  largeTextContrast: 3.0,
+  minFontSize: 11,
+  alignEpsilon: 0.5
+};
+
+const VIEWPORT = { width: 1440, height: 900 };
+
+/* 逐页测量的目标。多状态页面（请求记录：右栏的六个页签是懒渲染的）各占一条。 */
+const ACT_OPEN_DETAIL = `(async () => {
+  const d = document.querySelector('details.panel');
+  if (d) { d.open = true; }
+  await new Promise(r => setTimeout(r, 300));
+  const row = document.querySelector('tbody tr.is-clickable');
+  if (row) { row.click(); await new Promise(r => setTimeout(r, 900)); }
+  return 'ok';
+})()`;
+
+const ACT_DETAIL_TAB = (label) => `(async () => {
+  const tab = Array.from(document.querySelectorAll('[role="tab"]'))
+    .find(t => ${label}.test(t.textContent));
+  if (tab) { tab.click(); await new Promise(r => setTimeout(r, 700)); }
+  return 'ok';
+})()`;
+
+const PAGES = [
+  {
+    key: 'requests',
+    path: '/requests',
+    states: [
+      { name: 'list+detail+findings', actions: [ACT_OPEN_DETAIL, ACT_DETAIL_TAB('/^结论$/')] },
+      { name: 'list+detail+raw', actions: [ACT_OPEN_DETAIL, ACT_DETAIL_TAB('/^原文$/')] }
+    ]
+  },
+  { key: 'findings', path: '/findings' },
+  { key: 'overview', path: '/overview' },
+  { key: 'recon', path: '/recon' },
+  { key: 'scope', path: '/scope' },
+  { key: 'report', path: '/report' },
+  { key: 'projects', path: '/projects' },
+  { key: 'plugins', path: '/plugins' },
+  { key: 'models', path: '/models' },
+  { key: 'kb', path: '/kb' },
+  { key: 'why-utf8', path: '/why/utf8' },
+  { key: 'not-found', path: '/no-such-page' }
+];
+
+/* 注入的假数据：三种状态码 + 一条**没有**响应状态码的请求（status=0 → "—"），
+   外加三条 secret 规则都能命中的响应体，好让"结论"页签、徽章、"命中"列都有内容。 */
+const SEED_IMPORTS = [
+  {
+    raw: 'GET /api/users/1 HTTP/1.1\r\nHost: app.example.test\r\nAccept: application/json\r\n\r\n',
+    source: 'seed',
+    resp_status: 200,
+    resp_headers: 'Content-Type: application/json\r\nSet-Cookie: session=abc123def456\r\n',
+    resp_body: '{"id":1,"email":"ada@example.test","password":"hunter2secret","aws_access_key_id":"AKIAIOSFODNN7EXAMPLE"}'
+  },
+  {
+    raw: 'POST /legacy/report.jsp HTTP/1.1\r\nHost: legacy.example.test\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\nuser=admin&password=hunter2secret',
+    source: 'seed',
+    resp_status: 500,
+    resp_headers: 'Content-Type: text/html\r\n',
+    resp_body: '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n'
+  },
+  {
+    raw: 'GET /static/app.css HTTP/1.1\r\nHost: legacy.example.test\r\n\r\n',
+    source: 'seed'
+  },
+  {
+    raw: 'DELETE /api/sessions/42 HTTP/1.1\r\nHost: app.example.test\r\n\r\n',
+    source: 'seed',
+    resp_status: 204,
+    resp_headers: ''
+  }
+];
+
+/* --------------------------------------------------------------- 小工具 */
+
+const log = (...a) => process.stderr.write(a.join(' ') + '\n');
+
+function usage() {
+  return [
+    'usage: node scripts/ui-audit.mjs [options]',
+    '',
+    '  --out <path>      also write the JSON report to <path>',
+    '  --no-build        reuse an existing binary (--bin <path> or <tmp>/vhk) instead of go build',
+    '  --bin <path>      binary to serve (implies --no-build)',
+    '  --browser <path>  browser executable (default: Edge, then Chrome)',
+    '  --keep            keep the temp dir (server db, browser profile, logs)',
+    '  --shots <dir>     also save a PNG screenshot per page/state into <dir>',
+    '  --verbose         echo per-page progress to stderr',
+    '  --quiet           no human summary on stderr (JSON on stdout is unaffected)',
+    '  --timeout-ms <n>  whole-run watchdog, default 240000',
+    '  --port <n>        fixed port for vhk serve (default: any free port)',
+    '  --cdp-port <n>    fixed CDP port (default: any free port)',
+    '  --help            this text',
+    '',
+    'exit: 0 = clean, 1 = violations, 2 = precondition failed, 3 = timeout/internal error'
+  ].join('\n');
+}
+
+function parseArgs(argv) {
+  const out = { timeoutMs: 240000 };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const next = () => {
+      const v = argv[++i];
+      if (v === undefined) throw new Error(a + ' needs a value');
+      return v;
+    };
+    switch (a) {
+      case '--out': out.out = next(); break;
+      case '--no-build': out.noBuild = true; break;
+      case '--bin': out.bin = next(); out.noBuild = true; break;
+      case '--browser': out.browser = next(); break;
+      case '--keep': out.keep = true; break;
+      case '--shots': out.shots = next(); break;
+      case '--verbose': out.verbose = true; break;
+      case '--quiet': out.quiet = true; break;
+      case '--timeout-ms': out.timeoutMs = Number(next()); break;
+      case '--port': out.port = Number(next()); break;
+      case '--cdp-port': out.cdpPort = Number(next()); break;
+      case '--help': case '-h': out.help = true; break;
+      default: throw new Error('unknown option: ' + a);
+    }
+  }
+  return out;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const p = srv.address().port;
+      srv.close(() => resolve(p));
+    });
+  });
+}
+
+function which(cmd) {
+  const probe = process.platform === 'win32' ? ['where', [cmd]] : ['which', [cmd]];
+  const r = spawnSync(probe[0], probe[1], { encoding: 'utf8' });
+  if (r.status !== 0) return null;
+  const first = String(r.stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)[0];
+  return first || null;
+}
+
+function findBrowser(explicit) {
+  if (explicit) return fs.existsSync(explicit) ? explicit : null;
+  const candidates = process.platform === 'win32'
+    ? [
+        process.env.EDGE_PATH,
+        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+        'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+        process.env.CHROME_PATH,
+        'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+        'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe'
+      ]
+    : [
+        process.env.EDGE_PATH,
+        '/usr/bin/microsoft-edge',
+        '/usr/bin/microsoft-edge-stable',
+        process.env.CHROME_PATH,
+        '/usr/bin/google-chrome',
+        '/usr/bin/chromium',
+        '/usr/bin/chromium-browser'
+      ];
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+/* 杀掉整棵进程树：Windows 上 go 二进制/浏览器都会派生子进程，child.kill() 漏得掉。 */
+function killTree(pid) {
+  if (!pid) return;
+  try {
+    if (process.platform === 'win32') {
+      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
+    } else {
+      try { process.kill(-pid, 'SIGKILL'); } catch { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+    }
+  } catch { /* 已经退出 */ }
+}
+
+async function waitFor(fn, { timeoutMs = 20000, intervalMs = 150, label = 'condition' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = null;
+  while (Date.now() < deadline) {
+    try {
+      const v = await fn();
+      if (v) return v;
+      lastErr = null;
+    } catch (e) {
+      lastErr = e;
+    }
+    await sleep(intervalMs);
+  }
+  throw new Error('timed out waiting for ' + label + (lastErr ? ' (' + lastErr.message + ')' : ''));
+}
+
+/* --------------------------------------------------------------- CDP 客户端 */
+
+class Cdp {
+  constructor(ws) {
+    this.ws = ws;
+    this.nextId = 0;
+    this.pending = new Map();
+    this.events = [];
+  }
+
+  static async connect(wsUrl) {
+    const ws = new WebSocket(wsUrl);
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('CDP websocket connect timed out: ' + wsUrl)), 15000);
+      ws.addEventListener('open', () => { clearTimeout(t); resolve(); }, { once: true });
+      ws.addEventListener('error', (e) => { clearTimeout(t); reject(new Error('CDP websocket error: ' + (e && e.message ? e.message : 'unknown'))); }, { once: true });
+    });
+    const cdp = new Cdp(ws);
+    ws.addEventListener('message', (ev) => {
+      let msg;
+      try { msg = JSON.parse(typeof ev.data === 'string' ? ev.data : String(ev.data)); } catch { return; }
+      if (msg.id && cdp.pending.has(msg.id)) {
+        const { resolve, reject } = cdp.pending.get(msg.id);
+        cdp.pending.delete(msg.id);
+        if (msg.error) reject(new Error(msg.method + ' failed: ' + JSON.stringify(msg.error)));
+        else resolve(msg.result);
+      } else if (msg.method) {
+        cdp.events.push(msg);
+        if (cdp.events.length > 200) cdp.events.shift();
+      }
+    });
+    return cdp;
+  }
+
+  send(method, params) {
+    const id = ++this.nextId;
+    const p = new Promise((resolve, reject) => this.pending.set(id, { resolve, reject }));
+    this.ws.send(JSON.stringify({ id, method, params: params || {} }));
+    return p;
+  }
+
+  async evaluate(expression) {
+    const r = await this.send('Runtime.evaluate', {
+      expression,
+      returnByValue: true,
+      awaitPromise: true,
+      userGesture: false
+    });
+    if (r && r.exceptionDetails) {
+      const d = r.exceptionDetails;
+      const msg = (d.exception && (d.exception.description || d.exception.value)) || d.text || 'evaluate failed';
+      throw new Error(String(msg).split('\n')[0]);
+    }
+    return r && r.result ? r.result.value : undefined;
+  }
+
+  close() {
+    try { this.ws.close(); } catch { /* already closed */ }
+  }
+}
+
+/* --------------------------------------------------------------- 主流程 */
+
+async function main(argv) {
+  const args = parseArgs(argv);
+  if (args.help) {
+    process.stdout.write(usage() + '\n');
+    return 0;
+  }
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'vhk-ui-audit-'));
+  const dataDir = path.join(tmpDir, 'data');
+  const profileDir = path.join(tmpDir, 'edge-profile');
+  await fsp.mkdir(dataDir, { recursive: true });
+  await fsp.mkdir(profileDir, { recursive: true });
+
+  let server = null;
+  let browser = null;
+  let cdp = null;
+
+  const cleanup = async () => {
+    try { if (cdp) cdp.close(); } catch { /* ignore */ }
+    if (browser) killTree(browser.pid);
+    if (server) killTree(server.pid);
+    await sleep(300);
+    if (!args.keep) {
+      try { await fsp.rm(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    } else if (!args.quiet) {
+      log('[ui-audit] temp dir kept: ' + tmpDir);
+    }
+  };
+
+  try {
+    /* ---- 1. 二进制 ---- */
+    let binPath = args.bin ? path.resolve(args.bin) : path.join(tmpDir, process.platform === 'win32' ? 'vhk.exe' : 'vhk');
+    if (!args.noBuild) {
+      if (!which('go')) {
+        log('[ui-audit] FAIL: `go` is not on PATH; cannot build the binary under test.');
+        return 2;
+      }
+      if (args.verbose) log('[ui-audit] building ./cmd/vhk ...');
+      const build = spawnSync('go', ['build', '-o', binPath, './cmd/vhk'], { cwd: ROOT, encoding: 'utf8' });
+      if (build.status !== 0) {
+        log('[ui-audit] FAIL: go build ./cmd/vhk');
+        log(build.stdout || '');
+        log(build.stderr || '');
+        return 2;
+      }
+    } else if (!fs.existsSync(binPath)) {
+      log('[ui-audit] FAIL: --no-build given but no binary at ' + binPath);
+      return 2;
+    }
+
+    /* ---- 2. 服务 ---- */
+    const port = args.port || (await freePort());
+    const base = 'http://127.0.0.1:' + port;
+    if (args.verbose) log('[ui-audit] starting ' + binPath + ' serve -addr 127.0.0.1:' + port);
+    server = spawn(binPath, ['serve', '-addr', '127.0.0.1:' + port], {
+      cwd: ROOT,
+      env: { ...process.env, VHK_DATA_DIR: dataDir },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const serverLog = [];
+    server.stdout.on('data', (d) => { serverLog.push(String(d)); if (serverLog.length > 200) serverLog.shift(); });
+    server.stderr.on('data', (d) => { serverLog.push(String(d)); if (serverLog.length > 200) serverLog.shift(); });
+
+    try {
+      await waitFor(async () => {
+        const r = await fetch(base + '/', { signal: AbortSignal.timeout(1500) });
+        return r.ok;
+      }, { timeoutMs: 30000, label: 'vhk serve to answer on ' + base });
+    } catch (e) {
+      log('[ui-audit] FAIL: ' + e.message);
+      log(serverLog.join(''));
+      return 2;
+    }
+
+    /* ---- 3. 假数据 ---- */
+    const post = async (p, body) => {
+      const r = await fetch(base + p, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const text = await r.text();
+      if (!r.ok) throw new Error(p + ' -> ' + r.status + ': ' + text.slice(0, 300));
+      return text ? JSON.parse(text) : null;
+    };
+    const imported = [];
+    for (const seed of SEED_IMPORTS) {
+      imported.push(await post('/api/import', seed));
+    }
+    for (const rec of imported) {
+      if (rec && rec.request_id) {
+        await post('/api/analyze', { request_id: rec.request_id, analyzer: 'secret' });
+      }
+    }
+    if (args.verbose) log('[ui-audit] seeded ' + imported.length + ' requests');
+
+    /* ---- 4. 浏览器 ---- */
+    const browserPath = findBrowser(args.browser);
+    if (!browserPath) {
+      log('[ui-audit] FAIL: no Edge/Chrome found. Pass --browser <path> or set EDGE_PATH.');
+      return 2;
+    }
+    const cdpPort = args.cdpPort || (await freePort());
+    browser = spawn(browserPath, [
+      '--headless=new',
+      '--disable-gpu',
+      '--no-sandbox',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-extensions',
+      '--disable-background-networking',
+      '--remote-debugging-port=' + cdpPort,
+      '--user-data-dir=' + profileDir,
+      '--window-size=' + VIEWPORT.width + ',' + VIEWPORT.height,
+      'about:blank'
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    browser.stderr.on('data', () => { /* 浏览器日志对结论没用，吞掉 */ });
+
+    let version = null;
+    try {
+      version = await waitFor(async () => {
+        const r = await fetch('http://127.0.0.1:' + cdpPort + '/json/version', { signal: AbortSignal.timeout(1500) });
+        return r.ok ? await r.json() : null;
+      }, { timeoutMs: 30000, label: 'CDP endpoint on port ' + cdpPort });
+    } catch (e) {
+      log('[ui-audit] FAIL: ' + e.message);
+      return 2;
+    }
+
+    let target = null;
+    try {
+      const r = await fetch('http://127.0.0.1:' + cdpPort + '/json/new?about%3Ablank', { method: 'PUT' });
+      if (r.ok) target = await r.json();
+    } catch { /* 退回到 /json/list */ }
+    if (!target || !target.webSocketDebuggerUrl) {
+      const list = await (await fetch('http://127.0.0.1:' + cdpPort + '/json/list')).json();
+      target = (list || []).find((t) => t.type === 'page');
+    }
+    if (!target || !target.webSocketDebuggerUrl) {
+      log('[ui-audit] FAIL: could not create a page target over CDP');
+      return 2;
+    }
+
+    cdp = await Cdp.connect(target.webSocketDebuggerUrl);
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: VIEWPORT.width, height: VIEWPORT.height, deviceScaleFactor: 1, mobile: false
+    });
+
+    const probeSource = await fsp.readFile(PROBE_PATH, 'utf8');
+
+    const runProbe = async (opts) => {
+      const expr = probeSource + '\n;__vhkAudit(' + JSON.stringify(opts) + ')';
+      return cdp.evaluate(expr);
+    };
+
+    const settle = async () => {
+      await waitFor(async () => {
+        const state = await cdp.evaluate('document.readyState');
+        if (state !== 'complete') return false;
+        const busy = await cdp.evaluate(
+          '(() => { const s = document.querySelector(".statusline"); return !!(s && /加载中/.test(s.textContent)); })()'
+        );
+        return !busy;
+      }, { timeoutMs: 20000, intervalMs: 200, label: 'page to finish loading' });
+      await sleep(400); // 给过渡与布局一点收尾时间（不测动画，只是别在帧里量）
+    };
+
+    const results = [];
+    for (const page of PAGES) {
+      const states = page.states || [{ name: 'default', actions: [] }];
+      for (const state of states) {
+        if (args.verbose) log('[ui-audit] ' + page.key + ' / ' + state.name);
+        await cdp.send('Page.navigate', { url: base + page.path });
+        await settle();
+        for (const action of state.actions || []) {
+          try { await cdp.evaluate(action); } catch (e) { log('[ui-audit] action failed on ' + page.key + ': ' + e.message); }
+        }
+        const r = await runProbe({ minFontSize: THRESHOLDS.minFontSize, alignEpsilon: THRESHOLDS.alignEpsilon });
+        if (!r) throw new Error('probe returned nothing on ' + page.key);
+        results.push({ page: page.key, state: state.name, ...r });
+
+        if (args.shots) {
+          const dir = path.resolve(ROOT, args.shots);
+          await fsp.mkdir(dir, { recursive: true });
+          const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+          if (shot && shot.data) {
+            const name = page.key + '__' + state.name.replace(/[^a-z0-9+_-]+/gi, '-') + '.png';
+            await fsp.writeFile(path.join(dir, name), Buffer.from(shot.data, 'base64'));
+          }
+        }
+      }
+    }
+
+    /* ---- 5. prefers-reduced-motion：不只看规则在不在，还要看降级之后真的停了 ---- */
+    await cdp.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: 'reduce' }]
+    });
+    await cdp.send('Page.navigate', { url: base + '/requests' });
+    await settle();
+    const reduceResult = await runProbe({
+      minFontSize: THRESHOLDS.minFontSize,
+      alignEpsilon: THRESHOLDS.alignEpsilon,
+      motionEmulated: true
+    });
+    await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+
+    /* ---- 6. 汇总 ---- */
+    const byType = { contrast: 0, clipping: 0, alignment: 0, 'horizontal-scroll': 0, 'reduced-motion': 0, 'font-size': 0 };
+    const allViolations = [];
+    for (const r of results) {
+      for (const v of r.violations) {
+        byType[v.type] = (byType[v.type] || 0) + 1;
+        allViolations.push({ page: r.page, state: r.state, ...v });
+      }
+    }
+    const motionViolations = [];
+    if (reduceResult) {
+      for (const v of reduceResult.violations) {
+        if (v.type === 'reduced-motion' || v.type === 'contrast' || v.type === 'font-size') {
+          byType[v.type] = (byType[v.type] || 0) + 1;
+          motionViolations.push({ page: 'requests', state: 'reduced-motion', ...v });
+          allViolations.push({ page: 'requests', state: 'reduced-motion', ...v });
+        }
+      }
+    }
+
+    const commit = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: ROOT, encoding: 'utf8' });
+
+    const report = {
+      tool: 'vhk-ui-audit',
+      schemaVersion: 1,
+      generatedAt: new Date().toISOString(),
+      ok: allViolations.length === 0,
+      target: {
+        baseUrl: base,
+        binary: path.relative(ROOT, binPath) || binPath,
+        commit: (commit.stdout || '').trim() || null,
+        browser: browserPath,
+        browserProduct: version ? version.Browser : null,
+        viewport: VIEWPORT.width + 'x' + VIEWPORT.height
+      },
+      thresholds: THRESHOLDS,
+      summary: {
+        pages: PAGES.length,
+        states: results.length,
+        violations: allViolations.length,
+        byType
+      },
+      checks: {
+        contrast: 'every visible text node ≥ 4.5:1 (≥3:1 for ≥24px, or ≥18.66px bold); gradient text is skipped, see skippedGradientText',
+        clipping: 'no overflow:hidden/ellipsis clipping without a title/aria-label explaining the cut',
+        alignment: 'main content edge, headings, panels, tables and section heads share one left x (±0.5px); left/right margins equal',
+        horizontalScroll: 'documentElement.scrollWidth ≤ innerWidth',
+        reducedMotion: 'a prefers-reduced-motion media query exists AND stops every animation/transition when emulated',
+        fontSize: 'no text below ' + THRESHOLDS.minFontSize + 'px'
+      },
+      pages: results,
+      reducedMotionPass: reduceResult ? reduceResult.reducedMotion : null,
+      violations: allViolations,
+      diagnostics: {
+        gradientTextSkipped: results.flatMap((r) => (r.skippedGradientText || []).map((g) => ({ page: r.page, ...g }))),
+        minFontSizePerPage: Object.fromEntries(results.map((r) => [r.page + '/' + r.state, r.minFontSize])),
+        alignmentPerPage: Object.fromEntries(results.map((r) => [r.page + '/' + r.state, r.alignment]))
+      }
+    };
+
+    const json = JSON.stringify(report, null, 2);
+    process.stdout.write(json + '\n');
+    if (args.out) {
+      await fsp.writeFile(path.resolve(ROOT, args.out), json + '\n', 'utf8');
+    }
+
+    if (!args.quiet) {
+      log('');
+      log('[ui-audit] ' + PAGES.length + ' pages / ' + results.length + ' states, ' +
+        results.reduce((n, r) => n + r.checkedTextElements, 0) + ' text nodes measured');
+      log('[ui-audit] violations: ' + allViolations.length + '  ' +
+        Object.entries(byType).filter(([, n]) => n > 0).map(([k, n]) => k + '=' + n).join(' ') || '(none)');
+      for (const v of allViolations.slice(0, 30)) {
+        log('  - [' + v.type + '] ' + v.page + '/' + v.state + ' ' + v.selector +
+          (v.ratio !== undefined ? ' ratio=' + v.ratio + ' (need ' + v.need + ')' : '') +
+          (v.fontSize !== undefined && v.type === 'font-size' ? ' size=' + v.fontSize : '') +
+          ' :: ' + String(v.text || '').slice(0, 60));
+      }
+      if (allViolations.length > 30) log('  ... ' + (allViolations.length - 30) + ' more (see JSON)');
+      log('[ui-audit] ' + (allViolations.length === 0 ? 'PASS' : 'FAIL'));
+    }
+
+    return allViolations.length === 0 ? 0 : 1;
+  } catch (e) {
+    log('[ui-audit] ERROR: ' + (e && e.stack ? e.stack : e));
+    return 3;
+  } finally {
+    await cleanup();
+  }
+}
+
+/* 看门狗：测量卡住时给一个明确的退出码，而不是让 CI 挂在那里。
+   退出码 3 是"没测完"，绝不能被当成通过。 */
+const KILL_AFTER = Number((process.argv.find((a) => a.startsWith('--timeout-ms=')) || '').split('=')[1]) ||
+  (() => {
+    const i = process.argv.indexOf('--timeout-ms');
+    return i >= 0 ? Number(process.argv[i + 1]) : 0;
+  })() || 240000;
+
+const watchdog = setTimeout(() => {
+  process.stderr.write('[ui-audit] ERROR: watchdog fired after ' + KILL_AFTER + 'ms; measurement did not finish\n');
+  process.exit(3);
+}, Math.max(1000, KILL_AFTER));
+watchdog.unref?.();
+
+main(process.argv.slice(2)).then(
+  (code) => process.exit(code),
+  (e) => {
+    process.stderr.write('[ui-audit] ERROR: ' + (e && e.stack ? e.stack : e) + '\n');
+    process.exit(3);
+  }
+);

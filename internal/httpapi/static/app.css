@@ -35,11 +35,16 @@
   --red: #ff4d7d;
   --red-dim: #5c1830;
 
-  /* 文字灰阶 */
+  /* 文字灰阶。
+     ink-3 / ink-4 原来分别是 #7a6d96 / #4e4468：在面板 #0f0b1c 上只有 4.11:1 / 2.17:1，
+     正文要求 4.5:1 —— 也就是说整个"小字灰阶"都不合格。现在的取值按最亮的那层表面
+     （--panel-2 #120d22）反算：ink-3 5.39:1、ink-4 4.79:1，两档都合规，且两档之间仍有
+     可见的层次（13.4 / 7.3 / 5.4 / 4.8）。
+     "缺席"不再靠压暗表达：见 .status-absent / .cellv.z / .rail a .k.none 的注释。 */
   --ink: #ded4f0;
   --ink-2: #a89bc0;
-  --ink-3: #7a6d96;
-  --ink-4: #4e4468;
+  --ink-3: #8f82ad;
+  --ink-4: #8779a4;
 
   /* 字体：系统栈，必须含 "Microsoft YaHei" / "PingFang SC" */
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Consolas, "Liberation Mono", monospace;
@@ -89,11 +94,21 @@ body::before {
   width: 1px;
   height: 1px;
   padding: 0;
-  margin: -1px;
+  /* 不用 margin:-1px 收边：那会把页面 h1 的左边缘挪到内容区左边缘之外 1px，
+     于是 h1 与表格的左边缘差 1px（实测 211 vs 213）。视觉隐藏交给 clip-path。 */
+  margin: 0;
   overflow: hidden;
-  clip: rect(0, 0, 0, 0);
   white-space: nowrap;
   border: 0;
+  clip-path: inset(50%);
+}
+
+/* 正文里的链接必须显式给色：浏览器默认链接蓝 #0000EE 在紫黑底上只有 2.06:1
+   （scripts/ui-audit.mjs 会把它抓出来）。.rail a / .notfound-nav a 自己声明了颜色，不受影响。 */
+a {
+  color: var(--teal);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 /* ---------- 整壳：46px 顶栏 / 1fr 主体 / 26px 状态栏 ---------- */
@@ -166,7 +181,7 @@ body::before {
 .brand i {
   font-style: normal;
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 11px;
   color: var(--ink-3);
 }
 
@@ -187,7 +202,7 @@ body::before {
 
 .pick .k {
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 11px;
   letter-spacing: .14em;
   text-transform: uppercase;
   color: var(--ink-3);
@@ -203,7 +218,7 @@ body::before {
 
 .pick .car {
   color: var(--ink-3);
-  font-size: 9px;
+  font-size: 11px;
   margin-left: -2px;
 }
 
@@ -232,7 +247,7 @@ body::before {
   align-items: center;
   gap: 7px;
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   letter-spacing: .06em;
   color: var(--teal);
   border: 1px solid var(--teal-dim);
@@ -283,7 +298,7 @@ body::before {
   border-radius: 2px;
   background: rgba(185, 140, 255, .06);
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 11px;
   color: var(--amber);
 }
 
@@ -298,7 +313,7 @@ body::before {
 .warnbar .notice {
   padding: 3px 8px;
   border-left-width: 2px;
-  font-size: 10px;
+  font-size: 11px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -323,7 +338,7 @@ body::before {
 .rail .grp {
   padding: 14px 16px 5px;
   font-family: var(--mono);
-  font-size: 9px;
+  font-size: 11px;
   letter-spacing: .18em;
   text-transform: uppercase;
   color: var(--ink-3);
@@ -379,14 +394,20 @@ body::before {
   min-width: 20px;
   text-align: right;
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 11px;
   color: var(--ink-3);
 }
 
 .rail a.on .k { color: var(--amber); }
 
 .rail a .k.hot { color: var(--red); }
-.rail a .k.none { color: var(--ink-4); }
+/* 计数是 "—"（本版本没有这张表）：颜色提到合规，缺席感由点状下划线与 title 说明表达。 */
+.rail a .k.none {
+  color: var(--ink-4);
+  text-decoration: underline dotted;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
 
 /* ---------- 中列 ---------- */
 .main {
@@ -409,7 +430,7 @@ body::before {
 
 .sec-h .n {
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 11px;
   letter-spacing: .2em;
   text-transform: uppercase;
   color: var(--ink-3);
@@ -424,7 +445,7 @@ body::before {
 
 .sec-h .r {
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 11px;
   letter-spacing: .08em;
   color: var(--ink-3);
   white-space: nowrap;
@@ -510,7 +531,7 @@ body::before {
 .gauge-c .l {
   margin-top: 5px;
   font-family: var(--mono);
-  font-size: 9px;
+  font-size: 11px;
   letter-spacing: .2em;
   color: var(--ink-3);
 }
@@ -518,7 +539,7 @@ body::before {
 .gauge-c .s {
   margin-top: 3px;
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 11px;
   letter-spacing: .08em;
   color: var(--amber);
 }
@@ -544,7 +565,7 @@ body::before {
 
 .tile .lb {
   font-family: var(--mono);
-  font-size: 9px;
+  font-size: 11px;
   letter-spacing: .16em;
   text-transform: uppercase;
   color: var(--ink-3);
@@ -569,7 +590,7 @@ body::before {
 .tile .sub {
   margin-top: 5px;
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 11px;
   color: var(--ink-3);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -639,7 +660,7 @@ body::before {
   justify-content: space-between;
   margin-top: 4px;
   font-family: var(--mono);
-  font-size: 9px;
+  font-size: 11px;
   letter-spacing: .06em;
   color: var(--ink-3);
 }
@@ -699,13 +720,13 @@ body::before {
 
 .net .nh {
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   fill: var(--ink);
 }
 
 .net .nsub {
   font-family: var(--mono);
-  font-size: 9px;
+  font-size: 11px;
   fill: var(--ink-3);
 }
 
@@ -718,7 +739,7 @@ body::before {
   padding: 5px 0 6px;
   border-top: 1px solid var(--line);
   font-family: var(--mono);
-  font-size: 9px;
+  font-size: 11px;
   letter-spacing: .06em;
   color: var(--ink-3);
   overflow: hidden;
@@ -732,7 +753,9 @@ body::before {
 
 /* ---------- 扫描面覆盖矩阵 ---------- */
 .matrix {
-  border: 1px solid var(--line);
+  /* 与 .tablewrap 同理：边框不占布局，里面的表格才能和左边线对齐。 */
+  outline: 1px solid var(--line);
+  outline-offset: -1px;
   border-radius: 2px;
   background: var(--panel);
   overflow: auto;
@@ -748,7 +771,7 @@ body::before {
 .matrix thead th {
   padding: 6px 8px;
   text-align: center;
-  font-size: 8.5px;
+  font-size: 11px;
   letter-spacing: .12em;
 }
 
@@ -784,9 +807,12 @@ body::before {
   border-radius: 2px;
   background: #0c0817;
   color: var(--ink-2);
-  font-size: 10.5px;
+  font-size: 11px;
 }
 
+/* 空格子（没有结论 / 没接入）：用**虚线框**这种形状线索表达"这一格没有结论"，
+   颜色是合规的 ink-4（4.79:1）。不靠压暗：虚线框本来就已经说明了"不实"，
+   再压暗只是在说"看不清"，那是另一种错误。 */
 .cellv.z {
   color: var(--ink-4);
   border-style: dashed;
@@ -808,6 +834,7 @@ body::before {
   background: rgba(64, 224, 255, .08);
 }
 
+/* "未检查"：文字本身就是结论（不是"—"、也不是"没有发现"），虚线框 + 合规颜色即可。 */
 .cellv.na {
   color: var(--ink-4);
   border-style: dashed;
@@ -841,7 +868,7 @@ body::before {
   padding: 8px 11px;
   border-bottom: 1px solid var(--line);
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 11px;
   letter-spacing: .16em;
   text-transform: uppercase;
   color: var(--ink-3);
@@ -887,14 +914,14 @@ body::before {
 
 .tool .vv {
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 11px;
   color: var(--ink-3);
 }
 
 .tool .st {
   margin-left: auto;
   font-family: var(--mono);
-  font-size: 9px;
+  font-size: 11px;
   letter-spacing: .08em;
 }
 
@@ -970,7 +997,7 @@ body::before {
   margin-left: auto;
   flex: 0 0 auto;
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 11px;
   color: var(--amber);
 }
 
@@ -997,7 +1024,7 @@ body::before {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 11px;
   color: var(--ink-3);
 }
 
@@ -1019,7 +1046,7 @@ body::before {
   background: rgba(18, 13, 34, .96);
   text-align: left;
   font-family: var(--mono);
-  font-size: 9px;
+  font-size: 11px;
   letter-spacing: .14em;
   text-transform: uppercase;
   color: var(--ink-3);
@@ -1078,7 +1105,15 @@ body::before {
   vertical-align: bottom;
 }
 
-.status-absent { color: var(--ink-4); }
+/* "缺席"的三种表达方式之一：颜色是合规的 ink-4（4.79:1，不再是 2.17:1），
+   缺席感交给**点状下划线**（形状线索）与 title / aria-label（"未捕获响应状态码"）。
+   不靠压暗——把字调暗到看不清，是把"这格是空的"翻译成"这格看不清"。 */
+.status-absent {
+  color: var(--ink-4);
+  text-decoration: underline dotted;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
 
 .src-sep { color: var(--ink-4); }
 
@@ -1101,7 +1136,12 @@ body::before {
 /* ---------- 表格容器：面板内部滚动 ---------- */
 .tablewrap {
   overflow: auto;
-  border: 1px solid var(--line);
+  /* 边框原来是 1px solid：它把里面的 <table> 整体右移 1px，于是表头左边缘是 213px，
+     而 main 的内容左边缘是 212px —— 就是"h1 与 table 差 2px"里多出来的那一层。
+     换成 outline + outline-offset:-1px：同样画一条 1px 的框，但不占布局尺寸，
+     表格的左边缘因此落回 212px；outline 绘制在内容之上，滚动时也不会被粘性表头盖住。 */
+  outline: 1px solid var(--line);
+  outline-offset: -1px;
   border-radius: 2px;
   background: var(--panel);
   min-height: 0;
@@ -1142,7 +1182,7 @@ body::before {
   display: block;
   margin: 0 0 4px;
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 11px;
   letter-spacing: .06em;
   color: var(--ink-4);
 }
@@ -1156,7 +1196,7 @@ details.panel > summary {
   cursor: pointer;
   list-style: none;
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 11px;
   letter-spacing: .12em;
   color: var(--ink-3);
 }
@@ -1186,7 +1226,7 @@ details.panel > summary:focus-visible {
 
 .toolbar label {
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 11px;
   letter-spacing: .08em;
   color: var(--ink-4);
   white-space: nowrap;
@@ -1230,7 +1270,7 @@ textarea.input {
   background: rgba(18, 13, 34, .8);
   color: var(--ink);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   letter-spacing: .04em;
   text-decoration: none;
   cursor: pointer;
@@ -1259,7 +1299,7 @@ textarea.input {
   background: transparent;
   color: var(--teal);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   text-decoration: underline;
   text-underline-offset: 2px;
   cursor: pointer;
@@ -1291,7 +1331,7 @@ textarea.input {
 
 .notice code {
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--amber-2);
 }
 
@@ -1324,7 +1364,7 @@ textarea.input {
   display: block;
   margin-bottom: 4px;
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 11px;
   letter-spacing: .06em;
 }
 
@@ -1356,7 +1396,7 @@ textarea.input {
 
 .notfound-nav a .p {
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 11px;
   color: var(--ink-3);
 }
 
@@ -1373,7 +1413,7 @@ textarea.input {
 .statusline {
   margin: 0;
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 11px;
   letter-spacing: .05em;
   color: var(--ink-3);
   min-height: 14px;
@@ -1388,7 +1428,7 @@ textarea.input {
   border: 1px solid var(--line-2);
   border-radius: 2px;
   font-family: var(--mono);
-  font-size: 9px;
+  font-size: 11px;
   letter-spacing: .08em;
   white-space: nowrap;
 }
@@ -1424,7 +1464,7 @@ textarea.input {
   border: 1px solid var(--line-2);
   border-radius: 2px;
   font-family: var(--mono);
-  font-size: 9px;
+  font-size: 11px;
   letter-spacing: .08em;
   color: var(--ink-2);
   white-space: nowrap;
@@ -1446,7 +1486,7 @@ textarea.input {
 .kv dt {
   color: var(--ink-3);
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 11px;
   letter-spacing: .06em;
   padding-top: 1px;
 }
@@ -1455,13 +1495,13 @@ textarea.input {
   margin: 0;
   color: var(--ink);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   overflow-wrap: anywhere;
 }
 
 .kv code {
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 11px;
   color: var(--amber-2);
 }
 
@@ -1478,7 +1518,7 @@ textarea.input {
   background: #080612;
   color: var(--ink-2);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -1489,7 +1529,7 @@ textarea.input {
 .msg-note {
   margin: 5px 0 4px;
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 11px;
   line-height: 1.5;
   color: var(--ink-3);
 }
@@ -1511,7 +1551,7 @@ textarea.input {
   background: transparent;
   color: var(--ink-3);
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 11px;
   letter-spacing: .05em;
   cursor: pointer;
   white-space: nowrap;
@@ -1543,7 +1583,9 @@ textarea.input {
 .detail-empty .big {
   font-family: var(--mono);
   font-size: 22px;
-  color: var(--line-hot);
+  /* 原来是 --line-hot（#4a3d78，2.06:1）。22px 不到 24px，不属于"大字号"，双箭头
+     也是正文级的字符，所以按 4.5:1 提到 ink-4 —— 装饰性不等于可以不合格。 */
+  color: var(--ink-4);
   margin-bottom: 8px;
 }
 
@@ -1562,7 +1604,7 @@ textarea.input {
 .detail-sub {
   margin-top: 3px;
   font-family: var(--mono);
-  font-size: 9px;
+  font-size: 11px;
   color: var(--ink-4);
   overflow-wrap: anywhere;
 }
@@ -1571,7 +1613,7 @@ textarea.input {
   padding: 7px 11px;
   border-top: 1px solid var(--line);
   font-family: var(--mono);
-  font-size: 9px;
+  font-size: 11px;
   line-height: 1.5;
   color: var(--ink-3);
 }
@@ -1667,7 +1709,7 @@ textarea.input {
   padding: 8px 11px;
   border-bottom: 1px solid var(--line);
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 11px;
   letter-spacing: .16em;
   text-transform: uppercase;
   color: var(--ink-3);
@@ -1694,7 +1736,7 @@ textarea.input {
   border-top: 1px solid var(--line);
   background: rgba(9, 7, 17, .95);
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 11px;
   letter-spacing: .08em;
   color: var(--ink-3);
   overflow: hidden;

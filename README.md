@@ -201,3 +201,14 @@ go test ./... -count=1
 | `TestPreviewDocumentCarriesItsOwnTypography` | 预览自带排版，且不用"变量一坏就整条丢弃"的 `font:` 简写 |
 | `TestPreviewDocumentOnlyLinksASameOriginStylesheet` | 预览只允许同源样式表，外链一律忽略 |
 | `TestFindingsTableShowsWhereEachConclusionCameFrom` | 发现页第 5 列是「来源」，不是恒定的「判定」 |
+
+界面还有一道**需要真浏览器**的门禁（对比度 / 截断 / 左边缘对齐 / 横向滚动 / 动效降级 /
+字号），它自己构建二进制、自己起服务和 headless Edge，把 JSON 打到 stdout，有违规 exit 1：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/ui-audit.ps1
+```
+
+退出码与判据见 [`scripts/README.md`](scripts/README.md)。注意它量的是**当前源码**（自己
+`go build`）：`internal/httpapi/static/` 是 `//go:embed` 进二进制的，拿旧 `vhk.exe` 去量
+只会量到旧样式。
