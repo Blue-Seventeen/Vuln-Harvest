@@ -26,3 +26,16 @@ const (
 func Tools() []string {
 	return []string{IngestRequest, AnalyzeRun, QueryAssets, QueryFindings, ReportExport}
 }
+
+// SpecToolCount 是 spec §9 列出的工具总数：上面五个 + scope.check + kb.search。
+//
+// 单列这个数字，是为了让界面能说"5 / 7 MCP"而不是把 5 个已实现的工具说成全部；它也可以
+// 反过来说明设计稿里那个 4/6 是另一件事（外部工具适配器），不是这一层的就绪数。
+const SpecToolCount = 7
+
+// MissingTools 返回 spec §9 列了、但 M1 没有实现的工具名（按 spec 顺序）。
+//
+// 它们不在 Tools() 里：一个把七个名字都返回的实现，会让界面显示两个调不通的工具。
+func MissingTools() []string {
+	return []string{"scope.check", "kb.search"}
+}

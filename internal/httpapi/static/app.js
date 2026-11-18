@@ -312,6 +312,15 @@ async function postJSON(url, payload) {
 // 而每个页面都显示这套壳。端点各读一次并缓存：页面自己的 boot 复用同一份，不重复打库。
 let navData = null;
 let lastScope = null;
+let metaData = null;
+
+// loadMeta 取一次运行时事实（数据目录 / schema 版本 / 构建版本 / 真实表行数 / MCP 工具名），
+// 左栏底栏与三张空态页共用。失败折成 { error }：某一格写 "—"，而不是让整页停在加载中。
+async function loadMeta() {
+  if (metaData) return metaData;
+  metaData = await safeJSON('/api/meta');
+  return metaData;
+}
 
 // safeJSON 把一次失败折成 { error }，让 Promise.all 不会因为某一个端点失败而整体失败：
 // 一个计数读不到时左栏写 "—"，而不是让整页停在加载中。
@@ -332,7 +341,8 @@ async function loadNavData() {
   if (!inProject()) {
     navData = {
       projects: await safeJSON('/api/projects'),
-      analyzers: await safeJSON('/api/analyzers')
+      analyzers: await safeJSON('/api/analyzers'),
+      meta: await loadMeta()
     };
     applyNavCounts(navData);
     return navData;
@@ -342,13 +352,17 @@ async function loadNavData() {
     safeJSON('/api/requests' + q),
     safeJSON('/api/hosts' + q),
     safeJSON('/api/findings' + q),
-    safeJSON('/api/analyzers')
+    safeJSON('/api/analyzers'),
+    safeJSON('/api/projects'),
+    loadMeta()
   ]);
   navData = {
     requests: results[0],
     hosts: results[1],
     findings: results[2],
-    analyzers: results[3]
+    analyzers: results[3],
+    projects: results[4],
+    meta: results[5]
   };
   applyNavCounts(navData);
   return navData;
@@ -388,6 +402,7 @@ function applyNavCounts(nav) {
     // 模型与知识库在本版本没有数据表：计数写 "—"（不是 0，0 会读成"有表但是空的"）。
     setCount('models', '—', '本版本没有模型配置表：这一格不是 0 个模型');
     setCount('kb', '—', '本版本没有知识库表：这一格不是 0 条条目');
+    fillRailFoot(nav);
     return;
   }
 
@@ -406,6 +421,137 @@ function applyNavCounts(nav) {
   } else {
     setCount('findings', '—', '发现数加载失败：' + (nav.findings.error || '响应形状不对'));
   }
+  fillRailFoot(nav);
+}
+
+// fillRailFoot 填左栏底部的钉住区。数字只有两个来源：/api/projects（项目的真实行数）与
+// /api/meta（数据目录 / schema / 构建版本 / MCP 工具名）。任何一格读不到就写 "—" 并带 title，
+// 不写 0——0 是一个"有表但是空的"断言，而"读不到"不是。
+function fillRailFoot(nav) {
+  const meta = nav.meta && !nav.meta.error ? nav.meta : null;
+
+  if (inProject()) {
+    const items = nav.projects && !nav.projects.error && Array.isArray(nav.projects.items)
+      ? nav.projects.items : null;
+    const current = items ? items.find((p) => p.id === PROJECT_ID) : null;
+    if (current) {
+      setFootValue('rf-runs', current.run_count, '本项目累计批次数');
+      setFootValue('rf-requests', current.request_count, '本项目累计请求数（来自 /api/projects）');
+      setFootValue('rf-findings', current.finding_count, '本项目累计发现数（来自 /api/projects）');
+    } else {
+      const why = items ? '项目清单里没有 #' + PROJECT_ID : '项目清单加载失败：' + (nav.projects && nav.projects.error || '响应形状不对');
+      setFootValue('rf-runs', '—', why, true);
+      setFootValue('rf-requests', '—', why, true);
+      setFootValue('rf-findings', '—', why, true);
+    }
+  } else {
+    const items = nav.projects && !nav.projects.error && Array.isArray(nav.projects.items)
+      ? nav.projects.items : null;
+    if (items) {
+      let reqs = 0, finds = 0;
+      for (const p of items) {
+        reqs += p.request_count;
+        finds += p.finding_count;
+      }
+      setFootValue('rf-projects', items.length, '全部项目数（来自 /api/projects）');
+      setFootValue('rf-requests', reqs, '全部项目的请求数之和（来自 /api/projects）');
+      setFootValue('rf-findings', finds, '全部项目的发现数之和（来自 /api/projects）');
+    } else {
+      const why = '项目清单加载失败：' + (nav.projects && nav.projects.error || '响应形状不对');
+      setFootValue('rf-projects', '—', why, true);
+      setFootValue('rf-requests', '—', why, true);
+      setFootValue('rf-findings', '—', why, true);
+    }
+  }
+
+  // 工具就绪：分析器来自 /api/analyzers，MCP 工具名来自 /api/meta。两者都是"真的已注册"的
+  // 数量；设计稿里的 4/6 是外部工具适配器（httpx/nuclei/...），本 build 一个都没有接，不能抄。
+  const an = nav.analyzers && !nav.analyzers.error && Array.isArray(nav.analyzers.items)
+    ? nav.analyzers.items.length : null;
+  const mt = meta && Array.isArray(meta.mcp_tools) ? meta.mcp_tools.length : null;
+  const mtTotal = meta && typeof meta.mcp_tool_total === 'number' ? meta.mcp_tool_total : mt;
+  const anText = an === null ? '— 分析器' : an + ' / ' + an + ' 分析器';
+  const mtText = mt === null ? '— MCP' : mt + ' / ' + mtTotal + ' MCP';
+  const missing = meta && Array.isArray(meta.mcp_tools_missing) && meta.mcp_tools_missing.length
+    ? '；未实现：' + meta.mcp_tools_missing.join('、') : '';
+  setFootValue('rf-tools', anText + ' · ' + mtText,
+    '已注册的分析器数 / MCP 工具数（分母是 spec §9 的工具总数' + missing + '）。外部工具适配器本版本未接入，不冒充设计稿的 4/6', an === null || mt === null);
+
+  const dataNode = $('rf-data');
+  if (dataNode) {
+    if (meta && meta.data_dir) {
+      dataNode.textContent = meta.data_dir;
+      dataNode.title = meta.data_dir;
+      dataNode.className = 'rf-path';
+    } else {
+      dataNode.textContent = '— 数据目录读不到';
+      dataNode.title = meta && meta.error ? '数据目录加载失败：' + meta.error : '数据目录加载失败';
+      dataNode.className = 'rf-path is-absent';
+    }
+  }
+  setFootValue('rf-schema', meta && meta.schema_version ? 'v' + meta.schema_version : '—',
+    meta && meta.schema_version ? 'meta.schema_version（库自己写的版本）' : 'schema 版本读不到', !(meta && meta.schema_version));
+  setFootValue('rf-version', meta && meta.version ? meta.version : '—',
+    meta && meta.version ? 'vhk 构建版本' : '构建版本读不到', !(meta && meta.version));
+}
+
+function setFootValue(id, value, title, absent) {
+  const node = $(id);
+  if (!node) return;
+  node.textContent = String(value);
+  node.className = 'v' + (absent ? ' is-absent' : '');
+  if (title) node.title = title;
+}
+
+// metaTables/metaCount 只回答"这个库真的有什么"：表名来自 /api/meta 的 sqlite_master
+// 清单，行数来自 COUNT(*)。表不在 schema 里时 metaCount 返回 null，页面据此写「未建」，
+// 而不是写一个假的 0 行。
+function metaTables(meta) {
+  return meta && !meta.error && meta.tables && typeof meta.tables === 'object' ? meta.tables : null;
+}
+
+function metaCount(meta, name) {
+  const tables = metaTables(meta);
+  return tables && Object.prototype.hasOwnProperty.call(tables, name) ? tables[name] : null;
+}
+
+function metaToolNames(meta) {
+  return meta && !meta.error && Array.isArray(meta.mcp_tools) ? meta.mcp_tools : null;
+}
+
+// appendMetaRow 画一行"名字 / 读数 / 状态"。缺表时读数是 0 行、状态是「未建」，title 说明
+// 0 行是"表不存在"而不是"表存在但没有记录"。
+function appendMetaRow(box, name, count, exists) {
+  const row = el('div', 'tool');
+  row.appendChild(el('span', 'nm', name));
+  row.appendChild(el('span', 'vv', (count === null ? 0 : count) + ' 行'));
+  const st = el('span', 'st ' + (exists ? 'ok' : 'warn'), exists ? '已建' : '未建');
+  if (!exists) st.title = 'schema v2 没有这张表：0 行是表不存在，不是表存在但没有记录';
+  row.appendChild(st);
+  box.appendChild(row);
+}
+
+// fillMcpTools 把 /api/meta 的五个工具名画成清单。工具名来自 internal/capability，不手抄。
+function fillMcpTools(box, countNode, meta) {
+  if (!box) return;
+  clear(box);
+  const tools = metaToolNames(meta);
+  if (!tools) {
+    if (countNode) countNode.textContent = '—';
+    box.appendChild(el('div', 'notice is-error', 'MCP 工具清单读不到：'
+      + (meta && meta.error ? meta.error : '响应形状不对')));
+    return;
+  }
+  for (const name of tools) {
+    const row = el('div', 'tool');
+    row.appendChild(el('span', 'led ok'));
+    row.appendChild(el('span', 'nm', name));
+    row.appendChild(el('span', 'st ok', '已注册'));
+    box.appendChild(row);
+  }
+  if (countNode) countNode.textContent = tools.length + ' / ' + tools.length;
+  box.appendChild(el('p', 'msg-note',
+    '来自 GET /api/meta 的 mcp_tools（internal/capability 的唯一一份清单）。这五个工具就是 AI 接进来的方式，不是这一页的配置项。'));
 }
 
 function setLed(id, cls) {
@@ -498,10 +644,68 @@ function renderRail() {
   if (!inProject()) {
     rail.appendChild(el('div', 'grp', '工作区'));
     for (const page of GLOBAL_PAGES) rail.appendChild(railLink(page));
+    appendRailFoot(rail);
     return;
   }
   rail.appendChild(el('div', 'grp', '本项目'));
   for (const page of PROJECT_PAGES) rail.appendChild(railLink(page));
+  appendRailFoot(rail);
+}
+
+// appendRailFoot 画左栏底部的钉住区。它先画 "—" 占位，真正的数字由 fillRailFoot 在
+// /api/projects 与 /api/meta 回来后填；两处用的是同一组 id。全局区与项目区的字段不同：
+// 全局是"库概况"（项目/请求/发现），项目内是"本项目"（批次/请求/发现）。
+function appendRailFoot(rail) {
+  const foot = el('div', 'rail-foot');
+  foot.id = 'rail-foot';
+  foot.appendChild(el('div', 'rail-foot-h', inProject() ? '本项目' : '库概况'));
+
+  const rows = inProject()
+    ? [['批次', 'rf-runs'], ['请求', 'rf-requests'], ['发现', 'rf-findings']]
+    : [['项目', 'rf-projects'], ['请求', 'rf-requests'], ['发现', 'rf-findings']];
+  for (const [label, id] of rows) {
+    const row = el('div', 'rf-row');
+    row.appendChild(el('span', 'k', label));
+    const v = el('span', 'v', '—');
+    v.id = id;
+    v.title = '加载中…';
+    row.appendChild(v);
+    foot.appendChild(row);
+  }
+
+  const tools = el('div', 'rf-row');
+  tools.appendChild(el('span', 'k', '工具就绪'));
+  const tv = el('span', 'v', '—');
+  tv.id = 'rf-tools';
+  tv.title = '加载中…';
+  tools.appendChild(tv);
+  foot.appendChild(tools);
+  // 设计稿里的 4/6 是外部工具适配器（httpx/nuclei/...），不是分析器。本 build 一个外部
+  // 适配器都没有接入，所以这里写 0/0 并注明设计稿的 4/6 未接入——不把设计稿的数字抄成事实。
+  const ext = el('div', 'rf-note', '外部适配器 0 / 0（设计稿 4/6 未接入）');
+  ext.title = '设计稿的 4/6 是外部工具适配器；本 build 没有接入任何外部适配器，不能把它当成就绪数';
+  foot.appendChild(ext);
+
+  const schema = el('div', 'rf-row');
+  schema.appendChild(el('span', 'k', 'schema'));
+  const sv = el('span', 'v', '—');
+  sv.id = 'rf-schema';
+  schema.appendChild(sv);
+  foot.appendChild(schema);
+
+  const build = el('div', 'rf-row');
+  build.appendChild(el('span', 'k', '构建'));
+  const bv = el('span', 'v', '—');
+  bv.id = 'rf-version';
+  build.appendChild(bv);
+  foot.appendChild(build);
+
+  const path = el('div', 'rf-path', '— 数据目录');
+  path.id = 'rf-data';
+  path.title = '加载中…';
+  foot.appendChild(path);
+
+  rail.appendChild(foot);
 }
 
 function railLink(page) {
@@ -2149,6 +2353,58 @@ async function bootProjects() {
       '这些是库里真实的行。计数按项目分开算：卡片上的数字就是那个项目的，不是整库的。'));
   }
 
+  // renderLibrary 是主区底部的"项目清单"真行：项目名 / 批次 / 请求 / 发现 / 授权 / 最近活动。
+  // 它不是装饰性的填充——每一格都来自 GET /api/projects 的同一项；卡片太短时，这一页
+  // 靠这张真实清单接到视口底部，而不是留一片黑。
+  function renderLibrary(items) {
+    const box = $('lib-table');
+    if (!box) return;
+    clear(box);
+    setText('lib-count', items.length + ' 个项目');
+    if (items.length === 0) {
+      box.appendChild(el('div', 'notice is-quiet',
+        '库里一个项目都没有：上面新建一个之后，这张清单才会有一行。'));
+      return;
+    }
+    const table = el('table', 'grid');
+    const thead = el('thead');
+    const htr = el('tr');
+    for (const h of ['项目', '批次', '请求', '发现', '授权截止', '最近活动', '操作']) {
+      htr.appendChild(el('th', '', h));
+    }
+    thead.appendChild(htr);
+    table.appendChild(thead);
+    const tbody = el('tbody');
+    for (const p of items) {
+      const tr = el('tr');
+      const name = el('td', 'mono-cell', p.name);
+      name.title = '#' + p.id + ' · ' + p.name;
+      tr.appendChild(name);
+      tr.appendChild(el('td', 'num', p.run_count));
+      tr.appendChild(el('td', 'num', p.request_count));
+      tr.appendChild(el('td', 'num', p.finding_count));
+      const auth = p.authorized_until
+        ? p.authorized_until + (p.days_left === null || p.days_left === undefined ? '' : ' · ' + p.days_left + ' 天')
+        : '未登记';
+      const authCell = el('td', 'mono-cell nowrap', auth);
+      if (!p.authorized_until) {
+        authCell.title = 'scope_json 里没有 authorized_until：未登记，不是剩 0 天';
+      }
+      tr.appendChild(authCell);
+      tr.appendChild(el('td', 'mono-cell nowrap', p.last_activity_text || '—'));
+      const act = el('td');
+      const enter = el('a', 'btn-link', '进入');
+      enter.href = '/p/' + p.id + '/overview';
+      act.appendChild(enter);
+      tr.appendChild(act);
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    box.appendChild(table);
+    box.appendChild(el('p', 'msg-note',
+      '这些行来自 GET /api/projects；计数是每个项目自己的批次 / 请求 / 发现，不是整库的数字。'));
+  }
+
   async function load() {
     setStatus(status, '加载中…', false);
     let data;
@@ -2169,6 +2425,7 @@ async function bootProjects() {
     }
     renderList(data.items);
     renderSummary(data.items);
+    renderLibrary(data.items);
     setText('projects-count', data.items.length + ' 个项目');
     setStatus(status, data.items.length === 0
       ? '库里一个项目都没有。'
@@ -2260,17 +2517,131 @@ async function bootPlugins() {
     box.appendChild(el('div', 'notice is-error', '分析器清单加载失败：' + err.message));
     setStatus(status, '分析器清单加载失败：' + err.message, true);
   }
+
+  // 右侧"库里有什么"与中间的 MCP 工具清单：全部来自 /api/meta，不手抄。
+  const meta = await loadMeta();
+  fillMcpTools($('plugin-tools'), null, meta);
+  const tables = metaTables(meta);
+  const pbox = $('plugin-tables');
+  if (pbox) {
+    clear(pbox);
+    if (!tables) {
+      setText('plugin-schema', '—');
+      pbox.appendChild(el('div', 'notice is-error', '库表清单读不到：'
+        + (meta && meta.error ? meta.error : '响应形状不对')));
+    } else {
+      appendMetaRow(pbox, 'finding', metaCount(meta, 'finding'), metaCount(meta, 'finding') !== null);
+      appendMetaRow(pbox, 'request', metaCount(meta, 'request'), metaCount(meta, 'request') !== null);
+      appendMetaRow(pbox, 'finding_event', metaCount(meta, 'finding_event'), metaCount(meta, 'finding_event') !== null);
+      pbox.appendChild(el('div', 'sub-h', 'spec §8 的适配器表'));
+      appendMetaRow(pbox, 'upstream', metaCount(meta, 'upstream'), metaCount(meta, 'upstream') !== null);
+      const schema = meta.schema_version ? 'v' + meta.schema_version : '—';
+      pbox.appendChild(el('p', 'msg-note',
+        'finding 的行就是分析器真正落下的结论；upstream 不在 schema v2 里，所以没有适配器就绪表。schema ' + schema + '。'));
+      setText('plugin-schema', schema);
+    }
+  }
 }
 
-// ---------------------------------------------------------------- 页面：模型管理（诚实空态）
-function bootModels() {
-  // 本产品不内置模型：这一页没有任何数据可读，页面内容全部是静态说明。
-  // 这里只补一条"AI 从哪里接进来"的入口（MCP 在报告导出页列出）。
+// ---------------------------------------------------------------- 页面：模型管理（诚实空态 + 真数据）
+// 三栏：为什么空（spec §5）/ 我们实际有什么（5 个 MCP 工具，来自 /api/meta 的 capability 清单）/
+// 库里有什么（model_config / model_audit 的真实状态 + schema 版本）。中间与右边都不是文案，
+// 是 /api/meta 返回的事实；model_config / model_audit 不在 schema v2 里，所以写 0 行 + 未建。
+async function bootModels() {
+  const meta = await loadMeta();
+  fillMcpTools($('model-tools'), $('model-tools-count'), meta);
+
+  const box = $('model-tables');
+  if (!box) return;
+  clear(box);
+  const tables = metaTables(meta);
+  if (!tables) {
+    setText('model-schema', '—');
+    box.appendChild(el('div', 'notice is-error', '库表清单读不到：'
+      + (meta && meta.error ? meta.error : '响应形状不对')));
+    return;
+  }
+  for (const name of ['model_config', 'model_audit']) {
+    appendMetaRow(box, name, metaCount(meta, name), metaCount(meta, name) !== null);
+  }
+  const schema = meta.schema_version ? 'v' + meta.schema_version : '—';
+  box.appendChild(el('p', 'msg-note',
+    '行数来自 /api/meta 的 tables（sqlite_master + COUNT(*)）。model_config / model_audit 不在 schema v2 里：0 行是表不存在，不是表存在但没有记录。'));
+  box.appendChild(kvGrid([['schema', schema], ['真实表数', Object.keys(tables).length]]));
+  setText('model-schema', schema);
+
+  const side = $('model-side-tables');
+  if (side) {
+    clear(side);
+    for (const name of ['model_config', 'model_audit']) {
+      appendMetaRow(side, name, metaCount(meta, name), metaCount(meta, name) !== null);
+    }
+    side.appendChild(el('p', 'msg-note', '表不在 schema v2：未建，不是空表。'));
+  }
 }
 
-// ---------------------------------------------------------------- 页面：知识中心（诚实空态）
-function bootKb() {
-  // 知识库四张表在当前 schema 里一张都没有：这一页没有数据可读，内容全部是静态说明。
+// ---------------------------------------------------------------- 页面：知识中心（诚实空态 + 真数据）
+// 三栏：为什么空（spec §8）/ 我们实际有什么（schema 里真实存在、可被 query.* 检索的证据表）/
+// 库里有什么（全部真实表 + spec §8 四张未建表 + schema 版本）。
+async function bootKb() {
+  const meta = await loadMeta();
+  const tables = metaTables(meta);
+  const tools = metaToolNames(meta) || [];
+
+  const ev = $('kb-evidence');
+  if (ev) {
+    clear(ev);
+    if (!tables) {
+      setText('kb-evidence-count', '—');
+      ev.appendChild(el('div', 'notice is-error', '库表清单读不到：'
+        + (meta && meta.error ? meta.error : '响应形状不对')));
+    } else {
+      let found = 0;
+      for (const name of ['request', 'finding', 'project', 'run', 'finding_event']) {
+        const n = metaCount(meta, name);
+        if (n !== null) {
+          found++;
+          appendMetaRow(ev, name, n, true);
+        }
+      }
+      const queryTools = tools.filter((t) => t === 'query.assets' || t === 'query.findings');
+      if (queryTools.length) {
+        ev.appendChild(el('div', 'sub-h', '可用的查询工具'));
+        for (const name of queryTools) {
+          const row = el('div', 'tool');
+          row.appendChild(el('span', 'led ok'));
+          row.appendChild(el('span', 'nm', name));
+          row.appendChild(el('span', 'st ok', '已注册'));
+          ev.appendChild(row);
+        }
+      }
+      setText('kb-evidence-count', found + ' 张表 · ' + queryTools.length + ' 个查询工具');
+      ev.appendChild(el('p', 'msg-note',
+        '这些是 schema v2 里真实存在、能被 query.assets / query.findings 读到的表；知识库的四张 kb_* 表不在这里。'));
+    }
+  }
+
+  const box = $('kb-tables');
+  if (!box) return;
+  clear(box);
+  if (!tables) {
+    setText('kb-schema', '—');
+    box.appendChild(el('div', 'notice is-error', '库表清单读不到：'
+      + (meta && meta.error ? meta.error : '响应形状不对')));
+    return;
+  }
+  for (const name of Object.keys(tables).sort()) {
+    if (name.indexOf('kb_') === 0) continue;
+    appendMetaRow(box, name, tables[name], true);
+  }
+  box.appendChild(el('div', 'sub-h', 'spec §8 的四张表'));
+  for (const name of ['kb_fingerprint', 'kb_rule', 'kb_template', 'kb_wordlist']) {
+    appendMetaRow(box, name, metaCount(meta, name), metaCount(meta, name) !== null);
+  }
+  const schema = meta.schema_version ? 'v' + meta.schema_version : '—';
+  box.appendChild(el('p', 'msg-note',
+    'schema ' + schema + '：真实表在上面，四张 kb_* 表未建（0 / 4），不是「有表但没条目」。'));
+  setText('kb-schema', schema);
 }
 
 // ---------------------------------------------------------------- 页面：为什么文本框不是逐字节保真
@@ -2279,10 +2650,42 @@ function bootWhy() {
 }
 
 // ---------------------------------------------------------------- 页面：404
-// 页面 404 由 Go 返回套壳 HTML；这里只把地址栏里那个走错的路径填进正文。
-function bootNotFound() {
+// 页面 404 由 Go 返回套壳 HTML；这里把走错的路径、以及工作台仍然真实的计数与运行时
+// 事实填进正文。404 不等于"整个应用坏了"——能点回去，也能看见库里还有什么。
+async function bootNotFound() {
   const p = $('nf-path');
   if (p) p.textContent = location.pathname;
+
+  const meta = await loadMeta();
+  if ($('nf-meta')) setText('nf-meta', meta && meta.schema_version ? 'v' + meta.schema_version : '—');
+  const box = $('nf-status');
+  if (!box) return;
+  clear(box);
+
+  const items = navData && navData.projects && !navData.projects.error
+    && Array.isArray(navData.projects.items) ? navData.projects.items : null;
+  if (!items) {
+    box.appendChild(el('div', 'notice is-error', '项目清单读不到：'
+      + (navData && navData.projects && navData.projects.error || '响应形状不对')));
+    return;
+  }
+  let reqs = 0, finds = 0;
+  for (const item of items) {
+    reqs += item.request_count;
+    finds += item.finding_count;
+  }
+  const schema = meta && meta.schema_version ? 'v' + meta.schema_version : '—';
+  box.appendChild(kvGrid([
+    ['项目', items.length],
+    ['请求', reqs],
+    ['发现', finds],
+    ['schema', schema],
+    ['构建', meta && meta.version ? meta.version : '—']
+  ]));
+  box.appendChild(el('p', 'msg-note',
+    '数据目录：' + (meta && meta.data_dir ? meta.data_dir : '—')));
+  box.appendChild(el('p', 'msg-note',
+    '这些计数来自 /api/projects，schema 与构建版本来自 /api/meta；它们与左栏底部是同一份数据。'));
 }
 
 // ---------------------------------------------------------------- 启动

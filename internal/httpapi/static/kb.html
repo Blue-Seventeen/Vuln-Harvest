@@ -14,21 +14,28 @@
 <main class="main">
 <h1 class="sr-only">知识中心</h1>
 
-<section>
-  <div class="sec-h"><span class="n">知识中心 · KNOWLEDGE</span><span class="l"></span><span class="r">NOT IMPLEMENTED</span></div>
-  <div class="empty-state corner">
-    <div class="empty-glyph">◫</div>
-    <h2>没有知识库条目</h2>
-    <p>spec §8 列了四张表：<code>kb_fingerprint</code> / <code>kb_rule</code> / <code>kb_template</code> / <code>kb_wordlist</code>。当前 schema 里<b>一张都没有</b>——知识库整体在 M2。现在能跑的三条凭据规则是 Go 代码里的正则（<code>internal/analyzer/secret.go</code>），它们不是知识库条目：改规则要改代码、重新编译。</p>
-  </div>
-</section>
-
-<section>
-  <div class="sec-h"><span class="n">这一页的边界</span><span class="l"></span><span class="r">诚实说明</span></div>
-  <div class="notice is-quiet">
-    <p><strong>这一页将来放什么</strong>：知识库的目录与覆盖情况：有哪些指纹、哪些规则命中了多少次、哪些字典值有用（spec §10 的"知识视图"）。知识库本身是<b>外挂目录</b>（YAML / Markdown 为准，数据库只做索引，可重建），不进二进制（spec D8、C3）。</p>
-    <p><strong>现在为什么是空的</strong>：spec §8 列了四张表，当前 schema 里一张都没有——知识库整体在 M2。现在能跑的三条凭据规则是 Go 代码里的正则，它们不是知识库条目；这就是"M1 有分析器但没有知识库"的准确形状。</p>
-    <p><strong>缺什么才能有</strong>：目录布局与外挂文件的格式（以及"文件为准、库为索引"的一致性规则）；四张索引表 + 导入导出（导入是加法，导出要能重建）；<code>kb.search</code> 这个 MCP 工具（spec §9 的第五个缺口：没有库可查时它没有意义）；评分与筛选（库会长满低价值条目，这件事比"能存下来"更该先定）。</p>
+<section class="page-fill">
+  <div class="sec-h"><span class="n">这一页的边界 · KNOWLEDGE</span><span class="l"></span><span class="r">NOT IMPLEMENTED</span></div>
+  <div class="empty-wide">
+    <div class="panel corner">
+      <div class="h">为什么是空的<span class="r">SPEC §8</span></div>
+      <div class="c">
+        <div class="empty-glyph">◫</div>
+        <h2>没有知识库条目</h2>
+        <p>spec §8 列了四张表：<code>kb_fingerprint</code> / <code>kb_rule</code> / <code>kb_template</code> / <code>kb_wordlist</code>。当前 schema 里<b>一张都没有</b>——知识库整体在 M2。</p>
+        <p><strong>这一页将来放什么</strong>：知识库的目录与覆盖情况——有哪些指纹、哪些规则命中了多少次、哪些字典值有用（spec §10 的「知识视图」）。知识库本身是外挂目录（YAML / Markdown 为准，数据库只做索引，可重建）。</p>
+        <p><strong>现在为什么是空的</strong>：spec §8 列了四张表，当前 schema 里一张都没有——知识库整体在 M2。现在能跑的三条凭据规则是 Go 代码里的正则（<code>internal/analyzer/secret.go</code>），它们不是知识库条目：改规则要改代码、重新编译。</p>
+        <p class="msg-note"><strong>缺什么才能有</strong>：目录布局与外挂文件格式（文件为准、库为索引）；四张索引表 + 导入导出；<code>kb.search</code> 这个 MCP 工具；评分与筛选。</p>
+      </div>
+    </div>
+    <div class="panel corner">
+      <div class="h">我们实际有什么<span class="r" id="kb-evidence-count">—</span></div>
+      <div class="c" id="kb-evidence"><div class="msg-note">加载中…</div></div>
+    </div>
+    <div class="panel corner">
+      <div class="h">库里有什么<span class="r" id="kb-schema">—</span></div>
+      <div class="c" id="kb-tables"><div class="msg-note">加载中…</div></div>
+    </div>
   </div>
 </section>
 </main>
@@ -45,7 +52,7 @@
   <div class="panel corner">
     <div class="h">文件为准<span class="r">D8</span></div>
     <div class="c">
-      <p class="msg-note">知识库是外挂目录（YAML / Markdown），数据库只做索引、可重建。这不是性能偏好：它决定了"清空数据目录"之后知识还能不能从文件重建。</p>
+      <p class="msg-note">知识库是外挂目录（YAML / Markdown），数据库只做索引、可重建。这不是性能偏好：它决定了「清空数据目录」之后知识还能不能从文件重建。</p>
     </div>
   </div>
 </aside>

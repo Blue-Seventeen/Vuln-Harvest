@@ -50,7 +50,19 @@ const (
 type Server struct {
 	db      *sql.DB
 	reg     *analyzer.Registry
+	dataDir string
+	version string
 	Handler http.Handler
+}
+
+// SetRuntime 记下本进程的运行时事实（数据目录与构建版本），供 GET /api/meta 报告。
+//
+// 为什么不在 New 的参数里：New 的调用方有一大批测试，它们不关心这两个字符串；把一个
+// 与数据无关的运行时信息塞进构造函数，只会逼每个测试多传两个空串。cmd/vhk 在 New 之后
+// 调一次，handler 在请求时才读，所以顺序不影响。
+func (s *Server) SetRuntime(dataDir, version string) {
+	s.dataDir = dataDir
+	s.version = version
 }
 
 func New(db *sql.DB, reg *analyzer.Registry) *Server {
@@ -67,6 +79,9 @@ func New(db *sql.DB, reg *analyzer.Registry) *Server {
 	// 顶部范围条（项目 ▾ / 批次 ▾ / 授权剩 N 天）的数据源。
 	mux.HandleFunc("/api/scope", s.handleScope)
 	mux.HandleFunc("/api/analyzers", s.handleAnalyzers)
+	// 运行时事实：数据目录、schema 版本、构建版本、真实表行数、MCP 工具名。
+	// 左栏底部与空态页的"我们实际有什么"都读这一份，不各自编数字。
+	mux.HandleFunc("/api/meta", s.handleMeta)
 	// 报告预览：渲染后的 HTML + 下载入口 + MCP 连接信息。/api/report.md 仍然是那份可下载的
 	// Markdown 本身，两者读的是同一个 run 与同一个 renderer。
 	mux.HandleFunc("/api/report", s.handleReportPreview)

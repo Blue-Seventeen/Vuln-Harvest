@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /* ============================================================================
-   scripts/ui-audit.mjs —— Vuln-Harvest 界面门禁（CDP 驱动真浏览器，1440×900 + 窄屏详情抽屉）
+   scripts/ui-audit.mjs —— Vuln-Harvest 界面门禁（CDP 驱动真浏览器；1440×900 + 窄屏抽屉 + 大屏填充）
    ----------------------------------------------------------------------------
    跑法（推荐走同一目录下的包装脚本，它会先检查 node 在不在）：
 
@@ -14,11 +14,14 @@
      2. 用全新的 VHK_DATA_DIR 起 `vhk serve`，通过 HTTP API 导入一批假数据
         （含一条没有响应状态码的请求，让"缺席"那套样式真的渲染出来）
      3. 起 Edge（headless=new）→ CDP 设 1440×900 → 逐页逐状态测量
-     4. 把 JSON 打到 stdout，人读的摘要打到 stderr；有违规 exit 1
+     4. 切 1024/768/960/390 验详情抽屉；切 2560×1528 / 1920×1080 验三列纵向填充；
+        再验空态页与左栏底栏的真数据
+     5. 把 JSON 打到 stdout，人读的摘要打到 stderr；有违规 exit 1
 
    退出码（scripts/README.md 里也写了一份）：
      0  通过：0 违规
-     1  有违规：对比度 / 截断 / 左边缘对齐 / 横向滚动 / 动效降级 / 字号
+     1  有违规：对比度 / 截断 / 左边缘对齐 / 横向滚动 / 动效降级 / 字号 /
+        窄屏抽屉 / 大屏填充 / 空态真数据
      2  前置条件不满足：没有 go、构建失败、找不到浏览器、服务起不来
      3  超时或内部错误（测量没跑完 —— 不能当成通过）
 
@@ -47,7 +50,8 @@ const THRESHOLDS = {
   minContrast: 4.5,
   largeTextContrast: 3.0,
   minFontSize: 11,
-  alignEpsilon: 0.5
+  alignEpsilon: 0.5,
+  verticalFillGap: 300
 };
 
 const VIEWPORT = { width: 1440, height: 900 };
@@ -76,6 +80,9 @@ const ACT_DETAIL_TAB = (label) => `(async () => {
  * 多状态页面（请求记录：右栏的六个页签是懒渲染的）各占一条。 */
 const GLOBAL_LABELS = ['项目管理', '插件管理', '模型管理', '知识中心'];
 const PROJECT_LABELS = ['项目概览', '目标范围', '资产侦察', '请求记录', '漏洞发现', '报告导出'];
+/* 协议里的五个工具名，来自 internal/capability（spec §9 的顺序）。空态页的"我们实际有什么"
+ * 必须显示这五个真名字；写错一个（例如把点写成下划线）就是一条 real-data 违规。 */
+const MCP_TOOL_NAMES = ['ingest.request', 'analyze.run', 'query.assets', 'query.findings', 'report.export'];
 /* 项目内**不可达**的全局能力（用户要的是"项目里看不到工具接入/模型配置/经验库"）。
  * 页面名与功能名都列进来：一个只改了 label 的实现也应该被抓住。 */
 const GLOBAL_ONLY_WORDS = ['插件管理', '模型管理', '知识中心', '工具接入', '模型配置', '经验库'];
@@ -666,6 +673,199 @@ async function main(argv) {
       return { results, violations };
     };
 
+    /* ---- 5.55 大屏纵向填充：2560×1528 / 1920×1080，三列都要有落点 ----
+     *
+     * 用户的原话是"内容只占顶部约 300px，下面 1200px 是纯黑"。所以这条不是只看主区：
+     * 左栏（rail）、主区（main）、右栏（side）各自量最后一个**可见子元素**的下边缘，
+     * 任意一列 `innerHeight - bottom > 300` 就记一条 vertical-fill。
+     *
+     * 只测 2560×1528 与 1920×1080；1440×900 的密度已经过，同一条阈值在那一档没有意义。
+     * 页面清单复用 PAGES（含项目路由与两种 404），请求页只测默认状态，不点开页签。 */
+    const runVerticalFill = async () => {
+      const viewports = [
+        { width: 2560, height: 1528 },
+        { width: 1920, height: 1080 }
+      ];
+      const results = [];
+      const violations = [];
+      const measure = `(() => {
+        const vis = (el) => {
+          const cs = getComputedStyle(el);
+          const r = el.getBoundingClientRect();
+          return cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+        };
+        const last = (root) => {
+          if (!root) return null;
+          const kids = Array.from(root.children).filter(vis);
+          if (!kids.length) return null;
+          let best = kids[0];
+          for (const k of kids) {
+            if (k.getBoundingClientRect().bottom > best.getBoundingClientRect().bottom) best = k;
+          }
+          const r = best.getBoundingClientRect();
+          return {
+            bottom: Math.round(r.bottom * 10) / 10,
+            top: Math.round(r.top * 10) / 10,
+            tag: best.tagName.toLowerCase(),
+            cls: String(best.className || '').slice(0, 80)
+          };
+        };
+        const main = document.querySelector('.main');
+        const rail = document.querySelector('.rail');
+        const side = document.querySelector('.side');
+        return {
+          innerHeight: window.innerHeight,
+          main: last(main),
+          rail: last(rail),
+          side: last(side)
+        };
+      })()`;
+
+      for (const vp of viewports) {
+        await cdp.send('Emulation.setDeviceMetricsOverride', {
+          width: vp.width, height: vp.height, deviceScaleFactor: 1, mobile: false
+        });
+        for (const page of PAGES) {
+          const state = page.states ? page.states[0] : { name: 'default' };
+          if (args.verbose) log('[ui-audit] vertical ' + vp.width + ' ' + page.key);
+          await cdp.send('Page.navigate', { url: base + page.path });
+          await settle();
+          const got = await cdp.evaluate(measure);
+          if (!got) throw new Error('vertical-fill measurement returned nothing on ' + page.key);
+          const cols = [
+            { key: 'main', bottom: got.main ? got.main.bottom : 0 },
+            { key: 'rail', bottom: got.rail ? got.rail.bottom : 0 },
+            { key: 'side', bottom: got.side ? got.side.bottom : 0 }
+          ];
+          const gaps = {};
+          for (const c of cols) gaps[c.key] = Math.round((got.innerHeight - c.bottom) * 10) / 10;
+          const worst = cols.reduce((a, b) => (gaps[a.key] >= gaps[b.key] ? a : b), cols[0]);
+          const ok = gaps[worst.key] <= THRESHOLDS.verticalFillGap;
+          results.push({
+            viewport: vp.width + 'x' + vp.height,
+            page: page.key,
+            state: state.name,
+            innerHeight: got.innerHeight,
+            main: got.main, rail: got.rail, side: got.side,
+            gaps,
+            worst: worst.key,
+            worstGap: gaps[worst.key],
+            ok
+          });
+          if (!ok) {
+            violations.push({
+              type: 'vertical-fill',
+              page: page.key,
+              state: 'vertical-' + vp.width,
+              selector: '.' + worst.key,
+              gap: gaps[worst.key],
+              need: THRESHOLDS.verticalFillGap,
+              text: JSON.stringify({ viewport: vp.width + 'x' + vp.height, gaps, columns: got })
+            });
+          }
+        }
+      }
+
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: VIEWPORT.width, height: VIEWPORT.height, deviceScaleFactor: 1, mobile: false
+      });
+      return { results, violations };
+    };
+
+    /* ---- 5.6 空态页的"真数据"：不是看页面有没有字，而是看那几栏里是不是协议/库里的真值 ----
+     *
+     * 模型页中间栏必须是 capability.Tools() 的五个工具名；右边必须是 schema 里真实的
+     * model_config / model_audit 状态（不在 schema → 0 行 + 未建）；KB/插件各查各的真实表；
+     * 左栏底栏的 schema / 构建 / 数据目录 / 计数必须真的填上。写错一个工具名（例如把点写成
+     * 下划线）或把 0 行写成"0 条记录"的假数据，这里会红。 */
+    const runRealData = async () => {
+      const violations = [];
+      const results = [];
+      const visit = async (path) => {
+        await cdp.send('Page.navigate', { url: base + path });
+        await settle();
+      };
+      const add = (page, ok, got) => {
+        results.push({ page, ok, ...got });
+        if (!ok) {
+          violations.push({ type: 'real-data', page, state: 'default', selector: 'textContent', text: JSON.stringify(got) });
+        }
+      };
+      const text = (sel) => `(() => { const n = document.querySelector(${JSON.stringify(sel)}); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; })()`;
+
+      await visit('/models');
+      const models = await cdp.evaluate(`(() => {
+        const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
+        return {
+          tools: [...document.querySelectorAll('#model-tools .tool .nm')].map((n) => n.textContent.trim()),
+          tables: t('#model-tables'),
+          schema: t('#model-schema'),
+          footer: { schema: t('#rf-schema'), version: t('#rf-version'), data: t('#rf-data'), tools: t('#rf-tools'), projects: t('#rf-projects') }
+        };
+      })()`);
+      const modelsToolsOk = !!models && models.tools.length === MCP_TOOL_NAMES.length
+        && MCP_TOOL_NAMES.every((n) => models.tools.includes(n));
+      add('models', !!(modelsToolsOk && /model_config/.test(models.tables) && /model_audit/.test(models.tables)
+        && /未建/.test(models.tables) && /^v2$/.test(models.schema)),
+      models ? { tools: models.tools, tables: models.tables, schema: models.schema } : {});
+      add('models-rail-foot', !!(models && /^v2$/.test(models.footer.schema)
+        && models.footer.version === '0.1.0-m1' && models.footer.data !== '' && models.footer.data.indexOf('—') !== 0
+        && /MCP/.test(models.footer.tools) && /^[0-9]+$/.test(models.footer.projects)),
+      models ? models.footer : {});
+
+      await visit('/kb');
+      const kb = await cdp.evaluate(`(() => {
+        const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
+        return { evidence: t('#kb-evidence'), tables: t('#kb-tables'), schema: t('#kb-schema'), count: t('#kb-evidence-count') };
+      })()`);
+      add('kb', !!(kb && ['request', 'finding', 'project', 'run'].every((n) => kb.evidence.includes(n))
+        && ['kb_fingerprint', 'kb_rule', 'kb_template', 'kb_wordlist'].every((n) => kb.tables.includes(n))
+        && /未建/.test(kb.tables) && /^v2$/.test(kb.schema) && /查询工具/.test(kb.count)),
+      kb || {});
+
+      await visit('/plugins');
+      const plugins = await cdp.evaluate(`(() => {
+        const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
+        return {
+          tools: [...document.querySelectorAll('#plugin-tools .tool .nm')].map((n) => n.textContent.trim()),
+          tables: t('#plugin-tables'),
+          schema: t('#plugin-schema')
+        };
+      })()`);
+      const pluginsToolsOk = !!plugins && plugins.tools.length === MCP_TOOL_NAMES.length
+        && MCP_TOOL_NAMES.every((n) => plugins.tools.includes(n));
+      add('plugins', !!(pluginsToolsOk && /finding/.test(plugins.tables) && /request/.test(plugins.tables)
+        && /upstream/.test(plugins.tables) && /未建/.test(plugins.tables) && /^v2$/.test(plugins.schema)),
+      plugins || {});
+
+      await visit('/projects');
+      const projects = await cdp.evaluate(`(() => {
+        const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
+        return { rows: document.querySelectorAll('#lib-table tbody tr').length, text: t('#lib-table'), count: t('#lib-count') };
+      })()`);
+      add('projects', !!(projects && projects.rows >= 1 && /个项目/.test(projects.count) && /进入/.test(projects.text)),
+      projects || {});
+
+      await visit('/no-such-page');
+      const nf = {
+        status: await cdp.evaluate(text('#nf-status')),
+        meta: await cdp.evaluate(text('#nf-meta'))
+      };
+      add('not-found', !!(/项目/.test(nf.status) && /schema/.test(nf.status) && /^v2$/.test(nf.meta)), nf);
+
+      await visit('/p/' + projectId + '/overview');
+      const pfoot = await cdp.evaluate(`(() => {
+        const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
+        return { runs: t('#rf-runs'), requests: t('#rf-requests'), findings: t('#rf-findings'), schema: t('#rf-schema'), version: t('#rf-version'), data: t('#rf-data'), tools: t('#rf-tools') };
+      })()`);
+      add('project-rail-foot', !!(pfoot && /^[0-9]+$/.test(pfoot.runs) && /^[0-9]+$/.test(pfoot.requests)
+        && /^[0-9]+$/.test(pfoot.findings) && /^v2$/.test(pfoot.schema) && pfoot.version === '0.1.0-m1'
+        && pfoot.data.indexOf('—') !== 0 && /MCP/.test(pfoot.tools)),
+      pfoot || {});
+
+      return { results, violations };
+    };
+
     /* ---- nav 两层：左栏只画当前所在那一层的项，顶栏只在项目里有项目名与授权 ----
      *
      * 这是界面里最容易被"顺手改回去"的一条：一个把十项都画出来的实现，在测量层（对比度/
@@ -818,8 +1018,14 @@ async function main(argv) {
     /* ---- 5.7 另一个项目是空态（项目隔离的页面那一侧） ---- */
     const emptyProjectViolations = await runEmptyProject();
 
+    /* ---- 5.8 大屏纵向填充：2560×1528 / 1920×1080，三列最后一内容块离底 ≤300 ---- */
+    const vertical = await runVerticalFill();
+
+    /* ---- 5.9 空态页与左栏底栏的真数据（不是只量排版） ---- */
+    const realData = await runRealData();
+
     /* ---- 6. 汇总 ---- */
-    const byType = { contrast: 0, clipping: 0, alignment: 0, 'horizontal-scroll': 0, 'reduced-motion': 0, 'font-size': 0, 'narrow-drawer': 0, 'nav-layer': 0, 'project-isolation': 0 };
+    const byType = { contrast: 0, clipping: 0, alignment: 0, 'horizontal-scroll': 0, 'reduced-motion': 0, 'font-size': 0, 'narrow-drawer': 0, 'nav-layer': 0, 'project-isolation': 0, 'vertical-fill': 0, 'real-data': 0 };
     const allViolations = [];
     for (const r of results) {
       for (const v of r.violations) {
@@ -836,6 +1042,14 @@ async function main(argv) {
       allViolations.push(v);
     }
     for (const v of emptyProjectViolations) {
+      byType[v.type] = (byType[v.type] || 0) + 1;
+      allViolations.push(v);
+    }
+    for (const v of vertical.violations) {
+      byType[v.type] = (byType[v.type] || 0) + 1;
+      allViolations.push(v);
+    }
+    for (const v of realData.violations) {
       byType[v.type] = (byType[v.type] || 0) + 1;
       allViolations.push(v);
     }
@@ -880,11 +1094,15 @@ async function main(argv) {
         reducedMotion: 'a prefers-reduced-motion media query exists AND stops every animation/transition when emulated',
         fontSize: 'no text below ' + THRESHOLDS.minFontSize + 'px',
         narrowDrawer: 'requests at 1024/768/960/390: detail opens as a right drawer (width>0, visibility visible), backdrop, Escape and the close button all close it, focus returns to the trigger; at 1440 the side stays a persistent panel with no scrim or close button',
+        verticalFill: 'at 2560x1528 and 1920x1080, every page\'s rail, main and side end within ' + THRESHOLDS.verticalFillGap + 'px of the viewport bottom: each column\'s last visible child bottom is measured, not the page scrollHeight',
+        realData: 'models shows the 5 capability.Tools() names (dotted protocol names) and the real model_config/model_audit state + schema; kb/plugins show their real tables and missing tables; projects shows the real project rows; 404 and both rail footers show real counts, schema v2, build version and the data dir',
         navLayer: 'the rail of a global page (4 pages) contains none of the six project items and its top bar carries no authorization pill; the rail of a project page (6 pages) contains none of the global-only entries (plugin/model/kb, by page name or by feature name) and its top bar carries "← 项目管理" plus an authorization reading',
         projectIsolation: 'a second, empty project renders an empty request table (no clickable rows, the honest empty-state line) - the seeded project\'s requests must not appear there'
       },
       pages: results,
       narrowDrawer: narrow.results,
+      verticalFill: vertical.results,
+      realData: realData.results,
       navigation: {
         projectId,
         emptyProjectId,
@@ -914,12 +1132,20 @@ async function main(argv) {
       log('[ui-audit] violations: ' + allViolations.length + '  ' +
         Object.entries(byType).filter(([, n]) => n > 0).map(([k, n]) => k + '=' + n).join(' ') || '(none)');
       log('[ui-audit] narrow drawer: ' + narrow.results.map((r) => (r.viewportWidth + 'px=' + (r.ok ? 'ok' : 'FAIL'))).join(' '));
+      for (const vp of ['2560x1528', '1920x1080']) {
+        const rs = vertical.results.filter((r) => r.viewport === vp);
+        const bad = rs.filter((r) => !r.ok);
+        const worst = rs.reduce((m, r) => Math.max(m, r.worstGap), 0);
+        log('[ui-audit] vertical fill ' + vp + ': worst=' + worst + 'px, ' + bad.length + ' page(s) over ' + THRESHOLDS.verticalFillGap);
+      }
+      log('[ui-audit] real data: ' + (realData.violations.length === 0 ? 'PASS' : realData.violations.length + ' violation(s)'));
       log('[ui-audit] nav layers: ' + (navLayerViolations.length === 0 ? 'PASS' : navLayerViolations.length + ' violation(s)'));
       log('[ui-audit] empty project renders empty: ' + (emptyProjectViolations.length === 0 ? 'PASS' : 'FAIL'));
       for (const v of allViolations.slice(0, 30)) {
         log('  - [' + v.type + '] ' + v.page + '/' + v.state + ' ' + v.selector +
           (v.ratio !== undefined ? ' ratio=' + v.ratio + ' (need ' + v.need + ')' : '') +
           (v.fontSize !== undefined && v.type === 'font-size' ? ' size=' + v.fontSize : '') +
+          (v.gap !== undefined ? ' gap=' + v.gap + ' (need ≤' + v.need + ')' : '') +
           ' :: ' + String(v.text || '').slice(0, 60));
       }
       if (allViolations.length > 30) log('  ... ' + (allViolations.length - 30) + ' more (see JSON)');

@@ -14,30 +14,37 @@
 <main class="main">
 <h1 class="sr-only">插件管理</h1>
 
-<section>
-  <div class="sec-h"><span class="n">分析器注册表 · ANALYZERS</span><span class="l"></span><span class="r">GET /api/analyzers</span></div>
-  <div class="panel corner">
-    <div class="h">内置分析器<span class="r" id="plugin-count">—</span></div>
-    <div class="c" id="analyzer-list"><div class="msg-note">加载中…</div></div>
+<section class="page-fill">
+  <div class="sec-h"><span class="n">这一页的边界 · PLUGINS</span><span class="l"></span><span class="r">GET /api/analyzers</span></div>
+  <div class="empty-wide">
+    <div class="panel corner">
+      <div class="h">为什么只有这一个<span class="r">SPEC D6</span></div>
+      <div class="c">
+        <div class="empty-glyph">⚙</div>
+        <h2>一个内置分析器，零个外部适配器</h2>
+        <p>注册表里现在只有内置的敏感信息分析器：它写死在 Go 代码里（<code>internal/analyzer/secret.go</code>），三条正则规则，没有任何配置面。</p>
+        <p><strong>这一页将来放什么</strong>：分析器与外部工具适配器的清单、是否就绪（工具装没装、版本对不对）、开关与优先级。适配器应当是声明式的 YAML：加一个工具只加一个文件，不重新编译（spec D6）。</p>
+        <p><strong>现在为什么只有这一个</strong>：注册表里只有内置分析器；外部工具适配器<b>一个都没有实现</b>：没有 YAML 解析、没有 <code>upstream</code> 表（spec §8 列了它，schema 里还没有），也没有「工具是否就绪」的探测。所以这里没有适配器条目，而不是「有一条空记录」。</p>
+        <p class="msg-note"><strong>缺什么才能有</strong>：适配器格式（YAML）+ 一个真实的复杂工具做第一批验证；<code>upstream</code> 表；工具探测（显式登记路径，不扫 PATH）。</p>
+      </div>
+    </div>
+    <div class="panel corner">
+      <div class="h">我们实际有什么<span class="r" id="plugin-count">—</span></div>
+      <div class="c">
+        <div class="sub-h">内置分析器</div>
+        <div id="analyzer-list"><div class="msg-note">加载中…</div></div>
+        <div class="sub-h">外部工具适配器</div>
+        <div id="adapter-list"><div class="msg-note">加载中…</div></div>
+        <div class="sub-h">MCP 工具</div>
+        <div id="plugin-tools"><div class="msg-note">加载中…</div></div>
+      </div>
+    </div>
+    <div class="panel corner">
+      <div class="h">库里有什么<span class="r" id="plugin-schema">—</span></div>
+      <div class="c" id="plugin-tables"><div class="msg-note">加载中…</div></div>
+    </div>
   </div>
   <p class="statusline" id="list-status">加载中…</p>
-</section>
-
-<section>
-  <div class="sec-h"><span class="n">外部工具适配器</span><span class="l"></span><span class="r">未接入</span></div>
-  <div class="panel corner">
-    <div class="h">适配器<span class="r">0 / N</span></div>
-    <div class="c" id="adapter-list"><div class="msg-note">加载中…</div></div>
-  </div>
-</section>
-
-<section>
-  <div class="sec-h"><span class="n">这一页的边界</span><span class="l"></span><span class="r">诚实说明</span></div>
-  <div class="notice is-quiet">
-    <p><strong>这一页将来放什么</strong>：分析器与外部工具适配器的清单、是否就绪（工具装没装、版本对不对）、开关与优先级。适配器应当是<b>声明式的 YAML</b>：加一个工具只加一个文件，不重新编译（spec D6、§4 的规模目标）。</p>
-    <p><strong>现在为什么只有这一个</strong>：注册表里现在只有内置的敏感信息分析器：它写死在 Go 代码里（<code>internal/analyzer/secret.go</code>），三条正则规则，没有任何配置面。外部工具适配器<b>一个都没有实现</b>：没有 YAML 解析、没有 <code>upstream</code> 表（spec §8 列了它，schema 里还没有），也没有"工具是否就绪"的探测。界面上不会有它们的条目，因为库里没有可显示的东西。</p>
-    <p><strong>缺什么才能有</strong>：适配器格式（YAML）+ 一个真实的复杂工具做第一批验证（spec §11 的第一个风险）；<code>upstream</code> 表（适配版本、输出格式版本、上次检查时间）；工具探测（显式登记路径，不扫 PATH）；缺工具时给"未检查（缺 X）"，不是"没有发现"。</p>
-  </div>
 </section>
 </main>
 <aside class="side" aria-label="上下文面板">
@@ -48,8 +55,8 @@
   <div class="panel corner">
     <div class="h">就绪判据<span class="r">RULE</span></div>
     <div class="c">
-      <p class="msg-note">"工具就绪"只对显式登记过的工具成立。缺工具时界面写「未检查」，绝不写「没有发现」——这两件事不是一回事。</p>
-      <p class="msg-note">本版本没有外部工具适配器，所以状态栏的「工具」一格统计的是已注册的分析器；它不冒充外部工具就绪数。</p>
+      <p class="msg-note">「工具就绪」只对显式登记过的工具成立。缺工具时界面写「未检查」，绝不写「没有发现」——这两件事不是一回事。</p>
+      <p class="msg-note">本版本没有外部工具适配器，所以状态栏的「工具」一格统计的是已注册的分析器；它不冒充外部工具就绪数，也不抄设计稿的 4/6。</p>
     </div>
   </div>
 </aside>

@@ -192,6 +192,7 @@ func runServe(args []string, stderr io.Writer) int {
 
 	reg := analyzer.NewRegistry(analyzer.NewSecretAnalyzer())
 	handler := httpapi.New(db, reg)
+	handler.SetRuntime(dataDir, version)
 
 	// 先 Listen、再打印：端口被占用属于启动失败，应当在打印之前就暴露出来，
 	// 而不是先打一个连不上的 URL 再去报错。
