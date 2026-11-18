@@ -2296,11 +2296,10 @@ async function bootReport() {
 
 // ---------------------------------------------------------------- 页面：项目管理
 // 这是应用的首页（/ 302 到这里）。它是**全局页**：左栏四项、顶栏没有项目名与授权天数。
-// 页面结构是仪表盘：第一行四块汇总（项目/批次/请求/发现，数字只出现这一次）→ 项目卡片
-// （授权剩余 + 最近活动，不再重复总数）→ 新建表单。右栏是近期动态（项目名/请求数/时间）
-// 加两行运行时。所有数字都来自 GET /api/projects 与 /api/meta，页面不自己算。
+// 页面结构是仪表盘：第一行四块汇总（项目/批次/请求/发现，数字只出现这一次）→ 一行一项目的
+// 表格（授权剩余 + 最近活动 + 备注，不再重复总数）→ 新建表单。右栏是近期动态（项目名/
+// 请求数/时间）加两行运行时。所有数字都来自 GET /api/projects 与 /api/meta，页面不自己算。
 async function bootProjects() {
-  const box = $('project-cards');
   const status = $('list-status');
   const form = $('project-form');
   const note = $('create-note');
@@ -2311,96 +2310,54 @@ async function bootProjects() {
     note.className = isError ? 'msg-note is-error' : 'msg-note';
   }
 
-  // authInfo 把授权字段翻成一个色标 + 一条进度条。四种结局分开说，没有第五种：
-  // 没有授权信息就不写"剩 0 天"（那是一句"今天到期"的断言，而事实是不知道）；
-  // 坏的 scope_json 说"读不动"，而不是把它当成"没有授权"。
-  function authInfo(p) {
-    if (p.scope_warning) return { tone: 'warn', label: '授权数据无法解析', pct: 0, bar: false, until: null };
-    if (!p.authorized_until) return { tone: 'quiet', label: '未登记授权', pct: 0, bar: false, until: null };
-    const d = (p.days_left === null || p.days_left === undefined) ? NaN : Number(p.days_left);
-    if (!Number.isFinite(d)) {
-      return { tone: 'quiet', label: '未登记授权', pct: 0, bar: false, until: p.authorized_until };
-    }
-    // >90 青（充裕）、30–90 琥珀（注意）、<30 粉红（快到期）；条按 120 天满格，仅视觉参考。
-    const tone = d < 30 ? 'bad' : (d <= 90 ? 'warn' : 'ok');
-    const label = d < 0 ? '已过期 ' + Math.abs(d) + ' 天' : '剩 ' + d + ' 天';
-    return {
-      tone: tone,
-      label: label,
-      pct: Math.max(0, Math.min(100, (d / 120) * 100)),
-      bar: d >= 0,
-      until: p.authorized_until
-    };
-  }
-
-  // card 造一张项目卡片：名字 / 编号 / 授权剩余（色点+条）/ 最近活动 / 备注 / 进入。
-  // 批次、请求、发现的总数只在第一行汇总带出现一次，卡片上不再重复。
-  function card(p) {
-    const article = el('article', 'pcard corner');
-
-    const head = el('div', 'pcard-h');
-    const name = el('span', 'pn', p.name);
-    name.title = p.name;
-    head.appendChild(name);
-    head.appendChild(el('span', 'pid', '#' + p.id));
-    article.appendChild(head);
-
-    const body = el('div', 'pcard-b');
-
-    const auth = authInfo(p);
-    const authBlock = el('div', 'auth-block');
-    const authHead = el('div', 'auth-head');
-    authHead.appendChild(el('span', 'k', '授权'));
-    const days = el('span', 'auth-days ' + auth.tone, auth.label);
-    if (auth.until) days.title = '授权截止 ' + auth.until + '；进度条按 120 天满格';
-    authHead.appendChild(days);
-    authBlock.appendChild(authHead);
-    if (auth.bar) {
-      const bar = el('div', 'authbar');
-      const fill = el('i', auth.tone);
-      fill.style.width = auth.pct.toFixed(1) + '%';
-      bar.appendChild(fill);
-      authBlock.appendChild(bar);
-    }
-    if (auth.until) authBlock.appendChild(el('div', 'auth-until', '至 ' + auth.until));
-    body.appendChild(authBlock);
-
-    const recent = el('div', 'pcard-recent');
-    recent.appendChild(el('span', 'k', '最近活动'));
-    const rv = el('span', 'v', p.last_activity_text || '—');
-    if (p.last_activity_text) rv.title = p.last_activity_text;
-    recent.appendChild(rv);
-    body.appendChild(recent);
-
-    const notes = el('p', 'pcard-notes ellipsis', p.notes || '—');
-    notes.title = p.notes || '没有备注';
-    body.appendChild(notes);
-    article.appendChild(body);
-
-    const foot = el('div', 'pcard-f');
-    const enter = el('a', 'btn btn-primary', '进入');
-    enter.href = '/p/' + p.id + '/overview';
-    enter.title = '进入「' + p.name + '」的项目概览（地址是 /p/' + p.id + '/overview）';
-    foot.appendChild(enter);
-    article.appendChild(foot);
-
-    return article;
-  }
-
+  // renderList 把项目画成**一行一项目**的表格行（用户要求：不用方框卡片，也不放授权列）。
+  // 列：项目（名称+#编号）/ 最近活动 / 备注 / 操作。
+  // 批次、请求、发现的总数只在第一行汇总带出现一次，行里不再重复；授权读数只在
+  // 项目内的顶栏胶囊与「目标范围」页出现（那是它的唯一读位）。
   function renderList(items) {
-    clear(box);
-    // 左栏那个计数与这一页是同一份数据：新建之后两边必须一起变，否则会出现"卡片 2 张、
+    const rows = $('project-rows');
+    // 左栏那个计数与这一页是同一份数据：新建之后两边必须一起变，否则会出现"表格 2 行、
     // 左栏写 1"这种看起来像没保存成功的界面。
     setCount('projects', items.length);
+    if (!rows) return;
+    clear(rows);
     if (items.length === 0) {
-      const empty = el('div', 'empty-state');
-      empty.appendChild(el('div', 'empty-glyph', '▣'));
-      empty.appendChild(el('h2', '', '还没有项目'));
-      empty.appendChild(el('p', '', '新建一个项目开始：批次、请求、发现与授权彼此隔离。'));
-      box.appendChild(empty);
+      const tr = el('tr');
+      const td = el('td', 'empty-cell', '还没有项目，在下方新建。');
+      td.colSpan = 4;
+      tr.appendChild(td);
+      rows.appendChild(tr);
       return;
     }
-    for (const p of items) box.appendChild(card(p));
+    for (const p of items) {
+      const tr = el('tr');
+      tr.appendChild(projectCell(p));
+      tr.appendChild(el('td', 'mono-cell nowrap', p.last_activity_text || '—'));
+      const notesCell = el('td');
+      const notes = el('span', 'ellipsis', p.notes || '—');
+      notes.title = p.notes || '没有备注';
+      notesCell.appendChild(notes);
+      tr.appendChild(notesCell);
+      const act = el('td');
+      const enter = el('a', 'btn btn-primary', '进入');
+      enter.href = '/p/' + p.id + '/overview';
+      enter.title = '进入「' + p.name + '」的项目概览（地址是 /p/' + p.id + '/overview）';
+      act.appendChild(enter);
+      tr.appendChild(act);
+      rows.appendChild(tr);
+    }
+  }
+
+  // projectCell 是"项目"列：粗体名称 + 弱化的 #编号（编号是行 id，不是标题的一部分）。
+  function projectCell(p) {
+    const td = el('td');
+    const wrap = el('span', 'proj-name');
+    const nm = el('span', 'pn', p.name);
+    nm.title = p.name;
+    wrap.appendChild(nm);
+    wrap.appendChild(el('span', 'pid', '#' + p.id));
+    td.appendChild(wrap);
+    return td;
   }
 
   // 第一行汇总带：项目 / 批次 / 请求 / 发现，四个数只在这里出现一次。

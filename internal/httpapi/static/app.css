@@ -34,8 +34,6 @@
   --teal: #4ec8dc;
   --teal-mid: #6aafbe;
   --teal-dim: #1e4c56;
-  --rose: #e37f9e;
-  --rose-dim: #6b2f43;
   --red: #e3a33f;
   --red-dim: #5a3d17;
 
@@ -1679,55 +1677,19 @@ textarea.input {
   color: var(--teal);
 }
 
-/* ---------- 项目管理：卡片列表 + 新建表单 ----------
-   卡片是"进入一个项目"的唯一入口，所以它同时承担三件事：读（这个项目里有什么）、认
-   （名字与 #id）、进（一个 /p/{id}/overview 的链接）。三件事放在一张卡里，是因为分开
-   之后就变成"点名字进详情、点数字跳列表"那种要靠猜的界面。
+/* ---------- 项目管理：项目表格 + 新建表单 ----------
+   「项目」区是一行一项目的表格（用户要求：不用方框卡片）。列与全站表格同一套
+   样式（.grid / .tablewrap），授权读数不在这张表里——它只在项目内的顶栏胶囊与
+   「目标范围」页出现。空态是一行提示，不是一张占位卡。 */
 
-   视觉上它沿用面板的边线/底色（--panel / --line），机括角标用 .corner：项目管理页与应用
-   里其它页面是同一套语言，不是一张独立设计的落地页。 */
-.cards {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(248px, 1fr));
-  gap: 10px;
-  min-height: 0;
-}
-
-/* 卡片行是仪表盘的中间层：吃掉汇总带与新建表单之间的高度，卡片边框落到底。 */
-.main > section.page-fill > .cards {
-  flex: 1;
-  grid-auto-rows: minmax(0, auto);
-}
-
-/* 空态横跨整行：一句"还没有项目，新建一个"被挤进 248px 的卡片宽度里会变成七行。 */
-.cards .empty-state {
-  grid-column: 1 / -1;
-}
-
-.pcard {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  border: 1px solid var(--line);
-  border-radius: 0;
-  background: var(--panel);
-}
-
-.pcard-h {
-  display: flex;
+.proj-name {
+  display: inline-flex;
   align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 7px;
   min-width: 0;
-  padding: 9px 11px 8px;
-  border-bottom: 1px solid var(--line);
-  background: rgba(12, 19, 28, .72);
 }
 
-/* 名称可能很长（"客户 A · 生产环境 · 2026 复测"）：单行截断，但 title 里是全文，
-   截断不是信息的丢失。 */
-.pcard-h .pn {
+.proj-name .pn {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1737,102 +1699,21 @@ textarea.input {
   color: var(--ink);
 }
 
-.pcard-h .pid {
+.proj-name .pid {
   flex: 0 0 auto;
   font-family: var(--mono);
   font-size: 11px;
   color: var(--ink-4);
 }
 
-.pcard-b {
-  flex: 1;
-  padding: 10px 11px 6px;
+/* 授权列删掉了：授权读数只在项目内的顶栏胶囊与「目标范围」页出现。
+   但备注列可能很短（大多没有备注），给它一个最小宽度，行不至于把"进入"挤到换行。 */
+.proj-grid td:nth-child(3) {
+  min-width: 220px;
 }
 
-/* 卡片上的授权剩余：色点/色条口径与全站一致（青充裕、琥珀注意、粉红快到期）。 */
-.auth-block {
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--line);
-}
-
-.auth-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.auth-head .k {
-  font-size: 11px;
-  color: var(--ink-3);
-}
-
-.auth-days {
-  font-family: var(--mono);
-  font-size: 12px;
-  letter-spacing: .02em;
-}
-
-.auth-days.ok { color: var(--teal); }
-.auth-days.warn { color: var(--amber); }
-.auth-days.bad { color: var(--rose); }
-.auth-days.quiet { color: var(--ink-4); }
-
-.authbar {
-  height: 3px;
-  margin-top: 7px;
-  overflow: hidden;
-  background: #101b24;
-}
-
-.authbar i {
-  display: block;
-  height: 100%;
-  background: var(--teal);
-}
-
-.authbar i.warn { background: var(--amber); }
-.authbar i.bad { background: var(--rose); }
-
-.auth-until {
-  margin-top: 5px;
-  font-family: var(--mono);
-  font-size: 11px;
-  color: var(--ink-4);
-}
-
-.pcard-recent {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: 10px;
-  font-size: 11px;
-  color: var(--ink-3);
-}
-
-.pcard-recent .v {
-  font-family: var(--mono);
-  color: var(--ink-2);
+.proj-grid td:last-child {
   white-space: nowrap;
-}
-
-/* 卡片里的键比面板里窄：92px 会把"最后活动"挤到换行。 */
-.pcard-b .kv {
-  grid-template-columns: 58px minmax(0, 1fr);
-  gap: 4px 8px;
-}
-
-.pcard-notes {
-  margin: 7px 0 0;
-  font-size: 11px;
-  color: var(--ink-3);
-}
-
-.pcard-f {
-  display: flex;
-  justify-content: flex-end;
-  padding: 0 11px 10px;
 }
 
 .proj-form {
@@ -1894,7 +1775,7 @@ textarea.input {
 @media (max-width: 1000px) {
   .boundary { grid-template-columns: 1fr; }
   .notfound-nav { grid-template-columns: 1fr; }
-  .cards { grid-template-columns: 1fr; }
+  .sum-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .proj-form .input { width: 100%; }
   .proj-form .btn { margin-left: 0; }
 }

@@ -450,22 +450,8 @@ async function main(argv) {
       log('[ui-audit] FAIL: /api/projects returned no project; the project pages cannot be measured');
       return 2;
     }
-    /* 项目管理页的授权读数需要一条真实授权。scope_json 没有写端点（本项目还没有 PUT /api/scope），
-       而门禁不允许用 SQL 写库，所以这里用 POST /api/projects 的幂等路径：同名的「授权基准 ·
-       ui-audit」第二次创建会得到 409 与一个 JSON 错误体，错误体里带既有项目的 id——不从错误里
-       捞 id，第一次创建成功时它就是新项目。 */
-    let authProjectId = 0;
-    try {
-      const created = await post('/api/projects', {
-        name: '授权基准 · ui-audit',
-        authorized_until: new Date(Date.now() + 120 * 86400000).toISOString().slice(0, 10)
-      });
-      authProjectId = created && created.id ? created.id : 0;
-    } catch (err) {
-      const m = /"id"\s*:\s*(\d+)/.exec(String(err.message));
-      authProjectId = m ? Number(m[1]) : 0;
-    }
-    if (args.verbose) log('[ui-audit] auth project: #' + authProjectId);
+    /* 「授权基准 · ui-audit」种子项目已删：项目管理页表格不再有授权列，没有断言需要
+       一条真实授权；scope_json 的唯一写入入口仍然是新建表单里的「授权到期日」。 */
     const PAGES = buildPages(projectId);
     /* 项目管理页的授权读数需要一条真实授权：给默认项目登记一个 120 天后的截止日
        （幂等：scope_json 只在为空时写入）。这样卡片上能看到"剩 N 天"的进度条与三档色，
@@ -921,18 +907,23 @@ async function main(argv) {
         const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
         return {
           tiles: ['#sum-projects', '#sum-runs', '#sum-requests', '#sum-findings'].map((s) => t(s)),
-          cards: document.querySelectorAll('#project-cards .pcard').length,
-          cardText: t('#project-cards'),
+          rows: document.querySelectorAll('#project-rows tr').length,
+          rowText: t('#project-rows'),
+          headers: t('.proj-grid thead'),
           activity: t('#recent-activity'),
           runtime: t('#runtime-note')
         };
       })()`);
+      /* 项目列表是**表格**（一行一项目），所以「最近活动」是表头里的列名，不在 tbody 的
+         行文本里——断言必须查表头。顺带把用户要求删掉的「授权」列也钉住：它一旦回来，
+         这条就红。 */
       add('projects', !!(projects
         && projects.tiles.every((v) => /^\d+$/.test(v))
-        && projects.cards >= 1
-        && /进入/.test(projects.cardText)
-        && /最近活动/.test(projects.cardText)
-        && (authProjectId ? /剩 \d+ 天/.test(projects.cardText) : true)
+        && projects.rows >= 1
+        && ['项目', '最近活动', '备注', '操作'].every((h) => projects.headers.includes(h))
+        && !/授权/.test(projects.headers)
+        && /进入/.test(projects.rowText)
+        && /20\d\d-/.test(projects.rowText)
         && /20\d\d-/.test(projects.activity)
         && /v2/.test(projects.runtime)),
       projects || {});
@@ -1186,7 +1177,7 @@ async function main(argv) {
         fontSize: 'no text below ' + THRESHOLDS.minFontSize + 'px',
         narrowDrawer: 'requests at 1024/768/960/390: detail opens as a right drawer (width>0, visibility visible), backdrop, Escape and the close button all close it, focus returns to the trigger; at 1440 the side stays a persistent panel with no scrim or close button',
         verticalFill: 'at 2560x1528 and 1920x1080, every page\'s rail, main and side: the lowest bordered/non-page-background panel ends within ' + THRESHOLDS.panelFillGap + 'px of the viewport bottom (hard); the last text-bearing element gap is reported as lastTextGap (not asserted: data pages and empty pages differ)',
-        realData: 'models shows the 5 capability.Tools() names (dotted protocol names) and the real model_config/model_audit state + schema; kb/plugins show their real tables and missing tables; projects shows the real summary tiles, project cards (auth + recent activity), activity panel and runtime; 404 and both rail footers show real counts, schema v2, build version and the data dir',
+        realData: 'models shows the 5 capability.Tools() names (dotted protocol names) and the real model_config/model_audit state + schema; kb/plugins show their real tables and missing tables; projects shows the real summary tiles, one table row per project (name/#id, recent activity, notes, enter), the activity panel and runtime; 404 and both rail footers show real counts, schema v2, build version and the data dir',
         navLayer: 'the rail of a global page (4 pages) contains none of the six project items and its top bar carries no authorization pill; the rail of a project page (6 pages) contains none of the global-only entries (plugin/model/kb, by page name or by feature name) and its top bar carries "← 项目管理" plus an authorization reading',
         projectIsolation: 'a second, empty project renders an empty request table (no clickable rows, the honest empty-state line) - the seeded project\'s requests must not appear there'
       },

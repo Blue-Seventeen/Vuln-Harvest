@@ -42,7 +42,21 @@
 
 <section class="page-fill">
   <div class="sec-h"><span class="n">项目</span><span class="l"></span></div>
-  <div class="cards" id="project-cards"></div>
+  <div class="tablewrap fill">
+    <table class="grid proj-grid">
+      <thead>
+        <tr>
+          <th>项目</th>
+          <th>最近活动</th>
+          <th>备注</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody id="project-rows">
+        <tr><td class="empty-cell" colspan="4">加载中…</td></tr>
+      </tbody>
+    </table>
+  </div>
   <p class="statusline" id="list-status">加载中…</p>
 </section>
 

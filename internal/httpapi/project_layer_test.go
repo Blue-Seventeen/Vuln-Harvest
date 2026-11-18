@@ -409,15 +409,15 @@ func TestProjectPageRoutes(t *testing.T) {
 	}
 }
 
-// TestProjectsPageIsARealPage 钉住项目管理页的 DOM 形状：卡片容器、新建表单的三个字段、
-// 以及一句诚实的空态引导。
+// TestProjectsPageIsARealPage 钉住项目管理页的 DOM 形状：项目表格（一行一项目的容器）、
+// 新建表单的三个字段，以及一句诚实的空态引导。
 //
 // 它是**全局页**：所以它的静态 HTML 里没有项目内那六页的入口（左栏由 app.js 按层画，
 // 见 TestRailIsTwoLayered 与 ui-audit 的 nav-layer 检查）。
 func TestProjectsPageIsARealPage(t *testing.T) {
 	body := getPath(t, mustServer(t), "/projects").Body.String()
 	for _, want := range []string{
-		`id="project-cards"`, // 卡片列表的容器
+		`id="project-rows"`, // 一行一项目的表格容器
 		`id="project-form"`,
 		`id="new-name"`,  // 名称（必填）
 		`id="new-until"`, // 授权到期日
