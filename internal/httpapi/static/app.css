@@ -1798,49 +1798,68 @@ textarea.input {
   color: var(--ink-4);
 }
 
-/* 备注/背景列可能很短：给它一个最小宽度；路径列拿最大的份额（1440 下约 300px，
-   约 45 字符/行，90 字符的路径折两行），其余列按内容收紧。 */
+/* 列宽预算（1440 下表格可用约 878px）：背景 150、路径 315、项目 105、大小 60、
+   最近活动 85（显示 MM-DD HH:MM）、操作 85。路径优先，其余按内容收紧。 */
 .proj-grid th,
 .proj-grid td {
   padding: 0 8px;
 }
 
 .proj-grid td:nth-child(1) {
-  width: 120px;
+  width: 105px;
 }
 
 .proj-grid td:nth-child(2) {
-  width: 60px;
-  max-width: 60px;
+  width: 150px;
+  min-width: 150px;
+  max-width: 150px;
   overflow: hidden;
+  white-space: normal;
+  vertical-align: top;
 }
 
-.proj-grid td:nth-child(2) .ellipsis {
-  display: block;
-  max-width: 100%;
+/* 项目背景：最少 150px，最多两行；再长才省略，全文在 title。 */
+.proj-grid td:nth-child(2) .bg-note {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  color: var(--ink-2);
 }
 
-/* 路径列是用户要看全的主体：1440 下拿约 400px（约 55 字符/行），90 字符的路径两行；
+/* 路径列拿剩余的大头：1440 下约 315px（约 45 字符/行），90 字符的路径两行；
    2560 下自然更宽，一行就够。 */
 .proj-grid td:nth-child(3) {
-  width: 400px;
+  width: 315px;
 }
 
 .proj-grid td:nth-child(4) {
-  width: 55px;
+  width: 60px;
 }
 
 .proj-grid td:nth-child(5) {
-  width: 100px;
+  width: 85px;
 }
 
 .proj-grid td:last-child {
-  width: 90px;
+  width: 85px;
   white-space: nowrap;
 }
 
 /* 存储路径是用户点名要"完整绝对路径"的列：不省略、不换 …，放不下就在单元格内折行。
-   11px 等宽（全站字号下限），行高随内容增长；复制按钮放在路径下方，不再和长路径抢宽度。 */
+   11px 等宽（全站字号下限），行高随内容增长。复制是悬停/聚焦才出现的小按钮，绝对定位在
+   单元格右下角，不单独占一行；Tab 仍能聚焦它。 */
+.path-cell {
+  vertical-align: top;
+}
+
+.path-wrap {
+  position: relative;
+}
+
 .path-cell .p {
   display: block;
   font-family: var(--mono);
@@ -1853,9 +1872,21 @@ textarea.input {
 }
 
 .path-cell .copy-btn {
-  display: inline-block;
-  margin: 2px 0 0;
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  padding: 0 2px;
+  background: var(--panel);
   font-size: 11px;
+  line-height: 1.2;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.path-wrap:hover .copy-btn,
+.path-cell .copy-btn:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .row-acts {

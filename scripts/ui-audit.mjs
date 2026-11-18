@@ -495,6 +495,25 @@ async function main(argv) {
     }
     if (args.verbose) log('[ui-audit] empty project ' + emptyProjectId + ' for the isolation check');
 
+    /* 背景列的门禁需要一个真的非空 notes：建一个带背景文字的种子项目（临时数据目录，
+       审计结束随目录删除）。重复运行拿到 409 就复用已有那一行。 */
+    let bgProjectId = 0;
+    try {
+      const created = await post('/api/projects', {
+        name: '背景基准 · ui-audit',
+        notes: '客户 A 的第二轮复测'
+      });
+      bgProjectId = created && created.id ? created.id : 0;
+    } catch {
+      try {
+        const r = await fetch(base + '/api/projects');
+        const body = await r.json();
+        const found = ((body && body.items) || []).find((p) => p.name === '背景基准 · ui-audit');
+        bgProjectId = found ? found.id : 0;
+      } catch { bgProjectId = 0; }
+    }
+    if (args.verbose) log('[ui-audit] background project ' + bgProjectId + ' for the background-width check');
+
     /* ---- 4. 浏览器 ---- */
     const browserPath = findBrowser(args.browser);
     if (!browserPath) {
@@ -934,6 +953,12 @@ async function main(argv) {
           sizes: rows.map((tr) => tr.children[3] ? tr.children[3].textContent.trim() : ''),
           ops: rows.map((tr) => [...tr.querySelectorAll('td:last-child button, td:last-child a')].map((n) => n.textContent.trim())),
           bg: cells.length > 1 ? cells[1].textContent.trim() : '',
+          bgCells: rows.map((tr) => {
+            const td = tr.children[1];
+            const span = td ? td.querySelector('.bg-note') : null;
+            const cs = span ? getComputedStyle(span) : null;
+            return { text: span ? span.textContent.trim() : '', width: td ? td.clientWidth : 0, clamp: cs ? cs.webkitLineClamp : '' };
+          }),
           rowText: t('#project-rows'),
           activity: t('#recent-activity'),
           rail: { schema: t('#rf-schema'), version: t('#rf-version'), data: t('#rf-data'), tools: t('#rf-tools') },
@@ -972,7 +997,11 @@ async function main(argv) {
         && projects.sizes.length === projects.rows && projects.sizes.every(sizeOk)
         && projects.ops.length === projects.rows && projects.ops.every(opsOk)
         && projects.bg.length > 0
-        && /20\d\d-/.test(projects.rowText)
+        && projects.bgCells.length === projects.rows
+        && projects.bgCells.every((c) => c.width >= 150 && c.clamp === '2'
+          && (c.text === '—' || c.text.length >= 4))
+        && projects.bgCells.some((c) => c.text !== '—' && c.text.length >= 4)
+        && /\d{2}-\d{2} \d{2}:\d{2}/.test(projects.rowText)
         && /20\d\d-/.test(projects.activity)
         && /^v2$/.test(projects.rail.schema)
         && projects.rail.version === '0.1.0-m1'
@@ -980,7 +1009,7 @@ async function main(argv) {
         && /MCP/.test(projects.rail.tools)
         && projects.dupCounts === 0 && projects.dupRuntime === 0
         && !projects.summarySection),
-      { count: projects && projects.count, headers: projects && projects.headers, rows: projects && projects.rows, paths: projects && projects.paths, apiPaths, pathFits: projects && projects.pathFits, sizes: projects && projects.sizes, ops: projects && projects.ops });
+      { count: projects && projects.count, headers: projects && projects.headers, rows: projects && projects.rows, paths: projects && projects.paths, apiPaths, pathFits: projects && projects.pathFits, sizes: projects && projects.sizes, ops: projects && projects.ops, bgCells: projects && projects.bgCells });
 
       /* 三个"未实现"块必须真的什么都不做：点它们之前与之后，URL、新建表单的开合、
          项目行数都必须一样。 */

@@ -2690,10 +2690,14 @@ async function bootProjects() {
       copy.addEventListener('click', async () => {
         copy.disabled = true;
         const ok = await copyText(p.db_path);
-        copy.textContent = ok ? '已复制' : '复制失败';
+        copy.textContent = ok ? '✓' : '×';
+        copy.title = ok ? '已复制完整路径' : '复制失败';
+        copy.setAttribute('aria-label', ok ? '已复制完整路径' : '复制失败');
         setTimeout(() => {
           if (copy.isConnected) {
             copy.textContent = '复制';
+            copy.title = '复制完整路径：' + p.db_path;
+            copy.setAttribute('aria-label', '复制' + p.name + '的存储路径');
             copy.disabled = false;
           }
         }, 1200);
@@ -2701,20 +2705,6 @@ async function bootProjects() {
       wrap.appendChild(copy);
     }
     td.appendChild(wrap);
-    return td;
-  }
-
-  function countCell(value) {
-    const td = el('td', 'num');
-    if (value === null || value === undefined) {
-      td.textContent = '—';
-      td.title = '读不到';
-    } else if (value === 0) {
-      td.textContent = '—';
-      td.title = '0';
-    } else {
-      td.textContent = String(value);
-    }
     return td;
   }
 
@@ -2760,14 +2750,19 @@ async function bootProjects() {
         tr.appendChild(projectCell(p));
 
         const bgCell = el('td');
-        const bg = el('span', 'ellipsis', p.notes || '—');
+        // 项目背景至少给 150px；最多两行，再长才用省略号（title 里始终是全文）。
+        const bg = el('span', 'bg-note', p.notes || '—');
         bg.title = p.notes || '没有项目背景';
         bgCell.appendChild(bg);
         tr.appendChild(bgCell);
 
         tr.appendChild(pathCell(p));
         tr.appendChild(sizeCell(p.size_bytes));
-        tr.appendChild(el('td', 'mono-cell nowrap', recentText(p) || '—'));
+        // 最近活动在窄列里只显示 MM-DD HH:MM（title 保留完整时间）；排序仍用完整串。
+        const recent = recentText(p);
+        const recentCell = el('td', 'mono-cell nowrap', recent ? recent.replace(/^\d{4}-/, '') : '—');
+        recentCell.title = recent || '没有活动记录';
+        tr.appendChild(recentCell);
 
         const act = el('td');
         const acts = el('div', 'row-acts');
