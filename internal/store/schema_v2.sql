@@ -172,3 +172,17 @@ CREATE TRIGGER IF NOT EXISTS run_project_must_exist_update
 BEFORE UPDATE OF project_id ON run
 WHEN new.project_id IS NULL OR NOT EXISTS (SELECT 1 FROM project WHERE id = new.project_id)
 BEGIN SELECT RAISE(ABORT, 'run.project_id must reference an existing project'); END;
+
+-- project.name 必须唯一：界面上认一个项目靠的是名字（卡片、顶栏、"进入"），两个同名项目
+-- 会让"进入哪一个"变成猜，而猜错的后果是往另一个项目里导数据。生产路径只有在
+-- store.CreateProject 一个入口（它在写事务里用 WHERE NOT EXISTS 拦一次），这条触发器是
+-- **第二道**：它挡的是绕过那个函数直接 INSERT 的写入（CLI 脚本、手工 sqlite3）。
+--
+-- 为什么是触发器而不是 CREATE UNIQUE INDEX：一份已经被外部改成重名的库里，建唯一索引会让
+-- 下一次 Migrate 失败、整个应用打不开（一个历史错误变成一次启动失败）；触发器只让**新的**
+-- 重名写入失败，已有的行不需要为一条新规则付启动失败的钱。这与 run.project_id 那两条是
+-- 同一个取舍。
+CREATE TRIGGER IF NOT EXISTS project_name_must_be_unique_insert
+BEFORE INSERT ON project
+WHEN EXISTS (SELECT 1 FROM project WHERE name = new.name)
+BEGIN SELECT RAISE(ABORT, 'project.name must be unique'); END;

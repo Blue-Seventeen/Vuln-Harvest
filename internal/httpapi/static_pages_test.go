@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // 本文件是界面的机械守卫。没有浏览器可跑（零构建、无 npm），所以能机械检查的是**源码形状**，
@@ -16,8 +17,8 @@ import (
 //     那会变成十份。
 //   - 全站不许出现 innerHTML：页面上每一个值都可能来自被扫目标。
 //   - app.js 里每一个 fetch **调用点**都必须在 try/catch 里，并且先看 res.ok。
-//   - 导航里的每一条路径都必须有一张页面文件（URL 与文件两处清单不许漂）。
-//   - 六张"还没有功能"的页面必须把三件事写全：将来放什么 / 现在为什么是空的 / 缺什么才能有；
+//   - 导航里的每一条路径都必须有一张页面文件（URL 与文件两处清单不许漂），且两层不许混。
+//   - 五张"还没有功能"的页面必须把三件事写全：将来放什么 / 现在为什么是空的 / 缺什么才能有；
 //     并且不许出现"敬请期待"这类话。
 //
 // 这些都不假装是浏览器测试：真正渲染出来的行为仍要人打开页面看一次（截图见交付报告）。
@@ -246,34 +247,101 @@ func TestStatusZeroIsNeverShownAsZero(t *testing.T) {
 	}
 }
 
-// TestNavigationAndPagesAgree 钉住两层导航与页面清单的一致性。
+// navEntry 是 app.js 里 GLOBAL_PAGES / PROJECT_PAGES 的一条。
+type navEntry struct {
+	path  string
+	label string
+	scope string
+}
+
+// navEntries 从 app.js 源码里解出导航清单。
 //
-// 导航写在 app.js（GLOBAL_PAGES / PROJECT_PAGES），页面路由写在 pages.go（pageFiles）。两处
-// 清单漂了就意味着一半的导航链接会 404——而那是最典型的"点了什么都没发生"。
-func TestNavigationAndPagesAgree(t *testing.T) {
-	js := pageSources(t)["app.js"]
-	paths := regexp.MustCompile(`\{\s*path:\s*'([^']+)'`).FindAllStringSubmatch(js, -1)
-	if len(paths) < 10 {
-		t.Fatalf("app.js declares %d nav entries, want at least 10 (four global + six project pages)", len(paths))
-	}
-	for _, m := range paths {
-		path := m[1]
-		if _, ok := pageFiles[path]; !ok {
-			t.Errorf("the nav links to %s but pages.go has no page for it", path)
-		}
-	}
-	// 反方向：pageFiles 里除首页与说明页之外，每个路径都必须出现在导航里，否则那一页没有入口。
-	for path := range pageFiles {
-		if path == "/" || path == "/why/utf8" {
+// 解源码而不是在 Go 里再抄一份清单：这条用例的全部意义就是"两份清单不许漂开"，而抄一份到自己
+// 这边的清单在漂开时仍然是绿的。
+func navEntries(t *testing.T, js string) []navEntry {
+	t.Helper()
+	// 一条形如 { path: '/overview', label: '项目概览', glyph: '▤', scope: 'project' }。
+	// 从 `{ path:` 起抓到这个对象的 `}` 为止，再在片段里取 label 与 scope——不写一条把
+	// 所有可选键（count 有的有、有的没有）都钉死的正则，那种正则在加一个键时会假红。
+	start := regexp.MustCompile(`\{\s*path:\s*'([^']+)'`)
+	var out []navEntry
+	for _, loc := range start.FindAllStringSubmatchIndex(js, -1) {
+		path := js[loc[2]:loc[3]]
+		end := strings.Index(js[loc[0]:], "}")
+		if end < 0 {
 			continue
 		}
-		if !strings.Contains(js, "'"+path+"'") {
-			t.Errorf("page %s exists but no navigation entry points at it: an unreachable page is a dead end", path)
+		obj := js[loc[0] : loc[0]+end+1]
+		e := navEntry{path: path}
+		if m := regexp.MustCompile(`label:\s*'([^']+)'`).FindStringSubmatch(obj); m != nil {
+			e.label = m[1]
+		}
+		if m := regexp.MustCompile(`scope:\s*'([^']+)'`).FindStringSubmatch(obj); m != nil {
+			e.scope = m[1]
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// TestNavigationAndPagesAgree 钉住两层导航与页面清单的一致性。
+//
+// 导航写在 app.js（GLOBAL_PAGES / PROJECT_PAGES，每条带 scope），页面路由写在 pages.go
+// （globalPages / projectPages）。四个方向的漂开都必须红：
+//   - 导航里有、pages.go 里没有 → 点了 404；
+//   - pages.go 里有、导航里没有 → 那一页没有入口（死页）；
+//   - 一条导航项的 scope 与它所在的那张表不一致 → 左栏会把它画到错的层里；
+//   - 项目内页的地址必须带 /p/{project}/ 前缀，全局页必须不带。
+func TestNavigationAndPagesAgree(t *testing.T) {
+	js := pageSources(t)["app.js"]
+	nav := navEntries(t, js)
+	if len(nav) != len(globalPages)+len(projectPages) {
+		t.Fatalf("app.js declares %d nav entries, want %d (four global + six project pages)",
+			len(nav), len(globalPages)+len(projectPages))
+	}
+
+	seenGlobal, seenProject := 0, 0
+	for _, e := range nav {
+		switch e.scope {
+		case "global":
+			seenGlobal++
+			if _, ok := globalPages[e.path]; !ok {
+				t.Errorf("the nav declares %s as a global page but pages.go has no such global page", e.path)
+			}
+		case "project":
+			seenProject++
+			if _, ok := projectPages[strings.TrimPrefix(e.path, "/")]; !ok {
+				t.Errorf("the nav declares %s as a project page but pages.go has no such project page", e.path)
+			}
+		default:
+			t.Errorf("nav entry %q has scope %q; every entry must declare 'global' or 'project' "+
+				"(the rail is drawn from that field)", e.path, e.scope)
 		}
 	}
+	if seenGlobal != len(globalPages) {
+		t.Errorf("the nav declares %d global pages, want %d", seenGlobal, len(globalPages))
+	}
+	if seenProject != len(projectPages) {
+		t.Errorf("the nav declares %d project pages, want %d", seenProject, len(projectPages))
+	}
+
+	// 反方向：pages.go 里每一页都必须从导航里点得到（说明页除外：它从正文里链进来）。
+	for path := range globalPages {
+		if !strings.Contains(js, "'"+path+"'") {
+			t.Errorf("global page %s exists but no navigation entry points at it", path)
+		}
+	}
+	for leaf := range projectPages {
+		if !strings.Contains(js, "'/"+leaf+"'") {
+			t.Errorf("project page /p/{project}/%s exists but no navigation entry points at it", leaf)
+		}
+	}
+
 	// 两层导航的标签必须是四个汉字（架构决定的），而且不许出现"敬请期待"式的占位。
-	if regexp.MustCompile(`label:\s*'[^']{5,}'`).MatchString(js) {
-		t.Errorf("a nav label is longer than four characters; the two nav rows are fixed to four-character labels")
+	for _, e := range nav {
+		if utf8.RuneCountInString(e.label) != 4 {
+			t.Errorf("nav label %q is not four characters; the rail labels are fixed to four characters", e.label)
+		}
 	}
 	for name, src := range pageSources(t) {
 		if strings.Contains(src, "敬请期待") || strings.Contains(src, "coming soon") {
@@ -282,8 +350,35 @@ func TestNavigationAndPagesAgree(t *testing.T) {
 	}
 }
 
-// honestPages 是这一轮**没有实现功能**的六页：它们必须把三件事说全，而不是留一句占位。
-var honestPages = []string{"projects.html", "plugins.html", "models.html", "kb.html", "overview.html", "scope.html"}
+// TestProjectPageLinksCarryTheProjectPrefix 钉住"项目内页的链接都带 /p/{id} 前缀"这条。
+//
+// 漏一个前缀的后果不是 404，而是**跳回项目管理**（旧的扁平地址现在 302 到 /projects）：
+// 点"这条请求"或"看这台的请求"之后回到首页，看起来像 bug，实际上是链接拼错了。所以这里扫的是
+// app.js 里所有指向项目内页的拼接点。
+func TestProjectPageLinksCarryTheProjectPrefix(t *testing.T) {
+	js := pageSources(t)["app.js"]
+	for _, leaf := range []string{"/requests", "/findings", "/recon", "/overview", "/scope", "/report"} {
+		// 允许两种写法：projectPath('/requests')（内部链接）与 nav 表里的 path（由 pageHref
+		// 拼前缀）。裸写 "'/requests" + 查询串 是这一条要挡的形状。
+		raw := regexp.MustCompile(`= '/` + strings.TrimPrefix(leaf, "/") + `\?`)
+		if raw.MatchString(js) {
+			t.Errorf("app.js builds a project page URL by hand (%s): every project link must go through projectPath()/pageHref()", leaf)
+		}
+	}
+	if !strings.Contains(js, "function projectPath(") {
+		t.Error("app.js has no projectPath(): project links would have no /p/{id} prefix")
+	}
+	if !strings.Contains(js, "function pageHref(") {
+		t.Error("app.js has no pageHref(): the rail would have no /p/{id} prefix")
+	}
+}
+
+// honestPages 是这一轮**没有实现功能**的页：它们必须把三件事说全，而不是留一句占位。
+//
+// projects.html 从这份名单里**移出**了：它现在是真功能（卡片 + 新建表单 + 进入），不是一张
+// 说明"将来放什么"的占位页。它的内容要求（空态、卡片字段、新建表单）由
+// project_layer_test.go 里的用例钉。
+var honestPages = []string{"plugins.html", "models.html", "kb.html", "overview.html", "scope.html"}
 
 // TestHonestPagesAnswerThreeQuestions 钉住"诚实页"的内容要求。
 //

@@ -345,6 +345,9 @@ func TestTablesCarryTheFullPathFromTheAPI(t *testing.T) {
 //
 // 用户在地址栏里敲错一个页面时，看到的应该是一个能点回工作台的页面；返回 JSON 等于
 // 给浏览器一屏白底乱字。API 的 404 仍由 TestUnknownAPIEndpointStaysJSON 钉住。
+//
+// 404 页上的入口是**四个全局项**：它不属于任何项目，所以列不出项目的六页（那六页要一个项目
+// id 才有意义）。页面正文里说清了这一点——"项目内的六页在 /p/{项目 ID}/… 下面"。
 func TestUnknownPageReturnsTheHUDErrorPage(t *testing.T) {
 	srv, _ := newTestServer(t)
 	rec := getPath(t, srv, "/nope")
@@ -365,10 +368,10 @@ func TestUnknownPageReturnsTheHUDErrorPage(t *testing.T) {
 		`src="/static/app.js"`,
 		`id="nf-path"`,
 		"项目管理", "插件管理", "模型管理", "知识中心",
-		"项目概览", "目标范围", "资产侦察", "请求记录", "漏洞发现", "报告导出",
+		"/p/{项目 ID}/",
 	} {
 		if !strings.Contains(body, want) {
-			t.Errorf("404 page is missing %q: it must be the HUD shell plus the ten real nav entries", want)
+			t.Errorf("404 page is missing %q: it must be the HUD shell plus the four real global nav entries", want)
 		}
 	}
 	if strings.Contains(body, `"error"`) || strings.Contains(body, "no such page") {

@@ -486,17 +486,29 @@ func TestReportPreviewOnAnEmptyDatabaseSaysSoInWords(t *testing.T) {
 }
 
 // TestUnknownPageIs404 钉住页面路由：清单之外的路径是 404，而不是一张空白页。
+//
+// 项目维度之后，"走错"多了三种形状，它们都必须是同一页 HUD 404：项目 id 不是数字、
+// 项目不存在、页面名不在项目内那六页里。项目 id 不存在尤其不能渲染成"一个还没数据的项目"
+// ——那会让人以为项目丢了。
 func TestUnknownPageIs404(t *testing.T) {
 	srv, _ := newTestServer(t)
-	for _, path := range []string{"/nope", "/static/missing.css", "/overview/extra"} {
+	for _, path := range []string{
+		"/nope",
+		"/static/missing.css",
+		"/overview/extra",
+		"/p/abc/requests", // 项目 id 不是数字
+		"/p/0/requests",   // 项目 id 必须是正整数
+		"/p/999/requests", // 项目不存在（默认项目是 id 1）
+		"/p/1/nope",       // 页面名不在项目内那六页里
+	} {
 		if resp := getPath(t, srv, path); resp.Code != http.StatusNotFound {
 			t.Errorf("GET %s -> %d, want 404", path, resp.Code)
 		}
 	}
-	// 首页与 /requests 是同一张页面（首页就是请求记录）。
-	home := getPath(t, srv, "/")
-	if home.Code != http.StatusOK || !strings.Contains(home.Body.String(), `data-page="requests"`) {
-		t.Fatalf("GET / -> %d, want the requests page", home.Code)
+	// 项目内页：默认项目（id 1）的请求记录必须真的能打开。
+	page := getPath(t, srv, "/p/1/requests")
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `data-page="requests"`) {
+		t.Fatalf("GET /p/1/requests -> %d, want the requests page", page.Code)
 	}
 }
 

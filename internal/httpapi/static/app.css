@@ -1401,7 +1401,7 @@ textarea.input {
   line-height: 1.5;
 }
 
-/* 404 页：十个真实导航项，静态也可见（JS 挂了也能点回去）。 */
+/* 404 页：四个全局入口，静态也可见（JS 挂了也能点回去）。 */
 .notfound-nav {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1432,9 +1432,141 @@ textarea.input {
   color: var(--teal);
 }
 
+/* ---------- 项目管理：卡片列表 + 新建表单 ----------
+   卡片是"进入一个项目"的唯一入口，所以它同时承担三件事：读（这个项目里有什么）、认
+   （名字与 #id）、进（一个 /p/{id}/overview 的链接）。三件事放在一张卡里，是因为分开
+   之后就变成"点名字进详情、点数字跳列表"那种要靠猜的界面。
+
+   视觉上它沿用面板的边线/底色（--panel / --line），机括角标用 .corner：项目管理页与应用
+   里其它页面是同一套语言，不是一张独立设计的落地页。 */
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(248px, 1fr));
+  gap: 10px;
+}
+
+/* 空态横跨整行：一句"还没有项目，新建一个"被挤进 248px 的卡片宽度里会变成七行。 */
+.cards .empty-state {
+  grid-column: 1 / -1;
+}
+
+.pcard {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--panel);
+}
+
+.pcard-h {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 9px 11px 8px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(18, 13, 34, .72);
+}
+
+/* 名称可能很长（"客户 A · 生产环境 · 2026 复测"）：单行截断，但 title 里是全文，
+   截断不是信息的丢失。 */
+.pcard-h .pn {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.pcard-h .pid {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-4);
+}
+
+.pcard-b {
+  padding: 8px 11px 6px;
+}
+
+/* 卡片里的键比面板里窄：92px 会把"最后活动"挤到换行。 */
+.pcard-b .kv {
+  grid-template-columns: 58px minmax(0, 1fr);
+  gap: 4px 8px;
+}
+
+.pcard-notes {
+  margin: 7px 0 0;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.pcard-f {
+  display: flex;
+  justify-content: flex-end;
+  padding: 0 11px 10px;
+}
+
+.proj-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 10px 11px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: rgba(15, 11, 28, .8);
+}
+
+.proj-form label {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: .08em;
+  color: var(--ink-4);
+  white-space: nowrap;
+}
+
+.proj-form .input {
+  width: 208px;
+}
+
+.proj-form .input.w-num {
+  width: 148px;
+}
+
+/* "新建"是这一页唯一的主按钮：右推，与表单字段分开。 */
+.proj-form .btn {
+  margin-left: auto;
+}
+
+/* 新建失败的说明行：红色，与"新建中…"的普通灰阶分开。 */
+.msg-note.is-error {
+  color: var(--red);
+}
+
+/* 未登记授权截止日：一个安静的胶囊，明确说"不知道"，而不是一个"剩 0 天"的断言。 */
+.auth.is-quiet {
+  color: var(--ink-4);
+  border-color: var(--line-2);
+  background: rgba(18, 13, 34, .6);
+}
+
+/* 顶栏的「← 项目管理」：从项目内回到全局区的唯一入口。 */
+.back-link {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 @media (max-width: 1000px) {
   .boundary { grid-template-columns: 1fr; }
   .notfound-nav { grid-template-columns: 1fr; }
+  .cards { grid-template-columns: 1fr; }
+  .proj-form .input { width: 100%; }
+  .proj-form .btn { margin-left: 0; }
 }
 
 .statusline {

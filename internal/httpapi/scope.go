@@ -20,38 +20,74 @@ import (
 	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
 )
 
-// 两个 sentinel：把"参数写错了"（400）与"这一批不存在"（404）分开。
+// 三个 sentinel：把"参数写错了"（400）、"这一批不存在"（404）与"点名的批次不属于这个项目"
+// （也是 404，但不是同一句话）分开。
 //
 // 用 sentinel 而不是匹配错误文本：以后谁改了措辞，状态码不该跟着变。
 var (
-	errBadRunParam = errors.New("bad run parameter")
-	errRunNotFound = errors.New("run not found")
+	errBadRunParam     = errors.New("bad run parameter")
+	errRunNotFound     = errors.New("run not found")
+	errBadProjectParam = errors.New("bad project parameter")
 )
 
-// defaultProjectID 返回范围条默认选中的项目：最早的哪一个（Migrate 建出来的"默认项目"）。
+// projectFromQuery 解析 ?project=N：没给 → 0（= 没点名，由 scopedProject 落到默认项目），
+// 给了但不是正整数 → errBadProjectParam（400）。
 //
-// 升序的第一个而不是"最近建的"：M1 只有一个项目，而"最早"在只有一行时是确定的、在将来多项目
-// 也只有一种解释。返回 0 表示库里一个项目都没有（被外部改过的库），调用方按空处理。
-func (s *Server) defaultProjectID() (int64, error) {
-	projects, err := store.LoadProjects(s.db)
+// 注意它只做语法判断，"这个项目存在吗"在 scopedProject 里（那是 404，不是 400）。
+func projectFromQuery(r *http.Request) (int64, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get("project"))
+	if raw == "" {
+		return 0, nil
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, fmt.Errorf("%w: project must be a positive integer, got %q", errBadProjectParam, raw)
+	}
+	return id, nil
+}
+
+// scopedProject 回答"这个请求作用于哪个项目"，是本层项目作用域的唯一入口：
+//
+//   - ?project=N 给了 → 必须存在（不存在是 store.ErrProjectNotFound → 404，**不许**折成默认项目）；
+//   - 没给 → 默认项目（store.DefaultProjectID，名字是 DefaultProjectName 的那一个）。
+//
+// # 那条回退是明写的债
+//
+// 没给 project 时退回默认项目，是 **MCP 现有五个工具继续可用**的原因：它们没有 project 参数，
+// 走的就是这条旧路径。它也是这一版要还的债——将来 MCP 有了项目维度，这条回退应该变成一条
+// 错误（"你没有说哪个项目"），而不是一个默认值。在它还在这里的每一天，它必须是**一个**函数、
+// 写着这句话，而不是散在七八个 handler 里的 `if project == 0 { ... }`。
+//
+// 返回值 0 只可能出现在"库里一个项目都没有"时（被外部改过的库）：调用方按空处理，
+// runFromQuery 会退回整库最近一批——那也是 Migrate 保证不该发生的状态。
+func (s *Server) scopedProject(r *http.Request) (int64, error) {
+	id, err := projectFromQuery(r)
 	if err != nil {
 		return 0, err
 	}
-	if len(projects) == 0 {
-		return 0, nil
+	return store.ResolveProjectID(s.db, id)
+}
+
+// writeProjectErr 把 scopedProject 的两类失败折成 400 / 404，其余按 500。
+func writeProjectErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errBadProjectParam):
+		writeErr(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, store.ErrProjectNotFound):
+		writeErr(w, http.StatusNotFound, err.Error())
+	default:
+		writeErr(w, http.StatusInternalServerError, err.Error())
 	}
-	return projects[0].ID, nil
 }
 
 // runFromQuery 解析 ?run=N，缺省时回落到 projectID 那一批最新的。
 //
 // 默认范围为什么按项目而不是按整库：界面上的范围条当前显示的是"某个项目的某一批"，列表端点
 // 若默认读整库最近一批，会在多项目时显示另一个项目的数据——而界面上没有任何东西说明这一点。
-// 只有一个项目的安装里两种规则给出同一个答案。（报告导出与 MCP 的默认范围仍是 store.LatestRunID，
-// 那是"这一批"在交付物上的定义，见 lists.go。）
+// 只有一个项目的安装里两种规则给出同一个答案。
 func (s *Server) runFromQuery(r *http.Request, projectID int64) (int64, error) {
-	// projectID == 0 是"不按项目取默认"，用于报告导出：那几个端点的缺省范围一直是整库最近
-	// 一批（与 MCP 的默认范围同一个答案），因为报告是**交付物**，不是"当前项目的一个视图"。
+	// projectID == 0 只在"库里一个项目都没有"时出现（被外部改过的库），那时退回整库最近
+	// 一批是唯一说得通的答案。
 	raw := strings.TrimSpace(r.URL.Query().Get("run"))
 	if raw == "" {
 		if projectID == 0 {
@@ -71,6 +107,32 @@ func (s *Server) runFromQuery(r *http.Request, projectID int64) (int64, error) {
 		return 0, fmt.Errorf("%w: run %d", errRunNotFound, id)
 	}
 	return id, nil
+}
+
+// runOfProject 是"这个项目里的哪一批"的**唯一**实现：?run=N 或该项目最新一批，并校验
+// 点名的批次确实属于这个项目。
+//
+// 那条校验是项目隔离的读侧：`/api/requests?run=<B 的批次>&project=A` 以前会安静地返回 B 的
+// 数据，而页面上写着 A 的名字。现在它是 404——"A 项目里没有这一批"。
+//
+// 报告导出用它时 projectID 非 0（缺省 = 默认项目），所以报告的范围也是项目内的，
+// 与"报告是一份交付物"并不冲突：交付物的范围就是它所属项目的那一批。
+func (s *Server) runOfProject(r *http.Request, projectID int64) (int64, error) {
+	runID, err := s.runFromQuery(r, projectID)
+	if err != nil {
+		return 0, err
+	}
+	if runID == 0 || projectID == 0 {
+		return runID, nil
+	}
+	belongs, err := store.RunBelongsToProject(s.db, runID, projectID)
+	if err != nil {
+		return 0, err
+	}
+	if !belongs {
+		return 0, fmt.Errorf("%w: run %d does not belong to project %d", errRunNotFound, runID, projectID)
+	}
+	return runID, nil
 }
 
 // writeRunErr 把 runFromQuery 的两类错误折成 400 / 404，其余按 500。
@@ -101,7 +163,11 @@ type scopeResponse struct {
 
 // handleScope 给顶部范围条供数据：项目清单、当前项目的批次清单、当前批次、授权剩余天数。
 //
-// 参数：?project=N 选项目（缺省 = 默认项目），?run=N 选批次（缺省 = 该项目最新一批）。
+// 参数：?project=N 选项目（缺省 = 默认项目，见 scopedProject 的那段债），?run=N 选批次
+// （缺省 = 该项目最新一批）。
+//
+// 它在**全局页**上也会被调用（页面壳统一拉一次范围数据），所以"一个项目都没有"是一个必须
+// 能正常回答的状态：那时返回空集合而不是 500。
 func (s *Server) handleScope(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
@@ -118,23 +184,12 @@ func (s *Server) handleScope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	projectID := projects[0].ID
-	if raw := strings.TrimSpace(r.URL.Query().Get("project")); raw != "" {
-		id, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || id <= 0 {
-			writeErr(w, http.StatusBadRequest, fmt.Sprintf("project must be a positive integer, got %q", raw))
-			return
-		}
-		found := false
-		for _, p := range projects {
-			if p.ID == id {
-				found, projectID = true, id
-			}
-		}
-		if !found {
-			writeErr(w, http.StatusNotFound, fmt.Sprintf("project %d does not exist", id))
-			return
-		}
+	// 项目：?project=N 必须存在（404），没给则默认项目。这一步与列表端点共用同一个函数，
+	// 所以"范围条上写着 A"与"列表读的是 A"不可能是两个答案。
+	projectID, err := s.scopedProject(r)
+	if err != nil {
+		writeProjectErr(w, err)
+		return
 	}
 	resp.CurrentProject = projectID
 
@@ -145,23 +200,10 @@ func (s *Server) handleScope(w http.ResponseWriter, r *http.Request) {
 	}
 	resp.Batches = batches
 
-	runID, err := s.runFromQuery(r, projectID)
+	runID, err := s.runOfProject(r, projectID)
 	if err != nil {
 		writeRunErr(w, err)
 		return
-	}
-	// 点名的批次必须属于当前项目：不然范围条会显示"A 项目的批次名 + B 项目的批次内容"。
-	if runID != 0 {
-		belongs := false
-		for _, b := range batches {
-			if b.RunID == runID {
-				belongs = true
-			}
-		}
-		if !belongs {
-			writeErr(w, http.StatusNotFound, fmt.Sprintf("run %d does not belong to project %d", runID, projectID))
-			return
-		}
 	}
 	resp.CurrentRun = runID
 
@@ -193,6 +235,10 @@ type requestDetailResponse struct {
 // 六列证据（url_raw / request_line / req_headers / req_body / resp_headers / resp_body）原样
 // 返回；体部是 null（没抓到）还是 ""（抓到了、是空的）在 JSON 里分得开，因为它们是两件不同
 // 的事（见 schema_v2.sql）。
+//
+// 项目作用域与列表端点同一条规则：?project=N 点名时，这一条请求必须属于那个项目（不是就是
+// 404），没点名时按默认项目算。**这是隔离的一端**：A 的请求证据不许出现在 B 的抽屉里——
+// 一个 id 猜对了也不行。
 func (s *Server) handleRequestDetail(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
@@ -201,11 +247,27 @@ func (s *Server) handleRequestDetail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "GET only")
 		return
 	}
+	projectID, err := s.scopedProject(r)
+	if err != nil {
+		writeProjectErr(w, err)
+		return
+	}
 	raw := strings.TrimSpace(r.PathValue("id"))
 	id, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || id <= 0 {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("request id must be a positive integer, got %q", raw))
 		return
+	}
+	if projectID != 0 {
+		belongs, err := store.RequestBelongsToProject(s.db, id, projectID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if !belongs {
+			writeErr(w, http.StatusNotFound, fmt.Sprintf("request %d does not exist in project %d", id, projectID))
+			return
+		}
 	}
 	detail, err := store.LoadRequestDetail(s.db, id)
 	if err != nil {
@@ -224,17 +286,18 @@ func (s *Server) handleRequestDetail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, requestDetailResponse{Request: detail, Findings: findings})
 }
 
-// handleHosts 列出一个批次里的主机（资产侦察页）。范围规则与两个列表端点相同。
+// handleHosts 列出一个批次里的主机（资产侦察页）。范围规则与两个列表端点相同：项目由
+// scopedProject 解析，批次是该项目的 ?run= 或最新一批。
 func (s *Server) handleHosts(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
 	}
-	projectID, err := s.defaultProjectID()
+	projectID, err := s.scopedProject(r)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeProjectErr(w, err)
 		return
 	}
-	runID, err := s.runFromQuery(r, projectID)
+	runID, err := s.runOfProject(r, projectID)
 	if err != nil {
 		writeRunErr(w, err)
 		return
@@ -286,9 +349,15 @@ func (s *Server) handleReportPreview(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "GET only")
 		return
 	}
-	// 报告的范围与 /api/report.md 完全一致：?run= 指定批次，缺省整库最近一批（项目参数传 0）。
-	// 一个"预览的是这批、下载的是另一批"的界面比没有预览更糟。
-	runID, err := s.runFromQuery(r, 0)
+	// 报告的范围与 /api/report.md 完全一致：项目由 scopedProject 解析（缺省 = 默认项目），
+	// ?run= 指定批次（必须是这个项目的批次）。一个"预览的是这批、下载的是另一批"的界面比
+	// 没有预览更糟。
+	projectID, err := s.scopedProject(r)
+	if err != nil {
+		writeProjectErr(w, err)
+		return
+	}
+	runID, err := s.runOfProject(r, projectID)
 	if err != nil {
 		writeRunErr(w, err)
 		return

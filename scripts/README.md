@@ -7,9 +7,11 @@ Go 测试里不碰浏览器的静态断言（见根 README 的「测试」一节
 
 ## ui-audit：界面门禁
 
-用 CDP 驱动真 Edge/Chrome，在 **1440×900** 下把十二张页面（`/requests` 多量两个状态）逐页
-量一遍；另外在 **1024×900 / 768×900 / 960×900 / 390×844** 下验请求详情抽屉（打开宽度、
-遮罩/Esc/关闭按钮、焦点回归、1440 常驻）。结果以 **JSON 打到 stdout**，有违规则 **exit 1**。
+用 CDP 驱动真 Edge/Chrome，在 **1440×900** 下把十三张页面逐页量一遍：四个全局页、六个项目内页
+（`/p/{id}/requests` 多量两个状态）、一页说明与两种 404（不存在的页面 / 不存在的项目）。另外在
+**1024×900 / 768×900 / 960×900 / 390×844** 下验请求详情抽屉（打开宽度、遮罩/Esc/关闭按钮、
+焦点回归、1440 常驻），并在真实 DOM 上验**左栏的两层**（全局页里没有项目内六项、项目页里没有
+插件/模型/知识中心）。结果以 **JSON 打到 stdout**，有违规则 **exit 1**。
 
 ### 跑法
 
@@ -58,15 +60,18 @@ node scripts/ui-audit.mjs 2>$null | node -e "let s='';process.stdin.on('data',d=
 1. `go build -o <tmp>/vhk ./cmd/vhk`
 2. 用**全新的** `VHK_DATA_DIR` 起 `vhk serve`（随机回环端口，跑完删掉临时目录）
 3. 通过 HTTP API 导入四条假请求（200 / 500 / 204 / **没有响应状态码**），并对它们跑
-   `secret` 分析器 —— 于是表格、徽章、结论页签、"未捕获"那套样式都真的被渲染出来
+   `secret` 分析器 —— 于是表格、徽章、结论页签、"未捕获"那套样式都真的被渲染出来；
+   随后读 `/api/projects` 拿到种子数据所在的项目 id（项目内六页的 URL 要按它拼）
 4. 起 headless Edge，CDP 设 1440×900，逐页 `Page.navigate` → 等 `readyState=complete` 且
    状态行不再是"加载中…" → 需要交互的页面先点开（导入面板、列表行、结论/原文页签）
 5. 注入 `scripts/ui-audit-probe.js` 量一个状态，再 simulate `prefers-reduced-motion: reduce`
-   重跑一遍 `/requests`
-6. 切 1024×900 / 768×900 / 960×900 / 390×844：`/requests` 点第一行「详情」→ 量抽屉
+   重跑一遍 `/p/{id}/requests`
+6. 切 1024×900 / 768×900 / 960×900 / 390×844：`/p/{id}/requests` 点第一行「详情」→ 量抽屉
    `getBoundingClientRect().width` 与 computed `visibility` → 点遮罩、按 Esc、点关闭按钮 →
    量关闭与焦点是否回到触发行/按钮；再切回 1440×900 验常驻右栏、无遮罩、无关闭按钮
-7. 收尾：关浏览器、杀服务（含子进程树）、删临时目录（`--keep` 保留）
+7. 左栏两层：逐个全局页与项目页读 `document.querySelector('.rail').textContent` 与
+   `.top` 的文字，断言全局页里没有项目内六项、项目页里没有插件/模型/知识中心
+8. 收尾：关浏览器、杀服务（含子进程树）、删临时目录（`--keep` 保留）
 
 ### 检查项与判据
 
@@ -78,7 +83,8 @@ node scripts/ui-audit.mjs 2>$null | node -e "let s='';process.stdin.on('data',d=
 | `horizontal-scroll` | `documentElement.scrollWidth ≤ innerWidth` | 面板内部滚动（表格）允许 |
 | `reduced-motion` | 样式表里存在 `prefers-reduced-motion` 媒体查询，**并且**模拟成 `reduce` 后没有任何元素还在动画/过渡（`animation-name`、`transition-duration` 逐元素查） | — |
 | `font-size` | 没有小于 **11px** 的文字 | SVG 文字按渲染高度算，不参与这一条 |
-| `narrow-drawer` | 1024/768/960/390 下 `/requests` 点「详情」后抽屉 `width > 0` 且 `visibility != hidden`；遮罩、Esc、关闭按钮都能关；关闭后焦点回到触发行/按钮；1440 下 `.side` 不是 `fixed`、无遮罩、无关闭按钮 | 抽屉宽 = `min(420px, 92vw)`，容差 ±2px |
+| `narrow-drawer` | 1024/768/960/390 下 `/p/{id}/requests` 点「详情」后抽屉 `width > 0` 且 `visibility != hidden`；遮罩、Esc、关闭按钮都能关；关闭后焦点回到触发行/按钮；1440 下 `.side` 不是 `fixed`、无遮罩、无关闭按钮 | 抽屉宽 = `min(420px, 92vw)`，容差 ±2px |
+| `nav-layer` | 全局页（4 页）的左栏里没有项目内六项，顶栏没有授权胶囊；项目页（6 页）的左栏里没有插件/模型/知识中心（页面名与功能名都查），顶栏有「← 项目管理」与一格授权读数 | 读的是真实 DOM 的 `textContent`，不是源码 |
 
 两条**刻意的豁免**（都是"量不了"，不是"不合格"）：
 
@@ -116,8 +122,9 @@ node scripts/ui-audit.mjs --quiet   # → exit 0，0 违规
 
 ### 已知限制（写清楚，别当已经覆盖）
 
-- 主测量是 **1440×900**；窄屏只测 `/requests` 详情抽屉的交互（1024/768/960/390），不逐页量
-  对比度/对齐；1360/1180/900 的其它断点仍靠 CSS 静态存在，没有逐档全量测量。
+- 主测量是 **1440×900**；窄屏只测项目内请求记录页（`/p/{id}/requests`）详情抽屉的交互
+  （1024/768/960/390），不逐页量对比度/对齐；1360/1180/900 的其它断点仍靠 CSS 静态存在，
+  没有逐档全量测量。
 - 背景 **渐变/图片**不作采样：元素身后只有 `background-color` 被合成，`background-image`
   上的文字按底色估算（本项目的渐变都叠在实色之上，误差可控）。
 - `<iframe>` 里的文档（报告预览）不测：那是另一个文档，且 `sandbox=""`。
@@ -126,7 +133,8 @@ node scripts/ui-audit.mjs --quiet   # → exit 0，0 违规
 
 ### 加一页/加一个状态
 
-在 `scripts/ui-audit.mjs` 的 `PAGES` 里加一条（`path` 必填；懒渲染的页面加 `states[]`，
+在 `scripts/ui-audit.mjs` 的 `buildPages(projectId)` 里加一条（`path` 必填；项目内页用
+`'/p/' + projectId + '/…'`；懒渲染的页面加 `states[]`，
 `actions` 是一段在页面里跑的 async 表达式）；要新的左侧对齐基准，改
 `scripts/ui-audit-probe.js` 里的 `landmarkSelectors`。别把阈值写进 probe —— 阈值只在
 `ui-audit.mjs` 顶部的 `THRESHOLDS` 里维护一份。

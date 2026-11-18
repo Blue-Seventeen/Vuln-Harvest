@@ -15,36 +15,35 @@
 <h1 class="sr-only">项目管理</h1>
 
 <section>
-  <div class="sec-h"><span class="n">项目列表 · PROJECTS</span><span class="l"></span><span class="r">本 build 一个默认项目</span></div>
-  <div class="tablewrap">
-    <table class="grid">
-      <thead>
-        <tr><th>ID</th><th>名称</th><th>状态</th><th>批次数</th><th>创建于</th><th>备注</th></tr>
-      </thead>
-      <tbody id="rows"></tbody>
-    </table>
-  </div>
+  <div class="sec-h"><span class="n">项目 · PROJECTS</span><span class="l"></span><span class="r" id="projects-count">—</span></div>
+  <div class="cards" id="project-cards"></div>
   <p class="statusline" id="list-status">加载中…</p>
 </section>
 
 <section>
-  <div class="sec-h"><span class="n">这一页的边界</span><span class="l"></span><span class="r">诚实说明</span></div>
-  <div class="notice is-quiet">
-    <p><strong>这一页将来放什么</strong>：新建 / 重命名 / 归档项目，把批次在项目之间移动，以及按项目清空（"这个客户的资料全部删除"）。</p>
-    <p><strong>现在为什么只有一行</strong>：schema v2 有 <code>project</code> 表，但<b>没有写入通道</b>：只有 <code>vhk serve</code> 首次启动时建的「默认项目」（<code>Migrate</code> 里那一句），以及它下面自动产生的批次。下面那张表是库里真实的行，不是样例。</p>
-    <p><strong>缺什么才能有</strong>：写接口 <code>POST /api/projects</code>、<code>PATCH</code> 重命名；批次与项目的归属规则（现在导入永远写进"最新一批"，多项目时这条规则要重写）；按项目清空的 Scope 与它的核对（<code>store.Scope</code> 现在只有 run 与整库两种）。</p>
-  </div>
+  <div class="sec-h"><span class="n">新建项目 · NEW PROJECT</span><span class="l"></span><span class="r">名称必填，重名会被拒绝</span></div>
+  <form class="proj-form" id="project-form">
+    <label for="new-name">名称（必填）</label>
+    <input class="input" id="new-name" name="name" type="text" maxlength="80" autocomplete="off" placeholder="例：客户 A · 生产环境">
+    <label for="new-until">授权到期日（可选）</label>
+    <input class="input w-num" id="new-until" name="authorized_until" type="date">
+    <label for="new-notes">备注（可选）</label>
+    <input class="input" id="new-notes" name="notes" type="text" maxlength="200" autocomplete="off" placeholder="例：授权范围见合同附件 2">
+    <button class="btn btn-primary" id="project-create" type="submit">新建项目</button>
+  </form>
+  <p class="msg-note" id="create-note">新建的项目与它的批次、请求、发现一起构成一个独立容器：进入之后左栏换成项目内的六页。</p>
 </section>
 </main>
 <aside class="side" aria-label="上下文面板">
   <div class="panel corner">
-    <div class="h">项目字段<span class="r">PROJECT</span></div>
-    <div class="c" id="project-fields"><div class="msg-note">加载中…</div></div>
+    <div class="h">库里有什么<span class="r">TOTALS</span></div>
+    <div class="c" id="project-summary"><div class="msg-note">加载中…</div></div>
   </div>
   <div class="panel corner">
-    <div class="h">说明<span class="r">READ-ONLY</span></div>
+    <div class="h">两层在哪里分开<span class="r">IA</span></div>
     <div class="c">
-      <p class="msg-note">清空命令（<code>vhk purge</code>）的范围是"某一批"或"整库"，<b>没有"按项目"</b>：项目是容器，把它当删除范围需要先定义"项目里的知识库条目怎么办"，而那件事还没定义。</p>
+      <p class="msg-note">这一页是<b>全局区</b>：项目管理 / 插件管理 / 模型管理 / 知识中心。左栏只有这四项，因为不在任何项目里。</p>
+      <p class="msg-note">点一张卡片上的「进入」之后，地址变成 <code>/p/{id}/overview</code>，左栏换成项目内的六页。工具接入、模型配置、经验库是<b>跨项目共享</b>的，所以它们在项目内不可达——这是设计，不是缺失。</p>
     </div>
   </div>
 </aside>

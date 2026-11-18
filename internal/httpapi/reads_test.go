@@ -36,6 +36,8 @@ var storeWriters = map[string]bool{
 	"EnsureRun":                   true,
 	"InsertOrMergeRequest":        true,
 	"InsertOrMergeIntoDefaultRun": true,
+	"InsertOrMergeIntoProjectRun": true,
+	"CreateProject":               true,
 	"PurgeScope":                  true,
 	"Migrate":                     true,
 }
@@ -92,7 +94,24 @@ var readSideFiles = map[string][]string{
 		"func (s *Server) handleReportPreview",
 		"store.LoadRequestDetail",
 		"store.LoadProjects",
-		"store.LatestRunID", // runFromQuery 的缺省范围（项目参数为 0 时）
+		"store.LatestRunID", // runFromQuery 的缺省范围（库里一个项目都没有时）
+	},
+	// projects.go 是项目读侧（GET /api/projects）。它**只**有读：建项目在
+	// projectcreate.go 里，那个文件刻意不在这张清单上——一个文件里同时有 GET 与 POST，
+	// 这条守卫就只能对整份文件弃权。
+	"projects.go": {
+		"func (s *Server) handleProjects",
+		"store.LoadProjectSummaries",
+	},
+}
+
+// 反向守卫：写侧文件**必须**真的在写（否则"读侧干净"这句话可能只是因为它什么都没做）。
+// 这里只钉住那个唯一的建行端点在写侧文件里，而不是把整个写侧也扫一遍。
+var writeSideFiles = map[string][]string{
+	"projectcreate.go": {
+		"func (s *Server) handleCreateProject",
+		"store.CreateProject",
+		"http.StatusConflict", // 重名是 409，不是"又一次 400"
 	},
 }
 
@@ -156,6 +175,28 @@ func f(db *sql.DB) {
 		if hits := scanForWrites(t, name, text); len(hits) > 0 {
 			t.Fatalf("%s writes to the database (%d site(s)): the read side must not create or modify "+
 				"anything, not even a run for a report.\n%s", name, len(hits), strings.Join(hits, "\n"))
+		}
+	}
+
+	// 写侧文件必须真的是写侧：它调用建行入口，而且**不在这张读清单上**——否则上面那句
+	// "读侧干净"就成了对一份混合文件的空话。
+	for name, want := range writeSideFiles {
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		text := string(src)
+		for _, needle := range want {
+			if !strings.Contains(text, needle) {
+				t.Fatalf("%s no longer contains %q: the write side moved and this guard is stale", name, needle)
+			}
+		}
+		if hits := scanForWrites(t, name, text); len(hits) == 0 {
+			t.Fatalf("%s is listed as a write-side file but shows no write at all", name)
+		}
+		if _, mixed := texts[name]; mixed {
+			t.Fatalf("%s is scanned as a read-side file too: one file cannot be both (the read guard "+
+				"would have to waive the whole file)", name)
 		}
 	}
 }

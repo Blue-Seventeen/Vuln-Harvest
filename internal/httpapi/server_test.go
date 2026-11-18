@@ -63,10 +63,12 @@ func getPath(t *testing.T, srv *Server, path string) *httptest.ResponseRecorder 
 }
 
 // importResponse 是 POST /api/import 的响应体。Parser 让调用方看见这段输入被哪一种解析器
-// 读懂（"raw" 或 "curl"）——两种形态的证据形状不同，猜错会让人对比错东西。
+// 读懂（"raw" 或 "curl"）——两种形态的证据形状不同，猜错会让人对比错东西。ProjectID 是
+// 这条请求**实际落进**的项目：界面据此证明"导入成功"真的发生在当前打开的那个项目里。
 type importResponse struct {
 	RequestID int64  `json:"request_id"`
 	RunID     int64  `json:"run_id"`
+	ProjectID int64  `json:"project_id"`
 	Merged    bool   `json:"merged"`
 	Parser    string `json:"parser"`
 }
@@ -105,17 +107,26 @@ func TestImportEndpointCreatesRequest(t *testing.T) {
 	}
 }
 
-func TestIndexPageIsServed(t *testing.T) {
+// 首页是**项目管理**：/ 302 到 /projects。项目维度之后"首页"不再是一张工作台，而是一个
+// 选择入口——没有一个项目在上下文里时，工作台那六页没有意义。
+func TestIndexRedirectsToProjects(t *testing.T) {
 	db := newTestDB(t)
 	srv := New(db, analyzer.NewRegistry())
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Host = testHost
 	rec := httptest.NewRecorder()
 	srv.Handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("code = %d", rec.Code)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("GET / = %d, want 302", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), "<html") {
+	if loc := rec.Header().Get("Location"); loc != "/projects" {
+		t.Fatalf("GET / Location = %q, want /projects", loc)
+	}
+	home := getPath(t, srv, "/projects")
+	if home.Code != http.StatusOK {
+		t.Fatalf("GET /projects = %d", home.Code)
+	}
+	if !strings.Contains(home.Body.String(), "<html") {
 		t.Fatal("want html page")
 	}
 }
@@ -440,19 +451,19 @@ func TestReportMarkdownExportFailureIsAnError(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatalf("error body is not JSON (%q): %v", rec.Body.String(), err)
 	}
-	if !strings.Contains(out.Error, "latest run id") {
+	if !strings.Contains(out.Error, "latest run id") && !strings.Contains(out.Error, "default project") {
 		t.Fatalf("error = %q, want it to name the step that failed", out.Error)
 	}
 }
 
 // 报告导出页必须有一个真能下载的链接：没有入口的生成器不算交付。
 //
-// 它以前查的是首页（那时首页就是导出入口）。现在导出有自己的页面（/report），链接就在那里，
-// 而且 href 在 HTML 里写死为 /api/report.md——JS 只负责把 ?run= 补上去。写死是刻意的：
-// 一个由脚本注入 href 的下载按钮，在脚本失败时就是一个点不动的按钮。
+// 它以前查的是首页（那时首页就是导出入口）。现在导出有自己的页面（/p/{id}/report），链接就在
+// 那里，而且 href 在 HTML 里写死为 /api/report.md——JS 只负责把 ?project= 与 ?run= 补上去。
+// 写死是刻意的：一个由脚本注入 href 的下载按钮，在脚本失败时就是一个点不动的按钮。
 func TestReportPageOffersTheDownload(t *testing.T) {
 	srv, _ := newTestServer(t)
-	body := getPath(t, srv, "/report").Body.String()
+	body := getPath(t, srv, "/p/1/report").Body.String()
 	if !strings.Contains(body, `href="/api/report.md"`) {
 		t.Fatalf("the report page has no link to /api/report.md:\n%s", body)
 	}

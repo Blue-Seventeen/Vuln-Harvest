@@ -632,18 +632,20 @@ func TestPackageCannotWriteToStdoutOrOpenPorts(t *testing.T) {
 			}
 		}
 	}
-	// 下限：扫到的文件数必须真的覆盖可达集合（mcp 2、store 6、report 2、httpreq 4、
-	// pipeline 3、analyzer 2、capability 1 = 20）。
+	// 下限：扫到的文件数必须真的覆盖可达集合（mcp 2、store 7、report 2、httpreq 4、
+	// pipeline 3、analyzer 2、capability 1 = 21）。
 	//
 	// 这一轮有两处增长，都是真的进了这个集合的源码：
 	//   - report 从 1 个文件变成 2 个：html.go 把报告渲染成预览（report.export 的结果要能被
 	//     人看着核对），它同样在一次工具调用里被执行到；
-	//   - capability 是新包：五个工具名搬过去（界面也要列同一份清单，而界面 import 本包会成环）。
+	//   - capability 是新包：五个工具名搬过去（界面也要列同一份清单，而界面 import 本包会成环）；
+	//   - store 从 6 个文件变成 7 个：project.go 是项目维度（ingest.request 现在经由它解析
+	//     "这条请求属于哪个项目"），所以它也在一次工具调用里被执行到。
 	// 一个文件的 fmt.Println 会让每个客户端的帧流错位，而守卫是绿的——所以这份下限必须跟着走。
-	const wantFiles = 20
+	const wantFiles = 21
 	if scanned != wantFiles {
 		t.Fatalf("scanned %d production files across %d packages, want %d: the guard must cover the "+
-			"whole reachable set (mcp 2 + store 6 + report 2 + httpreq 4 + pipeline 3 + analyzer 2 + capability 1)",
+			"whole reachable set (mcp 2 + store 7 + report 2 + httpreq 4 + pipeline 3 + analyzer 2 + capability 1)",
 			scanned, len(scannedPackages), wantFiles)
 	}
 }

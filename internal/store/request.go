@@ -208,8 +208,13 @@ func InsertOrMergeRequest(db *sql.DB, runID int64, source string, rec httpreq.Re
 	return insertOrMerge(db, runID, source, rec, dedup, rawRef, now())
 }
 
-// InsertOrMergeIntoDefaultRun 把一条请求写进"库里最近的一批"，一批都没有时在**同一个事务里**
-// 建一条，并把那一批的 id 一起交回来。
+// InsertOrMergeIntoDefaultRun 把一条请求写进"默认项目里最近的一批"，一批都没有时在**同一个
+// 事务里**建一条，并把那一批的 id 一起交回来。
+//
+// 它现在只是 InsertOrMergeIntoProjectRun 的一层薄壳：项目由 DefaultProjectID 解析（名字是
+// DefaultProjectName 的那一个）。**MCP 的 ingest.request 走的正是这条路径**——它没有
+// project 参数，所以"不指定项目就落到默认项目"这条回退就是现有 MCP 客户端继续可用的原因，
+// 也是这一版明写下来的债（见 DefaultProjectID 的注释）。
 //
 // # 为什么必须与插入在同一个事务里
 //
@@ -220,7 +225,7 @@ func InsertOrMergeRequest(db *sql.DB, runID int64, source string, rec httpreq.Re
 //
 // 现在没有窗口：
 //
-//   - 事务的**第一条语句是一句写**（`INSERT … SELECT … WHERE NOT EXISTS (SELECT 1 FROM run)`），
+//   - 事务的**第一条语句是一句写**（`INSERT … SELECT … WHERE NOT EXISTS (…)`），
 //     不是读。deferred 事务的第一条读会建立快照，之后再升级成写者在 WAL 下会立刻得到
 //     SQLITE_BUSY_SNAPSHOT（这个码不走 busy handler）；而第一条就写的事务先去拿写锁，DSN 里的
 //     busy_timeout（5000 ms）因此生效——第二个写者等第一个提交，然后看见它建的那条 run，
@@ -234,6 +239,28 @@ func InsertOrMergeRequest(db *sql.DB, runID int64, source string, rec httpreq.Re
 // 这件事只能由**跨句柄/跨进程**的并发证伪：一个 store 连接池只有一条连接（见 open），单进程
 // 内同一时刻只有一个事务。用例见 TestTwoHandlesIngestingIntoAnEmptyDatabaseShareOneRun。
 func InsertOrMergeIntoDefaultRun(db *sql.DB, seedValue, source string, rec httpreq.Record, rawRef string) (requestID, runID int64, merged bool, err error) {
+	projectID, err := DefaultProjectID(db)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if projectID == 0 {
+		// 一个项目都没有：Migrate 保证这不该发生（首次启动建"默认项目"），走到这里说明库被
+		// 外部改过。明说，而不是带着 0 继续写或者悄悄建一个项目。
+		return 0, 0, false, errors.New("no project exists: refusing to guess which project a request belongs to")
+	}
+	return InsertOrMergeIntoProjectRun(db, projectID, seedValue, source, rec, rawRef)
+}
+
+// InsertOrMergeIntoProjectRun 把一条请求写进**指定项目**的最近一批，该项目一批都没有时在
+// 同一个事务里建一条（批次归属是项目，不是一个全局的"最近"）。
+//
+// 与 InsertOrMergeIntoDefaultRun 的差别只有一处：批次的范围是 `run.project_id = ?` 而不是
+// 整库。这条差别就是项目隔离的写侧：写进 A 的请求不可能落进 B 的批次，因为 A 的批次查询
+// 看不见 B 的行，而两个项目各自的第一条请求各自建批。
+//
+// 事务形状、第一条语句必须是写、跨句柄并发的那段理由与上面完全一致——两个函数共用同一个
+// 骨架，唯一的参数是项目 id。
+func InsertOrMergeIntoProjectRun(db *sql.DB, projectID int64, seedValue, source string, rec httpreq.Record, rawRef string) (requestID, runID int64, merged bool, err error) {
 	dedup, err := prepareRequest(rec)
 	if err != nil {
 		return 0, 0, false, err
@@ -246,14 +273,14 @@ func InsertOrMergeIntoDefaultRun(db *sql.DB, seedValue, source string, rec httpr
 	// 提交成功后再 Rollback 是空操作；这里只兜失败的路径。
 	defer func() { _ = tx.Rollback() }()
 
-	// 第一条语句必须是写（理由见函数注释）。project_id 取最早的那个项目：Migrate 保证它存在
-	// （首次启动建"默认项目"），取不到时触发器会把这次写入显式拒掉，而不是留下一行 0。
+	// 第一条语句必须是写（理由见函数注释），并且按项目判"有没有批次"：A 项目有批次不影响
+	// B 项目新建自己的第一批——两个项目的第一个请求各自开一批，这是隔离的写侧形状。
 	if _, err := tx.Exec(`INSERT INTO run(project_id, seed_kind, seed_value, started_at)
-		SELECT (SELECT MIN(id) FROM project), 'session', ?, ?
-		WHERE NOT EXISTS (SELECT 1 FROM run)`, seedValue, ts); err != nil {
+		SELECT ?, 'session', ?, ?
+		WHERE NOT EXISTS (SELECT 1 FROM run WHERE project_id = ?)`, projectID, seedValue, ts, projectID); err != nil {
 		return 0, 0, false, fmt.Errorf("create the default run: %w", err)
 	}
-	if err := tx.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM run`).Scan(&runID); err != nil {
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM run WHERE project_id=?`, projectID).Scan(&runID); err != nil {
 		return 0, 0, false, fmt.Errorf("read the run to write into: %w", err)
 	}
 	if runID == 0 {

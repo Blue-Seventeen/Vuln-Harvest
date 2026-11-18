@@ -1,14 +1,20 @@
-// Package httpapi 是 Vuln-Harvest 的界面层：一套本地 JSON API 加十二张内嵌页面。
+// Package httpapi 是 Vuln-Harvest 的界面层：一套本地 JSON API 加内嵌页面。
 //
-// 页面分两层（见 pages.go 的 pageFiles）：全局四页（项目管理/插件管理/模型管理/知识中心）
-// 与项目内六页（项目概览/目标范围/资产侦察/请求记录/漏洞发现/报告导出），外加首页指向
-// "请求记录"以及一页说明"为什么文本框不是逐字节保真的"。所有页面共用 static/app.css 与
-// static/app.js——样式与 JS 都不许出现在页面自己身上，那是十个页面各漂一份的开始。
+// 页面分两层（见 pages.go）：全局四页（项目管理/插件管理/模型管理/知识中心，地址在根下）
+// 与项目内六页（项目概览/目标范围/资产侦察/请求记录/漏洞发现/报告导出，地址在
+// /p/{projectID}/ 下），外加一页说明"为什么文本框不是逐字节保真"与一页 404。全局页不属于
+// 任何项目，项目内页把项目写进 URL——这是这一版修正的信息架构（以前两层混在一条 URL 空间里，
+// 当前项目只能靠一个下拉框表达）。所有页面共用 static/app.css 与 static/app.js——样式与 JS
+// 都不许出现在页面自己身上，那是十二个页面各漂一份的开始。
 //
 // 这一层只做搬运与整形（解 JSON、决定状态码、写响应），**不做任何解析、证据折合或去重**：
 // 导入调 pipeline.Ingest，分析调 pipeline.RunOne，读侧调 internal/store 的 loader，报告调
 // internal/report。这些能力每一个都只有一份实现，另一个门是 MCP（见 internal/mcp）——
 // 两个门共用同一批函数，"AI 能做的和人能做的是同一件事"因此不靠两份代码对齐。
+//
+// **项目作用域**在这一层收敛成一个函数：scopedProject（见 scope.go）。每个数据端点的
+// ?project= 都经过它，没点名时回退到默认项目——那条回退是 MCP 现有工具继续可用的原因，
+// 也是这一版明写下来的债（注释在 scopedProject 与 store.DefaultProjectID 上）。
 //
 // 服务没有鉴权，所以只允许绑回环地址（见 cmd/vhk 的 serve），且每个入口的第一行都是 allow，
 // 拦掉从别的页面发起的请求（见 guard）。
@@ -18,11 +24,13 @@ import (
 	"database/sql"
 	"embed"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/analyzer"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/pipeline"
+	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
 )
 
 //go:embed static/*.html static/*.css static/*.js
@@ -48,6 +56,7 @@ type Server struct {
 func New(db *sql.DB, reg *analyzer.Registry) *Server {
 	s := &Server{db: db, reg: reg}
 	mux := http.NewServeMux()
+	mux.HandleFunc("/api/projects", s.handleProjectsEndpoint)
 	mux.HandleFunc("/api/import", s.handleImport)
 	mux.HandleFunc("/api/analyze", s.handleAnalyze)
 	mux.HandleFunc("/api/requests", s.handleRequests)
@@ -118,15 +127,34 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// 项目可以写在查询串上（?project=N，界面走这条：它知道自己在哪个项目里），也可以写在
+	// body 里（project_id，脚本与 curl 走这条）。两个都给且不同时**拒绝**，不挑一个信：
+	// 挑一个信等于让"我以为导进了 A"变成一次无法解释的错位。
+	queryProject, err := projectFromQuery(r)
+	if err != nil {
+		writeProjectErr(w, err)
+		return
+	}
+	if queryProject != 0 && in.ProjectID != 0 && queryProject != in.ProjectID {
+		writeErr(w, http.StatusBadRequest,
+			"project and project_id disagree: say which project this request belongs to once")
+		return
+	}
+	if queryProject != 0 {
+		in.ProjectID = queryProject
+	}
 	res, err := pipeline.Ingest(s.db, in)
 	if err != nil {
-		// 输入读不懂是 400，其余（库写不进去）是 500。这个分派只有一份，判据是
-		// pipeline.IsBadInput，不是字符串匹配。
-		if pipeline.IsBadInput(err) {
+		switch {
+		// 输入读不懂是 400，点名了一个不存在的项目是 404，其余（库写不进去）是 500。
+		// 这个分派只有一份，判据是 typed error，不是字符串匹配。
+		case pipeline.IsBadInput(err):
 			writeErr(w, http.StatusBadRequest, err.Error())
-			return
+		case errors.Is(err, store.ErrProjectNotFound):
+			writeErr(w, http.StatusNotFound, err.Error())
+		default:
+			writeErr(w, http.StatusInternalServerError, err.Error())
 		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	// "parser" 让调用方（页面、脚本）看见这段输入是被哪一种解析器读懂的：两种形态的
@@ -152,6 +180,27 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// 项目作用域只走查询串（?project=N）：这一侧的 body 是 pipeline.AnalyzeRequest，它与
+	// **MCP 的 analyze.run 是同一个结构**，往里加一个 project_id 会让 MCP 那个工具也声明一个
+	// 它并不解释的参数（"声明了但不生效"比"没声明"更糟）。查询串上的项目在这里只做一件事：
+	// 断言这条请求属于它（不是就是 404），分析器本身按 request_id 干活。
+	projectID, err := s.scopedProject(r)
+	if err != nil {
+		writeProjectErr(w, err)
+		return
+	}
+	if projectID != 0 {
+		belongs, err := store.RequestBelongsToProject(s.db, in.RequestID, projectID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if !belongs && in.RequestID > 0 {
+			writeErr(w, http.StatusNotFound,
+				fmt.Sprintf("request %d does not exist in project %d", in.RequestID, projectID))
+			return
+		}
+	}
 	results, err := pipeline.RunOne(s.db, s.reg, in.RequestID, in.Analyzer)
 	if err != nil {
 		// 错误原样上报：折成 {"count":0} 会让一次真实故障看起来像"这次没发现东西"。
@@ -175,5 +224,26 @@ func analyzeStatus(err error) int {
 		return http.StatusNotFound
 	default:
 		return http.StatusInternalServerError
+	}
+}
+
+// handleProjectsEndpoint 把同一个 URL 的两个方法分给两个文件里的 handler：
+// GET /api/projects 在 projects.go（读侧，被"读侧不许写库"的守卫逐行扫），
+// POST /api/projects 在 projectcreate.go（这一层唯一的建行端点）。
+//
+// 为什么不在一个 handler 里 if 一下：守卫是按**文件**扫的。一个文件里同时放着 GET 与 POST，
+// TestReadSideCannotWriteToTheDatabase 就只能对整份文件弃权，于是下一次有人往 GET 分支里加
+// 一句写库，守卫是绿的。分文件之后，"这个文件不写库"这句话仍然是一句可以机械核对的话。
+func (s *Server) handleProjectsEndpoint(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		s.handleProjects(w, r)
+	case http.MethodPost:
+		s.handleCreateProject(w, r)
+	default:
+		if !allow(w, r) {
+			return
+		}
+		writeErr(w, http.StatusMethodNotAllowed, "GET or POST only")
 	}
 }

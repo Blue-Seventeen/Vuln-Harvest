@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -513,6 +514,42 @@ func LatestRunOfProject(db *sql.DB, projectID int64) (int64, error) {
 		return 0, fmt.Errorf("read the latest run of project %d: %w", projectID, err)
 	}
 	return id, nil
+}
+
+// RunBelongsToProject 报告某一批是否属于这个项目。
+//
+// 它守的是**跨项目读写**这件事本身：界面上点名 ?run=N 时，一个属于另一个项目的批次必须被拒
+// （404），而不是"读出来的行看起来没问题"。以前这条判断只写在 handleScope 里（范围条自己的
+// 一致性），列表端点完全没有它——`/api/requests?run=<B 的批次>&project=A` 会安静地返回 B 的
+// 数据，而页面上写着 A 的名字。
+func RunBelongsToProject(db *sql.DB, runID, projectID int64) (bool, error) {
+	var one int
+	err := db.QueryRow(`SELECT 1 FROM run WHERE id=? AND project_id=?`, runID, projectID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("look up whether run %d belongs to project %d: %w", runID, projectID, err)
+	}
+	return true, nil
+}
+
+// RequestBelongsToProject 报告一条请求是否（经由它的批次）属于这个项目。
+//
+// 详情抽屉与单条请求的分析用得到它：`/api/requests/{id}?project=B` 里的 id 属于项目 A 时，
+// 正确的回答是 404——"B 项目里没有这一条"，而不是把 A 的证据显示在 B 的页面里。
+func RequestBelongsToProject(db *sql.DB, requestID, projectID int64) (bool, error) {
+	var one int
+	err := db.QueryRow(
+		`SELECT 1 FROM request q JOIN run r ON q.run_id = r.id WHERE q.id=? AND r.project_id=?`,
+		requestID, projectID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("look up whether request %d belongs to project %d: %w", requestID, projectID, err)
+	}
+	return true, nil
 }
 
 // Authorization 是项目授权范围的显示形态（"授权剩 N 天"）。

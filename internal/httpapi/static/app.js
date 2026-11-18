@@ -1,6 +1,6 @@
 'use strict';
 // ===========================================================================
-// Vuln-Harvest 界面的全部 JS。十页共用这一份，页面里没有一行内联脚本。
+// Vuln-Harvest 界面的全部 JS。全部页面共用这一份，页面里没有一行内联脚本。
 //
 // 三条规矩（都有一条测试在守）：
 //   1. 只用 textContent 写文本，任何地方都不许给 innerHTML / outerHTML /
@@ -13,27 +13,79 @@
 //
 // 视觉上（V9 紫色 HUD）：发光只给"活的东西"（当前导航项、运行中的任务、高危数字、扫描线），
 // 静态内容一律平涂。页面本身不滚动，滚动只发生在面板内部。
+//
+// ---------------------------------------------------------------------------
+// 两层信息架构（这一版最重要的一件事）
+//
+// 全局（不属于任何项目）：/projects /plugins /models /kb
+// 项目内（项目在 URL 里）：/p/{id}/overview /scope /recon /requests /findings /report
+//
+// 左栏按当前地址属于哪一层来画：全局页只有四项，项目页只有六项。工具接入（插件）/ 模型配置 /
+// 知识库是**跨项目共享**的能力，只在全局区出现——项目内看不到它们是设计，不是缺陷；反过来，
+// 一个在全局的人也没有"当前项目"可言，所以全局页上没有批次下拉，也没有"授权剩 N 天"。
 // ===========================================================================
 
 // ---------------------------------------------------------------- 页面清单
-// 两层导航：全局四页与项目内六页。它是导航的唯一清单（URL 与页面文件在 pages.go 的
-// pageFiles 里，两处必须同时改；页面守卫会核对每个路径都有一张页面）。
+// 两层导航：全局四页与项目内六页。它是导航的唯一清单（URL 与页面文件在 pages.go 里，
+// 两处必须同时改；页面守卫会核对每个路径都有一张页面）。
+//
+// scope 是这一版的承重字段：左栏按它分组，链接按它拼前缀（项目内页 = /p/{id} + path），
+// 而"渲染哪些项"由当前地址属于哪一层决定（见 renderRail）。
 //
 // label 一律四个汉字（架构决定）；glyph 是左栏的机括符号；count 指向左栏的分区计数。
 const GLOBAL_PAGES = [
-  { path: '/projects', label: '项目管理', glyph: '▣', count: 'projects' },
-  { path: '/plugins', label: '插件管理', glyph: '⚙', count: 'plugins' },
-  { path: '/models', label: '模型管理', glyph: '◈', count: 'models' },
-  { path: '/kb', label: '知识中心', glyph: '◫', count: 'kb' }
+  { path: '/projects', label: '项目管理', glyph: '▣', count: 'projects', scope: 'global' },
+  { path: '/plugins', label: '插件管理', glyph: '⚙', count: 'plugins', scope: 'global' },
+  { path: '/models', label: '模型管理', glyph: '◈', count: 'models', scope: 'global' },
+  { path: '/kb', label: '知识中心', glyph: '◫', count: 'kb', scope: 'global' }
 ];
 const PROJECT_PAGES = [
-  { path: '/overview', label: '项目概览', glyph: '▤' },
-  { path: '/scope', label: '目标范围', glyph: '⌖' },
-  { path: '/recon', label: '资产侦察', glyph: '◇', count: 'hosts' },
-  { path: '/requests', label: '请求记录', glyph: '⇄', count: 'requests' },
-  { path: '/findings', label: '漏洞发现', glyph: '⚑', count: 'findings' },
-  { path: '/report', label: '报告导出', glyph: '↧' }
+  { path: '/overview', label: '项目概览', glyph: '▤', scope: 'project' },
+  { path: '/scope', label: '目标范围', glyph: '⌖', scope: 'project' },
+  { path: '/recon', label: '资产侦察', glyph: '◇', count: 'hosts', scope: 'project' },
+  { path: '/requests', label: '请求记录', glyph: '⇄', count: 'requests', scope: 'project' },
+  { path: '/findings', label: '漏洞发现', glyph: '⚑', count: 'findings', scope: 'project' },
+  { path: '/report', label: '报告导出', glyph: '↧', scope: 'project' }
 ];
+
+// ---------------------------------------------------------------- 项目上下文
+// 当前项目**只从地址里读**（/p/7/requests → 7），不从查询串、也不从某个下拉框的选中值读。
+// 这是这一版的核心约定：URL 是"我在哪个项目里"的唯一来源，于是书签、刷新、贴给别人的链接
+// 指的都是同一个东西；而一个存在 JS 变量里的"当前项目"会在换页、后退、手改地址之后与地址
+// 栏说的不一样，而界面上没有任何东西会告诉你它不一致。
+//
+// 全局页上 PROJECT_ID 是 0（= 不在任何项目里），inProject() 因此为 false。
+const PROJECT_ID = (function projectFromPath() {
+  const m = /^\/p\/(\d+)(?:\/|$)/.exec(location.pathname);
+  return m ? Number(m[1]) : 0;
+})();
+
+function inProject() {
+  return PROJECT_ID > 0;
+}
+
+// projectPath 给项目内页加上前缀：'/requests' → '/p/7/requests'。
+//
+// 页面里每一个指向项目内页的地址都必须经过它——漏一个的后果是那一跳会落到 /requests，
+// 而 /requests 现在 302 到项目管理（见 pages.go），于是"点一条发现跳回首页"这种看起来
+// 像 bug 的东西其实是漏了前缀。
+function projectPath(path) {
+  return inProject() ? '/p/' + PROJECT_ID + path : path;
+}
+
+// apiQuery 是调 API 时用的查询串：当前项目 + 当前批次。
+//
+// 页面 URL 用路径表达项目（/p/7/requests），API 用查询参数表达项目（?project=7）：两者是
+// 同一个事实的两种写法，而 API 那一侧还有 MCP 与脚本这类没有路径概念的调用方，所以它只能
+// 是查询参数。**project 必须出现在这里**：没有它，项目 B 的页面就会去读默认项目的数据。
+function apiQuery() {
+  const params = new URLSearchParams();
+  if (inProject()) params.set('project', String(PROJECT_ID));
+  const run = queryParam('run');
+  if (run) params.set('run', run);
+  const qs = params.toString();
+  return qs ? '?' + qs : '';
+}
 
 // ---------------------------------------------------------------- 小工具
 const $ = (id) => document.getElementById(id);
@@ -56,9 +108,16 @@ function here() {
   return p === '' ? '/' : p;
 }
 
-// navHref 把当前的查询串带到导航链接上（批次选择不会因为换一页就丢掉）。
-function navHref(path) {
-  return location.search ? path + location.search : path;
+// pageHref 是"一个导航项/页面链接指向哪里"的唯一拼装点：项目内页加 /p/{id} 前缀，全局页
+// 原样；当前批次（?run=）跟着走，于是换一页不会把批次选择丢掉。
+//
+// keepQuery 为 false 时给的是"这一页的规范地址"，用来判断当前项（地址栏里带不带 ?run=
+// 都是同一页）。
+function pageHref(page, keepQuery) {
+  const base = page.scope === 'project' ? projectPath(page.path) : page.path;
+  if (!keepQuery) return base;
+  const run = queryParam('run');
+  return run ? base + '?run=' + encodeURIComponent(run) : base;
 }
 
 function queryParam(name) {
@@ -249,8 +308,8 @@ async function postJSON(url, payload) {
 }
 
 // ---------------------------------------------------------------- 共用数据
-// 左栏计数与状态栏要"这一批有多少请求/主机/发现"，而每个页面都显示这套壳。四个端点各读
-// 一次并缓存：页面自己的 boot 复用同一份，不重复打库。
+// 左栏计数与状态栏要"这一批有多少请求/主机/发现"（项目内）或"有多少项目/插件"（全局），
+// 而每个页面都显示这套壳。端点各读一次并缓存：页面自己的 boot 复用同一份，不重复打库。
 let navData = null;
 let lastScope = null;
 
@@ -264,9 +323,21 @@ async function safeJSON(url) {
   }
 }
 
+// loadNavData 按当前所在的层取数：
+//   - 项目内：这一批的请求/主机/发现（带 ?project= 与 ?run=），外加分析器清单；
+//   - 全局：项目清单（项目管理页的计数）+ 分析器清单，**不请求**任何项目数据——
+//     全局页上没有项目，去读"默认项目的请求数"会是一个悄悄替用户选项目的谎。
 async function loadNavData() {
   if (navData) return navData;
-  const q = runQuery();
+  if (!inProject()) {
+    navData = {
+      projects: await safeJSON('/api/projects'),
+      analyzers: await safeJSON('/api/analyzers')
+    };
+    applyNavCounts(navData);
+    return navData;
+  }
+  const q = apiQuery();
   const results = await Promise.all([
     safeJSON('/api/requests' + q),
     safeJSON('/api/hosts' + q),
@@ -291,8 +362,35 @@ function setCount(key, value, title, hot) {
   if (title) node.title = title;
 }
 
+// applyNavCounts 只填**当前这一层真的有**的那几格：项目内页没有项目计数项，全局页也没有
+// 请求/主机/发现项——对应的 DOM 节点不存在，setCount 会静默跳过（那不是漏了一条数据，
+// 而是那一格不属于这一层）。
 function applyNavCounts(nav) {
-  // 项目数与批次范围来自 /api/scope；这里先不覆盖，由 renderScopeBar 填。
+  // 分析器（插件）在两层都存在：全局页有「插件管理」一项，项目内的状态栏也显示工具数。
+  if (!nav.analyzers.error && Array.isArray(nav.analyzers.items)) {
+    setCount('plugins', nav.analyzers.items.length);
+    setText('sb-tools', nav.analyzers.items.length + ' / ' + nav.analyzers.items.length,
+      '已注册的分析器数；外部工具适配器本版本未接入');
+    setLed('sb-tools-led', nav.analyzers.items.length > 0 ? 'ok' : 'warn');
+  } else {
+    setCount('plugins', '—', '分析器清单加载失败：' + (nav.analyzers.error || '响应形状不对'));
+    setText('sb-tools', '—', '分析器清单加载失败');
+    setLed('sb-tools-led', 'bad');
+  }
+
+  if (!inProject()) {
+    // 全局页：项目数来自 /api/projects，其余（模型、知识库）本版本没有数据表 → "—"。
+    if (!nav.projects.error && Array.isArray(nav.projects.items)) {
+      setCount('projects', nav.projects.items.length);
+    } else {
+      setCount('projects', '—', '项目清单加载失败：' + (nav.projects.error || '响应形状不对'));
+    }
+    // 模型与知识库在本版本没有数据表：计数写 "—"（不是 0，0 会读成"有表但是空的"）。
+    setCount('models', '—', '本版本没有模型配置表：这一格不是 0 个模型');
+    setCount('kb', '—', '本版本没有知识库表：这一格不是 0 条条目');
+    return;
+  }
+
   if (!nav.requests.error && typeof nav.requests.total === 'number') {
     setCount('requests', nav.requests.total);
   } else {
@@ -308,19 +406,6 @@ function applyNavCounts(nav) {
   } else {
     setCount('findings', '—', '发现数加载失败：' + (nav.findings.error || '响应形状不对'));
   }
-  if (!nav.analyzers.error && Array.isArray(nav.analyzers.items)) {
-    setCount('plugins', nav.analyzers.items.length);
-    setText('sb-tools', nav.analyzers.items.length + ' / ' + nav.analyzers.items.length,
-      '已注册的分析器数；外部工具适配器本版本未接入');
-    setLed('sb-tools-led', nav.analyzers.items.length > 0 ? 'ok' : 'warn');
-  } else {
-    setCount('plugins', '—', '分析器清单加载失败：' + (nav.analyzers.error || '响应形状不对'));
-    setText('sb-tools', '—', '分析器清单加载失败');
-    setLed('sb-tools-led', 'bad');
-  }
-  // 模型与知识库在本版本没有数据表：计数写 "—"（不是 0，0 会读成"有表但是空的"）。
-  setCount('models', '—', '本版本没有模型配置表：这一格不是 0 个模型');
-  setCount('kb', '—', '本版本没有知识库表：这一格不是 0 条条目');
 }
 
 function setLed(id, cls) {
@@ -349,15 +434,22 @@ function renderTop() {
   top.appendChild(brand);
   top.appendChild(el('div', 'sep'));
 
-  // 项目选择
-  const projectPick = el('div', 'pick');
-  projectPick.appendChild(el('span', 'k', '项目'));
-  const projectSelect = el('select', 'sel');
-  projectSelect.id = 'project-select';
-  projectSelect.setAttribute('aria-label', '当前项目');
-  projectPick.appendChild(projectSelect);
-  projectPick.appendChild(el('span', 'car', '▾'));
-  top.appendChild(projectPick);
+  // 顶栏分两种形状，差别就是"在不在一个项目里"：
+  //   - 在项目里：项目名（占位，由 /api/scope 填真名）+ 批次下拉 + 授权胶囊 + 返回项目管理；
+  //   - 不在项目里：只有品牌。**没有**项目名、**没有**授权天数——一个全局页上没有"当前项目"
+  //     这个东西，替用户挑一个来显示就是那个信息架构错误的原始形状。
+  if (!inProject()) {
+    top.appendChild(el('div', 'grow'));
+    top.appendChild(el('div', 'who', 'VH')).title = '本地工作台（没有登录态）';
+    return;
+  }
+
+  const projectChip = el('div', 'pick');
+  projectChip.appendChild(el('span', 'k', '项目'));
+  const projectName = el('span', 'v', '项目 #' + PROJECT_ID);
+  projectName.id = 'project-name';
+  projectChip.appendChild(projectName);
+  top.appendChild(projectChip);
 
   // 批次选择
   const batchPick = el('div', 'pick');
@@ -381,26 +473,41 @@ function renderTop() {
   authSlot.id = 'auth-slot';
   top.appendChild(authSlot);
 
+  // 返回全局区。它是**唯一**一条从项目内回到项目管理的入口，所以它在顶栏、不在左栏：
+  // 左栏的六项必须全是项目内的东西（用户要的是"项目内看不到全局配置"，反过来也一样）。
+  const back = el('a', 'btn-link back-link', '← 项目管理');
+  back.href = '/projects';
+  back.id = 'back-to-projects';
+  top.appendChild(back);
+
   const who = el('div', 'who', 'VH');
   who.title = '本地工作台（没有登录态）';
   top.appendChild(who);
 }
 
+// renderRail 画左栏，规则只有一条：**当前地址属于哪一层，就只画那一层的项**。
+//
+// 这条规则就是用户指出的那个信息架构错误的修复：以前两层的十项并排画在一起，于是"目标范围"
+// 与"插件管理"看起来是同级的东西，而它们生活在两个不同的容器里。现在全局页只有四项，
+// 项目页只有六项；不存在"同一列里混着两层"的中间状态。
 function renderRail() {
   const rail = $('rail');
   if (!rail) return;
   clear(rail);
 
-  rail.appendChild(el('div', 'grp', '工作区'));
-  for (const page of GLOBAL_PAGES) rail.appendChild(railLink(page));
+  if (!inProject()) {
+    rail.appendChild(el('div', 'grp', '工作区'));
+    for (const page of GLOBAL_PAGES) rail.appendChild(railLink(page));
+    return;
+  }
   rail.appendChild(el('div', 'grp', '本项目'));
   for (const page of PROJECT_PAGES) rail.appendChild(railLink(page));
 }
 
 function railLink(page) {
-  const current = here() === page.path || (here() === '/' && page.path === '/requests');
+  const current = here() === pageHref(page, false);
   const a = el('a');
-  a.href = navHref(page.path);
+  a.href = pageHref(page, true);
   a.appendChild(el('span', 'g', page.glyph));
   a.appendChild(el('span', 't', page.label));
   if (page.count) {
@@ -467,28 +574,19 @@ function renderStatusBar() {
   bar.appendChild(ver);
 }
 
-// renderScopeBar 把 /api/scope 的答案放进顶栏的两个下拉、授权胶囊与状态栏。
+// renderScopeBar 把 /api/scope 的答案放进顶栏的批次下拉、项目名、授权胶囊与状态栏。
+//
+// 它只在项目内被调用（全局页没有范围条，见 boot）：所以这里出现的每一项都真的是"这个项目
+// 的"，不存在"全局页上显示着默认项目的名字与授权天数"这种形状。
 function renderScopeBar(data) {
   lastScope = data;
-  const projectSelect = $('project-select');
+  if (!inProject()) return;
+
+  const current = (data.projects || []).find((p) => p.id === data.current_project) || null;
+  setText('project-name', current ? current.name : '项目 #' + PROJECT_ID,
+    current ? '项目 #' + current.id + '（' + current.status + '）' : '服务端没有返回这个项目的名字');
+
   const batchSelect = $('batch-select');
-  if (projectSelect) {
-    clear(projectSelect);
-    if (!data.projects || data.projects.length === 0) {
-      const option = el('option', '', '（没有项目）');
-      option.value = '';
-      projectSelect.appendChild(option);
-      projectSelect.disabled = true;
-    } else {
-      for (const p of data.projects) {
-        const option = el('option', '', p.name + '（' + p.batches + ' 批）');
-        option.value = String(p.id);
-        if (p.id === data.current_project) option.selected = true;
-        projectSelect.appendChild(option);
-      }
-      projectSelect.addEventListener('change', () => navigate('project', projectSelect.value));
-    }
-  }
   if (batchSelect) {
     clear(batchSelect);
     if (!data.batches || data.batches.length === 0) {
@@ -533,6 +631,8 @@ function renderScopeBar(data) {
       }
       pill.title = '来自 project.scope_json 的 authorized_until';
       authSlot.appendChild(pill);
+    } else {
+      authSlot.appendChild(el('span', 'auth is-quiet', '未登记授权截止日'));
     }
   }
 
@@ -544,33 +644,28 @@ function renderScopeBar(data) {
     for (const w of warnings) box.appendChild(el('div', 'notice is-warn', w));
   }
 
-  // 左栏项目计数 + 状态栏批次。
-  if (Array.isArray(data.projects)) setCount('projects', data.projects.length);
-  const current = (data.batches || []).find((b) => b.run_id === data.current_run);
-  if (current) {
-    setText('sb-batch', '#' + current.run_id + ' · ' + current.label);
+  // 状态栏批次。
+  const running = (data.batches || []).find((b) => b.run_id === data.current_run);
+  if (running) {
+    setText('sb-batch', '#' + running.run_id + ' · ' + running.label);
   } else {
     setText('sb-batch', '—', '这个项目还没有批次');
   }
 }
 
-// loadScope 是所有页面共用的第一步：范围条的数据。
+// loadScope 是**项目内页**共用的第一步：范围条的数据（项目名、批次、授权）。
+//
+// 它带 ?project={当前项目}：没有这个参数时服务端会回退到默认项目，于是打开项目 B 的页面会
+// 看到项目 A 的名字与授权——这正是这一轮要修的那类错误。全局页不调用它。
 async function loadScope() {
   const params = new URLSearchParams();
+  if (inProject()) params.set('project', String(PROJECT_ID));
   const run = queryParam('run');
-  const project = queryParam('project');
   if (run) params.set('run', run);
-  if (project) params.set('project', project);
   const qs = params.toString();
   const data = await getJSON('/api/scope' + (qs ? '?' + qs : ''));
   renderScopeBar(data);
   return data;
-}
-
-// runQuery 是页面调 API 时用的查询串：只带当前批次（不带动展示用的 project）。
-function runQuery() {
-  const run = queryParam('run');
-  return run ? '?run=' + encodeURIComponent(run) : '';
 }
 
 // ---------------------------------------------------------------- 共用：报文块
@@ -1127,7 +1222,7 @@ async function bootScope() {
   setStatus(status, '加载中…', false);
   let data;
   try {
-    data = await getJSON('/api/scope' + runQuery());
+    data = await getJSON('/api/scope' + apiQuery());
   } catch (err) {
     setStatus(status, '范围数据加载失败：' + err.message, true);
     return;
@@ -1269,7 +1364,10 @@ async function bootRecon() {
     tr.appendChild(barCell);
     const actions = el('td');
     const link = el('a', 'btn-link', '看这台的请求');
-    link.href = '/requests?host=' + encodeURIComponent(h.host_key) + (run ? '&run=' + encodeURIComponent(run) : '');
+    // 项目内页的链接必须带 /p/{id} 前缀：少了它这一跳会落到旧的 /requests，而旧的 /requests
+    // 现在是 302 到项目管理（看起来像"点主机跳回首页"）。
+    link.href = projectPath('/requests') + '?host=' + encodeURIComponent(h.host_key)
+      + (run ? '&run=' + encodeURIComponent(run) : '');
     actions.appendChild(link);
     tr.appendChild(actions);
     rows.appendChild(tr);
@@ -1520,7 +1618,9 @@ async function bootRequests() {
     }
     let data;
     try {
-      data = await getJSON('/api/requests/' + encodeURIComponent(id));
+      // 详情也必须带项目：一个 id 属于另一个项目时服务端回答 404，而不是把别的项目的证据
+      // 显示在当前的抽屉里。
+      data = await getJSON('/api/requests/' + encodeURIComponent(id) + apiQuery());
     } catch (err) {
       if (body) {
         clear(body);
@@ -1559,7 +1659,9 @@ async function bootRequests() {
     setStatus(status, '分析请求 ' + id + ' 中…', false);
     let data;
     try {
-      data = await postJSON('/api/analyze', { request_id: id, analyzer: analyzer });
+      // 分析的 body 是 pipeline.AnalyzeRequest（与 MCP 的 analyze.run 同一个结构），所以项目
+      // 走查询串：它只用来断言"这条请求属于这个项目"，不属于就是 404。
+      data = await postJSON('/api/analyze' + apiQuery(), { request_id: id, analyzer: analyzer });
     } catch (err) {
       setStatus(status, '分析失败：' + err.message, true);
       return;
@@ -1645,6 +1747,7 @@ async function bootRequests() {
   async function load() {
     setStatus(status, '加载中…', false);
     const params = [];
+    if (inProject()) params.push('project=' + encodeURIComponent(PROJECT_ID));
     if (queryParam('run')) params.push('run=' + encodeURIComponent(queryParam('run')));
     if (host) params.push('host=' + encodeURIComponent(host));
     let data;
@@ -1695,6 +1798,8 @@ async function bootRequests() {
       return;
     }
     const payload = { raw: raw };
+    // 导入的项目：查询串上点名（服务端解析并校验存在），body 里不再重复 project_id——
+    // 两个都给且不同时服务端会 400，而这里没有必要冒那个风险。
     const respStatus = $('import-status').value.trim();
     if (respStatus !== '') payload.resp_status = Number(respStatus);
     const respBody = $('import-body').value;
@@ -1702,7 +1807,7 @@ async function bootRequests() {
     out.textContent = '导入中…';
     let data;
     try {
-      data = await postJSON('/api/import', payload);
+      data = await postJSON('/api/import' + apiQuery(), payload);
     } catch (err) {
       out.textContent = '导入失败：' + err.message;
       return;
@@ -1711,7 +1816,8 @@ async function bootRequests() {
       out.textContent = '导入失败：响应里没有 request_id，无法判断这条记录是否落库';
       return;
     }
-    out.textContent = '已导入 request ' + data.request_id + '（' + data.parser + ' 解析器，run ' + data.run_id
+    out.textContent = '已导入 request ' + data.request_id + '（' + data.parser + ' 解析器，项目 '
+      + data.project_id + ' · run ' + data.run_id
       + (data.merged ? '，合并到已有请求' : '，新建一行') + '）';
     await load();
   });
@@ -1772,7 +1878,9 @@ async function bootFindings() {
       const reqCell = el('td');
       const link = el('a', 'btn-link', '#' + it.request_id);
       const runID = meta ? meta.run_id : 0;
-      link.href = '/requests?run=' + encodeURIComponent(String(runID)) + '&request=' + encodeURIComponent(String(it.request_id));
+      // 同上：发现页 → 请求记录也是项目内的一跳，前缀不能漏。
+      link.href = projectPath('/requests') + '?run=' + encodeURIComponent(String(runID))
+        + '&request=' + encodeURIComponent(String(it.request_id));
       link.title = '打开这条请求的证据面板';
       reqCell.appendChild(link);
       tr.appendChild(reqCell);
@@ -1803,7 +1911,7 @@ async function bootFindings() {
     setStatus(status, '加载中…', false);
     let data;
     try {
-      data = await getJSON('/api/findings' + runQuery());
+      data = await getJSON('/api/findings' + apiQuery());
     } catch (err) {
       clear(rows);
       emptyRow(rows, 6, '发现列表加载失败', err.message);
@@ -1890,10 +1998,10 @@ async function bootReport() {
   const status = $('report-status');
   const download = $('download');
   const note = $('time-note');
-  if (download) download.href = '/api/report.md' + runQuery();
+  if (download) download.href = '/api/report.md' + apiQuery();
   let data;
   try {
-    data = await getJSON('/api/report' + runQuery());
+    data = await getJSON('/api/report' + apiQuery());
   } catch (err) {
     setStatus(status, '报告渲染失败：' + err.message, true);
     return;
@@ -1933,59 +2041,171 @@ async function bootReport() {
 }
 
 // ---------------------------------------------------------------- 页面：项目管理
+// 这是应用的首页（/ 302 到这里）。它是**全局页**：左栏四项、顶栏没有项目名与授权天数
+// （不在项目里就没有项目可言），主体是一张卡片列表 + 一个新建表单。
+//
+// 卡片上的每一个数字都来自 GET /api/projects 的一项（服务端一条 SQL 算完）：批次数 / 请求数 /
+// 发现数 / 最后活动 / 授权剩余天数。页面不自己算、也不把"没有数据"显示成 0——授权没登记时
+// 写"未登记授权截止日"，从来没有活动时服务端给的是 "—"。
 async function bootProjects() {
-  const rows = $('rows');
+  const box = $('project-cards');
   const status = $('list-status');
-  setStatus(status, '加载中…', false);
-  let data;
-  try {
-    data = await getJSON('/api/scope');
-  } catch (err) {
-    clear(rows);
-    emptyRow(rows, 6, '项目清单加载失败', err.message);
-    setStatus(status, '项目清单加载失败：' + err.message, true);
-    return;
-  }
-  clear(rows);
-  for (const p of data.projects) {
-    const tr = el('tr');
-    tr.appendChild(el('td', 'num', p.id));
-    tr.appendChild(el('td', '', p.name));
-    tr.appendChild(el('td', 'mono-cell', p.status));
-    tr.appendChild(el('td', 'num', p.batches));
-    tr.appendChild(el('td', 'mono-cell', p.created_at_text));
-    const notesCell = el('td');
-    const notes = el('span', 'ellipsis', p.notes === '' ? '—' : p.notes);
-    notes.title = p.notes === '' ? '没有备注' : p.notes;
-    notesCell.appendChild(notes);
-    tr.appendChild(notesCell);
-    rows.appendChild(tr);
-  }
-  if (data.projects.length === 0) {
-    emptyRow(rows, 6, '库里一个项目都没有',
-      '正常启动时 migrate 会建出「默认项目」；这个库可能被外部改过。');
-  }
-  setStatus(status, '共 ' + data.projects.length + ' 个项目', false);
+  const form = $('project-form');
+  const note = $('create-note');
 
-  const fields = $('project-fields');
-  if (fields) {
-    clear(fields);
-    const p = data.projects[0];
-    if (!p) {
-      fields.appendChild(el('div', 'notice is-quiet', '没有项目可展示。'));
-    } else {
-      fields.appendChild(kvGrid([
-        ['id', p.id],
-        ['name', p.name],
-        ['status', p.status],
-        ['created_at', p.created_at_text],
-        ['notes', p.notes === '' ? '—' : p.notes],
-        ['batches', p.batches],
-        ['scope_json', data.scope_json === '' ? '（空字符串）' : data.scope_json]
-      ]));
-      fields.appendChild(el('p', 'msg-note', '这些是库里真实的行；本页没有新建 / 重命名按钮，因为还没有写接口。'));
-    }
+  function setNote(text, isError) {
+    if (!note) return;
+    note.textContent = text;
+    note.className = isError ? 'msg-note is-error' : 'msg-note';
   }
+
+  // card 造一张项目卡片。它是"进入这个项目"的唯一入口（href 是 /p/{id}/overview）。
+  function card(p) {
+    const article = el('article', 'pcard corner');
+
+    const head = el('div', 'pcard-h');
+    const name = el('span', 'pn', p.name);
+    name.title = p.name;
+    head.appendChild(name);
+    head.appendChild(el('span', 'pid', '#' + p.id));
+    article.appendChild(head);
+
+    const body = el('div', 'pcard-b');
+    body.appendChild(kvGrid([
+      ['状态', p.status],
+      ['授权', authLine(p)],
+      ['批次', p.run_count],
+      ['请求', p.request_count],
+      ['发现', p.finding_count],
+      ['最后活动', p.last_activity_text]
+    ]));
+    if (p.notes) {
+      const notes = el('p', 'pcard-notes ellipsis', p.notes);
+      notes.title = p.notes;
+      body.appendChild(notes);
+    }
+    article.appendChild(body);
+
+    const foot = el('div', 'pcard-f');
+    const enter = el('a', 'btn btn-primary', '进入');
+    enter.href = '/p/' + p.id + '/overview';
+    enter.title = '进入「' + p.name + '」的项目概览（地址是 /p/' + p.id + '/overview）';
+    foot.appendChild(enter);
+    article.appendChild(foot);
+
+    return article;
+  }
+
+  // authLine 是卡片上"授权"那一格。四种结局分开说，**没有第五种**：
+  // 没有授权信息就不写"剩 0 天"（那是一句"今天到期"的断言，而事实是不知道）；
+  // 坏的 scope_json 说"读不动"，而不是把它当成"没有授权"。
+  function authLine(p) {
+    if (p.scope_warning) return '授权数据无法解析';
+    if (p.authorized_until === null || p.authorized_until === undefined) return '未登记授权截止日';
+    if (p.days_left < 0) return '已过期（' + p.authorized_until + '）';
+    return '剩 ' + p.days_left + ' 天（至 ' + p.authorized_until + '）';
+  }
+
+  function renderList(items) {
+    clear(box);
+    // 左栏那个计数与这一页是同一份数据：新建之后两边必须一起变，否则会出现"卡片 2 张、
+    // 左栏写 1"这种看起来像没保存成功的界面。
+    setCount('projects', items.length);
+    if (items.length === 0) {
+      // 空态必须说清"没有"以及下一步能做什么。它不是空白，也不是一句"暂无数据"。
+      const empty = el('div', 'empty-state');
+      empty.appendChild(el('div', 'empty-glyph', '▣'));
+      empty.appendChild(el('h2', '', '还没有项目'));
+      empty.appendChild(el('p', '',
+        '新建一个项目开始：每个项目有自己的批次、请求、发现与授权截止日，彼此隔离。'
+        + '导入的数据进当前项目，查看别的项目不会出现在这里。'));
+      box.appendChild(empty);
+      return;
+    }
+    for (const p of items) box.appendChild(card(p));
+  }
+
+  function renderSummary(items) {
+    const side = $('project-summary');
+    if (!side) return;
+    clear(side);
+    if (items.length === 0) {
+      side.appendChild(el('div', 'notice is-quiet', '库里一个项目都没有。上面新建一个，或检查这个数据目录是不是被外部改过。'));
+      return;
+    }
+    let runs = 0, reqs = 0, finds = 0;
+    for (const p of items) {
+      runs += p.run_count;
+      reqs += p.request_count;
+      finds += p.finding_count;
+    }
+    side.appendChild(kvGrid([
+      ['项目', items.length],
+      ['批次', runs],
+      ['请求', reqs],
+      ['发现', finds]
+    ]));
+    side.appendChild(el('p', 'msg-note',
+      '这些是库里真实的行。计数按项目分开算：卡片上的数字就是那个项目的，不是整库的。'));
+  }
+
+  async function load() {
+    setStatus(status, '加载中…', false);
+    let data;
+    try {
+      data = await getJSON('/api/projects');
+    } catch (err) {
+      clear(box);
+      const failed = el('div', 'notice is-error', '项目清单加载失败：' + err.message);
+      box.appendChild(failed);
+      setStatus(status, '项目清单加载失败：' + err.message, true);
+      return;
+    }
+    if (!Array.isArray(data.items)) {
+      clear(box);
+      box.appendChild(el('div', 'notice is-error', '项目清单加载失败：响应里没有 items 数组'));
+      setStatus(status, '项目清单加载失败：响应里没有 items 数组', true);
+      return;
+    }
+    renderList(data.items);
+    renderSummary(data.items);
+    setText('projects-count', data.items.length + ' 个项目');
+    setStatus(status, data.items.length === 0
+      ? '库里一个项目都没有。'
+      : '共 ' + data.items.length + ' 个项目；点「进入」打开一个项目的概览。', false);
+  }
+
+  if (form) {
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const name = $('new-name').value.trim();
+      if (name === '') {
+        // 名称必填在服务端也是硬规则（400）；这里先拦一次只是为了少一次往返。
+        setNote('名称必填：项目靠名字被指认，空名字的项目在任何列表里都无法被选中。', true);
+        return;
+      }
+      const payload = { name: name };
+      const until = $('new-until').value;
+      if (until) payload.authorized_until = until;
+      const notes = $('new-notes').value.trim();
+      if (notes) payload.notes = notes;
+      setNote('新建中…', false);
+      let created;
+      try {
+        created = await postJSON('/api/projects', payload);
+      } catch (err) {
+        // 重名是 409、空名/坏日期是 400：两种情况都把服务端那句话原样显示出来，
+        // 页面不自己编一句"创建失败"把真正的原因盖掉。
+        setNote('新建失败：' + err.message, true);
+        return;
+      }
+      form.reset();
+      setNote('已新建项目「' + created.name + '」（#' + created.id + '）。点卡片上的「进入」开始。', false);
+      await load();
+    });
+  }
+
+  await load();
 }
 
 // ---------------------------------------------------------------- 页面：插件管理
@@ -2084,19 +2304,24 @@ const PAGES = {
 
 async function boot() {
   renderChrome();
-  // 范围条先失败不算致命：页面内容照样能加载，但要把这句话说出来。
-  try {
-    await loadScope();
-  } catch (err) {
-    const slot = $('auth-slot');
-    if (slot) {
-      const pill = el('span', 'auth is-expired');
-      pill.appendChild(el('span', 'd'));
-      pill.appendChild(document.createTextNode('范围条加载失败：' + err.message));
-      slot.appendChild(pill);
+  // 范围条（项目名 / 批次 / 授权）只属于项目内页：全局页上根本没有"当前项目"，所以那几格
+  // 不渲染，也就不去问服务端要（问一次会得到一个默认项目的名字，然后它就会出现在一个不属于
+  // 任何项目的页面上）。范围条先失败也不算致命：页面内容照样能加载，但要把这句话说出来。
+  if (inProject()) {
+    try {
+      await loadScope();
+    } catch (err) {
+      const slot = $('auth-slot');
+      if (slot) {
+        const pill = el('span', 'auth is-expired');
+        pill.appendChild(el('span', 'd'));
+        pill.appendChild(document.createTextNode('范围条加载失败：' + err.message));
+        slot.appendChild(pill);
+      }
     }
   }
-  // 左栏计数 / 状态栏工具数：四个端点各自失败都只影响自己的那一格。
+  // 左栏计数 / 状态栏工具数：每个端点各自失败都只影响自己的那一格；两层取的不是同一批数
+  // （见 loadNavData）。
   await loadNavData();
   const page = document.body.getAttribute('data-page');
   const run = PAGES[page];

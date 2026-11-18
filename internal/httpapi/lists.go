@@ -11,12 +11,17 @@
 // 这里各写一条 SELECT，范围不带 run_id、`LIMIT 200` 被当成总数、排序也与报告不同，于是
 // serve 重启一次之后界面上是两批数据、报告里只有一批。
 //
-// 范围与报告/MCP 默认的那一批相同（store.LatestRunID）：三个出口对"这一批有什么"只有一个答案。
+// 范围与报告/MCP 默认的那一批是同一个"默认"概念，但**项目维度之后有一处刻意的分叉**：
+// 界面这一侧缺省读"默认项目的最新一批"，而 MCP 的读工具缺省读"整库最新一批"（它们没有
+// project 参数，见 store.DefaultProjectID 的那段债）。只有一个项目的安装里两者永远是同一批；
+// 多项目时它们会分开，而那正是"界面在项目里、AI 在整库上"这件事的真实形状——把它写在这里，
+// 而不是让读者以为两边还是同一个答案。
+//
 // 截断也是诚实的：store.NewListPage 同时给出 items / total / truncated，页面写"显示 N / 共 M"，
 // 而不是把 len(items) 当成总数。
 //
 // 每个端点各自的方式：首页与 /api/analyzers 根本不查库；两个列表端点只读 loader；报告端点
-// 用 store.LatestRunID + report 的只读 loader，库里没有批次时渲染 report.EmptyMarkdown，
+// 用 runOfProject + report 的只读 loader，库里没有批次时渲染 report.EmptyMarkdown，
 // 而不是像以前那样顺手 INSERT 一条 run（一次跨站 GET 就能触发的写入口，见
 // handleReportMarkdown）。guard 之外的策略仍然一条也没有（每个 handler 的第一行还是 allow）。
 package httpapi
@@ -33,9 +38,10 @@ import (
 
 // 页面（HTML）的路由在 pages.go：这一层不负责"哪个 URL 给哪张页面"。
 //
-// 列表端点现在的范围是**两个参数**：项目（决定默认批次）与批次（?run=N，缺省 = 该项目最新
-// 一批）。以前只有一个"库里最近一批"，于是范围条上换成另一批之后，列表显示的还是原来那批
-// ——一个点了什么都不会发生的下拉框。规则的实现只有一处（runFromQuery，见 scope.go）。
+// 列表端点现在的范围是**两个参数**：项目（?project=N，缺省 = 默认项目）与批次（?run=N，缺省
+// = 该项目最新一批）。点名的批次必须属于点名的项目，否则 404——这是项目隔离的读侧（见
+// scope.go 的 runOfProject）。规则只有一处实现，四个读端点（requests/findings/hosts/report）
+// 都走它。
 
 // handleRequests 列出本批次的请求。
 //
@@ -45,12 +51,12 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
 	}
-	projectID, err := s.defaultProjectID()
+	projectID, err := s.scopedProject(r)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeProjectErr(w, err)
 		return
 	}
-	runID, err := s.runFromQuery(r, projectID)
+	runID, err := s.runOfProject(r, projectID)
 	if err != nil {
 		writeRunErr(w, err)
 		return
@@ -80,12 +86,12 @@ func (s *Server) handleFindings(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
 	}
-	projectID, err := s.defaultProjectID()
+	projectID, err := s.scopedProject(r)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeProjectErr(w, err)
 		return
 	}
-	runID, err := s.runFromQuery(r, projectID)
+	runID, err := s.runOfProject(r, projectID)
 	if err != nil {
 		writeRunErr(w, err)
 		return
@@ -131,10 +137,18 @@ func (s *Server) handleReportMarkdown(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "GET only")
 		return
 	}
-	// 范围：?run=N 指定批次（报告导出页会把它带上，于是下载的文件与看到的预览是同一批）；
-	// 缺省是**整库最近一批**（store.LatestRunID）——这是报告与 MCP 的默认范围，也是这个端点
-	// 一直以来的语义。项目参数传 0 显式表示"不按项目取默认"。
-	runID, err := s.runFromQuery(r, 0)
+	// 范围：项目由 scopedProject 解析（?project=N 必须存在；缺省 = 默认项目），批次由
+	// ?run=N 指定（必须是这个项目的批次；缺省 = 该项目最新一批）。报告导出页会把它带上，
+	// 于是下载的文件与看到的预览是同一批。
+	//
+	// 这里以前是"整库最近一批"：那让一份报告在项目 A 的页面上（url 里写着 A）可能带着项目 B
+	// 的发现。报告是交付物，但交付物的范围仍然是它所属项目的某一批。
+	projectID, err := s.scopedProject(r)
+	if err != nil {
+		writeProjectErr(w, err)
+		return
+	}
+	runID, err := s.runOfProject(r, projectID)
 	if err != nil {
 		writeRunErr(w, err)
 		return
@@ -156,8 +170,17 @@ func (s *Server) handleReportMarkdown(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
+	writeJSONStatus(w, http.StatusOK, v)
+}
+
+// writeJSONStatus 是带状态码的那个出口（201 需要它：建项目成功与"请求被接受"要说得出区别）。
+//
+// 两个出口共用同一组头：一个响应是不是证据与它的状态码无关，noStore/nosniff 因此不能只挂在
+// 其中一个上。
+func writeJSONStatus(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	noStore(w)
+	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(v); err != nil {
 		fmt.Fprintf(w, `{"error":"encode failed"}`)
 	}

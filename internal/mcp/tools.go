@@ -107,13 +107,19 @@ var tools = []tool{
 			"value is kept). An argument this tool does not know is an error, not ignored - a " +
 			"misspelled key would otherwise import the request without the evidence it was meant to " +
 			"carry. These are exactly the fields the web UI's import endpoint accepts. " +
-			"The run is not an argument: the request goes into the most recent run, and when the " +
-			"database holds no runs at all one is created - the same default the read tools use, so a " +
-			"query.assets/query.findings call without run_id reads exactly what this call wrote.",
+			"The run is not an argument: the request goes into the most recent run of its project, and " +
+			"when that project holds no runs at all one is created. With a single project (the normal " +
+			"state of a database that only ever saw this door) a query.assets/query.findings call without " +
+			"run_id reads exactly what this call wrote; once another project holds newer data, pass " +
+			"run_id explicitly - the read tools still scope themselves to the most recent run overall. " +
+			"The project is optional too: project_id omitted (or 0) means the default project, which is " +
+			"what every client that predates this parameter keeps getting; a project_id that does not " +
+			"exist is an error, never silently turned into the default project.",
 		InputSchema: objectSchemaRequiring(map[string]any{
 			"raw":              rawParam,
 			"source":           map[string]any{"type": "string", "description": "Optional label for where this request came from; defaults to \"import\"."},
 			"scheme":           map[string]any{"type": "string", "description": "Optional \"http\" or \"https\" for a raw request whose request-target carries no scheme. Ignored for curl input; rejected when it disagrees with a scheme the target already carries."},
+			"project_id":       map[string]any{"type": "integer", "description": "Optional id of the project this request belongs to. Omitted or 0 means the default project (the behaviour every earlier client gets); an id that does not exist is an error."},
 			"resp_status":      map[string]any{"type": "integer", "description": "Optional captured response status code (0 or omitted means \"no status was captured\")."},
 			"resp_headers":     map[string]any{"type": "string", "description": "Optional captured response header block as UTF-8 text. Lossy for non-UTF-8 captures; mutually exclusive with resp_headers_b64."},
 			"resp_body":        map[string]any{"type": "string", "description": "Optional captured response body as UTF-8 text. Lossy for non-UTF-8 captures; mutually exclusive with resp_body_b64. An explicitly empty string means \"the body was captured and it is empty\"."},

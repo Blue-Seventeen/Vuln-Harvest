@@ -42,7 +42,9 @@ const usageText = `usage:
                           frames only (diagnostics go to stderr). The database must
                           already exist: run 'vhk serve' once first. It may run at
                           the same time as 'vhk serve'; both write into the most
-                          recent run.
+                          recent run of the default project (the MCP tools have no
+                          project argument, so an unqualified call means the default
+                          project - see store.DefaultProjectID).
   vhk purge --run N [--yes]
   vhk purge --all    [--yes]
                           delete one run or the whole harvest from vh.db.

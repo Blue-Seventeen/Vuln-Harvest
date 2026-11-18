@@ -69,27 +69,45 @@ const ACT_DETAIL_TAB = (label) => `(async () => {
   return 'ok';
 })()`;
 
-const PAGES = [
-  {
-    key: 'requests',
-    path: '/requests',
-    states: [
-      { name: 'list+detail+findings', actions: [ACT_OPEN_DETAIL, ACT_DETAIL_TAB('/^结论$/')] },
-      { name: 'list+detail+raw', actions: [ACT_OPEN_DETAIL, ACT_DETAIL_TAB('/^原文$/')] }
-    ]
-  },
-  { key: 'findings', path: '/findings' },
-  { key: 'overview', path: '/overview' },
-  { key: 'recon', path: '/recon' },
-  { key: 'scope', path: '/scope' },
-  { key: 'report', path: '/report' },
-  { key: 'projects', path: '/projects' },
-  { key: 'plugins', path: '/plugins' },
-  { key: 'models', path: '/models' },
-  { key: 'kb', path: '/kb' },
-  { key: 'why-utf8', path: '/why/utf8' },
-  { key: 'not-found', path: '/no-such-page' }
-];
+/* 两层：全局四页（不属于任何项目）+ 项目内六页（项目在 URL 里，/p/{id}/…）+ 说明页与两种
+ * 404（一个不存在的页面、一个不存在的项目）。项目 id 运行时才知道（服务端建的默认项目），
+ * 所以这份清单由 buildPages(projectId) 生成，而不是一个静态数组。
+ *
+ * 多状态页面（请求记录：右栏的六个页签是懒渲染的）各占一条。 */
+const GLOBAL_LABELS = ['项目管理', '插件管理', '模型管理', '知识中心'];
+const PROJECT_LABELS = ['项目概览', '目标范围', '资产侦察', '请求记录', '漏洞发现', '报告导出'];
+/* 项目内**不可达**的全局能力（用户要的是"项目里看不到工具接入/模型配置/经验库"）。
+ * 页面名与功能名都列进来：一个只改了 label 的实现也应该被抓住。 */
+const GLOBAL_ONLY_WORDS = ['插件管理', '模型管理', '知识中心', '工具接入', '模型配置', '经验库'];
+
+function buildPages(projectId) {
+  const p = (leaf) => '/p/' + projectId + '/' + leaf;
+  return [
+    // ---- 项目内六页：项目是 URL 的一部分
+    {
+      key: 'requests',
+      path: p('requests'),
+      states: [
+        { name: 'list+detail+findings', actions: [ACT_OPEN_DETAIL, ACT_DETAIL_TAB('/^结论$/')] },
+        { name: 'list+detail+raw', actions: [ACT_OPEN_DETAIL, ACT_DETAIL_TAB('/^原文$/')] }
+      ]
+    },
+    { key: 'findings', path: p('findings') },
+    { key: 'overview', path: p('overview') },
+    { key: 'recon', path: p('recon') },
+    { key: 'scope', path: p('scope') },
+    { key: 'report', path: p('report') },
+    // ---- 全局四页：不属于任何项目
+    { key: 'projects', path: '/projects' },
+    { key: 'plugins', path: '/plugins' },
+    { key: 'models', path: '/models' },
+    { key: 'kb', path: '/kb' },
+    // ---- 两层之外的说明页与两种 404
+    { key: 'why-utf8', path: '/why/utf8' },
+    { key: 'not-found', path: '/no-such-page' },
+    { key: 'project-not-found', path: '/p/999999/overview' }
+  ];
+}
 
 /* 注入的假数据：三种状态码 + 一条**没有**响应状态码的请求（status=0 → "—"），
    外加三条 secret 规则都能命中的响应体，好让"结论"页签、徽章、"命中"列都有内容。 */
@@ -408,6 +426,51 @@ async function main(argv) {
     }
     if (args.verbose) log('[ui-audit] seeded ' + imported.length + ' requests');
 
+    /* 项目：种子数据落在默认项目里（不传 project 就是那条回退），项目内六页要按它的 id
+       拼 URL。拿不到项目 id 是前置条件失败——没有项目就没有项目内六页可测。 */
+    let projectId = 0;
+    try {
+      const r = await fetch(base + '/api/projects', { signal: AbortSignal.timeout(3000) });
+      const body = await r.json();
+      const items = (body && body.items) || [];
+      const first = items.find((p) => p.request_count > 0) || items[0];
+      projectId = first ? first.id : 0;
+    } catch (e) {
+      log('[ui-audit] FAIL: could not read /api/projects: ' + e.message);
+      return 2;
+    }
+    if (!projectId) {
+      log('[ui-audit] FAIL: /api/projects returned no project; the project pages cannot be measured');
+      return 2;
+    }
+    const PAGES = buildPages(projectId);
+    const projectRequests = '/p/' + projectId + '/requests';
+    if (args.verbose) log('[ui-audit] project ' + projectId + ' measured at ' + projectRequests);
+
+    /* 第二个项目（空的）：用来证明"另一个项目是空态"。
+     *
+     * 没有它，"项目隔离"这件事在界面上只被证明了一半——我们知道 A 的页面有数据，但不知道
+     * B 的页面不会显示 A 的数据。这里建一个空项目，后面在同一台浏览器里打开它的请求记录页，
+     * 断言表格里是空态那一行、且没有任何可点开的请求行。 */
+    let emptyProjectId = 0;
+    try {
+      const created = await post('/api/projects', { name: '空项目 · ui-audit' });
+      emptyProjectId = created && created.id ? created.id : 0;
+    } catch {
+      // 已经存在（同一个数据目录被复用时）：从列表里找一个没有请求的项目。
+      try {
+        const r = await fetch(base + '/api/projects');
+        const body = await r.json();
+        const empty = ((body && body.items) || []).find((p) => p.request_count === 0 && p.id !== projectId);
+        emptyProjectId = empty ? empty.id : 0;
+      } catch { emptyProjectId = 0; }
+    }
+    if (!emptyProjectId) {
+      log('[ui-audit] FAIL: could not create or find a second (empty) project');
+      return 2;
+    }
+    if (args.verbose) log('[ui-audit] empty project ' + emptyProjectId + ' for the isolation check');
+
     /* ---- 4. 浏览器 ---- */
     const browserPath = findBrowser(args.browser);
     if (!browserPath) {
@@ -498,7 +561,7 @@ async function main(argv) {
         await cdp.send('Emulation.setDeviceMetricsOverride', {
           width: vp.width, height: vp.height, deviceScaleFactor: 1, mobile: false
         });
-        await cdp.send('Page.navigate', { url: base + '/requests' });
+        await cdp.send('Page.navigate', { url: base + projectRequests });
         await settle();
         const r = await cdp.evaluate(`(async () => {
           const side = document.querySelector('.side.detail-drawer') || document.querySelector('.side');
@@ -569,7 +632,7 @@ async function main(argv) {
       await cdp.send('Emulation.setDeviceMetricsOverride', {
         width: VIEWPORT.width, height: VIEWPORT.height, deviceScaleFactor: 1, mobile: false
       });
-      await cdp.send('Page.navigate', { url: base + '/requests' });
+      await cdp.send('Page.navigate', { url: base + projectRequests });
       await settle();
       const wide = await cdp.evaluate(`(() => {
         const side = document.querySelector('.side.detail-drawer') || document.querySelector('.side');
@@ -603,6 +666,110 @@ async function main(argv) {
       return { results, violations };
     };
 
+    /* ---- nav 两层：左栏只画当前所在那一层的项，顶栏只在项目里有项目名与授权 ----
+     *
+     * 这是界面里最容易被"顺手改回去"的一条：一个把十项都画出来的实现，在测量层（对比度/
+     * 截断/对齐）里完全正常，只在信息架构上错了。所以它在真实 DOM 上量：
+     *   - 全局页：左栏里不许出现项目内那六个词；顶栏不许出现"授权"与项目名。
+     *   - 项目页：左栏里不许出现插件/模型/知识中心（以及它们的功能名）；顶栏必须有
+     *     "← 项目管理" 与授权那一格（有数据时是"授权剩 N 天"，没有数据时是"未登记…"）。
+     *
+     * 量的是 textContent，所以它证明的是"这些字真的没有画在左栏里"，不是"源码里没有这个词"。 */
+    const runNavLayers = async () => {
+      const violations = [];
+      const inspect = `(() => {
+        const rail = document.querySelector('.rail');
+        const top = document.querySelector('.top');
+        return {
+          rail: rail ? rail.textContent.replace(/\\s+/g, ' ').trim() : null,
+          top: top ? top.textContent.replace(/\\s+/g, ' ').trim() : null
+        };
+      })()`;
+      const pages = [
+        { key: 'projects', path: '/projects', layer: 'global' },
+        { key: 'plugins', path: '/plugins', layer: 'global' },
+        { key: 'models', path: '/models', layer: 'global' },
+        { key: 'kb', path: '/kb', layer: 'global' },
+        { key: 'p/overview', path: '/p/' + projectId + '/overview', layer: 'project' },
+        { key: 'p/scope', path: '/p/' + projectId + '/scope', layer: 'project' },
+        { key: 'p/recon', path: '/p/' + projectId + '/recon', layer: 'project' },
+        { key: 'p/requests', path: projectRequests, layer: 'project' },
+        { key: 'p/findings', path: '/p/' + projectId + '/findings', layer: 'project' },
+        { key: 'p/report', path: '/p/' + projectId + '/report', layer: 'project' }
+      ];
+      for (const page of pages) {
+        await cdp.send('Page.navigate', { url: base + page.path });
+        await settle();
+        const dom = await cdp.evaluate(inspect);
+        if (!dom || dom.rail === null || dom.top === null) {
+          violations.push({ type: 'nav-layer', page: page.key, state: 'default', selector: '.rail',
+            text: 'no rail/top element: the shell did not render' });
+          continue;
+        }
+        if (page.layer === 'global') {
+          for (const label of PROJECT_LABELS) {
+            if (dom.rail.includes(label)) {
+              violations.push({ type: 'nav-layer', page: page.key, state: 'default', selector: '.rail',
+                text: 'a global page shows the project item "' + label + '" in the rail' });
+            }
+          }
+          // 顶栏：全局页没有项目名，也没有授权天数（没有项目就没有授权）。
+          if (dom.top.includes('授权')) {
+            violations.push({ type: 'nav-layer', page: page.key, state: 'default', selector: '.top',
+              text: 'a global page shows an authorization pill; there is no project to authorize' });
+          }
+          if (dom.top.includes('← 项目管理')) {
+            violations.push({ type: 'nav-layer', page: page.key, state: 'default', selector: '.top',
+              text: 'a global page shows the back-to-projects link; it is already the global section' });
+          }
+        } else {
+          for (const word of GLOBAL_ONLY_WORDS) {
+            if (dom.rail.includes(word)) {
+              violations.push({ type: 'nav-layer', page: page.key, state: 'default', selector: '.rail',
+                text: 'a project page shows the global-only entry "' + word + '" in the rail' });
+            }
+          }
+          if (!dom.top.includes('← 项目管理')) {
+            violations.push({ type: 'nav-layer', page: page.key, state: 'default', selector: '.top',
+              text: 'a project page has no "← 项目管理" way back to the global section' });
+          }
+          if (!dom.top.includes('授权')) {
+            violations.push({ type: 'nav-layer', page: page.key, state: 'default', selector: '.top',
+              text: 'a project page shows no authorization reading (neither 授权剩 N 天 nor 未登记授权截止日)' });
+          }
+        }
+      }
+      return violations;
+    };
+
+    /* ---- 另一个项目必须是空态：A 的数据不许出现在 B 的页面上 ----
+     *
+     * 打开空项目 B 的请求记录页，读表格：必须没有可点开的请求行（`tr.is-clickable`），并且
+     * 表格里是那句空态（"这个批次里还没有请求"）。这是项目隔离在**渲染结果**上的那一条：
+     * Go 侧已经有 API 级的用例（TestProjectIsolationBetweenTwoProjects），这里补的是页面。 */
+    const runEmptyProject = async () => {
+      const path = '/p/' + emptyProjectId + '/requests';
+      await cdp.send('Page.navigate', { url: base + path });
+      await settle();
+      const got = await cdp.evaluate(`(() => {
+        const tbody = document.querySelector('tbody');
+        return {
+          clickable: document.querySelectorAll('tbody tr.is-clickable').length,
+          rows: document.querySelectorAll('tbody tr').length,
+          text: tbody ? tbody.textContent.replace(/\\s+/g, ' ').trim() : null
+        };
+      })()`);
+      const ok = !!got && got.clickable === 0 && typeof got.text === 'string' && got.text.includes('还没有请求');
+      if (ok) return [];
+      return [{
+        type: 'project-isolation',
+        page: 'p/requests-empty',
+        state: 'default',
+        selector: 'tbody',
+        text: JSON.stringify(got)
+      }];
+    };
+
     const results = [];
     for (const page of PAGES) {
       const states = page.states || [{ name: 'default', actions: [] }];
@@ -633,7 +800,7 @@ async function main(argv) {
     await cdp.send('Emulation.setEmulatedMedia', {
       features: [{ name: 'prefers-reduced-motion', value: 'reduce' }]
     });
-    await cdp.send('Page.navigate', { url: base + '/requests' });
+    await cdp.send('Page.navigate', { url: base + projectRequests });
     await settle();
     const reduceResult = await runProbe({
       minFontSize: THRESHOLDS.minFontSize,
@@ -645,8 +812,14 @@ async function main(argv) {
     /* ---- 5.5 窄屏详情抽屉：1024 / 768 / 960 / 390 打开与关闭，1440 常驻 ---- */
     const narrow = await runNarrowDrawer();
 
+    /* ---- 5.6 nav 两层：全局页的左栏里没有项目项，项目页的左栏里没有全局项 ---- */
+    const navLayerViolations = await runNavLayers();
+
+    /* ---- 5.7 另一个项目是空态（项目隔离的页面那一侧） ---- */
+    const emptyProjectViolations = await runEmptyProject();
+
     /* ---- 6. 汇总 ---- */
-    const byType = { contrast: 0, clipping: 0, alignment: 0, 'horizontal-scroll': 0, 'reduced-motion': 0, 'font-size': 0, 'narrow-drawer': 0 };
+    const byType = { contrast: 0, clipping: 0, alignment: 0, 'horizontal-scroll': 0, 'reduced-motion': 0, 'font-size': 0, 'narrow-drawer': 0, 'nav-layer': 0, 'project-isolation': 0 };
     const allViolations = [];
     for (const r of results) {
       for (const v of r.violations) {
@@ -655,6 +828,14 @@ async function main(argv) {
       }
     }
     for (const v of narrow.violations) {
+      byType[v.type] = (byType[v.type] || 0) + 1;
+      allViolations.push(v);
+    }
+    for (const v of navLayerViolations) {
+      byType[v.type] = (byType[v.type] || 0) + 1;
+      allViolations.push(v);
+    }
+    for (const v of emptyProjectViolations) {
       byType[v.type] = (byType[v.type] || 0) + 1;
       allViolations.push(v);
     }
@@ -698,10 +879,19 @@ async function main(argv) {
         horizontalScroll: 'documentElement.scrollWidth ≤ innerWidth',
         reducedMotion: 'a prefers-reduced-motion media query exists AND stops every animation/transition when emulated',
         fontSize: 'no text below ' + THRESHOLDS.minFontSize + 'px',
-        narrowDrawer: 'requests at 1024/768/960/390: detail opens as a right drawer (width>0, visibility visible), backdrop, Escape and the close button all close it, focus returns to the trigger; at 1440 the side stays a persistent panel with no scrim or close button'
+        narrowDrawer: 'requests at 1024/768/960/390: detail opens as a right drawer (width>0, visibility visible), backdrop, Escape and the close button all close it, focus returns to the trigger; at 1440 the side stays a persistent panel with no scrim or close button',
+        navLayer: 'the rail of a global page (4 pages) contains none of the six project items and its top bar carries no authorization pill; the rail of a project page (6 pages) contains none of the global-only entries (plugin/model/kb, by page name or by feature name) and its top bar carries "← 项目管理" plus an authorization reading',
+        projectIsolation: 'a second, empty project renders an empty request table (no clickable rows, the honest empty-state line) - the seeded project\'s requests must not appear there'
       },
       pages: results,
       narrowDrawer: narrow.results,
+      navigation: {
+        projectId,
+        emptyProjectId,
+        layers: navLayerViolations.length === 0 ? 'two-layered' : 'mixed',
+        emptyProjectIsEmpty: emptyProjectViolations.length === 0,
+        violations: navLayerViolations.concat(emptyProjectViolations)
+      },
       reducedMotionPass: reduceResult ? reduceResult.reducedMotion : null,
       violations: allViolations,
       diagnostics: {
@@ -724,6 +914,8 @@ async function main(argv) {
       log('[ui-audit] violations: ' + allViolations.length + '  ' +
         Object.entries(byType).filter(([, n]) => n > 0).map(([k, n]) => k + '=' + n).join(' ') || '(none)');
       log('[ui-audit] narrow drawer: ' + narrow.results.map((r) => (r.viewportWidth + 'px=' + (r.ok ? 'ok' : 'FAIL'))).join(' '));
+      log('[ui-audit] nav layers: ' + (navLayerViolations.length === 0 ? 'PASS' : navLayerViolations.length + ' violation(s)'));
+      log('[ui-audit] empty project renders empty: ' + (emptyProjectViolations.length === 0 ? 'PASS' : 'FAIL'));
       for (const v of allViolations.slice(0, 30)) {
         log('  - [' + v.type + '] ' + v.page + '/' + v.state + ' ' + v.selector +
           (v.ratio !== undefined ? ' ratio=' + v.ratio + ' (need ' + v.need + ')' : '') +

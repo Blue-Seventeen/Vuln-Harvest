@@ -43,10 +43,15 @@ const DefaultSource = "import"
 // 这个结构（都走 DecodeStrict，未知字段一律报错）。字段集合因此不可能是两份——以前 HTTP 的
 // DTO 还多一个 seed_value，而 MCP 没有它，于是同一个动作在两个门上接受的键不同。
 //
-// 关于批次：写入哪一批不是参数。批次由 store.InsertOrMergeIntoDefaultRun 在**执行插入的那个
-// 事务里**解析（库里最近一批，一批都没有就建），所以两个门、两个进程写的是同一批，而且
+// 关于批次：写入哪一批不是参数。批次由 store.InsertOrMergeIntoProjectRun 在**执行插入的那个
+// 事务里**解析（这个项目里最近一批，一批都没有就建），所以两个门、两个进程写的是同一批，而且
 // "先查后建"的窗口不存在。run 的 seed 也不是客户端输入：本 build 建的批次固定是
 // seed_kind='session' 与一个空的 seed_value。
+//
+// 关于项目：ProjectID 为 0 表示"调用方没点名" → 落到**默认项目**（store.DefaultProjectID）。
+// 这条回退是 MCP 现有工具继续可用的原因（它们没有 project 参数），也是这一版明写下来的债：
+// 将来 MCP 加上项目维度之后，0 应该变成一条错误，而不是一个默认值。非 0 时必须存在，否则
+// store.ErrProjectNotFound（HTTP 上是 404）——一个手误的 id 不许被悄悄折成默认项目。
 //
 // 响应证据用指针区分三件事，这个区别是承重的（合并语义依赖它，见 store 的 upsertRequestSQL）：
 //   - 字段为 nil：这次观测**没抓到**那一列 → 库里已有的值原样保留；
@@ -64,6 +69,10 @@ type IngestInput struct {
 	Source string `json:"source"` // "" → DefaultSource
 	Scheme string `json:"scheme"` // "" → 不声明；只对 origin-form 的 raw 报文有效（见 httpreq.ParseRawWithScheme）
 
+	// ProjectID 是"这条请求属于哪个项目"：0 = 没点名（默认项目，见上面的说明）。
+	// 它同时是 "?project=" 查询参数在 HTTP 那一侧的落点（见 httpapi.handleImport）。
+	ProjectID int64 `json:"project_id"`
+
 	RespStatus     *int    `json:"resp_status"`
 	RespHeaders    *string `json:"resp_headers"`
 	RespHeadersB64 *string `json:"resp_headers_b64"`
@@ -74,9 +83,13 @@ type IngestInput struct {
 // IngestResult 是一次导入的结果，也是两个 transport 的响应形状本身（带 json 标签，HTTP 直接
 // 序列化它，MCP 直接把它编成工具正文）：两个门返回的东西必须同形，否则调用方的代码要为
 // "我从哪个门进来的"分叉。
+//
+// ProjectID 是这条请求**实际落进**的项目：调用方给了哪个项目、或者没给时回退到了默认项目，
+// 都在这里说清楚。没有它，界面上"导入成功"这句话无法证明数据进了当前打开的项目。
 type IngestResult struct {
 	RequestID int64  `json:"request_id"`
 	RunID     int64  `json:"run_id"`
+	ProjectID int64  `json:"project_id"`
 	Merged    bool   `json:"merged"`
 	Parser    string `json:"parser"` // "raw" 或 "curl"：这段输入被哪一种解析器读懂的
 }
@@ -87,21 +100,25 @@ type IngestResult struct {
 // （例如某些设备回的 7xx）；再往上是"这不是一个状态码"。0 单独合法，含义是"这次没抓到状态"。
 const maxRespStatus = 999
 
-// Ingest 把一段输入落库：解析 → 校验响应证据 → 写进默认批次（在写事务里解析批次）。
+// Ingest 把一段输入落库：解析 → 校验响应证据 → 解析项目 → 写进该项目的默认批次（批次解析与
+// 插入在同一个事务里）。
 //
 // 顺序是刻意的，而且每一步都能单独失败：
 //  1. 解析（raw 优先，失败且以 curl 开头时退回 ParseCurl）。失败时**一个字节都不回显**，
 //     见 parseInput；
 //  2. resp_status 的范围，与响应证据两条通道的折合：两种形态同时给是 400 级歧义，base64
 //     解不开也是；
-//  3. store.InsertOrMergeIntoDefaultRun：批次解析与 insert-or-merge 在同一个事务里（去重键
+//  3. store.ResolveProjectID：没点名（0）落到默认项目，点名了就必须存在（ErrProjectNotFound）。
+//     它在任何写入之前，所以一个写错项目的导入连事务都不会开；
+//  4. store.InsertOrMergeIntoProjectRun：批次解析与 insert-or-merge 在同一个事务里（去重键
 //     与证据校验都在那一层——写路径的把关只有一份）。
 //
-// 错误分两类（见 ErrBadInput）：1、2 是输入的问题，3 是库的问题。调用方按 IsBadInput 分派，
+// 错误分两类（见 ErrBadInput）：1、2 是输入的问题，3、4 是库的问题（3 里那条"项目不存在"
+// 由 HTTP 折成 404）。调用方按 IsBadInput / errors.Is(store.ErrProjectNotFound) 分派，
 // 本函数不替它们决定状态码。
 //
-// 没有"调用方自己指定 run"的入口：M1 的写入范围只有"默认批次"一个，而它的解析必须与插入
-// 同事务（见 store.InsertOrMergeIntoDefaultRun 的注释），所以这里不给调用方留一个"先解析、
+// 没有"调用方自己指定 run"的入口：写入范围只有"某个项目的默认批次"，而它的解析必须与插入
+// 同事务（见 store.InsertOrMergeIntoProjectRun 的注释），所以这里不给调用方留一个"先解析、
 // 后写入"的钩子。
 func Ingest(db *sql.DB, in IngestInput) (IngestResult, error) {
 	rec, parser, err := parseInput(in.Raw, in.Scheme)
@@ -139,11 +156,21 @@ func Ingest(db *sql.DB, in IngestInput) (IngestResult, error) {
 	if source == "" {
 		source = DefaultSource
 	}
-	id, runID, merged, err := store.InsertOrMergeIntoDefaultRun(db, "", source, rec, store.RawRefInline)
+	// 项目解析在写之前：一个不存在的 project_id 在这里就是 ErrProjectNotFound（HTTP 404），
+	// 一个也没点名（0）则落到默认项目。两种结局都不写库。
+	projectID, err := store.ResolveProjectID(db, in.ProjectID)
+	if err != nil {
+		return IngestResult{}, err
+	}
+	if projectID == 0 {
+		return IngestResult{}, errors.New("ingest: no project exists to write into (run `vhk serve` " +
+			"once to create the default project, or create one via POST /api/projects)")
+	}
+	id, runID, merged, err := store.InsertOrMergeIntoProjectRun(db, projectID, "", source, rec, store.RawRefInline)
 	if err != nil {
 		return IngestResult{}, fmt.Errorf("ingest: %w", err)
 	}
-	return IngestResult{RequestID: id, RunID: runID, Merged: merged, Parser: parser}, nil
+	return IngestResult{RequestID: id, RunID: runID, ProjectID: projectID, Merged: merged, Parser: parser}, nil
 }
 
 // acceptedForms 是两个被接受的输入形态的教学文本，两条解析失败的消息共用一份。

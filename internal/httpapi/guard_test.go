@@ -284,7 +284,7 @@ func TestAbsoluteFormRequestTargetsAreRejected(t *testing.T) {
 	}
 	// 路径里含 "://" 的 origin-form 不是 absolute-form：它必须被接受，不能被这条判据误伤
 	// （`/redirect?to=https://x` 是一种完全正常的取证 URL）。
-	if rec := send(t, srv, http.MethodGet, "/?to=https://example.com", testHost, "", ""); rec.Code != http.StatusOK {
+	if rec := send(t, srv, http.MethodGet, "/projects?to=https://example.com", testHost, "", ""); rec.Code != http.StatusOK {
 		t.Fatalf("origin-form target with an embedded scheme -> %d, want 200; body = %s", rec.Code, rec.Body.String())
 	}
 }
@@ -408,8 +408,10 @@ func TestMuxSynthesizedResponsesAreGuarded(t *testing.T) {
 	}
 
 	// 反向对照：同一个 mux，回环 Host 下正常路径必须还是 200。
-	if rec := send(t, srv, http.MethodGet, "/", testHost, "", ""); rec.Code != http.StatusOK {
-		t.Fatalf("GET / with a loopback Host -> %d, want 200; body = %s", rec.Code, rec.Body.String())
+	// （"首页 / "现在是 302 到 /projects，所以这里取那张真页面；guard 对 302 的拦阻由上面
+	// 那组 evil.example 的用例证明——mux 自己合成的重定向也在守卫之内。）
+	if rec := send(t, srv, http.MethodGet, "/projects", testHost, "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("GET /projects with a loopback Host -> %d, want 200; body = %s", rec.Code, rec.Body.String())
 	}
 }
 
