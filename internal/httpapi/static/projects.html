@@ -15,7 +15,33 @@
 <h1 class="sr-only">项目管理</h1>
 
 <section>
-  <div class="sec-h"><span class="n">项目</span><span class="l"></span><span class="r" id="projects-count">—</span></div>
+  <div class="sec-h"><span class="n">汇总</span><span class="l"></span></div>
+  <div class="tiles sum-tiles">
+    <div class="tile corner">
+      <div class="lb">项目</div>
+      <div class="n" id="sum-projects">—</div>
+      <div class="sub">个</div>
+    </div>
+    <div class="tile corner">
+      <div class="lb">批次</div>
+      <div class="n" id="sum-runs">—</div>
+      <div class="sub">个</div>
+    </div>
+    <div class="tile corner">
+      <div class="lb">请求</div>
+      <div class="n" id="sum-requests">—</div>
+      <div class="sub">条</div>
+    </div>
+    <div class="tile corner">
+      <div class="lb">发现</div>
+      <div class="n" id="sum-findings">—</div>
+      <div class="sub">条</div>
+    </div>
+  </div>
+</section>
+
+<section class="page-fill">
+  <div class="sec-h"><span class="n">项目</span><span class="l"></span></div>
   <div class="cards" id="project-cards"></div>
   <p class="statusline" id="list-status">加载中…</p>
 </section>
@@ -33,23 +59,15 @@
   </form>
   <p class="msg-note" id="create-note">新建后进入项目，左栏切换为项目内六页。</p>
 </section>
-
-<section class="page-fill">
-  <div class="sec-h"><span class="n">库概况</span><span class="l"></span><span class="r" id="lib-count">—</span></div>
-  <div class="panel fill corner">
-    <div class="h">项目清单</div>
-    <div class="c scroll" id="lib-table"><div class="msg-note">加载中…</div></div>
-  </div>
-</section>
 </main>
 <aside class="side" aria-label="上下文面板">
   <div class="panel corner">
-    <div class="h">库总计</div>
-    <div class="c" id="project-summary"><div class="msg-note">加载中…</div></div>
-  </div>
-  <div class="panel corner">
-    <div class="h">运行时</div>
-    <div class="c" id="project-meta"><div class="msg-note">加载中…</div></div>
+    <div class="h">近期动态</div>
+    <div class="c">
+      <div id="recent-activity"><div class="msg-note">加载中…</div></div>
+      <div class="side-sep"></div>
+      <p class="msg-note" id="runtime-note">—</p>
+    </div>
   </div>
 </aside>
 </div>

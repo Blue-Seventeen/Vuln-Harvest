@@ -2295,12 +2295,10 @@ async function bootReport() {
 }
 
 // ---------------------------------------------------------------- 页面：项目管理
-// 这是应用的首页（/ 302 到这里）。它是**全局页**：左栏四项、顶栏没有项目名与授权天数
-// （不在项目里就没有项目可言），主体是一张卡片列表 + 一个新建表单。
-//
-// 卡片上的每一个数字都来自 GET /api/projects 的一项（服务端一条 SQL 算完）：批次数 / 请求数 /
-// 发现数 / 最后活动 / 授权剩余天数。页面不自己算、也不把"没有数据"显示成 0——授权没登记时
-// 写"未登记授权截止日"，从来没有活动时服务端给的是 "—"。
+// 这是应用的首页（/ 302 到这里）。它是**全局页**：左栏四项、顶栏没有项目名与授权天数。
+// 页面结构是仪表盘：第一行四块汇总（项目/批次/请求/发现，数字只出现这一次）→ 项目卡片
+// （授权剩余 + 最近活动，不再重复总数）→ 新建表单。右栏是近期动态（项目名/请求数/时间）
+// 加两行运行时。所有数字都来自 GET /api/projects 与 /api/meta，页面不自己算。
 async function bootProjects() {
   const box = $('project-cards');
   const status = $('list-status');
@@ -2313,7 +2311,30 @@ async function bootProjects() {
     note.className = isError ? 'msg-note is-error' : 'msg-note';
   }
 
-  // card 造一张项目卡片。它是"进入这个项目"的唯一入口（href 是 /p/{id}/overview）。
+  // authInfo 把授权字段翻成一个色标 + 一条进度条。四种结局分开说，没有第五种：
+  // 没有授权信息就不写"剩 0 天"（那是一句"今天到期"的断言，而事实是不知道）；
+  // 坏的 scope_json 说"读不动"，而不是把它当成"没有授权"。
+  function authInfo(p) {
+    if (p.scope_warning) return { tone: 'warn', label: '授权数据无法解析', pct: 0, bar: false, until: null };
+    if (!p.authorized_until) return { tone: 'quiet', label: '未登记授权', pct: 0, bar: false, until: null };
+    const d = (p.days_left === null || p.days_left === undefined) ? NaN : Number(p.days_left);
+    if (!Number.isFinite(d)) {
+      return { tone: 'quiet', label: '未登记授权', pct: 0, bar: false, until: p.authorized_until };
+    }
+    // >90 青（充裕）、30–90 琥珀（注意）、<30 粉红（快到期）；条按 120 天满格，仅视觉参考。
+    const tone = d < 30 ? 'bad' : (d <= 90 ? 'warn' : 'ok');
+    const label = d < 0 ? '已过期 ' + Math.abs(d) + ' 天' : '剩 ' + d + ' 天';
+    return {
+      tone: tone,
+      label: label,
+      pct: Math.max(0, Math.min(100, (d / 120) * 100)),
+      bar: d >= 0,
+      until: p.authorized_until
+    };
+  }
+
+  // card 造一张项目卡片：名字 / 编号 / 授权剩余（色点+条）/ 最近活动 / 备注 / 进入。
+  // 批次、请求、发现的总数只在第一行汇总带出现一次，卡片上不再重复。
   function card(p) {
     const article = el('article', 'pcard corner');
 
@@ -2325,19 +2346,35 @@ async function bootProjects() {
     article.appendChild(head);
 
     const body = el('div', 'pcard-b');
-    body.appendChild(kvGrid([
-      ['状态', p.status],
-      ['授权', authLine(p)],
-      ['批次', p.run_count],
-      ['请求', p.request_count],
-      ['发现', p.finding_count],
-      ['最后活动', p.last_activity_text]
-    ]));
-    if (p.notes) {
-      const notes = el('p', 'pcard-notes ellipsis', p.notes);
-      notes.title = p.notes;
-      body.appendChild(notes);
+
+    const auth = authInfo(p);
+    const authBlock = el('div', 'auth-block');
+    const authHead = el('div', 'auth-head');
+    authHead.appendChild(el('span', 'k', '授权'));
+    const days = el('span', 'auth-days ' + auth.tone, auth.label);
+    if (auth.until) days.title = '授权截止 ' + auth.until + '；进度条按 120 天满格';
+    authHead.appendChild(days);
+    authBlock.appendChild(authHead);
+    if (auth.bar) {
+      const bar = el('div', 'authbar');
+      const fill = el('i', auth.tone);
+      fill.style.width = auth.pct.toFixed(1) + '%';
+      bar.appendChild(fill);
+      authBlock.appendChild(bar);
     }
+    if (auth.until) authBlock.appendChild(el('div', 'auth-until', '至 ' + auth.until));
+    body.appendChild(authBlock);
+
+    const recent = el('div', 'pcard-recent');
+    recent.appendChild(el('span', 'k', '最近活动'));
+    const rv = el('span', 'v', p.last_activity_text || '—');
+    if (p.last_activity_text) rv.title = p.last_activity_text;
+    recent.appendChild(rv);
+    body.appendChild(recent);
+
+    const notes = el('p', 'pcard-notes ellipsis', p.notes || '—');
+    notes.title = p.notes || '没有备注';
+    body.appendChild(notes);
     article.appendChild(body);
 
     const foot = el('div', 'pcard-f');
@@ -2350,23 +2387,12 @@ async function bootProjects() {
     return article;
   }
 
-  // authLine 是卡片上"授权"那一格。四种结局分开说，**没有第五种**：
-  // 没有授权信息就不写"剩 0 天"（那是一句"今天到期"的断言，而事实是不知道）；
-  // 坏的 scope_json 说"读不动"，而不是把它当成"没有授权"。
-  function authLine(p) {
-    if (p.scope_warning) return '授权数据无法解析';
-    if (p.authorized_until === null || p.authorized_until === undefined) return '未登记授权截止日';
-    if (p.days_left < 0) return '已过期（' + p.authorized_until + '）';
-    return '剩 ' + p.days_left + ' 天（至 ' + p.authorized_until + '）';
-  }
-
   function renderList(items) {
     clear(box);
     // 左栏那个计数与这一页是同一份数据：新建之后两边必须一起变，否则会出现"卡片 2 张、
     // 左栏写 1"这种看起来像没保存成功的界面。
     setCount('projects', items.length);
     if (items.length === 0) {
-      // 空态必须说清"没有"以及下一步能做什么。它不是空白，也不是一句"暂无数据"。
       const empty = el('div', 'empty-state');
       empty.appendChild(el('div', 'empty-glyph', '▣'));
       empty.appendChild(el('h2', '', '还没有项目'));
@@ -2377,76 +2403,60 @@ async function bootProjects() {
     for (const p of items) box.appendChild(card(p));
   }
 
-  function renderSummary(items) {
-    const side = $('project-summary');
-    if (!side) return;
-    clear(side);
-    if (items.length === 0) {
-      side.appendChild(el('div', 'notice is-quiet', '库里一个项目都没有。上面新建一个，或检查这个数据目录是不是被外部改过。'));
-      return;
-    }
+  // 第一行汇总带：项目 / 批次 / 请求 / 发现，四个数只在这里出现一次。
+  function renderSummaryBand(items) {
     let runs = 0, reqs = 0, finds = 0;
     for (const p of items) {
-      runs += p.run_count;
-      reqs += p.request_count;
-      finds += p.finding_count;
+      runs += p.run_count || 0;
+      reqs += p.request_count || 0;
+      finds += p.finding_count || 0;
     }
-    side.appendChild(kvGrid([
-      ['项目', items.length],
-      ['批次', runs],
-      ['请求', reqs],
-      ['发现', finds]
-    ]));
+    setText('sum-projects', items.length);
+    setText('sum-runs', runs);
+    setText('sum-requests', reqs);
+    setText('sum-findings', finds);
   }
 
-  // renderLibrary 是主区底部的"项目清单"真行：项目名 / 批次 / 请求 / 发现 / 授权 / 最近活动。
-  // 它不是装饰性的填充——每一格都来自 GET /api/projects 的同一项；卡片太短时，这一页
-  // 靠这张真实清单接到视口底部，而不是留一片黑。
-  function renderLibrary(items) {
-    const box = $('lib-table');
-    if (!box) return;
-    clear(box);
-    setText('lib-count', items.length + ' 个项目');
+  // 右栏"近期动态"：每个项目一行（项目名 + 请求数 + 最后活动时间）。全部来自
+  // /api/projects 的 name / request_count / last_activity_text，不另外编数据。
+  function renderActivity(items) {
+    const act = $('recent-activity');
+    if (!act) return;
+    clear(act);
     if (items.length === 0) {
-      box.appendChild(el('div', 'notice is-quiet',
-        '库里一个项目都没有：上面新建一个之后，这张清单才会有一行。'));
+      act.appendChild(el('div', 'notice is-quiet', '还没有项目。'));
       return;
     }
-    const table = el('table', 'grid');
-    const thead = el('thead');
-    const htr = el('tr');
-    for (const h of ['项目', '批次', '请求', '发现', '授权截止', '最近活动', '操作']) {
-      htr.appendChild(el('th', '', h));
+    const sorted = items.slice().sort((a, b) =>
+      String(b.last_activity_text || '').localeCompare(String(a.last_activity_text || '')));
+    for (const p of sorted) {
+      const task = el('div', 'task');
+      const r1 = el('div', 'r1');
+      r1.appendChild(el('span', 'led ok'));
+      const nm = el('span', 'nm', p.name);
+      nm.title = p.name;
+      r1.appendChild(nm);
+      r1.appendChild(el('span', 'req', p.request_count + ' 请求'));
+      task.appendChild(r1);
+      const sub = el('div', 'sub', p.last_activity_text || '—');
+      sub.title = p.last_activity_text || '没有活动记录';
+      task.appendChild(sub);
+      act.appendChild(task);
     }
-    thead.appendChild(htr);
-    table.appendChild(thead);
-    const tbody = el('tbody');
-    for (const p of items) {
-      const tr = el('tr');
-      const name = el('td', 'mono-cell', p.name);
-      name.title = '#' + p.id + ' · ' + p.name;
-      tr.appendChild(name);
-      tr.appendChild(el('td', 'num', p.run_count));
-      tr.appendChild(el('td', 'num', p.request_count));
-      tr.appendChild(el('td', 'num', p.finding_count));
-      const auth = p.authorized_until
-        ? p.authorized_until + (p.days_left === null || p.days_left === undefined ? '' : ' · ' + p.days_left + ' 天')
-        : '未登记';
-      const authCell = el('td', 'mono-cell nowrap', auth);
-      if (!p.authorized_until) {
-        authCell.title = 'scope_json 里没有 authorized_until：未登记，不是剩 0 天';
-      }
-      tr.appendChild(authCell);
-      tr.appendChild(el('td', 'mono-cell nowrap', p.last_activity_text || '—'));
-      const act = el('td');
-      const enter = el('a', 'btn-link', '进入');
-      enter.href = '/p/' + p.id + '/overview';
-      act.appendChild(enter);
-      tr.appendChild(act);
-      tbody.appendChild(tr);
+  }
+
+  // 右栏底部两行：运行时压缩为 schema / 表数 / 构建 + 数据目录。
+  function renderRuntime(meta) {
+    const note = $('runtime-note');
+    if (!note) return;
+    if (!meta || meta.error) {
+      note.textContent = '运行时读不到';
+      return;
     }
-    table.appendChild(tbody);
-    box.appendChild(table);
+    const tables = metaTables(meta);
+    const schema = meta.schema_version ? 'v' + meta.schema_version : '—';
+    note.textContent = 'schema ' + schema + ' · 表 ' + (tables ? Object.keys(tables).length : '—')
+      + ' · 构建 ' + (meta.version || '—') + '\n数据目录 ' + (meta.data_dir || '—');
   }
 
   async function load() {
@@ -2468,12 +2478,11 @@ async function bootProjects() {
       return;
     }
     renderList(data.items);
-    renderSummary(data.items);
-    renderLibrary(data.items);
-    setText('projects-count', data.items.length + ' 个项目');
+    renderSummaryBand(data.items);
+    renderActivity(data.items);
     setStatus(status, data.items.length === 0
       ? '库里一个项目都没有。'
-      : '共 ' + data.items.length + ' 个项目；点「进入」打开一个项目的概览。', false);
+      : '点「进入」打开项目概览；最近活动见右栏。', false);
   }
 
   if (form) {
@@ -2507,7 +2516,7 @@ async function bootProjects() {
   }
 
   await load();
-  fillRuntime($('project-meta'), await loadMeta());
+  renderRuntime(await loadMeta());
 }
 
 // ---------------------------------------------------------------- 页面：插件管理
