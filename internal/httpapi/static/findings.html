@@ -15,13 +15,8 @@
 <h1 class="sr-only">漏洞发现</h1>
 
 <section>
-  <div class="sec-h"><span class="n">漏洞发现 · FINDINGS</span><span class="l"></span><span class="r" id="find-meta">—</span></div>
-  <div class="notice is-quiet">
-    <strong>为什么这里没有「确认 / 忽略」按钮：</strong>结论的状态机（待验证 → 疑似 → 已确认 → 误报）
-    需要写 <code>finding_event</code> 表，而这张表<b>目前没有任何写入者</b>——M1 没有人工判定入口，
-    也没有 AI 判定入口。做一个按下去什么都不写的按钮，比没有按钮更糟：它会让报告里出现一个
-    "已确认"的状态，而库里没有任何一行能解释它是谁在什么时候确认的。
-  </div>
+  <div class="sec-h"><span class="n">漏洞发现</span><span class="l"></span><span class="r" id="find-meta">—</span></div>
+  <p class="foot-note" title="finding_event 表没有写入者：结论的状态机（待验证 / 疑似 / 已确认 / 误报）在本 build 不可写，所以不提供确认 / 忽略按钮。">判定不可写：finding_event 没有任何写入者。</p>
   <div class="toolbar">
     <label for="filter-severity">严重度</label>
     <select class="input" id="filter-severity">
@@ -40,7 +35,7 @@
     <span class="spacer"></span>
     <button class="btn" id="reload" type="button">刷新</button>
   </div>
-  <p class="msg-note">「来源」= 分析器 · 置信度（0–100）。「规则出处」= 命中规则名与位置；规则本身写在 Go 代码里（internal/analyzer），还没有 YAML 规则库。</p>
+  <p class="msg-note">「来源」= 分析器 · 置信度（0–100）；「规则出处」= 命中规则名与位置。</p>
 </section>
 
 <div class="tablewrap fill">
@@ -55,19 +50,16 @@
 </main>
 <aside class="side" aria-label="上下文面板">
   <div class="panel corner">
-    <div class="h">严重度分布<span class="r">SEVERITY</span></div>
+    <div class="h">严重度分布</div>
     <div class="c" id="sev-stats"><div class="msg-note">加载中…</div></div>
   </div>
   <div class="panel corner">
-    <div class="h">分析器<span class="r">ANALYZER</span></div>
+    <div class="h">分析器</div>
     <div class="c" id="ana-stats"><div class="msg-note">加载中…</div></div>
   </div>
   <div class="panel corner">
-    <div class="h">判定状态<span class="r">READ-ONLY</span></div>
-    <div class="c">
-      <p class="msg-note"><code>finding_event</code> 表没有任何写入者，所以每一条结论在本 build 里都是「疑似」。这一页不提供确认 / 忽略按钮；判定列也不出现在表头——一列恒定的值占着位置，只会让人以为它能变。</p>
-      <p class="msg-note">判定状态等有写路径时再回来：那时它会是一条可以被解释的行，而不是一个按下去什么都不发生的按钮。</p>
-    </div>
+    <div class="h">库表</div>
+    <div class="c" id="find-side-meta"><div class="msg-note">加载中…</div></div>
   </div>
 </aside>
 </div>

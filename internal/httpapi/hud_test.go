@@ -7,18 +7,16 @@ import (
 	"testing"
 )
 
-// 本文件把 V9 紫色 HUD 的**设计基准**变成机械守卫。
+// 本文件把 Tactical HUD（09）的**设计基准**变成机械守卫，左栏图标语义取自 04。
 //
-// 为什么这些要写进测试而不是只写在交付报告里：界面这一层没有浏览器可跑（零构建、无 npm），
-// 能机械检查的只有源码形状；而"配色被改回浅色""外链字体悄悄加回来""状态栏高度被改掉"
-// 这类回退恰好都是源码形状。设计基准是 mockups/design-reference.html：
-//   - 深紫黑底 #070610 / 面板 #0f0b1c / 分割线 #221a3a · #332a55
-//   - 主色紫 #b98cff / 辅色青 #40e0ff / 危险粉红 #ff4d7d
+// 设计基准是 mockups/styles/09-tactical-hud.html：
+//   - 深蓝黑底 #0a0f16 / 面板 #0b1119 / 分割线 #17232f · #213341
+//   - 主色青 #4ec8dc / 强调琥珀 #e3a33f（双色语义；琥珀只给需要多看一眼的读数）
 //   - 系统字体栈必须含 "Microsoft YaHei" / "PingFang SC"
 //   - 46px 顶栏 / 1fr 主体 / 26px 状态栏；196px 左栏 / 1fr 中列 / 330px 右栏
 //   - 页面本身不滚动，滚动只发生在面板内部
-//   - 发光只给活的东西：led.run、.scan 扫描线；静态内容平涂
-//   - prefers-reduced-motion 停脉动与扫描线；焦点环必须可见
+//   - 发光只给活的东西：led.run、当前导航项；静态内容平涂
+//   - prefers-reduced-motion 停脉动；焦点环必须可见
 //   - 零外链
 //
 // 这些断言不假装是浏览器测试：真正渲染出来的观感仍要人看一眼（截图由用户拍）。
@@ -42,18 +40,18 @@ func hudPages(t *testing.T) map[string]string {
 func TestHUDTokensMatchTheDesignReference(t *testing.T) {
 	css := pageSources(t)["app.css"]
 	for _, want := range []string{
-		"--bg: #070610",
-		"--panel: #0f0b1c",
-		"--line: #221a3a",
-		"--line-2: #332a55",
-		"--amber: #b98cff",
-		"--teal: #40e0ff",
-		"--red: #ff4d7d",
+		"--bg: #0a0f16",
+		"--panel: #0b1119",
+		"--line: #17232f",
+		"--line-2: #213341",
+		"--amber: #e3a33f",
+		"--teal: #4ec8dc",
+		"--red: #e3a33f",
 		`"Microsoft YaHei"`,
 		`"PingFang SC"`,
 	} {
 		if !strings.Contains(css, want) {
-			t.Errorf("app.css is missing %q: the V9 tokens are the single source of the palette", want)
+			t.Errorf("app.css is missing %q: the Tactical HUD tokens are the single source of the palette", want)
 		}
 	}
 }
@@ -136,14 +134,14 @@ func TestHUDAccessibilityAndMotionRules(t *testing.T) {
 		t.Fatal("app.css has no prefers-reduced-motion block")
 	}
 	reduced := css[at:]
-	for _, want := range []string{".led.run", ".scan i"} {
+	for _, want := range []string{".led.run"} {
 		if !strings.Contains(reduced, want) {
-			t.Errorf("the reduced-motion block does not stop %q: pulsing/scanline must stop", want)
+			t.Errorf("the reduced-motion block does not stop %q: pulsing must stop", want)
 		}
 	}
-	// 扫描线与 LED 的动画在正常模式下必须真的存在（否则"停掉"是空话）。
-	if !strings.Contains(css, "animation: pulse") || !strings.Contains(css, "animation: sweep") {
-		t.Error("app.css has no pulse/sweep animation: the reduced-motion rule would be vacuous")
+	// LED 的动画在正常模式下必须真的存在（否则"停掉"是空话）。
+	if !strings.Contains(css, "animation: pulse") {
+		t.Error("app.css has no pulse animation: the reduced-motion rule would be vacuous")
 	}
 }
 
@@ -459,29 +457,29 @@ func TestHUDSmallLabelsUseBrighterInk(t *testing.T) {
 	}
 }
 
-// TestHUDOverviewBoundaryCardsAreCompressed 钉住 P2 的结构：三张卡并排 + 仪表/间距收紧。
+// TestHUDOverviewFillsTheLastSection 钉住新皮肤下概览页的收尾方式。
 //
-// 真正的“首屏可见”只能靠截图；这里钉住的是防止回退的结构：三张卡在一行（不是三段竖排），
-// 仪表缩到 180、时间线/矩阵/中列间距按这一轮的值收紧。
-func TestHUDOverviewBoundaryCardsAreCompressed(t *testing.T) {
+// 旧版用三张"这一页的边界"说明卡把首屏填满；这一版把说明压成一行 12px 灰注释，最后的
+// 扫描面矩阵接住剩余高度（page-fill）。仪表仍缩到 180，时间线/矩阵/中列间距不变。
+func TestHUDOverviewFillsTheLastSection(t *testing.T) {
 	src := pageSources(t)["overview.html"]
 	css := pageSources(t)["app.css"]
-	for _, want := range []string{`class="boundary"`, `width="180"`, `id="tl-meta"`} {
+	for _, want := range []string{`class="page-fill"`, `width="180"`, `id="tl-meta"`, `class="foot-note"`} {
 		if !strings.Contains(src, want) {
-			t.Errorf("overview.html is missing %q: the boundary cards must be visible on the first screen", want)
+			t.Errorf("overview.html is missing %q: the last section must carry the real matrix and a one-line note", want)
 		}
 	}
-	if strings.Count(src, `class="notice is-quiet"`) < 3 {
-		t.Error("overview.html no longer has three boundary cards")
+	if strings.Contains(src, `class="boundary"`) {
+		t.Error("overview.html brought back the three boundary cards: the explanation belongs in one line + title")
 	}
 	for _, want := range []string{
-		".boundary {",
-		"grid-template-columns: repeat(3, minmax(0, 1fr))",
+		".main > section.page-fill {",
+		".matrix {",
 		"min-height: 180px",
 		"gap: 12px",
 	} {
 		if !strings.Contains(css, want) {
-			t.Errorf("app.css is missing %q: the overview must stay compressed enough for the boundary cards", want)
+			t.Errorf("app.css is missing %q: the overview must stay compressed and the last section must fill", want)
 		}
 	}
 }

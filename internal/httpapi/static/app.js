@@ -11,7 +11,7 @@
 //   3. 时间与状态的**显示形态由服务端给**（*_text 字段）：状态 0 是 "—"，时间是本地时间。
 //      页面只负责把它放进格子里，不自己再算一遍。
 //
-// 视觉上（V9 紫色 HUD）：发光只给"活的东西"（当前导航项、运行中的任务、高危数字、扫描线），
+// 视觉上（Tactical HUD）：发光只给"活的东西"（当前导航项、运行中的 LED），
 // 静态内容一律平涂。页面本身不滚动，滚动只发生在面板内部。
 //
 // ---------------------------------------------------------------------------
@@ -32,21 +32,56 @@
 // scope 是这一版的承重字段：左栏按它分组，链接按它拼前缀（项目内页 = /p/{id} + path），
 // 而"渲染哪些项"由当前地址属于哪一层决定（见 renderRail）。
 //
-// label 一律四个汉字（架构决定）；glyph 是左栏的机括符号；count 指向左栏的分区计数。
+// label 一律四个汉字（架构决定）；icon 是 04 左栏图标的语义，按 09 重画成 1.5px 直角线稿。
 const GLOBAL_PAGES = [
-  { path: '/projects', label: '项目管理', glyph: '▣', count: 'projects', scope: 'global' },
-  { path: '/plugins', label: '插件管理', glyph: '⚙', count: 'plugins', scope: 'global' },
-  { path: '/models', label: '模型管理', glyph: '◈', count: 'models', scope: 'global' },
-  { path: '/kb', label: '知识中心', glyph: '◫', count: 'kb', scope: 'global' }
+  { path: '/projects', label: '项目管理', icon: 'projects', count: 'projects', scope: 'global' },
+  { path: '/plugins', label: '插件管理', icon: 'plugins', count: 'plugins', scope: 'global' },
+  { path: '/models', label: '模型管理', icon: 'models', count: 'models', scope: 'global' },
+  { path: '/kb', label: '知识中心', icon: 'kb', count: 'kb', scope: 'global' }
 ];
 const PROJECT_PAGES = [
-  { path: '/overview', label: '项目概览', glyph: '▤', scope: 'project' },
-  { path: '/scope', label: '目标范围', glyph: '⌖', scope: 'project' },
-  { path: '/recon', label: '资产侦察', glyph: '◇', count: 'hosts', scope: 'project' },
-  { path: '/requests', label: '请求记录', glyph: '⇄', count: 'requests', scope: 'project' },
-  { path: '/findings', label: '漏洞发现', glyph: '⚑', count: 'findings', scope: 'project' },
-  { path: '/report', label: '报告导出', glyph: '↧', scope: 'project' }
+  { path: '/overview', label: '项目概览', icon: 'overview', scope: 'project' },
+  { path: '/scope', label: '目标范围', icon: 'scope', scope: 'project' },
+  { path: '/recon', label: '资产侦察', icon: 'recon', count: 'hosts', scope: 'project' },
+  { path: '/requests', label: '请求记录', icon: 'requests', count: 'requests', scope: 'project' },
+  { path: '/findings', label: '漏洞发现', icon: 'findings', count: 'findings', scope: 'project' },
+  { path: '/report', label: '报告导出', icon: 'report', scope: 'project' }
 ];
+
+// ICONS 是左栏十个图标的 path 数据：16×16 视口、fill:none、1.5px 描边、方头方角。
+// 图形语义照 04（四宫格 / 滑杆 / 层叠 / 书页 / 圆弧 / 准星 / 靶环 / 列表 / 盾牌 / 下载），
+// 但 04 的圆润填充风换成 09 的直线语言；颜色由 CSS 控制（青，选中琥珀）。
+const ICONS = {
+  projects: ['M2.5 2.5h4.6v4.6H2.5z', 'M8.9 2.5h4.6v4.6H8.9z', 'M2.5 8.9h4.6v4.6H2.5z', 'M8.9 8.9h4.6v4.6H8.9z'],
+  plugins: ['M2.5 5.1h11', 'M2.5 10.9h11', 'M5.9 3.8h2.2v2.6H5.9z', 'M8.4 9.6h2.2v2.6H8.4z'],
+  models: ['M8 2.3 13.5 5 8 7.7 2.5 5z', 'M2.8 8 8 10.6 13.2 8', 'M2.8 11 8 13.6 13.2 11'],
+  kb: ['M2.5 3.3h4.1L8 4.5v8.3l-1.4-1.2H2.5z', 'M13.5 3.3H9.4L8 4.5v8.3l1.4-1.2h4.1z'],
+  overview: ['M2.6 12.4a5.4 5.4 0 0 1 10.8 0', 'M8 11.4 10.6 8.3', 'M7.3 10.7h1.4v1.4H7.3z'],
+  scope: ['M8 2.8a5.2 5.2 0 1 0 0 10.4A5.2 5.2 0 0 0 8 2.8z', 'M7.2 7.2h1.6v1.6H7.2z', 'M8 1.4v1.6', 'M8 13v1.6', 'M1.4 8h1.6', 'M13 8h1.6'],
+  recon: ['M8 2.6a5.4 5.4 0 1 0 0 10.8A5.4 5.4 0 0 0 8 2.6z', 'M8 5.7a2.3 2.3 0 1 0 0 4.6 2.3 2.3 0 0 0 0-4.6z', 'M8 8l3.6-3.6'],
+  requests: ['M2.5 4.5h11', 'M2.5 8h11', 'M2.5 11.5h6.4'],
+  findings: ['M8 2.2 13 4.2v4.2c0 3-2 5.2-5 6.2-3-1-5-3.2-5-6.2V4.2z', 'M8 5.8v2.6', 'M7.4 10.1h1.2v1.2H7.4z'],
+  report: ['M8 2.5v6.9', 'M5.2 6.6 8 9.4l2.8-2.8', 'M2.5 12.6h11']
+};
+
+function railIcon(name) {
+  const wrap = el('span', 'ic');
+  const s = svg('svg', {
+    viewBox: '0 0 16 16',
+    width: '16',
+    height: '16',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.5',
+    'stroke-linecap': 'butt',
+    'stroke-linejoin': 'miter',
+    'aria-hidden': 'true',
+    focusable: 'false'
+  });
+  for (const d of (ICONS[name] || [])) s.appendChild(svg('path', { d: d }));
+  wrap.appendChild(s);
+  return wrap;
+}
 
 // ---------------------------------------------------------------- 项目上下文
 // 当前项目**只从地址里读**（/p/7/requests → 7），不从查询串、也不从某个下拉框的选中值读。
@@ -228,6 +263,23 @@ function kvGrid(pairs) {
   return kv;
 }
 
+// runtimePairs / fillRuntime：右栏"运行时"面板的同一组真值（schema / 表数 / 构建 / 数据目录）。
+function runtimePairs(meta) {
+  const tables = metaTables(meta);
+  return [
+    ['schema', meta && meta.schema_version ? 'v' + meta.schema_version : '—'],
+    ['表数', tables ? Object.keys(tables).length : '—'],
+    ['构建', meta && meta.version ? meta.version : '—'],
+    ['数据目录', meta && meta.data_dir ? meta.data_dir : '—']
+  ];
+}
+
+function fillRuntime(box, meta, extra) {
+  if (!box) return;
+  clear(box);
+  box.appendChild(kvGrid((extra || []).concat(runtimePairs(meta))));
+}
+
 // telItem 是拓扑图底部那一行"节点 5 / 边 4"里的一项。
 function telItem(label, value) {
   const span = el('span', '', label + ' ');
@@ -400,8 +452,8 @@ function applyNavCounts(nav) {
       setCount('projects', '—', '项目清单加载失败：' + (nav.projects.error || '响应形状不对'));
     }
     // 模型与知识库在本版本没有数据表：计数写 "—"（不是 0，0 会读成"有表但是空的"）。
-    setCount('models', '—', '本版本没有模型配置表：这一格不是 0 个模型');
-    setCount('kb', '—', '本版本没有知识库表：这一格不是 0 条条目');
+    setCount('models', '—', '没有模型配置表');
+    setCount('kb', '—', '没有知识库表');
     fillRailFoot(nav);
     return;
   }
@@ -470,12 +522,12 @@ function fillRailFoot(nav) {
     ? nav.analyzers.items.length : null;
   const mt = meta && Array.isArray(meta.mcp_tools) ? meta.mcp_tools.length : null;
   const mtTotal = meta && typeof meta.mcp_tool_total === 'number' ? meta.mcp_tool_total : mt;
-  const anText = an === null ? '— 分析器' : an + ' / ' + an + ' 分析器';
-  const mtText = mt === null ? '— MCP' : mt + ' / ' + mtTotal + ' MCP';
+  const anText = an === null ? '— 分析器' : an + '/' + an + ' 分析器';
+  const mtText = mt === null ? '— MCP' : mt + '/' + mtTotal + ' MCP';
   const missing = meta && Array.isArray(meta.mcp_tools_missing) && meta.mcp_tools_missing.length
-    ? '；未实现：' + meta.mcp_tools_missing.join('、') : '';
+    ? '，未实现 ' + meta.mcp_tools_missing.join('、') : '';
   setFootValue('rf-tools', anText + ' · ' + mtText,
-    '已注册的分析器数 / MCP 工具数（分母是 spec §9 的工具总数' + missing + '）。外部工具适配器本版本未接入，不冒充设计稿的 4/6', an === null || mt === null);
+    '已注册的分析器 / MCP 工具数（共 ' + mtTotal + ' 个工具' + missing + '）', an === null || mt === null);
 
   const dataNode = $('rf-data');
   if (dataNode) {
@@ -526,7 +578,7 @@ function appendMetaRow(box, name, count, exists) {
   row.appendChild(el('span', 'nm', name));
   row.appendChild(el('span', 'vv', (count === null ? 0 : count) + ' 行'));
   const st = el('span', 'st ' + (exists ? 'ok' : 'warn'), exists ? '已建' : '未建');
-  if (!exists) st.title = 'schema v2 没有这张表：0 行是表不存在，不是表存在但没有记录';
+  if (!exists) st.title = 'schema 没有这张表（未建）';
   row.appendChild(st);
   box.appendChild(row);
 }
@@ -550,8 +602,7 @@ function fillMcpTools(box, countNode, meta) {
     box.appendChild(row);
   }
   if (countNode) countNode.textContent = tools.length + ' / ' + tools.length;
-  box.appendChild(el('p', 'msg-note',
-    '来自 GET /api/meta 的 mcp_tools（internal/capability 的唯一一份清单）。这五个工具就是 AI 接进来的方式，不是这一页的配置项。'));
+  box.appendChild(el('p', 'msg-note', '来自 /api/meta 的 mcp_tools。'));
 }
 
 function setLed(id, cls) {
@@ -575,6 +626,12 @@ function renderTop() {
   clear(top);
 
   const brand = el('div', 'brand');
+  const brandLed = el('span', 'led');
+  brandLed.setAttribute('aria-hidden', 'true');
+  brand.appendChild(brandLed);
+  const mark = el('span', 'mark', 'VH');
+  mark.setAttribute('aria-hidden', 'true');
+  brand.appendChild(mark);
   brand.appendChild(el('b', '', 'Vuln-Harvest'));
   brand.appendChild(el('i', '', '0.1.0-m1'));
   top.appendChild(brand);
@@ -673,18 +730,13 @@ function appendRailFoot(rail) {
     foot.appendChild(row);
   }
 
-  const tools = el('div', 'rf-row');
+  const tools = el('div', 'rf-row is-wide');
   tools.appendChild(el('span', 'k', '工具就绪'));
   const tv = el('span', 'v', '—');
   tv.id = 'rf-tools';
   tv.title = '加载中…';
   tools.appendChild(tv);
   foot.appendChild(tools);
-  // 设计稿里的 4/6 是外部工具适配器（httpx/nuclei/...），不是分析器。本 build 一个外部
-  // 适配器都没有接入，所以这里写 0/0 并注明设计稿的 4/6 未接入——不把设计稿的数字抄成事实。
-  const ext = el('div', 'rf-note', '外部适配器 0 / 0（设计稿 4/6 未接入）');
-  ext.title = '设计稿的 4/6 是外部工具适配器；本 build 没有接入任何外部适配器，不能把它当成就绪数';
-  foot.appendChild(ext);
 
   const schema = el('div', 'rf-row');
   schema.appendChild(el('span', 'k', 'schema'));
@@ -712,7 +764,7 @@ function railLink(page) {
   const current = here() === pageHref(page, false);
   const a = el('a');
   a.href = pageHref(page, true);
-  a.appendChild(el('span', 'g', page.glyph));
+  a.appendChild(railIcon(page.icon));
   a.appendChild(el('span', 't', page.label));
   if (page.count) {
     const k = el('span', 'k' + (page.count === 'findings' ? ' hot' : '') + (page.count === 'models' || page.count === 'kb' ? ' none' : ''), '—');
@@ -738,7 +790,7 @@ function renderStatusBar() {
   tasks.appendChild(document.createTextNode('任务 '));
   const tasksV = el('b', '', '0');
   tasksV.id = 'sb-tasks';
-  tasksV.title = '本版本没有任务队列：0 表示没有运行中的后台任务，不是"任务表为空"';
+  tasksV.title = '没有运行中的后台任务';
   tasks.appendChild(tasksV);
   bar.appendChild(tasks);
 
@@ -752,17 +804,13 @@ function renderStatusBar() {
   tools.appendChild(toolsV);
   bar.appendChild(tools);
 
-  const scan = el('span', 'scan');
-  scan.appendChild(el('i'));
-  bar.appendChild(scan);
-
   bar.appendChild(el('span', 'sp'));
 
   const db = el('span', 'i');
   db.appendChild(document.createTextNode('库 '));
   const dbV = el('b', '', '—');
   dbV.id = 'sb-db';
-  dbV.title = '本版本没有库大小 API：这一格不推测';
+  dbV.title = '没有库大小 API';
   db.appendChild(dbV);
   bar.appendChild(db);
 
@@ -1364,7 +1412,7 @@ function renderOverviewSide(analyzers, findings, findTotal, scope) {
       ext.appendChild(el('span', 'vv', '—'));
       ext.appendChild(el('span', 'st warn', '未接入'));
       readyList.appendChild(ext);
-      readyList.appendChild(el('p', 'msg-note', '外部工具适配器未接入：未接入不等于"没有发现"，界面上不列出它们的条目。'));
+      readyList.appendChild(el('p', 'msg-note', '外部适配器 0 个。'));
       if (readyCount) readyCount.textContent = analyzers.length + ' / ' + analyzers.length;
     }
   }
@@ -1387,7 +1435,6 @@ function renderOverviewSide(analyzers, findings, findTotal, scope) {
       task.appendChild(r1);
       task.appendChild(el('div', 'sub', b.requests + ' 条请求 · 批次 #' + b.run_id));
       runBox.appendChild(task);
-      runBox.appendChild(el('p', 'msg-note', '本版本没有独立任务队列：这一行是批次状态，不是后台任务。'));
     }
   }
 
@@ -1400,7 +1447,7 @@ function renderOverviewSide(analyzers, findings, findTotal, scope) {
       recent.appendChild(el('div', 'notice is-error', '发现列表加载失败'));
       if (recentCount) recentCount.textContent = '—';
     } else if (findings.length === 0) {
-      recent.appendChild(el('div', 'notice is-quiet', '这个批次里还没有结论：在「请求记录」页选一条请求、选一个分析器，点「分析」。'));
+      recent.appendChild(el('div', 'notice is-quiet', '这个批次里还没有结论。'));
       if (recentCount) recentCount.textContent = '0';
     } else {
       for (const f of findings.slice(0, 5)) {
@@ -1412,7 +1459,10 @@ function renderOverviewSide(analyzers, findings, findTotal, scope) {
         r1.appendChild(pct);
         task.appendChild(r1);
         const pos = positionOf(f.detail);
-        task.appendChild(el('div', 'sub', f.host_key + f.path + (pos ? ' · ' + pos : '')));
+        const subText = f.host_key + f.path + (pos ? ' · ' + pos : '');
+        const sub = el('div', 'sub', subText);
+        sub.title = subText;
+        task.appendChild(sub);
         recent.appendChild(task);
       }
       if (recentCount) recentCount.textContent = findTotal === null ? findings.length : findTotal;
@@ -1455,7 +1505,7 @@ function renderScopePage(data) {
     if (auth) {
       state.appendChild(document.createTextNode(' 顶部「授权剩 N 天」就是这一格：' + auth.until + ' · ' + auth.days_left + ' 天'));
     } else {
-      state.appendChild(document.createTextNode(' 没有这个键时顶部整块不渲染：不知道，就不写"剩余 0 天"。'));
+      state.appendChild(document.createTextNode(' 未登记时顶部不显示授权天数。'));
     }
   }
 
@@ -1465,7 +1515,7 @@ function renderScopePage(data) {
   if (side) {
     clear(side);
     if (!auth) {
-      side.appendChild(el('div', 'notice is-quiet', 'scope_json 里没有 authorized_until：顶部不显示授权天数。不知道，就不写"剩余 0 天"。'));
+      side.appendChild(el('div', 'notice is-quiet', '未登记 authorized_until：顶部不显示授权天数。'));
     } else {
       side.appendChild(kvGrid([
         ['until', auth.until],
@@ -1494,7 +1544,7 @@ function renderScopePage(data) {
     box.appendChild(el('div', 'notice is-quiet', 'scope_json 还是空的（{}）：这一页没有条目可列。不是列表为空，而是还没有任何代码写过这个字段。'));
     return;
   }
-  const note = el('p', 'msg-note', '条目来自 project.scope_json 原样解析；本 build 只解释 authorized_until 一个键，其余键原样列出、不做语义判断。');
+  const note = el('p', 'msg-note', '条目来自 project.scope_json；其余键原样列出。');
   box.appendChild(note);
   for (const key of Object.keys(parsed)) {
     const value = parsed[key];
@@ -1807,8 +1857,7 @@ async function bootRequests() {
     selectTab(current ? current.getAttribute('data-tab') : 'raw');
     const foot = $('detail-foot');
     if (foot) {
-      foot.textContent = '证据来自库里的 request 行（raw_ref=' + req.raw_ref
-        + '：本 build 不归档外部原始报文，所以这一格是常量，不是一条能翻到原文的路径）。';
+      foot.textContent = 'request #' + req.id + ' · raw_ref=' + req.raw_ref + '（本 build 不归档原始报文）';
     }
   }
 
@@ -2147,6 +2196,7 @@ async function bootFindings() {
   $('reload').addEventListener('click', load);
 
   await load();
+  fillRuntime($('find-side-meta'), await loadMeta());
 }
 
 function renderFindingsSide(items, data) {
@@ -2320,9 +2370,7 @@ async function bootProjects() {
       const empty = el('div', 'empty-state');
       empty.appendChild(el('div', 'empty-glyph', '▣'));
       empty.appendChild(el('h2', '', '还没有项目'));
-      empty.appendChild(el('p', '',
-        '新建一个项目开始：每个项目有自己的批次、请求、发现与授权截止日，彼此隔离。'
-        + '导入的数据进当前项目，查看别的项目不会出现在这里。'));
+      empty.appendChild(el('p', '', '新建一个项目开始：批次、请求、发现与授权彼此隔离。'));
       box.appendChild(empty);
       return;
     }
@@ -2349,8 +2397,6 @@ async function bootProjects() {
       ['请求', reqs],
       ['发现', finds]
     ]));
-    side.appendChild(el('p', 'msg-note',
-      '这些是库里真实的行。计数按项目分开算：卡片上的数字就是那个项目的，不是整库的。'));
   }
 
   // renderLibrary 是主区底部的"项目清单"真行：项目名 / 批次 / 请求 / 发现 / 授权 / 最近活动。
@@ -2401,8 +2447,6 @@ async function bootProjects() {
     }
     table.appendChild(tbody);
     box.appendChild(table);
-    box.appendChild(el('p', 'msg-note',
-      '这些行来自 GET /api/projects；计数是每个项目自己的批次 / 请求 / 发现，不是整库的数字。'));
   }
 
   async function load() {
@@ -2463,6 +2507,7 @@ async function bootProjects() {
   }
 
   await load();
+  fillRuntime($('project-meta'), await loadMeta());
 }
 
 // ---------------------------------------------------------------- 页面：插件管理
@@ -2492,15 +2537,12 @@ async function bootPlugins() {
     const ext = $('adapter-list');
     if (ext) {
       clear(ext);
-      ext.appendChild(el('div', 'notice is-quiet',
-        '外部工具适配器：0 个已接入。没有 YAML 解析、没有 upstream 表、没有工具探测——所以这里没有条目，而不是"有一条空记录"。'));
       const row = el('div', 'tool');
       row.appendChild(el('span', 'led warn'));
       row.appendChild(el('span', 'nm', '外部工具'));
-      row.appendChild(el('span', 'vv', '—'));
+      row.appendChild(el('span', 'vv', '0 个'));
       row.appendChild(el('span', 'st warn', '未接入'));
       ext.appendChild(row);
-      ext.appendChild(el('p', 'msg-note', '缺工具时界面写"未检查"，绝不写"没有发现"：这两件事不是一回事。'));
     }
     const stats = $('plugin-stats');
     if (stats) {
@@ -2533,14 +2575,13 @@ async function bootPlugins() {
       appendMetaRow(pbox, 'finding', metaCount(meta, 'finding'), metaCount(meta, 'finding') !== null);
       appendMetaRow(pbox, 'request', metaCount(meta, 'request'), metaCount(meta, 'request') !== null);
       appendMetaRow(pbox, 'finding_event', metaCount(meta, 'finding_event'), metaCount(meta, 'finding_event') !== null);
-      pbox.appendChild(el('div', 'sub-h', 'spec §8 的适配器表'));
+      pbox.appendChild(el('div', 'sub-h', '上游'));
       appendMetaRow(pbox, 'upstream', metaCount(meta, 'upstream'), metaCount(meta, 'upstream') !== null);
       const schema = meta.schema_version ? 'v' + meta.schema_version : '—';
-      pbox.appendChild(el('p', 'msg-note',
-        'finding 的行就是分析器真正落下的结论；upstream 不在 schema v2 里，所以没有适配器就绪表。schema ' + schema + '。'));
       setText('plugin-schema', schema);
     }
   }
+  fillRuntime($('plugin-meta'), meta);
 }
 
 // ---------------------------------------------------------------- 页面：模型管理（诚实空态 + 真数据）
@@ -2565,8 +2606,6 @@ async function bootModels() {
     appendMetaRow(box, name, metaCount(meta, name), metaCount(meta, name) !== null);
   }
   const schema = meta.schema_version ? 'v' + meta.schema_version : '—';
-  box.appendChild(el('p', 'msg-note',
-    '行数来自 /api/meta 的 tables（sqlite_master + COUNT(*)）。model_config / model_audit 不在 schema v2 里：0 行是表不存在，不是表存在但没有记录。'));
   box.appendChild(kvGrid([['schema', schema], ['真实表数', Object.keys(tables).length]]));
   setText('model-schema', schema);
 
@@ -2576,7 +2615,6 @@ async function bootModels() {
     for (const name of ['model_config', 'model_audit']) {
       appendMetaRow(side, name, metaCount(meta, name), metaCount(meta, name) !== null);
     }
-    side.appendChild(el('p', 'msg-note', '表不在 schema v2：未建，不是空表。'));
   }
 }
 
@@ -2616,8 +2654,6 @@ async function bootKb() {
         }
       }
       setText('kb-evidence-count', found + ' 张表 · ' + queryTools.length + ' 个查询工具');
-      ev.appendChild(el('p', 'msg-note',
-        '这些是 schema v2 里真实存在、能被 query.assets / query.findings 读到的表；知识库的四张 kb_* 表不在这里。'));
     }
   }
 
@@ -2634,14 +2670,13 @@ async function bootKb() {
     if (name.indexOf('kb_') === 0) continue;
     appendMetaRow(box, name, tables[name], true);
   }
-  box.appendChild(el('div', 'sub-h', 'spec §8 的四张表'));
+  box.appendChild(el('div', 'sub-h', '四张缺失的表'));
   for (const name of ['kb_fingerprint', 'kb_rule', 'kb_template', 'kb_wordlist']) {
     appendMetaRow(box, name, metaCount(meta, name), metaCount(meta, name) !== null);
   }
   const schema = meta.schema_version ? 'v' + meta.schema_version : '—';
-  box.appendChild(el('p', 'msg-note',
-    'schema ' + schema + '：真实表在上面，四张 kb_* 表未建（0 / 4），不是「有表但没条目」。'));
   setText('kb-schema', schema);
+  fillRuntime($('kb-side-meta'), meta);
 }
 
 // ---------------------------------------------------------------- 页面：为什么文本框不是逐字节保真
@@ -2684,8 +2719,7 @@ async function bootNotFound() {
   ]));
   box.appendChild(el('p', 'msg-note',
     '数据目录：' + (meta && meta.data_dir ? meta.data_dir : '—')));
-  box.appendChild(el('p', 'msg-note',
-    '这些计数来自 /api/projects，schema 与构建版本来自 /api/meta；它们与左栏底部是同一份数据。'));
+  fillRuntime($('nf-side'), meta);
 }
 
 // ---------------------------------------------------------------- 启动

@@ -18,8 +18,8 @@ import (
 //   - 全站不许出现 innerHTML：页面上每一个值都可能来自被扫目标。
 //   - app.js 里每一个 fetch **调用点**都必须在 try/catch 里，并且先看 res.ok。
 //   - 导航里的每一条路径都必须有一张页面文件（URL 与文件两处清单不许漂），且两层不许混。
-//   - 五张"还没有功能"的页面必须把三件事写全：将来放什么 / 现在为什么是空的 / 缺什么才能有；
-//     并且不许出现"敬请期待"这类话。
+//   - 五张"还没有功能"的页面必须用一行 12px 灰注释说清缺什么，且页面上不再出现
+//     "边界 / 诚实 / SPEC § / NOT IMPLEMENTED"这类解释性脚手架；并且不许出现"敬请期待"这类话。
 //
 // 这些都不假装是浏览器测试：真正渲染出来的行为仍要人打开页面看一次（截图见交付报告）。
 
@@ -373,32 +373,50 @@ func TestProjectPageLinksCarryTheProjectPrefix(t *testing.T) {
 	}
 }
 
-// honestPages 是这一轮**没有实现功能**的页：它们必须把三件事说全，而不是留一句占位。
+// honestPages 是这一轮**没有实现功能**的页：它们用一行 12px 灰注释 + title 说清"缺什么"，
+// 不再铺三张说明卡，也不出现"边界 / 诚实"这类词。
 //
 // projects.html 从这份名单里**移出**了：它现在是真功能（卡片 + 新建表单 + 进入），不是一张
 // 说明"将来放什么"的占位页。它的内容要求（空态、卡片字段、新建表单）由
 // project_layer_test.go 里的用例钉。
-var honestPages = []string{"plugins.html", "models.html", "kb.html", "overview.html", "scope.html"}
+var honestPages = map[string]string{
+	"plugins.html":  "外部适配器未实现",
+	"models.html":   "内置推理未实现",
+	"kb.html":       "知识库在 M2",
+	"overview.html": "多批次趋势与主动探测面未实现",
+	"scope.html":    "写入接口与范围模型未实现",
+}
 
-// TestHonestPagesAnswerThreeQuestions 钉住"诚实页"的内容要求。
-//
-// 三件事是同一句话的三个部分：这一页将来放什么、现在为什么是空的、缺什么才能有。少一段，
-// 页面就会读成"界面还没做完"（读者只能猜）或者"功能已经没了"（读者会以为数据丢了）。
-func TestHonestPagesAnswerThreeQuestions(t *testing.T) {
+// TestHonestPagesSayWhatIsMissingInline 钉住新皮肤下的空态表达：
+//   - 每页有一个 class="foot-note" 的单行注释（12px 灰）与一句具体的"缺什么"；
+//   - 长解释只能进 title，不能再占版面；
+//   - 页面上不再出现"这一页的边界 / 诚实 / SPEC § / NOT IMPLEMENTED"这类装饰性文案。
+func TestHonestPagesSayWhatIsMissingInline(t *testing.T) {
 	pages := pageSources(t)
-	for _, name := range honestPages {
+	for name, want := range honestPages {
 		src, ok := pages[name]
 		if !ok {
 			t.Fatalf("%s is not embedded: the honest-page list points at a file that does not exist", name)
 		}
-		for _, want := range []string{"这一页将来放什么", "现在为什么", "缺什么才能有"} {
-			if !strings.Contains(src, want) {
-				t.Errorf("%s does not answer %q", name, want)
-			}
+		if !strings.Contains(src, `class="foot-note"`) {
+			t.Errorf("%s has no one-line foot-note: the long explanation cards belong in a title, not the page", name)
+		}
+		if !strings.Contains(src, want) {
+			t.Errorf("%s does not say %q in its foot-note", name, want)
 		}
 		// 灰色假按钮：看得见、点不动、也不解释。
 		if strings.Contains(src, "<button") && strings.Contains(src, "disabled") {
 			t.Errorf("%s ships a disabled button: either it does something or it is not there", name)
+		}
+	}
+	for name, src := range pages {
+		if !strings.HasSuffix(name, ".html") {
+			continue
+		}
+		for _, banned := range []string{"这一页的边界", "诚实", "SPEC §", "NOT IMPLEMENTED", "这一页将来放什么", "现在为什么", "缺什么才能有"} {
+			if strings.Contains(src, banned) {
+				t.Errorf("%s still carries the old explanation scaffolding %q", name, banned)
+			}
 		}
 	}
 }

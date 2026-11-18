@@ -15,25 +15,25 @@
 <h1 class="sr-only">报告导出</h1>
 
 <section>
-  <div class="sec-h"><span class="n">报告导出 · REPORT</span><span class="l"></span><span class="r" id="report-range">—</span></div>
+  <div class="sec-h"><span class="n">报告导出</span><span class="l"></span><span class="r" id="report-range">—</span></div>
   <div class="toolbar">
     <a class="btn btn-primary" id="download" href="/api/report.md" download>下载 Markdown</a>
-    <span class="msg-note">下载的是同一批的 Markdown；预览是把它渲染出来的结果，两者读同一个 run。</span>
+    <span class="msg-note">预览与下载读同一个 run。</span>
     <span class="spacer"></span>
-    <span class="msg-note">sandbox="" · 报告正文不进本页 DOM</span>
+    <span class="msg-note">预览隔离在 sandbox iframe</span>
   </div>
   <p class="statusline" id="report-status">加载中…</p>
   <p class="msg-note" id="time-note"></p>
 </section>
 
 <div class="report-shell corner">
-  <div class="h">渲染预览<span class="r">SANDBOXED IFRAME</span></div>
+  <div class="h">渲染预览</div>
   <div class="b"><iframe class="report-frame" id="preview" sandbox="" title="报告预览"></iframe></div>
 </div>
 </main>
 <aside class="side" aria-label="上下文面板">
   <div class="panel corner">
-    <div class="h">报告范围<span class="r">SCOPE</span></div>
+    <div class="h">报告范围</div>
     <div class="c">
       <dl class="kv">
         <dt>batch</dt><dd id="report-run">—</dd>
@@ -44,15 +44,8 @@
     </div>
   </div>
   <div class="panel corner">
-    <div class="h">MCP 连接信息<span class="r">stdio</span></div>
+    <div class="h">MCP 连接<span class="r">stdio</span></div>
     <div class="c" id="mcp"><div class="msg-note">加载中…</div></div>
-  </div>
-  <div class="panel corner">
-    <div class="h">报告里有什么<span class="r">M1</span></div>
-    <div class="c">
-      <p class="msg-note">头部五项都是<b>算出来的</b>（请求数、主机数、发现数、时间范围、严重度分布），外加资产概览（主机 + 请求数）与发现清单（严重度 / 标题 / 结论 / 分析器 / 置信度 / 位置 / 详情）。</p>
-      <p class="msg-note">正文只有库里已有的记录，没有"已清理 / 无残留 / 风险评分"这类工具没有观测到的东西。证据章节与参数、知识库的覆盖情况还没有——前者缺原始报文归档，后者缺那些表本身。</p>
-    </div>
   </div>
 </aside>
 </div>

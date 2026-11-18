@@ -1,4 +1,4 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -28,28 +28,28 @@
       </svg>
       <div class="gauge-c">
         <div class="v" id="gauge-value">—</div>
-        <div class="l">FINDINGS</div>
+        <div class="l">发现</div>
         <div class="s" id="gauge-sub">加载中…</div>
       </div>
     </div>
     <div class="tiles">
       <div class="tile corner">
-        <div class="lb">请求 REQ</div>
+        <div class="lb">请求</div>
         <div class="n" id="tile-requests">—</div>
         <div class="sub" id="tile-requests-sub">加载中…</div>
       </div>
       <div class="tile corner">
-        <div class="lb">主机 HOST</div>
+        <div class="lb">主机</div>
         <div class="n" id="tile-hosts">—</div>
         <div class="sub" id="tile-hosts-sub">加载中…</div>
       </div>
       <div class="tile corner">
-        <div class="lb">发现 FINDINGS</div>
+        <div class="lb">发现</div>
         <div class="n" id="tile-findings">—</div>
         <div class="sub" id="tile-findings-sub">加载中…</div>
       </div>
       <div class="tile hot corner">
-        <div class="lb">高危 CRITICAL</div>
+        <div class="lb">高危</div>
         <div class="n" id="tile-critical">—</div>
         <div class="sub" id="tile-critical-sub">加载中…</div>
       </div>
@@ -67,38 +67,21 @@
 </section>
 
 <section>
-  <div class="sec-h"><span class="n">资产拓扑</span><span class="l"></span><span class="r">HOSTS · REQUESTS · FINDINGS</span></div>
+  <div class="sec-h"><span class="n">资产拓扑</span><span class="l"></span></div>
   <div class="net corner">
     <svg id="topo" viewBox="0 0 860 150" role="img" aria-label="项目到主机的拓扑关系"></svg>
     <div class="tel" id="topo-tel"></div>
   </div>
 </section>
 
-<section>
-  <div class="sec-h"><span class="n">扫描面覆盖</span><span class="l"></span><span class="r">分析器 × 主机 · 格内为该分析器留下的结论数</span></div>
+<section class="page-fill">
+  <div class="sec-h"><span class="n">扫描面覆盖</span><span class="l"></span><span class="r">结论数</span></div>
+  <p class="foot-note" title="多批次趋势、参数视图与主动探测面（端口 / 指纹）未实现。单批次数据画趋势只有一个点，所以不画。">多批次趋势与主动探测面未实现。</p>
   <div class="matrix corner">
     <table>
       <thead id="matrix-head"><tr><th>分析器 / 主机</th><th>—</th></tr></thead>
       <tbody id="matrix-rows"><tr><td class="empty-cell" colspan="2">加载中…</td></tr></tbody>
     </table>
-  </div>
-</section>
-
-<section class="page-fill">
-  <div class="sec-h"><span class="n">这一页的边界</span><span class="l"></span><span class="r">诚实说明</span></div>
-  <div class="boundary">
-    <div class="notice is-quiet">
-      <strong>这一页将来放什么</strong>
-      <p>多批次趋势、资产规模变化、每批新增的结论、以及「这一轮做了什么」的摘要。</p>
-    </div>
-    <div class="notice is-quiet">
-      <strong>现在为什么只有这一批</strong>
-      <p>M1 的批次概念只有“最近一批”（导入总是写进包里最新那一批）。同一份数据画一条趋势线，线上一共一个点，那不是趋势而是装饰。</p>
-    </div>
-    <div class="notice is-quiet">
-      <strong>缺什么才能有</strong>
-      <p>多批次管理（新建 / 切换 / 命名）、参数视图与知识视图的读模型、主动探测面（端口与指纹只有发包才能知道，而 M1 不主动发包）。</p>
-    </div>
   </div>
 </section>
 
@@ -110,7 +93,7 @@
     <div class="c" id="ready-list"><div class="msg-note">加载中…</div></div>
   </div>
   <div class="panel corner">
-    <div class="h">批次状态<span class="r">RUN</span></div>
+    <div class="h">批次状态</div>
     <div class="c" id="run-panel"><div class="msg-note">加载中…</div></div>
   </div>
   <div class="panel corner">

@@ -15,44 +15,41 @@
 <h1 class="sr-only">项目管理</h1>
 
 <section>
-  <div class="sec-h"><span class="n">项目 · PROJECTS</span><span class="l"></span><span class="r" id="projects-count">—</span></div>
+  <div class="sec-h"><span class="n">项目</span><span class="l"></span><span class="r" id="projects-count">—</span></div>
   <div class="cards" id="project-cards"></div>
   <p class="statusline" id="list-status">加载中…</p>
 </section>
 
 <section>
-  <div class="sec-h"><span class="n">新建项目 · NEW PROJECT</span><span class="l"></span><span class="r">名称必填，重名会被拒绝</span></div>
+  <div class="sec-h"><span class="n">新建项目</span><span class="l"></span><span class="r">名称必填</span></div>
   <form class="proj-form" id="project-form">
-    <label for="new-name">名称（必填）</label>
+    <label for="new-name">名称</label>
     <input class="input" id="new-name" name="name" type="text" maxlength="80" autocomplete="off" placeholder="例：客户 A · 生产环境">
-    <label for="new-until">授权到期日（可选）</label>
+    <label for="new-until">授权到期日</label>
     <input class="input w-num" id="new-until" name="authorized_until" type="date">
-    <label for="new-notes">备注（可选）</label>
+    <label for="new-notes">备注</label>
     <input class="input" id="new-notes" name="notes" type="text" maxlength="200" autocomplete="off" placeholder="例：授权范围见合同附件 2">
     <button class="btn btn-primary" id="project-create" type="submit">新建项目</button>
   </form>
-  <p class="msg-note" id="create-note">新建的项目与它的批次、请求、发现一起构成一个独立容器：进入之后左栏换成项目内的六页。</p>
+  <p class="msg-note" id="create-note">新建后进入项目，左栏切换为项目内六页。</p>
 </section>
 
 <section class="page-fill">
-  <div class="sec-h"><span class="n">库概况 · LIBRARY</span><span class="l"></span><span class="r" id="lib-count">—</span></div>
+  <div class="sec-h"><span class="n">库概况</span><span class="l"></span><span class="r" id="lib-count">—</span></div>
   <div class="panel fill corner">
-    <div class="h">项目清单<span class="r">REAL ROWS</span></div>
+    <div class="h">项目清单</div>
     <div class="c scroll" id="lib-table"><div class="msg-note">加载中…</div></div>
   </div>
 </section>
 </main>
 <aside class="side" aria-label="上下文面板">
   <div class="panel corner">
-    <div class="h">库里有什么<span class="r">TOTALS</span></div>
+    <div class="h">库总计</div>
     <div class="c" id="project-summary"><div class="msg-note">加载中…</div></div>
   </div>
   <div class="panel corner">
-    <div class="h">两层在哪里分开<span class="r">IA</span></div>
-    <div class="c">
-      <p class="msg-note">这一页是<b>全局区</b>：项目管理 / 插件管理 / 模型管理 / 知识中心。左栏只有这四项，因为不在任何项目里。</p>
-      <p class="msg-note">点一张卡片上的「进入」之后，地址变成 <code>/p/{id}/overview</code>，左栏换成项目内的六页。工具接入、模型配置、经验库是<b>跨项目共享</b>的，所以它们在项目内不可达——这是设计，不是缺失。</p>
-    </div>
+    <div class="h">运行时</div>
+    <div class="c" id="project-meta"><div class="msg-note">加载中…</div></div>
   </div>
 </aside>
 </div>

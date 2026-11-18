@@ -18,13 +18,13 @@
   <div class="sec-h"><span class="n">没有这一页</span><span class="l"></span><span class="r">404</span></div>
   <div class="notice is-quiet">
     <strong>没有这一页</strong>
-    <p>地址 <code id="nf-path">—</code> 不在这台工作台上。可能是链接拼错了，或者这个页面属于另一个版本。</p>
-    <p class="msg-note">左栏的四个全局入口是这一层唯一的页面清单；项目内的六页在 <code>/p/{项目 ID}/…</code> 下面，要先从项目管理里选一个项目进去。下面也列了这四个入口，点一下就能回去。</p>
+    <p>地址 <code id="nf-path">—</code> 不在这台工作台上。</p>
+    <p class="msg-note">项目内六页在 <code>/p/{项目 ID}/…</code>；先选一个项目。</p>
   </div>
 </section>
 
 <section>
-  <div class="sec-h"><span class="n">回到工作台</span><span class="l"></span><span class="r">四个全局入口</span></div>
+  <div class="sec-h"><span class="n">回到工作台</span><span class="l"></span></div>
   <div class="notfound-nav">
     <a href="/projects"><span>项目管理</span><span class="p">/projects</span></a>
     <a href="/plugins"><span>插件管理</span><span class="p">/plugins</span></a>
@@ -34,9 +34,9 @@
 </section>
 
 <section class="page-fill">
-  <div class="sec-h"><span class="n">工作台状态 · LIBRARY</span><span class="l"></span><span class="r">REAL COUNTS</span></div>
+  <div class="sec-h"><span class="n">工作台状态</span><span class="l"></span><span class="r" id="nf-meta">—</span></div>
   <div class="panel fill corner">
-    <div class="h">库里有什么<span class="r" id="nf-meta">—</span></div>
+    <div class="h">库里有什么</div>
     <div class="c" id="nf-status"><div class="msg-note">加载中…</div></div>
   </div>
 </section>
@@ -45,16 +45,14 @@
 </main>
 <aside class="side" aria-label="上下文面板">
   <div class="panel corner">
-    <div class="h">为什么看到这个<span class="r">404</span></div>
-    <div class="c">
-      <p class="msg">页面路由只认 pages.go 里那三张表：四个全局页（<code>/projects</code> 等）、六个项目内页（<code>/p/{id}/…</code>）与一页说明（<code>/why/utf8</code>）。一个走错的地址不会落到某个“最近的页面”上——那会让人以为自己打开的是对的。</p>
-      <p class="msg-note">项目 ID 不存在也是这一页：一个不存在的项目不会渲染成“一个还没有数据的项目”。API 的 404 仍然是 JSON；这里是页面路由，所以给的是能点回去的 HTML。</p>
-    </div>
+    <div class="h">运行时</div>
+    <div class="c" id="nf-side"><div class="msg-note">加载中…</div></div>
   </div>
   <div class="panel corner">
-    <div class="h">检查一下<span class="r">TIP</span></div>
+    <div class="h">入口</div>
     <div class="c">
-      <p class="msg-note">如果是旧书签：旧的扁平地址（<code>/requests</code>、<code>/overview</code> 等）已经不存在了，它们会 302 到项目管理——项目不是一个查询参数，它在 URL 里（<code>/p/{id}/requests</code>）。</p>
+      <p class="msg-note"><a class="btn-link" href="/projects">项目管理</a> · <a class="btn-link" href="/plugins">插件管理</a></p>
+      <p class="msg-note"><a class="btn-link" href="/models">模型管理</a> · <a class="btn-link" href="/kb">知识中心</a></p>
     </div>
   </div>
 </aside>

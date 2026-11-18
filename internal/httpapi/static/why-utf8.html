@@ -16,7 +16,7 @@
 <p class="msg-note">导入页那条提示的完整解释（正文也写在 README 的「证据保真」一节里）。</p>
 
 <section>
-  <div class="sec-h"><span class="n">一句话</span><span class="l"></span><span class="r">JSON</span></div>
+  <div class="sec-h"><span class="n">一句话</span><span class="l"></span></div>
   <div class="panel corner">
     <div class="c">
       <p>导入框走的是 JSON：<b>JSON 的字符串只能是 Unicode 文本</b>。抓到的字节如果不是合法 UTF-8
@@ -27,7 +27,7 @@
 </section>
 
 <section>
-  <div class="sec-h"><span class="n">坏在哪两步</span><span class="l"></span><span class="r">TWO STEPS</span></div>
+  <div class="sec-h"><span class="n">坏在哪两步</span><span class="l"></span></div>
   <div class="panel corner">
     <div class="c">
       <ol>
@@ -36,14 +36,14 @@
         <li><b>服务端反序列化</b>：<code>encoding/json</code> 再把 JSON 字符串解成 Go 的 string 时，非法 UTF-8
             的转义序列同样被换成 U+FFFD。所以即使客户端绕过浏览器直接发一段带非法字节的 JSON，也会在服务端被改写。</li>
       </ol>
-      <p>注意边界：只有<b>非法 UTF-8 的原始字节</b>会被换掉；<code>\ufffe</code> 这种"看起来像替换字符"的
+      <p>注意：只有<b>非法 UTF-8 的原始字节</b>会被换掉；<code>\ufffe</code> 这种"看起来像替换字符"的
          合法转义不会被改写。所以这条限制伤的是"非 UTF-8 的响应体"，不是"所有中文"。</p>
     </div>
   </div>
 </section>
 
 <section class="page-fill">
-  <div class="sec-h"><span class="n">怎么办</span><span class="l"></span><span class="r">B64</span></div>
+  <div class="sec-h"><span class="n">怎么办</span><span class="l"></span></div>
   <div class="panel corner">
     <div class="c">
       <p>用 HTTP API 的 base64 通道：</p>
@@ -62,14 +62,14 @@
 </main>
 <aside class="side" aria-label="上下文面板">
   <div class="panel corner">
-    <div class="h">相关<span class="r">LINKS</span></div>
+    <div class="h">相关</div>
     <div class="c">
       <p class="msg-note"><a class="btn-link" href="/projects">项目管理</a> · 选中一个项目进去，「请求记录」页里就是那个导入面板（<code>/p/{id}/requests</code>）。</p>
       <p class="msg-note">「报告导出」在同一层的 <code>/p/{id}/report</code> · 交付物的时间口径写在报告页。</p>
     </div>
   </div>
   <div class="panel corner">
-    <div class="h">证据保真<span class="r">C1 / I3</span></div>
+    <div class="h">证据保真</div>
     <div class="c">
       <p class="msg-note">证据必须是抓到的字节，不是重新渲染的结果。文本通道被标注为"有损"，而不是假装它无损。</p>
     </div>

@@ -15,7 +15,7 @@
 <h1 class="sr-only">请求记录</h1>
 
 <section>
-  <div class="sec-h"><span class="n">请求记录 · REQUEST LOG</span><span class="l"></span><span class="r" id="req-meta">—</span></div>
+  <div class="sec-h"><span class="n">请求记录</span><span class="l"></span><span class="r" id="req-meta">—</span></div>
   <div class="toolbar">
     <label for="filter-host">主机</label>
     <select class="input" id="filter-host"><option value="">全部</option></select>
@@ -47,8 +47,7 @@
     <select class="input" id="analyzer"></select>
     <button class="btn" id="reload" type="button">刷新</button>
   </div>
-  <p class="msg-note" id="analyzer-note">选一条请求，在右侧「结论」页签里点「分析这条」。</p>
-</section>
+  <p class="msg-note" id="analyzer-note">选一条请求，在右侧「结论」页签里点「分析这条」。</p></section>
 
 <details class="panel corner" id="import-panel">
   <summary>导入原始包 / curl</summary>
@@ -56,8 +55,7 @@
     <label class="fl" for="import-raw">原始请求（Burp / Yakit 复制出来的报文，或一条只用 -X / -H / -d 的 curl 命令）</label>
     <textarea class="input" id="import-raw" rows="6" placeholder="GET /a HTTP/1.1&#10;Host: example.com"></textarea>
     <p class="msg-note">
-      两种形态都收；导入之后会显示用的是哪个解析器。这个文本框只收 UTF-8 文本——抓到的非 UTF-8
-      字节在这里会被改写成 U+FFFD，要逐字节保真请用 API 的 <code>resp_body_b64</code> 字段。
+      只收 UTF-8 文本；非 UTF-8 字节会变成 U+FFFD。逐字节保真用 API 的 <code>resp_body_b64</code>。
       <a href="/why/utf8">为什么</a>
     </p>
     <div class="toolbar plain">
@@ -99,7 +97,7 @@
       <button class="tab" type="button" role="tab" aria-selected="false" data-tab="find">结论</button>
     </div>
     <div class="c scroll" id="detail-body">
-      <div class="detail-empty"><div><div class="big">⇄</div>从左侧列表选一条请求：<br>这里常驻显示它的六组证据。</div></div>
+      <div class="detail-empty"><div><div class="big">⇄</div>选一条请求查看证据。</div></div>
     </div>
     <div class="detail-foot" id="detail-foot">证据来自库里的 request 行；raw_ref 是常量 inline，本 build 不归档外部原始报文。</div>
   </section>
