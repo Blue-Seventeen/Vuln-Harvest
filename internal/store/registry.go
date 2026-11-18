@@ -69,6 +69,13 @@ const (
 // registryVersionKey 是注册表 meta 里记录版本的键。
 const registryVersionKey = "registry_version"
 
+// 单库收养的完成标记。vh.db 在迁移之后被**刻意保留**（回退用），所以"vh.db 还在"不能用来
+// 判断迁移有没有做完；这个 meta 键才是判断依据。值取 "done"。
+const (
+	legacyAdoptionKey  = "legacy_adoption"
+	legacyAdoptionDone = "done"
+)
+
 // 项目维度的失败哨兵。前四个沿用单库时代的名字与语义（HTTP 层按 errors.Is 分派状态码）。
 var (
 	// ErrProjectNameRequired 是"名称为空"。
@@ -141,12 +148,13 @@ type Registry struct {
 //
 // 这是 `vhk serve` 的入口。三条路径与需求逐条对应：
 //  1. `<data>/projects.db` 存在 → 正常打开；
-//  2. 不存在、但 `<data>/vh.db` 存在 → 就地收养为项目 #1（不复制/不移动/不删除 vh.db）；
+//  2. 不存在、但 `<data>/vh.db` 存在 → **就地收养**它：第一行留在 vh.db 里，其余行各自
+//     复制到 `<data>/projects/<id>.db`（vh.db 原样保留，见 adoptLegacyDatabase）；
 //  3. 两个都不存在 → 建注册表 + 建默认项目，其数据库为 `<data>/projects/1.db`。
 //
-// 打开之后会同步每个项目的库：Migrate（保证 schema 是本 build 的形状）并按注册表校准
-// 项目库里的影子 project 行。**它不创建缺失的项目库文件**——一个注册表里记着、磁盘上却
-// 不存在的项目库是一次数据丢失，必须显式报错，不能悄悄建一个空库顶上。
+// 打开之后会同步每个项目的库：schema 不是本 build 的版本才 Migrate，影子 project 行与
+// 注册表不一致才校准。**它不创建缺失的项目库文件**——一个注册表里记着、磁盘上却不存在的
+// 项目库是一次数据丢失，必须显式报错，不能悄悄建一个空库顶上。
 func OpenRegistry(dataDir string) (*Registry, error) {
 	root, err := filepath.Abs(dataDir)
 	if err != nil {
@@ -182,35 +190,29 @@ func OpenRegistry(dataDir string) (*Registry, error) {
 	}
 	r := &Registry{dataDir: root, registryPath: regPath, db: db, projectDBs: map[int64]*sql.DB{}}
 
-	legacyExists, err := fileExists(filepath.Join(root, LegacyDBFileName))
+	legacyPath := filepath.Join(root, LegacyDBFileName)
+	legacyExists, err := fileExists(legacyPath)
 	if err != nil {
 		r.Close()
 		return nil, err
 	}
-	if fresh {
-		if legacyExists {
-			if err := r.adoptLegacyDatabase(); err != nil {
-				r.Close()
-				return nil, err
-			}
-		} else if err := r.createDefaultProject(); err != nil {
-			r.Close()
-			return nil, err
-		}
-	} else {
-		// 一个"存在但空"的注册表有两种来历：上一次收养在建表之后、插行之前崩了；或者
-		// 操作者删光了所有项目。前者要补收养，后者要保持空。判据是"vh.db 还在不在"：
-		// 删光项目同时会删掉它们的 db_path，被收养的 vh.db 也在其中。
-		n, err := r.projectCount()
+	if legacyExists {
+		adopt, err := r.shouldAdoptLegacy(legacyPath)
 		if err != nil {
 			r.Close()
 			return nil, err
 		}
-		if n == 0 && legacyExists {
+		if adopt {
 			if err := r.adoptLegacyDatabase(); err != nil {
 				r.Close()
 				return nil, err
 			}
+		}
+	}
+	if fresh && !legacyExists {
+		if err := r.createDefaultProject(); err != nil {
+			r.Close()
+			return nil, err
 		}
 	}
 	if err := r.syncProjectDatabases(); err != nil {
@@ -218,6 +220,66 @@ func OpenRegistry(dataDir string) (*Registry, error) {
 		return nil, err
 	}
 	return r, nil
+}
+
+// shouldAdoptLegacy 回答"这次启动要不要跑（或续跑）单库收养"。
+//
+// 三个条件按顺序：
+//  1. 注册表 meta 里的 legacy_adoption 必须是"没做完"。做完之后 vh.db 故意留在原地供回退，
+//     没有这个标记的话**每一次启动都会再收养一遍**，而且删掉的项目会被重新登记回来。
+//  2. 注册表一个项目都没有 → 是一次全新的收养（或上一次在第一行插入之前就崩了）。
+//  3. 注册表有项目、但其中一行的 db_path 指向 vh.db → 上一次收养已经开始（旧版本只收养了
+//     第一行，或者这一版在复制中途崩了），要按 id 续跑剩下的行。
+//
+// 第 3 条同时挡住一个更坏的场景：一个已经用新布局跑起来的注册表，数据目录里被人放进来了
+// 一个**别的程序**的 vh.db。没有"已经收养过"的证据就不碰它，而不是在启动时拒绝服务。
+func (r *Registry) shouldAdoptLegacy(legacyPath string) (bool, error) {
+	done, err := r.legacyAdoptionFinished()
+	if err != nil {
+		return false, err
+	}
+	if done {
+		return false, nil
+	}
+	n, err := r.projectCount()
+	if err != nil {
+		return false, err
+	}
+	if n == 0 {
+		return true, nil
+	}
+	var adopted int
+	if err := r.db.QueryRow(`SELECT COUNT(*) FROM project WHERE db_path = ?`, legacyPath).Scan(&adopted); err != nil {
+		return false, fmt.Errorf("check whether the legacy database was already adopted: %w", err)
+	}
+	return adopted > 0, nil
+}
+
+// legacyAdoptionFinished 读注册表 meta 里的收养完成标记。
+//
+// 用 meta 而不是"vh.db 还在不在"来判定：vh.db 是刻意保留的（回退用），它存在不代表迁移没做完。
+func (r *Registry) legacyAdoptionFinished() (bool, error) {
+	var value string
+	err := r.db.QueryRow(`SELECT value FROM meta WHERE key=?`, legacyAdoptionKey).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", legacyAdoptionKey, err)
+	}
+	return value == legacyAdoptionDone, nil
+}
+
+// markLegacyAdoptionFinished 记下"这个数据目录的单库收养已经完成"。
+//
+// 幂等：重复写同一个值没有副作用；它是收养的提交点——标记之前的一切都可以安全重跑
+// （按 id 跳过已完成的行），标记之后 vh.db 只是一个不再被读取的备份。
+func (r *Registry) markLegacyAdoptionFinished() error {
+	if _, err := r.db.Exec(`INSERT INTO meta(key, value) VALUES(?, ?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, legacyAdoptionKey, legacyAdoptionDone); err != nil {
+		return fmt.Errorf("record the completed legacy adoption: %w", err)
+	}
+	return nil
 }
 
 // OpenRegistryExisting 打开一个**已经存在**的注册表，不创建、不收养、不同步项目库。
@@ -254,8 +316,17 @@ func OpenRegistryExisting(dataDir string) (*Registry, error) {
 	return &Registry{dataDir: root, registryPath: regPath, db: db, projectDBs: map[int64]*sql.DB{}}, nil
 }
 
-// migrateRegistrySchema 应用注册表 schema 并写版本。DDL 全是 IF NOT EXISTS，可重复调用。
+// migrateRegistrySchema 应用注册表 schema 并写版本。
+//
+// 版本已经是本 build 的版本时**一个字节都不写**：`serve` 每次启动都会走到这里，而一个纯粹的
+// 读不该让注册表文件的 mtime/内容变化（幂等验收拿文件指纹比）。版本不对或 meta 还不存在时
+// 才跑 DDL（全部 IF NOT EXISTS）并 upsert 版本行。
 func migrateRegistrySchema(db *sql.DB) error {
+	var current string
+	err := db.QueryRow(`SELECT value FROM meta WHERE key=?`, registryVersionKey).Scan(&current)
+	if err == nil && current == registryVersion {
+		return nil
+	}
 	tx, err := db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin the registry migration: %w", err)
@@ -406,8 +477,12 @@ func (r *Registry) OpenProjectDB(projectID int64) (*sql.DB, error) {
 	return db, nil
 }
 
-// syncProjectDatabases 把注册表里的每个项目库打开、迁移到本 build 的 schema，并按注册表
-// 校准项目库里的影子 project 行。只在 OpenRegistry（serve 路径）里调用。
+// syncProjectDatabases 把注册表里的每个项目库打开，并按需把它修到本 build 的形状。
+//
+// "按需"很重要：serve 每次启动都会走到这里，而一个 schema 已经是当前版本、影子行也与注册表
+// 一致的项目库**不该被写**（迁移幂等验收拿文件指纹比；无谓的 DDL/UPDATE 会让每个长期库
+// 每次启动都变一次 mtime）。只有版本不对（v1 升级/新库）或影子行不一致（改名/外部改动）时
+// 才 Migrate / 校准。只在 OpenRegistry（serve 路径）里调用。
 func (r *Registry) syncProjectDatabases() error {
 	records, err := r.listProjects()
 	if err != nil {
@@ -418,13 +493,15 @@ func (r *Registry) syncProjectDatabases() error {
 		if err != nil {
 			return fmt.Errorf("project %d (%q): open its database %s: %w", rec.ID, rec.Name, rec.DBPath, err)
 		}
-		if err := Migrate(db); err != nil {
-			db.Close()
-			return fmt.Errorf("project %d (%q): migrate %s: %w", rec.ID, rec.Name, rec.DBPath, err)
-		}
-		if err := ensureLocalProjectRow(db, rec); err != nil {
-			db.Close()
-			return fmt.Errorf("project %d (%q): sync the project row in %s: %w", rec.ID, rec.Name, rec.DBPath, err)
+		if !projectDatabaseIsCurrent(db, rec) {
+			if err := Migrate(db); err != nil {
+				db.Close()
+				return fmt.Errorf("project %d (%q): migrate %s: %w", rec.ID, rec.Name, rec.DBPath, err)
+			}
+			if err := ensureLocalProjectRow(db, rec); err != nil {
+				db.Close()
+				return fmt.Errorf("project %d (%q): sync the project row in %s: %w", rec.ID, rec.Name, rec.DBPath, err)
+			}
 		}
 		r.mu.Lock()
 		r.projectDBs[rec.ID] = db
@@ -433,62 +510,252 @@ func (r *Registry) syncProjectDatabases() error {
 	return nil
 }
 
+// projectDatabaseIsCurrent 报告一个项目库是否已经是"本 build 的 schema + 注册表的影子行"。
+//
+// 任何读不动的迹象都返回 false，让调用方走 Migrate/ensureLocalProjectRow 的修复路径
+// （真坏了的库会在那一步显式失败，而不是在这里被折成一句 false）。判据只读，不写。
+func projectDatabaseIsCurrent(db *sql.DB, rec ProjectRecord) bool {
+	var version string
+	if err := db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&version); err != nil {
+		return false
+	}
+	if version != schemaVersion {
+		return false
+	}
+	var name, notes, status, scope, createdAt string
+	err := db.QueryRow(`SELECT name, notes, status, scope_json, created_at FROM project WHERE id=?`, rec.ID).
+		Scan(&name, &notes, &status, &scope, &createdAt)
+	if err != nil {
+		return false
+	}
+	return name == rec.Name &&
+		notes == rec.Notes &&
+		status == rec.Status &&
+		scope == scopeJSONFromUntil(rec.AuthorizedUntil) &&
+		createdAt == rec.CreatedAt
+}
+
 // ---------------------------------------------------------------------------
-// 迁移：把单库布局就地收养为项目 #1
+// 迁移：把单库布局就地收养（第一行留在 vh.db，其余行复制到各自的项目库）
 // ---------------------------------------------------------------------------
 
-// adoptLegacyDatabase 把 `<data>/vh.db` 收养成项目 #1。
+// adoptLegacyDatabase 收养 `<data>/vh.db` 里**全部** project 行。
 //
-// 三步：先在一个**副本**上确认它是我们的库（probeAdoptableDatabase：拒绝外来库时一个字节
-// 都不碰原件）；再在原件上 Open + Migrate（v1 → v2 在这条路径上升级，与单库时代 serve
-// 做的事一致）；最后读 project 表第一行写进注册表。vh.db 本身不复制、不移动、不删除。
+// 顺序与理由：
+//  1. 先在一个**副本**上确认它是我们的库（probeAdoptableDatabase：拒绝外来库时一个字节都
+//     不碰原件）；
+//  2. 在原件上 Open + Migrate（v1 → v2 在这里升级，与单库时代 serve 一致），读出所有
+//     project 行（按 id 升序）后关闭；
+//  3. 按 id 逐行登记：
+//     - 第一行：db_path 指向 vh.db 本身（就地收养，不复制）；
+//     - 其余每一行：新建 `<data>/projects/<id>.db`，用 ATTACH + `INSERT … SELECT` 把它名下
+//     的 run / request / finding / finding_event / meta 全搬过去（不把行读进 Go 内存）；
+//  4. **vh.db 里的任何行都不删**：它是回退路径，也是旧版本的原始证据。
+//
+// 幂等：注册表里已有该 id 就跳过该行（部分完成的重跑不会重复搬）；全部完成后写
+// legacy_adoption 标记，之后的启动不再打开 vh.db。复制失败时先删掉半成品文件、不登记该行，
+// 下一次启动会重试这一行——绝不会出现"注册表指向一个半截的项目库"。
 func (r *Registry) adoptLegacyDatabase() error {
 	vhPath := filepath.Join(r.dataDir, LegacyDBFileName)
 	if err := probeAdoptableDatabase(vhPath); err != nil {
-		return fmt.Errorf("adopt %s as project 1: %w", vhPath, err)
+		return fmt.Errorf("adopt %s: %w", vhPath, err)
 	}
 	db, err := Open(vhPath)
 	if err != nil {
 		return fmt.Errorf("adopt %s: %w", vhPath, err)
 	}
-	defer db.Close()
 	if err := Migrate(db); err != nil {
+		db.Close()
 		return fmt.Errorf("adopt %s: migrate it in place: %w", vhPath, err)
 	}
-
-	var (
-		id                                      int64
-		name, status, scopeAt, createdAt, notes string
-	)
-	err = db.QueryRow(`SELECT id, name, status, scope_json, created_at, notes
-		FROM project ORDER BY id LIMIT 1`).Scan(&id, &name, &status, &scopeAt, &createdAt, &notes)
-	if errors.Is(err, sql.ErrNoRows) {
+	legacyProjects, err := readLegacyProjects(db)
+	closeErr := db.Close()
+	if err != nil {
+		return fmt.Errorf("adopt %s: %w", vhPath, err)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("adopt %s: close it after reading its project rows: %w", vhPath, closeErr)
+	}
+	if len(legacyProjects) == 0 {
 		return fmt.Errorf("adopt %s: it has no project row, so there is no project to adopt", vhPath)
 	}
-	if err != nil {
-		return fmt.Errorf("adopt %s: read the first project row: %w", vhPath, err)
-	}
-	until := authorizedUntilFromScopeJSON(scopeAt)
 
-	tx, err := r.db.Begin()
+	for i, rec := range legacyProjects {
+		exists, err := r.ProjectExists(rec.ID)
+		if err != nil {
+			return err
+		}
+		if exists {
+			continue // 这一行在之前的启动里已经登记过（幂等的判据就是"注册表里已有该 id"）。
+		}
+		// 第一行沿用 `vh.db` 本身；其余行各自复制到一个新文件。
+		dbPath := vhPath
+		if i > 0 {
+			dbPath = r.projectDBPathFor(rec.ID)
+			if err := exportLegacyProject(vhPath, dbPath, rec); err != nil {
+				return err
+			}
+		}
+		if err := r.insertAdoptedProject(rec, dbPath); err != nil {
+			if i > 0 {
+				// 复制成功但登记失败：不能留下一个没有注册表行的孤儿文件（它会挡住下一次
+				// 重试：重试会先删掉这个"没有登记"的文件再重建）。
+				removeProjectFiles(dbPath)
+			}
+			return err
+		}
+	}
+	if err := r.markLegacyAdoptionFinished(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// readLegacyProjects 按 id 升序读出单库里的全部 project 行，并把 scope_json 折成
+// authorized_until（与注册表的列同名同义）。
+func readLegacyProjects(db *sql.DB) ([]ProjectRecord, error) {
+	rows, err := db.Query(`SELECT id, name, status, scope_json, created_at, notes
+		FROM project ORDER BY id`)
 	if err != nil {
-		return fmt.Errorf("adopt %s: begin the registry transaction: %w", vhPath, err)
+		return nil, fmt.Errorf("read the project rows: %w", err)
+	}
+	defer rows.Close()
+	out := make([]ProjectRecord, 0, 4)
+	for rows.Next() {
+		var (
+			rec          ProjectRecord
+			scopeJSON    string
+			name, status string
+			createdAt    string
+			notes        string
+			id           int64
+		)
+		if err := rows.Scan(&id, &name, &status, &scopeJSON, &createdAt, &notes); err != nil {
+			return nil, fmt.Errorf("scan a project row: %w", err)
+		}
+		rec = ProjectRecord{
+			ID:              id,
+			Name:            name,
+			Status:          status,
+			AuthorizedUntil: authorizedUntilFromScopeJSON(scopeJSON),
+			CreatedAt:       createdAt,
+			Notes:           notes,
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate the project rows: %w", err)
+	}
+	return out, nil
+}
+
+// insertAdoptedProject 把一行 legacy project 登记进注册表。db_path 由调用方决定：
+// 第一行是 vh.db，其余行是复制出来的新文件。
+func (r *Registry) insertAdoptedProject(rec ProjectRecord, dbPath string) error {
+	_, err := r.db.Exec(`INSERT INTO project(id, name, notes, status, authorized_until, db_path, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID, rec.Name, rec.Notes, rec.Status, nullableString(rec.AuthorizedUntil), dbPath, rec.CreatedAt)
+	if err != nil {
+		return fmt.Errorf("adopt project %d (%q) into the registry: %w", rec.ID, rec.Name, err)
+	}
+	return nil
+}
+
+// exportLegacyProject 把一个 legacy 项目名下的数据复制到它自己的新数据库。
+//
+// 用 ATTACH + `INSERT INTO … SELECT`，不是"SELECT 到 Go 里再 INSERT"：万级 request 的库
+// 不该被读进内存，也不该在 Go 与 SQLite 之间来回搬两遍。复制在**目标库**的一个事务里完成
+// （ATTACH 必须在事务之外），失败回滚并删掉半成品文件。
+//
+// 复制的是：
+//   - run where project_id = <id>
+//   - request where run_id in (上面那些 run)
+//   - finding where run_id in (上面那些 run)
+//   - finding_event where finding_id in (上面那些 finding)
+//   - meta 全表（meta 是全局的：schema_version 与将来的全局键都复制一份）
+//
+// 显式列清单而不是 `SELECT *`：schema 升版时列顺序会漂，而一个"复制错列"的迁移不会报错。
+func exportLegacyProject(legacyPath, destPath string, rec ProjectRecord) error {
+	// 一个注册表里没有该 id 的目标文件可能是上一次复制中途崩掉留下的半成品；它不属于任何
+	// 已登记项目，删掉重建是安全的，也能让"重跑 = 从同一个源得到同一个结果"成立。
+	if err := removeProjectFiles(destPath); err != nil {
+		return fmt.Errorf("adopt project %d: clear a leftover file at %s: %w", rec.ID, destPath, err)
+	}
+	dest, err := createProjectDatabase(destPath, rec.ID, rec.Name, rec.Notes, rec.Status, rec.AuthorizedUntil, rec.CreatedAt)
+	if err != nil {
+		return err
+	}
+	// 失败路径的清理顺序是"先 detach、再 close、最后删文件"（defer LIFO）：Windows 上一个
+	// 还打开着的文件删不掉，而一个默默留下的半成品文件会让下一次重试看到"目标已存在"。
+	ok := false
+	defer func() {
+		if !ok {
+			removeProjectFiles(destPath)
+		}
+	}()
+	defer dest.Close()
+	attached := false
+	defer func() {
+		if attached {
+			_, _ = dest.Exec(`DETACH DATABASE legacy`)
+		}
+	}()
+
+	if _, err := dest.Exec(`ATTACH DATABASE ? AS legacy`, legacyPath); err != nil {
+		return fmt.Errorf("adopt project %d: attach the legacy database %s: %w", rec.ID, legacyPath, err)
+	}
+	attached = true
+
+	tx, err := dest.Begin()
+	if err != nil {
+		return fmt.Errorf("adopt project %d: begin the copy transaction: %w", rec.ID, err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	var n int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM project`).Scan(&n); err != nil {
-		return fmt.Errorf("adopt %s: count the registered projects: %w", vhPath, err)
+
+	copies := []struct {
+		what string
+		sql  string
+	}{
+		{"runs", `INSERT INTO run(id, project_id, seed_kind, seed_value, started_at, status)
+			SELECT id, project_id, seed_kind, seed_value, started_at, status
+			FROM legacy.run WHERE project_id = ?`},
+		{"requests", `INSERT INTO request(id, run_id, source, method, scheme, scheme_captured,
+				host_key, path, query_keys, url_raw, request_line, req_headers, req_body,
+				resp_status, resp_headers, resp_body, dedup_key, hit_count, first_seen, last_seen, raw_ref)
+			SELECT id, run_id, source, method, scheme, scheme_captured,
+				host_key, path, query_keys, url_raw, request_line, req_headers, req_body,
+				resp_status, resp_headers, resp_body, dedup_key, hit_count, first_seen, last_seen, raw_ref
+			FROM legacy.request
+			WHERE run_id IN (SELECT id FROM legacy.run WHERE project_id = ?)`},
+		{"findings", `INSERT INTO finding(id, run_id, request_id, analyzer, title, verdict,
+				confidence, severity, detail, created_at, updated_at)
+			SELECT id, run_id, request_id, analyzer, title, verdict,
+				confidence, severity, detail, created_at, updated_at
+			FROM legacy.finding
+			WHERE run_id IN (SELECT id FROM legacy.run WHERE project_id = ?)`},
+		{"finding events", `INSERT INTO finding_event(id, finding_id, actor, from_verdict, to_verdict, note, at)
+			SELECT id, finding_id, actor, from_verdict, to_verdict, note, at
+			FROM legacy.finding_event
+			WHERE finding_id IN (SELECT id FROM legacy.finding
+				WHERE run_id IN (SELECT id FROM legacy.run WHERE project_id = ?))`},
+		{"meta rows", `INSERT OR REPLACE INTO meta(key, value)
+			SELECT key, value FROM legacy.meta`},
 	}
-	if n == 0 {
-		if _, err := tx.Exec(`INSERT INTO project(id, name, notes, status, authorized_until, db_path, created_at)
-			VALUES(?, ?, ?, ?, ?, ?, ?)`,
-			id, name, notes, status, nullableString(until), vhPath, createdAt); err != nil {
-			return fmt.Errorf("adopt %s: write project %d into the registry: %w", vhPath, id, err)
+	for _, copy := range copies {
+		var err error
+		if copy.what == "meta rows" {
+			_, err = tx.Exec(copy.sql)
+		} else {
+			_, err = tx.Exec(copy.sql, rec.ID)
+		}
+		if err != nil {
+			return fmt.Errorf("adopt project %d: copy its %s from %s: %w", rec.ID, copy.what, legacyPath, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("adopt %s: commit the registry transaction: %w", vhPath, err)
+		return fmt.Errorf("adopt project %d: commit the copy transaction: %w", rec.ID, err)
 	}
+	ok = true
 	return nil
 }
 

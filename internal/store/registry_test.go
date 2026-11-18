@@ -1,11 +1,15 @@
 package store
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/Blue-Seventeen/vuln-harvest/internal/httpreq"
 )
 
 // 本文件钉住多库布局本身：单库 → 注册表的**就地收养**（无损、幂等）、两个项目库彼此隔离、
@@ -449,4 +453,276 @@ func TestDeletingTheLastProjectLeavesAnEmptyRegistry(t *testing.T) {
 	if id, err := again.DefaultProjectID(); err != nil || id != 0 {
 		t.Fatalf("DefaultProjectID on an empty registry = %d, %v; want 0", id, err)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// 一库多项目：全部收养
+// ---------------------------------------------------------------------------
+
+// threeProjectCounts 是夹具里每个项目期望的 {runs, requests, findings, events}。
+type threeProjectCounts struct{ runs, requests, findings, events int }
+
+// openThreeProjectLegacyDB 在 dir 里造一个 v2 单库，三个 project 行各一批数据：
+//
+//	#1 默认项目    1 run / 2 requests / 0 findings        （第一行 → vh.db 本身）
+//	#2 客户B       1 run / 1 request  / 1 finding / 1 event（第二行 → projects/2.db）
+//	#3 客户A-2026  1 run / 2 requests / 0 findings        （第三行 → projects/3.db）
+//
+// 三条不同的请求数量可以证明"项目 #1 的计数没有被另外两个项目污染"：迁移前全库 5 条，项目 #1
+// 只有 2 条。finding_event 与授权日期各有一条，用来证明非第一行的附属表与 scope_json 也搬了。
+func openThreeProjectLegacyDB(t *testing.T, dir string) (vhPath string, want map[int64]threeProjectCounts) {
+	t.Helper()
+	vhPath = filepath.Join(dir, LegacyDBFileName)
+	db, err := Open(vhPath)
+	if err != nil {
+		t.Fatalf("open the legacy database: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := Migrate(db); err != nil {
+		t.Fatalf("migrate the legacy database: %v", err)
+	}
+	ts := "2026-11-17T09:00:00Z"
+
+	// 追加两个项目行（#1 是 Migrate 建的默认项目）。
+	for _, p := range []struct {
+		id   int64
+		name string
+		note string
+	}{{2, "客户B", "第二轮复测"}, {3, "客户A-2026渗透", ""}} {
+		if _, err := db.Exec(`INSERT INTO project(id, name, status, scope_json, created_at, notes)
+			VALUES(?, ?, 'active', '{}', ?, ?)`, p.id, p.name, ts, p.note); err != nil {
+			t.Fatalf("insert project %d: %v", p.id, err)
+		}
+	}
+	// 项目 #2 的授权放在 scope_json 里：收养时要解到注册表的 authorized_until 列。
+	if _, err := db.Exec(`UPDATE project SET scope_json='{"authorized_until":"2026-12-31"}' WHERE id=2`); err != nil {
+		t.Fatalf("set project 2 scope: %v", err)
+	}
+
+	insertRun := func(projectID int64, seed string) int64 {
+		t.Helper()
+		res, err := db.Exec(`INSERT INTO run(project_id, seed_kind, seed_value, started_at)
+			VALUES(?, 'session', ?, ?)`, projectID, seed, ts)
+		if err != nil {
+			t.Fatalf("insert run for project %d: %v", projectID, err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			t.Fatalf("run id: %v", err)
+		}
+		return id
+	}
+	insertRequest := func(runID int64, host, path string) int64 {
+		t.Helper()
+		rec := httpreq.Record{
+			Method: "GET", Scheme: "http", HostKey: host, Path: path,
+			URLRaw: httpreq.Slice([]byte("http://"+host+path), 0, len("http://"+host+path)),
+		}
+		id, _, err := InsertOrMergeRequest(db, runID, "import", rec, RawRefInline)
+		if err != nil {
+			t.Fatalf("insert request %s%s: %v", host, path, err)
+		}
+		return id
+	}
+
+	// #1：两条请求。
+	run1 := insertRun(1, "seed-1")
+	insertRequest(run1, "p1.example", "/one")
+	insertRequest(run1, "p1.example", "/two")
+
+	// #2：一条请求 + 一条 finding + 一条 finding_event。
+	run2 := insertRun(2, "seed-2")
+	req2 := insertRequest(run2, "p2.example", "/one")
+	find2 := insertFindingRow(t, db, run2, req2, "High", "私钥")
+	if _, err := db.Exec(`INSERT INTO finding_event(finding_id, actor, from_verdict, to_verdict, note, at)
+		VALUES(?, 'analyst', 'suspected', 'confirmed', '人工确认', ?)`, find2, ts); err != nil {
+		t.Fatalf("insert finding_event: %v", err)
+	}
+
+	// #3：两条请求。
+	run3 := insertRun(3, "seed-3")
+	insertRequest(run3, "p3.example", "/one")
+	insertRequest(run3, "p3.example", "/two")
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("close the legacy database: %v", err)
+	}
+	return vhPath, map[int64]threeProjectCounts{
+		1: {runs: 1, requests: 2, findings: 0, events: 0},
+		2: {runs: 1, requests: 1, findings: 1, events: 1},
+		3: {runs: 1, requests: 2, findings: 0, events: 0},
+	}
+}
+
+// countProjectRows 在**一个项目库**里按 project_id 数四张表的行。
+func countProjectRows(t *testing.T, dbPath string, projectID int64) threeProjectCounts {
+	t.Helper()
+	db, err := OpenExisting(dbPath)
+	if err != nil {
+		t.Fatalf("open %s: %v", dbPath, err)
+	}
+	defer db.Close()
+	var c threeProjectCounts
+	if err := db.QueryRow(`SELECT
+		(SELECT COUNT(*) FROM run WHERE project_id = ?),
+		(SELECT COUNT(*) FROM request WHERE run_id IN (SELECT id FROM run WHERE project_id = ?)),
+		(SELECT COUNT(*) FROM finding WHERE run_id IN (SELECT id FROM run WHERE project_id = ?)),
+		(SELECT COUNT(*) FROM finding_event WHERE finding_id IN (SELECT id FROM finding
+			WHERE run_id IN (SELECT id FROM run WHERE project_id = ?)))`,
+		projectID, projectID, projectID, projectID,
+	).Scan(&c.runs, &c.requests, &c.findings, &c.events); err != nil {
+		t.Fatalf("count project %d in %s: %v", projectID, dbPath, err)
+	}
+	return c
+}
+
+// TestOpenRegistryAdoptsEveryProjectFromALegacySingleDatabase 是这一轮补洞的主用例：
+// 一库多行时**每一行**都要被收养；第一行留在 vh.db，其余行各自复制到一个新文件；
+// 旧行一个都不删；项目 #1 的计数只是它自己的。
+func TestOpenRegistryAdoptsEveryProjectFromALegacySingleDatabase(t *testing.T) {
+	dir := t.TempDir()
+	vhPath, want := openThreeProjectLegacyDB(t, dir)
+
+	reg, err := OpenRegistry(dir)
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+	records, err := reg.listProjects()
+	if err != nil {
+		reg.Close()
+		t.Fatalf("listProjects: %v", err)
+	}
+	if len(records) != 3 {
+		reg.Close()
+		t.Fatalf("%d registry rows after adoption, want 3 (every project row must be adopted)", len(records))
+	}
+
+	// 第一行的 db_path 仍是 vh.db（就地收养）；其余行各自新建一个文件。
+	paths := map[int64]string{}
+	for _, rec := range records {
+		paths[rec.ID] = rec.DBPath
+		if _, err := os.Stat(rec.DBPath); err != nil {
+			reg.Close()
+			t.Fatalf("project %d: db_path %q does not exist: %v", rec.ID, rec.DBPath, err)
+		}
+	}
+	if !sameFilePath(paths[1], vhPath) {
+		reg.Close()
+		t.Fatalf("project 1 db_path = %q, want the legacy vh.db %q", paths[1], vhPath)
+	}
+	for id := int64(2); id <= 3; id++ {
+		wantPath := filepath.Join(dir, projectDBDirName, fmt.Sprintf("%d.db", id))
+		if !sameFilePath(paths[id], wantPath) {
+			reg.Close()
+			t.Fatalf("project %d db_path = %q, want %q", id, paths[id], wantPath)
+		}
+	}
+	// 授权日期从 scope_json 解到了注册表。
+	if records[1].AuthorizedUntil == nil || *records[1].AuthorizedUntil != "2026-12-31" {
+		reg.Close()
+		t.Fatalf("project 2 authorized_until = %v, want it decoded out of scope_json", records[1].AuthorizedUntil)
+	}
+
+	// 每个项目库里的四张表行数与迁移前各自的数字一致。
+	for id, counts := range want {
+		if got := countProjectRows(t, paths[id], id); got != counts {
+			reg.Close()
+			t.Fatalf("project %d holds %+v after adoption, want %+v", id, got, counts)
+		}
+	}
+
+	// 项目 #1 的卡片读数只数它自己（2 条），不能因为 vh.db 里还躺着另外两个项目的请求
+	// 就变成全库的 5 条——这是"旧行不删"与"按 project_id 过滤"两条同时成立的地方。
+	list, err := reg.LoadProjectSummaries(time.Now())
+	if err != nil {
+		reg.Close()
+		t.Fatalf("LoadProjectSummaries: %v", err)
+	}
+	byID := map[int64]ProjectSummary{}
+	for _, sum := range list {
+		byID[sum.ID] = sum
+	}
+	for id, counts := range want {
+		sum, ok := byID[id]
+		if !ok {
+			reg.Close()
+			t.Fatalf("project %d is missing from the summaries", id)
+		}
+		if sum.RunCount != int64(counts.runs) || sum.RequestCount != int64(counts.requests) || sum.FindingCount != int64(counts.findings) {
+			reg.Close()
+			t.Fatalf("project %d summary = {runs:%d requests:%d findings:%d}, want {runs:%d requests:%d findings:%d}",
+				id, sum.RunCount, sum.RequestCount, sum.FindingCount,
+				counts.runs, counts.requests, counts.findings)
+		}
+	}
+	if got := byID[1].RequestCount; got != 2 {
+		reg.Close()
+		t.Fatalf("project 1 request_count = %d, want 2 (its own rows only, not the legacy total of 5)", got)
+	}
+
+	// vh.db 里旧行一个都没删：3 个 project、5 条 request 仍在（回退路径）。
+	source, err := OpenExisting(vhPath)
+	if err != nil {
+		reg.Close()
+		t.Fatalf("reopen the legacy database: %v", err)
+	}
+	var projectRows, requestRows int
+	if err := source.QueryRow(`SELECT (SELECT COUNT(*) FROM project), (SELECT COUNT(*) FROM request)`).
+		Scan(&projectRows, &requestRows); err != nil {
+		source.Close()
+		reg.Close()
+		t.Fatalf("count the legacy rows: %v", err)
+	}
+	source.Close()
+	if projectRows != 3 || requestRows != 5 {
+		reg.Close()
+		t.Fatalf("the legacy database now holds %d projects / %d requests, want 3 / 5 (adoption must not delete)",
+			projectRows, requestRows)
+	}
+
+	// 幂等：第二次 OpenRegistry 不重复登记、不重建文件——用主库文件的字节做判据。
+	if err := reg.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	before := snapshotDatabaseBytes(t, dir, 2, 3)
+	again, err := OpenRegistry(dir)
+	if err != nil {
+		t.Fatalf("second OpenRegistry: %v", err)
+	}
+	defer again.Close()
+	if records, err := again.listProjects(); err != nil || len(records) != 3 {
+		t.Fatalf("second OpenRegistry has %d projects (%v), want the same 3", len(records), err)
+	}
+	after := snapshotDatabaseBytes(t, dir, 2, 3)
+	for path, wantBytes := range before {
+		gotBytes, ok := after[path]
+		if !ok {
+			t.Fatalf("%s disappeared between the two OpenRegistry runs", path)
+		}
+		if !bytes.Equal(gotBytes, wantBytes) {
+			t.Fatalf("%s was rewritten by the second OpenRegistry (migration is not idempotent)", path)
+		}
+	}
+}
+
+// snapshotDatabaseBytes 读 vh.db、projects.db 与指定 id 的项目库主文件（不读 -wal/-shm：
+// 它们是连接状态，不是数据）。用来比较"第二次迁移有没有改写文件"。
+func snapshotDatabaseBytes(t *testing.T, dir string, projectIDs ...int64) map[string][]byte {
+	t.Helper()
+	paths := []string{
+		filepath.Join(dir, LegacyDBFileName),
+		filepath.Join(dir, RegistryFileName),
+	}
+	for _, id := range projectIDs {
+		paths = append(paths, filepath.Join(dir, projectDBDirName, fmt.Sprintf("%d.db", id)))
+	}
+	out := make(map[string][]byte, len(paths))
+	for _, path := range paths {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		out[path] = b
+	}
+	return out
 }
