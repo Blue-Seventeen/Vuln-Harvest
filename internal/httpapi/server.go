@@ -14,7 +14,11 @@
 //
 // **项目作用域**在这一层收敛成一个函数：scopedProject（见 scope.go）。每个数据端点的
 // ?project= 都经过它，没点名时回退到默认项目——那条回退是 MCP 现有工具继续可用的原因，
-// 也是这一版明写下来的债（注释在 scopedProject 与 store.DefaultProjectID 上）。
+// 也是这一版明写下来的债（注释在 scopedProject 与 store.Registry.DefaultProjectID 上）。
+//
+// 多库布局之后，这一层还多一条纪律：**项目内查询必须经 store.Registry.OpenProjectDB**
+// （见 scopedProjectDB）。server 不再持有一个"全库"句柄；它持有注册表，项目库由注册表按
+// 项目的 db_path 打开与缓存。/api/projects 的读写走注册表，项目内的六页走各自的项目库。
 //
 // 服务没有鉴权，所以只允许绑回环地址（见 cmd/vhk 的 serve），且每个入口的第一行都是 allow，
 // 拦掉从别的页面发起的请求（见 guard）。
@@ -44,15 +48,19 @@ const (
 // Server 持有依赖与路由。Handler 是唯一对外入口：测试调 srv.Handler.ServeHTTP，
 // cmd/vhk 把它装进 http.Server。
 //
-// 它**不持有任何批次状态**：导入写进哪一批由 store.InsertOrMergeIntoDefaultRun 在写事务里
+// 它**不持有任何批次状态**：导入写进哪一批由 store.InsertOrMergeIntoProjectRun 在写事务里
 // 决定（库里最近一批，没有就建一条），与 `vhk mcp` 和读侧用的是同一条规则。以前这里缓存着
 // "本进程的 session run"，于是重启一次就多出一批：界面上两批、报告里一批，而两边都看不出异常。
+//
+// 它持有**注册表**而不是某个 *sql.DB：每个项目的证据在各自的项目库文件里，一个全局句柄
+// 会让"项目 A 的数据不会出现在项目 B 的接口里"只剩下 SQL 谓词一层（而多库布局里连那一层
+// 都不该必要）。项目库句柄由 Registry 缓存与关闭——DELETE 的"关句柄 → 删文件"依赖这一点。
 type Server struct {
-	db      *sql.DB
-	reg     *analyzer.Registry
-	dataDir string
-	version string
-	Handler http.Handler
+	registry *store.Registry
+	reg      *analyzer.Registry
+	dataDir  string
+	version  string
+	Handler  http.Handler
 }
 
 // SetRuntime 记下本进程的运行时事实（数据目录与构建版本），供 GET /api/meta 报告。
@@ -65,10 +73,14 @@ func (s *Server) SetRuntime(dataDir, version string) {
 	s.version = version
 }
 
-func New(db *sql.DB, reg *analyzer.Registry) *Server {
-	s := &Server{db: db, reg: reg}
+// New 装配路由。registry 是 `<data>/projects.db` 的句柄（见 store.Registry）；项目内的
+// 每一个数据端点都从它解析项目、再打开该项目的数据库。
+func New(registry *store.Registry, reg *analyzer.Registry) *Server {
+	s := &Server{registry: registry, reg: reg}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/projects", s.handleProjectsEndpoint)
+	// 单个项目的编辑与删除：{id} 由 net/http 的模式匹配解析（Go 1.22+）。
+	mux.HandleFunc("/api/projects/{id}", s.handleProjectItem)
 	mux.HandleFunc("/api/import", s.handleImport)
 	mux.HandleFunc("/api/analyze", s.handleAnalyze)
 	mux.HandleFunc("/api/requests", s.handleRequests)
@@ -85,7 +97,7 @@ func New(db *sql.DB, reg *analyzer.Registry) *Server {
 	// 报告预览：渲染后的 HTML + 下载入口 + MCP 连接信息。/api/report.md 仍然是那份可下载的
 	// Markdown 本身，两者读的是同一个 run 与同一个 renderer。
 	mux.HandleFunc("/api/report", s.handleReportPreview)
-	// 报告是只读导出——现在这句话是真的：handleReportMarkdown 读 store.LatestRunID，
+	// 报告是只读导出——现在这句话是真的：handleReportMarkdown 读 store.LatestRunOfProject，
 	// 没有批次就渲染空报告，一行都不写（以前它会顺手 INSERT 一条 run，于是一个跨站 GET
 	// 就能往库里写）。只读导出让它可以跟其他读端点一样挂在守卫之内（外层 allowed(mux)
 	// 已经覆盖），而 guard 里那条 Sec-Fetch-Site: cross-site → 403 是读端点的第二层。
@@ -99,18 +111,12 @@ func New(db *sql.DB, reg *analyzer.Registry) *Server {
 	return s
 }
 
-// importInput 已经不存在了：HTTP 这一侧直接解进 pipeline.IngestInput——与 MCP 的
-// ingest.request 是**同一个结构**，所以两个门接受的字段集合不可能是两份。（以前这里有一个
-// 自己的 DTO，它多一个 seed_value、而解码器不拒绝未知字段：于是 `resp_body_64` 这样的拼写
-// 错误在 HTTP 上得到 200 并落库一条没有响应证据的请求，同一个负载从 MCP 进来却被拒绝。）
-
-// handleImport 是 HTTP 这一侧的全部：严格解 JSON、把输入交给 pipeline.Ingest、按错误类别
-// 决定状态码、把 pipeline.IngestResult 原样写回去。
+// handleImport 是 HTTP 这一侧的全部：严格解 JSON、解析项目、把输入交给 pipeline.Ingest、
+// 按错误类别决定状态码、把 pipeline.IngestResult 原样写回去。
 //
-// **这里没有解析、没有 base64 解码、没有批次创建、没有参数校验。** 同一个动作的另一扇门是
-// MCP 的 ingest.request：两者解同一个结构（pipeline.IngestInput）、调同一个函数
-// （pipeline.Ingest）、用同一个解码器（pipeline.DecodeStrict），所以字段集合、错误文本与
-// 行为不可能是两份。一致性由 internal/mcp 的 parity 用例用逐列比较与逐字比较守着。
+// **项目解析在这一层，写入在 pipeline.Ingest。** pipeline 只收一个 *sql.DB，而多库布局下
+// "哪个项目"要先经注册表解析、再打开该项目的库；pipeline 里的 store.ResolveLocalProjectID
+// 只在这个库内部核对 project_id（防止调用方把一条请求写进一个本地不存在的项目）。
 //
 // 端点契约（四种写法各有不同后果，改之前先读 store.upsertRequestSQL 的合并语义）：
 //   - 字段**不出现**（指针为 nil）：这次观测没抓到那一列 → 库里已有值原样保留，raw_ref 不动；
@@ -155,10 +161,29 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 			"project and project_id disagree: say which project this request belongs to once")
 		return
 	}
-	if queryProject != 0 {
-		in.ProjectID = queryProject
+	want := queryProject
+	if want == 0 {
+		want = in.ProjectID
 	}
-	res, err := pipeline.Ingest(s.db, in)
+	projectID, err := s.registry.ResolveProjectID(want)
+	if err != nil {
+		writeProjectErr(w, err)
+		return
+	}
+	if projectID == 0 {
+		writeErr(w, http.StatusConflict,
+			"no project exists to write into: create one first (POST /api/projects)")
+		return
+	}
+	db, err := s.registry.OpenProjectDB(projectID)
+	if err != nil {
+		writeProjectErr(w, err)
+		return
+	}
+	// 交给 pipeline 的 ProjectID 是**已经解析过**的那个 id：它在这个项目库里必然存在，
+	// 所以 pipeline 的本地核对不会把一个合法的导入拒掉，也不会把请求写进另一个项目。
+	in.ProjectID = projectID
+	res, err := pipeline.Ingest(db, in)
 	if err != nil {
 		switch {
 		// 输入读不懂是 400，点名了一个不存在的项目是 404，其余（库写不进去）是 500。
@@ -197,26 +222,28 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 	}
 	// 项目作用域只走查询串（?project=N）：这一侧的 body 是 pipeline.AnalyzeRequest，它与
 	// **MCP 的 analyze.run 是同一个结构**，往里加一个 project_id 会让 MCP 那个工具也声明一个
-	// 它并不解释的参数（"声明了但不生效"比"没声明"更糟）。查询串上的项目在这里只做一件事：
-	// 断言这条请求属于它（不是就是 404），分析器本身按 request_id 干活。
-	projectID, err := s.scopedProject(r)
+	// 它并不解释的参数（"声明了但不生效"比"没声明"更糟）。查询串上的项目在这里做两件事：
+	// 选项目库，并断言这条请求属于它（不是就是 404）。
+	projectID, db, err := s.scopedProjectDB(r)
 	if err != nil {
 		writeProjectErr(w, err)
 		return
 	}
-	if projectID != 0 {
-		belongs, err := store.RequestBelongsToProject(s.db, in.RequestID, projectID)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if !belongs && in.RequestID > 0 {
-			writeErr(w, http.StatusNotFound,
-				fmt.Sprintf("request %d does not exist in project %d", in.RequestID, projectID))
-			return
-		}
+	if projectID == 0 || db == nil {
+		writeErr(w, http.StatusNotFound, "no project exists yet, so there is no request to analyze")
+		return
 	}
-	results, err := pipeline.RunOne(s.db, s.reg, in.RequestID, in.Analyzer)
+	belongs, err := store.RequestBelongsToProject(db, in.RequestID, projectID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !belongs && in.RequestID > 0 {
+		writeErr(w, http.StatusNotFound,
+			fmt.Sprintf("request %d does not exist in project %d", in.RequestID, projectID))
+		return
+	}
+	results, err := pipeline.RunOne(db, s.reg, in.RequestID, in.Analyzer)
 	if err != nil {
 		// 错误原样上报：折成 {"count":0} 会让一次真实故障看起来像"这次没发现东西"。
 		writeErr(w, analyzeStatus(err), err.Error())
@@ -242,9 +269,10 @@ func analyzeStatus(err error) int {
 	}
 }
 
-// handleProjectsEndpoint 把同一个 URL 的两个方法分给两个文件里的 handler：
+// handleProjectsEndpoint 把同一个 URL 的三个方法分给三个文件里的 handler：
 // GET /api/projects 在 projects.go（读侧，被"读侧不许写库"的守卫逐行扫），
-// POST /api/projects 在 projectcreate.go（这一层唯一的建行端点）。
+// POST /api/projects 在 projectcreate.go（建行），PATCH/DELETE /api/projects/{id} 在
+// projectedit.go / projectdelete.go。
 //
 // 为什么不在一个 handler 里 if 一下：守卫是按**文件**扫的。一个文件里同时放着 GET 与 POST，
 // TestReadSideCannotWriteToTheDatabase 就只能对整份文件弃权，于是下一次有人往 GET 分支里加
@@ -260,5 +288,24 @@ func (s *Server) handleProjectsEndpoint(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		writeErr(w, http.StatusMethodNotAllowed, "GET or POST only")
+	}
+}
+
+// handleProjectItem 把 /api/projects/{id} 的两个方法分给两个写侧文件：
+// PATCH（编辑）在 projectedit.go，DELETE（删除）在 projectdelete.go。
+//
+// 它按方法分派而不是各注册一个 pattern：同一个路径只有一处 405 的措辞，且两个写端点仍然
+// 住在各自的文件里，读侧守卫不需要对整份文件弃权。
+func (s *Server) handleProjectItem(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPatch:
+		s.handleUpdateProject(w, r)
+	case http.MethodDelete:
+		s.handleDeleteProject(w, r)
+	default:
+		if !allow(w, r) {
+			return
+		}
+		writeErr(w, http.StatusMethodNotAllowed, "PATCH or DELETE only")
 	}
 }

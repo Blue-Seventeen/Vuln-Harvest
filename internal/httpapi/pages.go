@@ -35,8 +35,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-
-	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
 )
 
 // globalPages 是**全局页**：它们不属于任何项目，左栏只有这四项。
@@ -212,7 +210,7 @@ func (s *Server) handleProjectPage(w http.ResponseWriter, r *http.Request, path 
 // "这个项目没有"是操作者可以理解的一句话，而"库读不动"是一个需要被看见的故障，把它折成
 // 404 会让一次真实的故障看起来像一次手误。
 func (s *Server) requireProject(w http.ResponseWriter, r *http.Request, projectID int64) bool {
-	exists, err := store.ProjectExists(s.db, projectID)
+	exists, err := s.registry.ProjectExists(projectID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return false

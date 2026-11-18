@@ -13,7 +13,7 @@
 //
 // 范围与报告/MCP 默认的那一批是同一个"默认"概念，但**项目维度之后有一处刻意的分叉**：
 // 界面这一侧缺省读"默认项目的最新一批"，而 MCP 的读工具缺省读"整库最新一批"（它们没有
-// project 参数，见 store.DefaultProjectID 的那段债）。只有一个项目的安装里两者永远是同一批；
+// project 参数，见 store.Registry.DefaultProjectID 的那段债）。只有一个项目的安装里两者永远是同一批；
 // 多项目时它们会分开，而那正是"界面在项目里、AI 在整库上"这件事的真实形状——把它写在这里，
 // 而不是让读者以为两边还是同一个答案。
 //
@@ -51,12 +51,16 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
 	}
-	projectID, err := s.scopedProject(r)
+	projectID, db, err := s.scopedProjectDB(r)
 	if err != nil {
 		writeProjectErr(w, err)
 		return
 	}
-	runID, err := s.runOfProject(r, projectID)
+	if projectID == 0 || db == nil {
+		writeJSON(w, store.NewListPage(int64(0), []store.RequestRow{}, store.ListLimit))
+		return
+	}
+	runID, err := s.runOfProject(r, db, projectID)
 	if err != nil {
 		writeRunErr(w, err)
 		return
@@ -67,9 +71,9 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 	host := strings.TrimSpace(r.URL.Query().Get("host"))
 	var rows []store.RequestRow
 	if host == "" {
-		rows, err = store.LoadRequests(s.db, runID)
+		rows, err = store.LoadRequests(db, runID)
 	} else {
-		rows, err = store.LoadRequestsOfHost(s.db, runID, host)
+		rows, err = store.LoadRequestsOfHost(db, runID, host)
 	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -86,17 +90,21 @@ func (s *Server) handleFindings(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
 	}
-	projectID, err := s.scopedProject(r)
+	projectID, db, err := s.scopedProjectDB(r)
 	if err != nil {
 		writeProjectErr(w, err)
 		return
 	}
-	runID, err := s.runOfProject(r, projectID)
+	if projectID == 0 || db == nil {
+		writeJSON(w, store.NewListPage(int64(0), []store.FindingRow{}, store.ListLimit))
+		return
+	}
+	runID, err := s.runOfProject(r, db, projectID)
 	if err != nil {
 		writeRunErr(w, err)
 		return
 	}
-	rows, err := store.LoadFindings(s.db, runID)
+	rows, err := store.LoadFindings(db, runID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -143,21 +151,24 @@ func (s *Server) handleReportMarkdown(w http.ResponseWriter, r *http.Request) {
 	//
 	// 这里以前是"整库最近一批"：那让一份报告在项目 A 的页面上（url 里写着 A）可能带着项目 B
 	// 的发现。报告是交付物，但交付物的范围仍然是它所属项目的某一批。
-	projectID, err := s.scopedProject(r)
+	projectID, db, err := s.scopedProjectDB(r)
 	if err != nil {
 		writeProjectErr(w, err)
 		return
 	}
-	runID, err := s.runOfProject(r, projectID)
-	if err != nil {
-		writeRunErr(w, err)
-		return
+	var runID int64
+	if projectID != 0 && db != nil {
+		runID, err = s.runOfProject(r, db, projectID)
+		if err != nil {
+			writeRunErr(w, err)
+			return
+		}
 	}
 	var md string
 	if runID == 0 {
 		md = report.EmptyMarkdown()
 	} else {
-		md, err = report.ExportMarkdown(s.db, runID)
+		md, err = report.ExportMarkdown(db, runID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return

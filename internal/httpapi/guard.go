@@ -63,11 +63,25 @@ func guard(r *http.Request) error {
 			`cross-site request rejected: this API answers only to pages served from its own origin ` +
 				`(Sec-Fetch-Site: cross-site is set by the browser and cannot be forged by a page)`}
 	}
-	if r.Method == http.MethodPost && !isJSONContentType(r.Header.Get("Content-Type")) {
+	if methodCarriesJSONBody(r.Method) && !isJSONContentType(r.Header.Get("Content-Type")) {
 		return guardError{http.StatusUnsupportedMediaType,
 			`content-type must be "application/json": form posts are rejected because this API grants no CORS`}
 	}
 	return nil
+}
+
+// methodCarriesJSONBody 是"这个方法的请求体会被当成 JSON 读"的方法集合。
+//
+// 以前只查 POST，因为那时只有 POST 有 body；PATCH 与 DELETE 现在也有（编辑项目、删除项目
+// 的 confirm），漏掉它们等于让这两个入口接受表单/纯文本编码的 body——而 guard 的整条理由
+// 是"跨站表单发不出 application/json"。GET/HEAD 不带 body，不在集合里。
+func methodCarriesJSONBody(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
 }
 
 // hasSchemePrefix 报告一个 request-target 是否以 `scheme://` 开头（absolute-form）。

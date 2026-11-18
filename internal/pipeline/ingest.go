@@ -48,8 +48,9 @@ const DefaultSource = "import"
 // "先查后建"的窗口不存在。run 的 seed 也不是客户端输入：本 build 建的批次固定是
 // seed_kind='session' 与一个空的 seed_value。
 //
-// 关于项目：ProjectID 为 0 表示"调用方没点名" → 落到**默认项目**（store.DefaultProjectID）。
-// 这条回退是 MCP 现有工具继续可用的原因（它们没有 project 参数），也是这一版明写下来的债：
+// 关于项目：ProjectID 为 0 表示"调用方没点名" → 落到**项目库里的默认项目**
+// （store.LocalDefaultProjectID）。这条回退是 MCP 现有工具继续可用的原因（它们没有
+// project 参数），也是这一版明写下来的债。
 // 将来 MCP 加上项目维度之后，0 应该变成一条错误，而不是一个默认值。非 0 时必须存在，否则
 // store.ErrProjectNotFound（HTTP 上是 404）——一个手误的 id 不许被悄悄折成默认项目。
 //
@@ -108,7 +109,8 @@ const maxRespStatus = 999
 //     见 parseInput；
 //  2. resp_status 的范围，与响应证据两条通道的折合：两种形态同时给是 400 级歧义，base64
 //     解不开也是；
-//  3. store.ResolveProjectID：没点名（0）落到默认项目，点名了就必须存在（ErrProjectNotFound）。
+//  3. store.ResolveLocalProjectID：没点名（0）落到本地默认项目，点名了就必须存在
+//     （ErrProjectNotFound）。
 //     它在任何写入之前，所以一个写错项目的导入连事务都不会开；
 //  4. store.InsertOrMergeIntoProjectRun：批次解析与 insert-or-merge 在同一个事务里（去重键
 //     与证据校验都在那一层——写路径的把关只有一份）。
@@ -157,8 +159,12 @@ func Ingest(db *sql.DB, in IngestInput) (IngestResult, error) {
 		source = DefaultSource
 	}
 	// 项目解析在写之前：一个不存在的 project_id 在这里就是 ErrProjectNotFound（HTTP 404），
-	// 一个也没点名（0）则落到默认项目。两种结局都不写库。
-	projectID, err := store.ResolveProjectID(db, in.ProjectID)
+	// 一个也没点名（0）则落到本地默认项目。两种结局都不写库。
+	//
+	// 注意这里是**项目库内部**的解析（store.ResolveLocalProjectID）：调用方交给 Ingest 的
+	// db 已经是某个项目的数据库（HTTP 经注册表解析后打开它，MCP 用默认项目的库），
+	// project_id 只在这个库的 project 表里查。跨库的项目解析在 store.Registry。
+	projectID, err := store.ResolveLocalProjectID(db, in.ProjectID)
 	if err != nil {
 		return IngestResult{}, err
 	}

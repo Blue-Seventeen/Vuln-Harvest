@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -418,43 +417,9 @@ type ProjectRow struct {
 	Batches       int64  `json:"batches"`
 }
 
-// LoadProjects 按 id 升序读全部项目。
-func LoadProjects(db *sql.DB) ([]ProjectRow, error) {
-	rows, err := db.Query(
-		`SELECT p.id, p.name, p.status, p.created_at, p.notes,
-		        (SELECT COUNT(*) FROM run WHERE project_id = p.id)
-		 FROM project p ORDER BY p.id`)
-	if err != nil {
-		return nil, fmt.Errorf("query projects: %w", err)
-	}
-	defer rows.Close()
-	out := make([]ProjectRow, 0, 4)
-	for rows.Next() {
-		var p ProjectRow
-		if err := rows.Scan(&p.ID, &p.Name, &p.Status, &p.CreatedAt, &p.Notes, &p.Batches); err != nil {
-			return nil, fmt.Errorf("scan project: %w", err)
-		}
-		p.CreatedAtText = LocalTimeText(p.CreatedAt)
-		out = append(out, p)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate projects: %w", err)
-	}
-	return out, nil
-}
-
-// LoadProjectScopeJSON 读一个项目的授权范围原文（不做任何解释）。
-//
-// 原样返回是刻意的：界面上的"目标范围"页要**显示这一格里到底存着什么**，包括它还是 '{}'
-// 这件事。解析归 ReadAuthorization，两件事分开才能各自说清。
-func LoadProjectScopeJSON(db *sql.DB, projectID int64) (string, error) {
-	var scope string
-	err := db.QueryRow(`SELECT scope_json FROM project WHERE id=?`, projectID).Scan(&scope)
-	if err != nil {
-		return "", fmt.Errorf("read scope_json of project %d: %w", projectID, err)
-	}
-	return scope, nil
-}
+// 项目清单与项目授权范围的读模型在 registry.go（Registry.LoadProjects /
+// Registry.ProjectScopeJSON）：多库布局里它们来自注册表 + 各自的项目库，而不是某一个 *sql.DB
+// 的 project 表。ProjectRow 这个形状留在这里，因为它是范围条的响应形状。
 
 // BatchRow 是一个采集批次在范围条里的样子。
 //
@@ -598,16 +563,7 @@ func ReadAuthorization(scopeJSON string, now time.Time) (*Authorization, error) 
 	return &Authorization{Until: day.Format("2006-01-02"), DaysLeft: daysBetween(now, day)}, nil
 }
 
-// daysBetween 返回从 now 所在的那一天到 day 所在的那一天相差几个日历日（可能为负）。
-//
-// 用两个"当天零点"相减再四舍五入：直接除 24 小时的话，夏令时切换那天会差一个小时，于是
-// 截断成整数就少一天——"授权剩 0 天"与"还剩 1 天"是两种完全不同的判断。
-func daysBetween(now, day time.Time) int {
-	y, m, d := now.In(now.Location()).Date()
-	today := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
-	target := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, now.Location())
-	return int(math.Round(target.Sub(today).Hours() / 24))
-}
+// daysBetween 在 project.go（与 Registry 的授权列解析共用同一个日历差计算）。
 
 // RequestDetail 是一条请求的**全量证据**，供界面的详情抽屉使用。
 //

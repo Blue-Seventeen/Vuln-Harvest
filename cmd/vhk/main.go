@@ -34,23 +34,34 @@ const defaultAddr = "127.0.0.1:8080"
 const usageText = `usage:
   vhk                     print the resolved data dir
   vhk version             print the version
-  vhk serve [-addr ADDR]  serve the local HTTP UI (default ` + defaultAddr + `)
+  vhk serve [-addr ADDR]  serve the local HTTP UI (default ` + defaultAddr + `).
+                          The data directory holds projects.db (the project registry) and
+                          one SQLite file per project under projects/; a pre-existing
+                          single-database vh.db is adopted in place as project #1 on the
+                          first run (it is not copied, moved or deleted).
   vhk mcp                 serve the five MCP tools on stdin/stdout for an AI client:
                           ingest.request and analyze.run write, query.assets,
                           query.findings and report.export read.
                           No network port is opened, and stdout carries protocol
                           frames only (diagnostics go to stderr). The database must
                           already exist: run 'vhk serve' once first. It may run at
-                          the same time as 'vhk serve'; both write into the most
-                          recent run of the default project (the MCP tools have no
-                          project argument, so an unqualified call means the default
-                          project - see store.DefaultProjectID).
-  vhk purge --run N [--yes]
-  vhk purge --all    [--yes]
-                          delete one run or the whole harvest from vh.db.
-                          --run and --all are mutually exclusive and exactly one is required.
-                          Without --yes it only prints the plan (rows per table, file
-                          sizes, resolved paths) and exits non-zero; it deletes nothing.
+                          the same time as 'vhk serve'. When the data directory holds a
+                          project registry, the tools operate on the **default project's**
+                          database (the MCP tools have no project argument; an unqualified
+                          call means the default project - see store.Registry.DefaultProjectID).
+                          Otherwise a single-database vh.db is used directly, which is the
+                          legacy layout served unchanged.
+  vhk purge --run N [--project ID] [--yes]
+  vhk purge --all    [--project ID] [--yes]
+                          delete one run or the whole harvest from ONE project database.
+                          Without a project registry this is <data>/vh.db (the legacy
+                          single-database layout). With a registry it is the database of
+                          -project, or of the default project when -project is omitted.
+                          The registry, other projects' files and the per-project layout
+                          are not touched: this command has always been a single-database
+                          tool. --run and --all are mutually exclusive and exactly one is
+                          required. Without --yes it only prints the plan (rows per table,
+                          file sizes, resolved paths) and exits non-zero; it deletes nothing.
                           A --run id that does not exist is an error: purge says so, deletes
                           nothing and exits non-zero (a typo must not look like a successful
                           purge to a script). A database this build does not recognise is
@@ -175,23 +186,17 @@ func runServe(args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "serve: %v\n", err)
 		return 1
 	}
-	dbPath := filepath.Join(dataDir, "vh.db")
-	db, err := store.Open(dbPath)
+	// 注册表是这一版唯一的总入口：它负责建库/收养单库布局、把每个项目库迁移到本 build 的
+	// schema、并给 HTTP 层提供"项目 → 哪个 *sql.DB"的解析（见 store.OpenRegistry）。
+	registry, err := store.OpenRegistry(dataDir)
 	if err != nil {
 		fmt.Fprintf(stderr, "serve: %v\n", err)
 		return 1
 	}
-	defer db.Close()
-	// 生产路径上必须自己迁移。没有这一步，第一次 analyze 就会失败在
-	// finding 的唯一索引上（ON CONFLICT clause does not match any PRIMARY KEY
-	// or UNIQUE constraint）——建表语句是 Migrate 的职责，不是 Open 的。
-	if err := store.Migrate(db); err != nil {
-		fmt.Fprintf(stderr, "serve: migrate %s: %v\n", dbPath, err)
-		return 1
-	}
+	defer registry.Close()
 
 	reg := analyzer.NewRegistry(analyzer.NewSecretAnalyzer())
-	handler := httpapi.New(db, reg)
+	handler := httpapi.New(registry, reg)
 	handler.SetRuntime(dataDir, version)
 
 	// 先 Listen、再打印：端口被占用属于启动失败，应当在打印之前就暴露出来，
@@ -206,7 +211,14 @@ func runServe(args []string, stderr io.Writer) int {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	fmt.Fprintf(stderr, "data dir: %s\n", dataDir)
-	fmt.Fprintf(stderr, "database: %s\n", dbPath)
+	fmt.Fprintf(stderr, "registry: %s\n", registry.RegistryPath())
+	// 默认项目的库路径是操作者最常问的那一个（"我的数据在哪"）：打印它，而不是只打印注册表。
+	// 注册表里一个项目都没有（操作者删掉了最后一个）不是错误，只是没有可打印的项目库。
+	if id, err := registry.DefaultProjectID(); err == nil && id != 0 {
+		if dbPath, err := registry.ProjectDBPath(id); err == nil {
+			fmt.Fprintf(stderr, "default project database: %s\n", dbPath)
+		}
+	}
 	// 打印的地址要能直接点开：ln.Addr() 会把 "0.0.0.0:8080" 报成 "[::]:8080"（真实的 socket，
 	// 但不是能用的 URL）；"-addr :8080" 是"所有网卡"的写法，实际能连的入口仍是回环地址。
 	fmt.Fprintf(stderr, "listening on %s\n", listenURL(*addr))
@@ -309,7 +321,14 @@ func runMCP(stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "mcp: %v\n", err)
 		return 1
 	}
-	dbPath := filepath.Join(dataDir, "vh.db")
+	dbPath, registry, err := resolveMCPDatabase(dataDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp: %v\n", err)
+		return 1
+	}
+	if registry != nil {
+		defer registry.Close()
+	}
 	info, err := os.Stat(dbPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -357,6 +376,45 @@ func runMCP(stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// resolveMCPDatabase 回答 `vhk mcp` 要服务哪一个数据库文件。
+//
+// 两种布局，**都不创建任何东西**：
+//   - `<data>/projects.db` 存在：打开注册表（只读式：OpenRegistryExisting 不建、不收养），
+//     解析默认项目，返回它的 db_path。注册表句柄随返回值交给调用方关闭。
+//   - 否则：`<data>/vh.db`（单库布局）。这条路径与这一版之前逐字相同——一个只跑过旧版本的
+//     数据目录不该因为升级了一个二进制而突然要"先跑 serve"。
+//
+// 注册表存在但一个项目都没有（操作者删掉了最后一个）是**错误**而不是"服务一个空库"：
+// 一个对任何查询都答"没有"的服务看不出自己被骗了。补救是 `vhk serve` 里建一个项目。
+func resolveMCPDatabase(dataDir string) (dbPath string, registry *store.Registry, err error) {
+	regPath := filepath.Join(dataDir, store.RegistryFileName)
+	if _, statErr := os.Stat(regPath); statErr == nil {
+		reg, err := store.OpenRegistryExisting(dataDir)
+		if err != nil {
+			return "", nil, err
+		}
+		id, err := reg.DefaultProjectID()
+		if err != nil {
+			reg.Close()
+			return "", nil, err
+		}
+		if id == 0 {
+			reg.Close()
+			return "", nil, fmt.Errorf("the project registry at %s holds no projects "+
+				"(this command does not create one; run 'vhk serve' and create a project there first)", regPath)
+		}
+		path, err := reg.ProjectDBPath(id)
+		if err != nil {
+			reg.Close()
+			return "", nil, err
+		}
+		return path, reg, nil
+	} else if !os.IsNotExist(statErr) {
+		return "", nil, fmt.Errorf("stat %s: %w", regPath, statErr)
+	}
+	return filepath.Join(dataDir, store.LegacyDBFileName), nil, nil
 }
 
 // dataDirFn 是 purge 与 mcp 解析数据目录的入口，生产环境就是 resolveDataDir。
@@ -415,7 +473,7 @@ const purgeBoundaryNothingDeleted = "boundary: this command deleted no rows and 
 // 一个参数。
 func scopeLabel(sc store.Scope) string {
 	if sc.IsAll() {
-		return "whole database (run + request + finding + finding_event)"
+		return "whole project database (run + request + finding + finding_event)"
 	}
 	return fmt.Sprintf("run %d only (its requests, findings, finding_events, and the run row)", sc.RunID())
 }
@@ -441,9 +499,10 @@ func runPurge(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, usageText) }
 	var (
-		runID = fs.Int64("run", 0, "delete one run and everything under it (mutually exclusive with -all)")
-		all   = fs.Bool("all", false, "delete every run/request/finding; meta (schema_version) is kept")
-		yes   = fs.Bool("yes", false, "really delete; without it purge only prints the plan and exits non-zero")
+		runID     = fs.Int64("run", 0, "delete one run and everything under it (mutually exclusive with -all)")
+		all       = fs.Bool("all", false, "delete every run/request/finding; meta (schema_version) is kept")
+		projectID = fs.Int64("project", 0, "with a project registry: purge this project's database instead of the default project's")
+		yes       = fs.Bool("yes", false, "really delete; without it purge only prints the plan and exits non-zero")
 	)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -473,9 +532,17 @@ func runPurge(args []string, stdout, stderr io.Writer) int {
 	case runSet && *runID <= 0:
 		fmt.Fprintf(stderr, "purge: --run must be a positive run id, got %d\n", *runID)
 		return 2
+	case *projectID < 0:
+		fmt.Fprintf(stderr, "purge: --project must be a positive project id, got %d\n", *projectID)
+		return 2
 	}
 
 	dataDir, err := dataDirFn()
+	if err != nil {
+		fmt.Fprintf(stderr, "purge: %v\n", err)
+		return 1
+	}
+	dbPath, err := purgeTargetPath(dataDir, *projectID)
 	if err != nil {
 		fmt.Fprintf(stderr, "purge: %v\n", err)
 		return 1
@@ -485,7 +552,50 @@ func runPurge(args []string, stdout, stderr io.Writer) int {
 	if runSet {
 		sc = store.RunScope(*runID)
 	}
-	return purgeDataDir(dataDir, sc, *yes, stdout, stderr)
+	return purgeDataDir(dataDir, dbPath, sc, *yes, stdout, stderr)
+}
+
+// purgeTargetPath 回答"这次 purge 动哪一个数据库文件"。
+//
+// 两种布局：
+//   - `<data>/projects.db` 存在：purge 的目标是 `-project` 指定的项目库，缺省是默认项目的
+//     db_path。**purge 不动注册表、也不动别的项目的文件**——它一直是单库工具，多库布局只是
+//     把"那一个库"从 vh.db 换成了某个项目的文件（语义写在使用说明里）；
+//   - 否则：`<data>/vh.db`（单库布局）。此时 `-project` 是一个无效参数：没有注册表就没有
+//     "项目 id"可指，静默忽略它会让脚本以为清的是另一个项目。
+func purgeTargetPath(dataDir string, projectID int64) (string, error) {
+	regPath := filepath.Join(dataDir, store.RegistryFileName)
+	if _, err := os.Stat(regPath); err != nil {
+		if !os.IsNotExist(err) {
+			return "", fmt.Errorf("stat %s: %w", regPath, err)
+		}
+		if projectID != 0 {
+			return "", fmt.Errorf("-project needs a project registry (%s): this data directory is "+
+				"a single-database layout, so there is one database to purge (%s)",
+				regPath, filepath.Join(dataDir, store.LegacyDBFileName))
+		}
+		return filepath.Join(dataDir, store.LegacyDBFileName), nil
+	}
+	reg, err := store.OpenRegistryExisting(dataDir)
+	if err != nil {
+		return "", fmt.Errorf("read the project registry: %w", err)
+	}
+	defer reg.Close()
+	id := projectID
+	if id == 0 {
+		id, err = reg.DefaultProjectID()
+		if err != nil {
+			return "", err
+		}
+	}
+	if id == 0 {
+		return "", fmt.Errorf("the project registry %s holds no projects: there is nothing to purge", regPath)
+	}
+	path, err := reg.ProjectDBPath(id)
+	if err != nil {
+		return "", err
+	}
+	return path, nil
 }
 
 // purgeDataDir 是 purge 的序列本身。退出码约定：
@@ -514,8 +624,7 @@ func runPurge(args []string, stdout, stderr io.Writer) int {
 //  4. 打开原件：--yes 走 store.Open（删除需要 secure_delete 等 PRAGMA），计划路径走
 //     store.OpenBare（**不下发任何 PRAGMA**，所以不会改文件头）。走到这里说明库是我们的，
 //     本来就该被打开/清空。
-func purgeDataDir(dataDir string, scope store.Scope, yes bool, stdout, stderr io.Writer) int {
-	dbPath := filepath.Join(dataDir, "vh.db")
+func purgeDataDir(dataDir, dbPath string, scope store.Scope, yes bool, stdout, stderr io.Writer) int {
 	rawDir := filepath.Join(dataDir, "raw")
 	fmt.Fprintf(stdout, "data dir: %s\n", dataDir)
 	fmt.Fprintf(stdout, "database: %s\n", dbPath)

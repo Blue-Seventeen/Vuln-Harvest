@@ -33,13 +33,24 @@ var storeWriters = map[string]bool{
 	"Open":                        true,
 	"OpenExisting":                true,
 	"OpenBare":                    true,
+	"OpenRegistry":                true,
+	"OpenRegistryExisting":        true,
 	"EnsureRun":                   true,
 	"InsertOrMergeRequest":        true,
 	"InsertOrMergeIntoDefaultRun": true,
 	"InsertOrMergeIntoProjectRun": true,
-	"CreateProject":               true,
 	"PurgeScope":                  true,
 	"Migrate":                     true,
+}
+
+// registryWriters 是**注册表**上的写方法（多库布局之后，写侧不再只经 store.Xxx 函数，
+// 也经 s.registry.Xxx）。它们与 storeWriters 是同一条纪律的两半：读侧文件一个都不许出现。
+//
+// 名字不带包前缀，因为它们是方法；探测器按"选择器链里出现 registry"来认。
+var registryWriters = map[string]bool{
+	"CreateProject": true,
+	"UpdateProject": true,
+	"DeleteProject": true,
 }
 
 // scanForWrites 解析一段 Go 源码，返回所有"会写数据库"的迹象（人类可读的描述）。
@@ -66,6 +77,10 @@ func scanForWrites(t *testing.T, name, src string) []string {
 			if x, ok := v.X.(*ast.Ident); ok && x.Name == "store" && storeWriters[v.Sel.Name] {
 				hits = append(hits, fset.Position(v.Pos()).String()+" uses store."+v.Sel.Name)
 			}
+			// s.registry.Xxx(...)：注册表上的写方法。判据是选择器链里有一环叫 registry。
+			if registryWriters[v.Sel.Name] && selectorChainNames(v.X)["registry"] {
+				hits = append(hits, fset.Position(v.Pos()).String()+" uses registry."+v.Sel.Name)
+			}
 		case *ast.BasicLit:
 			if v.Kind == token.STRING && sqlWriteRe.MatchString(v.Value) {
 				hits = append(hits, fset.Position(v.Pos()).String()+" contains a write statement: "+v.Value)
@@ -74,6 +89,24 @@ func scanForWrites(t *testing.T, name, src string) []string {
 		return true
 	})
 	return hits
+}
+
+// selectorChainNames 把一个选择器表达式链上出现的标识符名字收集起来。
+// 例如 s.registry.CreateProject 的 X（s.registry）会给出 {"s": true, "registry": true}。
+func selectorChainNames(expr ast.Expr) map[string]bool {
+	names := map[string]bool{}
+	for {
+		switch v := expr.(type) {
+		case *ast.Ident:
+			names[v.Name] = true
+			return names
+		case *ast.SelectorExpr:
+			names[v.Sel.Name] = true
+			expr = v.X
+		default:
+			return names
+		}
+	}
 }
 
 // readSideFiles 是**读侧**的全部文件。它是清单而不是通配：加一个读端点时把文件加到这里，
@@ -93,25 +126,34 @@ var readSideFiles = map[string][]string{
 		"func (s *Server) handleRequestDetail",
 		"func (s *Server) handleReportPreview",
 		"store.LoadRequestDetail",
-		"store.LoadProjects",
-		"store.LatestRunID", // runFromQuery 的缺省范围（库里一个项目都没有时）
+		"registry.LoadProjects",
+		"store.LatestRunOfProject", // runFromQuery 的缺省范围
 	},
 	// projects.go 是项目读侧（GET /api/projects）。它**只**有读：建项目在
-	// projectcreate.go 里，那个文件刻意不在这张清单上——一个文件里同时有 GET 与 POST，
-	// 这条守卫就只能对整份文件弃权。
+	// projectcreate.go 里，编辑/删除在 projectedit.go / projectdelete.go 里；那三个文件
+	// 刻意不在这张清单上——一个文件里同时有 GET 与写端点，这条守卫就只能对整份文件弃权。
 	"projects.go": {
 		"func (s *Server) handleProjects",
-		"store.LoadProjectSummaries",
+		"registry.LoadProjectSummaries",
 	},
 }
 
 // 反向守卫：写侧文件**必须**真的在写（否则"读侧干净"这句话可能只是因为它什么都没做）。
-// 这里只钉住那个唯一的建行端点在写侧文件里，而不是把整个写侧也扫一遍。
 var writeSideFiles = map[string][]string{
 	"projectcreate.go": {
 		"func (s *Server) handleCreateProject",
-		"store.CreateProject",
+		"registry.CreateProject",
 		"http.StatusConflict", // 重名是 409，不是"又一次 400"
+	},
+	"projectedit.go": {
+		"func (s *Server) handleUpdateProject",
+		"registry.UpdateProject",
+		"http.StatusConflict",
+	},
+	"projectdelete.go": {
+		"func (s *Server) handleDeleteProject",
+		"registry.DeleteProject",
+		"ErrProjectConfirmMismatch",
 	},
 }
 
@@ -145,9 +187,13 @@ func f(db *sql.DB) {
 	_, _ = store.PurgeScope(db, store.AllScope())
 	_, _ = db.Exec(` + "`INSERT INTO run(seed_kind) VALUES('x')`" + `)
 }
+
+type Server struct{ registry *Registry }
+
+func g(s *Server) { s.registry.DeleteProject(1, "") }
 `
 	hits := scanForWrites(t, "sample.go", sample)
-	var sawExec, sawStore, sawSQL, sawPurge bool
+	var sawExec, sawStore, sawSQL, sawPurge, sawRegistry bool
 	for _, h := range hits {
 		switch {
 		case strings.Contains(h, "calls Exec"):
@@ -160,6 +206,9 @@ func f(db *sql.DB) {
 		if strings.Contains(h, "uses store.PurgeScope") {
 			sawPurge = true
 		}
+		if strings.Contains(h, "uses registry.DeleteProject") {
+			sawRegistry = true
+		}
 	}
 	if !sawExec || !sawStore || !sawSQL {
 		t.Fatalf("the write detector missed a class in a sample that has all three (Exec=%v store=%v SQL=%v): %v\n"+
@@ -168,6 +217,10 @@ func f(db *sql.DB) {
 	if !sawPurge {
 		t.Fatalf("the detector did not recognise store.PurgeScope, the one store entry that deletes rows "+
 			"irreversibly; a read-side handler could call it and this guard would stay green: %v", hits)
+	}
+	if !sawRegistry {
+		t.Fatalf("the detector did not recognise s.registry.DeleteProject: a read-side handler could call "+
+			"the registry's delete method and this guard would stay green: %v", hits)
 	}
 
 	// 主角：读侧的每一个文件一处都不许有。

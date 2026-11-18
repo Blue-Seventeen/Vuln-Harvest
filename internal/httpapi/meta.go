@@ -49,9 +49,18 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	var schemaVersion string
 	// 读不到 schema_version 不是 500：库可能正在被外部改，界面应该显示"读不到"而不是
 	// 把整个左栏折成一条错误。空串在 UI 上是一个明确的缺席值。
-	_ = s.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&schemaVersion)
+	//
+	// 多库布局之后，这个端点报告的是**默认项目库**的事实（schema_version 与表行数都是项目库
+	// 的属性；注册表只有 project 一张表，把它当成"这个库"会让人以为 request/finding 不存在）。
+	// 一个项目都没有时退回注册表本身，于是端点仍然回答"这个进程与它打开的那个库"。
+	db, err := s.metaDB()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&schemaVersion)
 
-	tables, err := readTableCounts(s.db)
+	tables, err := readTableCounts(db)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -66,6 +75,19 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		MCPToolTotal:    capability.SpecToolCount,
 		MCPToolsMissing: capability.MissingTools(),
 	})
+}
+
+// metaDB 选择这个端点要报告哪一个数据库：默认项目的那一个（项目库 schema 与表行数才是
+// "这个库有什么"的答案）；一个项目都没有时退回注册表（那时唯一存在的库就是它）。
+func (s *Server) metaDB() (*sql.DB, error) {
+	id, err := s.registry.DefaultProjectID()
+	if err != nil {
+		return nil, err
+	}
+	if id == 0 {
+		return s.registry.RegistryDB(), nil
+	}
+	return s.registry.OpenProjectDB(id)
 }
 
 // readTableCounts 从 sqlite_master 取真实表名，再逐张 COUNT(*)。

@@ -239,7 +239,7 @@ func InsertOrMergeRequest(db *sql.DB, runID int64, source string, rec httpreq.Re
 // 这件事只能由**跨句柄/跨进程**的并发证伪：一个 store 连接池只有一条连接（见 open），单进程
 // 内同一时刻只有一个事务。用例见 TestTwoHandlesIngestingIntoAnEmptyDatabaseShareOneRun。
 func InsertOrMergeIntoDefaultRun(db *sql.DB, seedValue, source string, rec httpreq.Record, rawRef string) (requestID, runID int64, merged bool, err error) {
-	projectID, err := DefaultProjectID(db)
+	projectID, err := LocalDefaultProjectID(db)
 	if err != nil {
 		return 0, 0, false, err
 	}

@@ -84,7 +84,7 @@ func decodeListPage(t *testing.T, body []byte) (page struct {
 // 不带 run_id 的 SELECT，于是重启一次之后界面上是两批、报告里只有一批：人看到 3 条发现，
 // 交付的报告说「本批次未产出发现」。
 func TestListEndpointsAreRunScoped(t *testing.T) {
-	db := newTestDB(t)
+	registry, db := newTestRegistry(t)
 	older := seedRunRow(t, db, "older")
 	oldReq := seedRequestRow(t, db, older, "older.example", "/old")
 	seedFindingRow(t, db, older, oldReq, "High", "older finding")
@@ -93,7 +93,7 @@ func TestListEndpointsAreRunScoped(t *testing.T) {
 	newReq := seedRequestRow(t, db, newer, "newer.example", "/new")
 	seedFindingRow(t, db, newer, newReq, "Medium", "newer finding")
 
-	srv := New(db, analyzer.NewRegistry(analyzer.NewSecretAnalyzer()))
+	srv := New(registry, analyzer.NewRegistry(analyzer.NewSecretAnalyzer()))
 
 	requests := decodeListPage(t, getPath(t, srv, "/api/requests").Body.Bytes())
 	if requests.RunID != newer {
@@ -127,7 +127,7 @@ func TestListEndpointsAreRunScoped(t *testing.T) {
 // （把 total 写成 len(items)）之后 total=200，而页面会重新开始把"显示出来的 200 条"当成
 // 整批——"还有 5 条没显示"变成一句看不见的话。
 func TestListEndpointsReportTruncation(t *testing.T) {
-	db := newTestDB(t)
+	registry, db := newTestRegistry(t)
 	run := seedRunRow(t, db, "seed")
 	const extra = 5
 	want := store.ListLimit + extra
@@ -137,7 +137,7 @@ func TestListEndpointsReportTruncation(t *testing.T) {
 		seedRequestRow(t, db, run, "a.example", fmt.Sprintf("/r%03d", i))
 	}
 
-	srv := New(db, analyzer.NewRegistry(analyzer.NewSecretAnalyzer()))
+	srv := New(registry, analyzer.NewRegistry(analyzer.NewSecretAnalyzer()))
 	// 两个端点各自的真实条数：请求比发现多一条（夹具先写了一条请求来挂发现）。
 	for path, total := range map[string]int{
 		"/api/findings": want,
@@ -181,13 +181,13 @@ func TestListEndpointsOnAnEmptyDatabaseAreEmptyPages(t *testing.T) {
 // 库里 severity 为空时，报告写 Unknown、MCP 返回 Unknown，界面也必须返回 Unknown——而不是
 // 一个空白格子（那是 wave 3 之前的形状：同一批结论在三个地方有三种显示）。
 func TestListEndpointsUseTheSeverityVocabulary(t *testing.T) {
-	db := newTestDB(t)
+	registry, db := newTestRegistry(t)
 	run := seedRunRow(t, db, "seed")
 	req := seedRequestRow(t, db, run, "a.example", "/x")
 	seedFindingRow(t, db, run, req, "", "no severity")
 	seedFindingRow(t, db, run, req, "high", "lowercase severity")
 
-	srv := New(db, analyzer.NewRegistry(analyzer.NewSecretAnalyzer()))
+	srv := New(registry, analyzer.NewRegistry(analyzer.NewSecretAnalyzer()))
 	page := decodeListPage(t, getPath(t, srv, "/api/findings").Body.Bytes())
 	if len(page.Items) != 2 {
 		t.Fatalf("findings = %+v, want 2", page.Items)

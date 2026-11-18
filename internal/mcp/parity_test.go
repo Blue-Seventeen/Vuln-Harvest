@@ -32,21 +32,34 @@ import (
 // 一条同类用例是 internal/httpapi 的导入用例：它们从 HTTP 那一侧把每条规则钉死；这里钉的是
 // "两侧是同一份"。
 
-// newPair 造两个互相独立、都已迁移的空库：一个给 HTTP 门，一个给 MCP 门。
-func newPair(t *testing.T) (httpDB, mcpDB *sql.DB) {
+// newPair 造两个互相独立的库：一个给 HTTP 门（注册表里的默认项目库），一个给 MCP 门
+// （单库夹具——MCP 层本身不感知多库布局，它只拿一个 *sql.DB）。
+func newPair(t *testing.T) (httpDB, mcpDB *sql.DB, registry *store.Registry) {
 	t.Helper()
-	open := func() *sql.DB {
-		db, err := store.Open(filepath.Join(t.TempDir(), "vh.db"))
-		if err != nil {
-			t.Fatalf("open: %v", err)
-		}
-		t.Cleanup(func() { db.Close() })
-		if err := store.Migrate(db); err != nil {
-			t.Fatalf("migrate: %v", err)
-		}
-		return db
+	var err error
+	registry, err = store.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("open the project registry for the HTTP door: %v", err)
 	}
-	return open(), open()
+	t.Cleanup(func() { registry.Close() })
+	id, err := registry.DefaultProjectID()
+	if err != nil {
+		t.Fatalf("default project id: %v", err)
+	}
+	httpDB, err = registry.OpenProjectDB(id)
+	if err != nil {
+		t.Fatalf("open the default project database: %v", err)
+	}
+
+	mcpDB, err = store.Open(filepath.Join(t.TempDir(), "vh.db"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { mcpDB.Close() })
+	if err := store.Migrate(mcpDB); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	return httpDB, mcpDB, registry
 }
 
 // httpImport 走真实的 HTTP 路由（含 guard）发一次导入，返回状态码与响应正文。
@@ -388,8 +401,8 @@ func TestHTTPImportAndMCPIngestStoreTheSameRows(t *testing.T) {
 	for _, c := range cases {
 		c := c
 		t.Run(c.name, func(t *testing.T) {
-			httpDB, mcpDB := newPair(t)
-			srv := httpapi.New(httpDB, analyzer.NewRegistry(analyzer.NewSecretAnalyzer()))
+			httpDB, mcpDB, registry := newPair(t)
+			srv := httpapi.New(registry, analyzer.NewRegistry(analyzer.NewSecretAnalyzer()))
 			payload := c.body
 			if payload == "" {
 				encoded, err := json.Marshal(c.in)
@@ -475,8 +488,8 @@ func TestHTTPAnalyzeAndMCPAnalyzeRunTheSameAnalyzer(t *testing.T) {
 	const body = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n"
 	in := map[string]any{"raw": raw, "resp_status": 200, "resp_body": body}
 
-	httpDB, mcpDB := newPair(t)
-	srv := httpapi.New(httpDB, analyzer.NewRegistry(analyzer.NewSecretAnalyzer()))
+	httpDB, mcpDB, registry := newPair(t)
+	srv := httpapi.New(registry, analyzer.NewRegistry(analyzer.NewSecretAnalyzer()))
 
 	code, resp := httpImport(t, srv, in)
 	if code != http.StatusOK {

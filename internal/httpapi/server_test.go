@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -14,17 +13,31 @@ import (
 	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
 )
 
-func newTestDB(t *testing.T) *sql.DB {
+// newTestRegistry 在一个临时数据目录里建注册表（含默认项目），返回它和默认项目的库。
+//
+// 多库布局之后"一个测试服务器"对应的是一个**数据目录**，不是一个 *sql.DB：所有项目内端点
+// 都要经 Registry.OpenProjectDB 找库。tests 仍然可以直接拿默认项目的句柄做断言（它们测的是
+// 默认项目上的行为），但任何"建了 A/B 两个项目"的用例必须用各自的句柄。
+func newTestRegistry(t *testing.T) (*store.Registry, *sql.DB) {
 	t.Helper()
-	db, err := store.Open(filepath.Join(t.TempDir(), "vh.db"))
+	dir := t.TempDir()
+	registry, err := store.OpenRegistry(dir)
 	if err != nil {
-		t.Fatalf("open: %v", err)
+		t.Fatalf("open the project registry: %v", err)
 	}
-	t.Cleanup(func() { db.Close() })
-	if err := store.Migrate(db); err != nil {
-		t.Fatalf("migrate: %v", err)
+	t.Cleanup(func() { registry.Close() })
+	id, err := registry.DefaultProjectID()
+	if err != nil {
+		t.Fatalf("default project id: %v", err)
 	}
-	return db
+	if id == 0 {
+		t.Fatal("OpenRegistry created a registry without a default project")
+	}
+	db, err := registry.OpenProjectDB(id)
+	if err != nil {
+		t.Fatalf("open the default project database: %v", err)
+	}
+	return registry, db
 }
 
 // testHost 是测试用的回环 Host。guard 对所有请求校验 Host 必须是回环名字/地址
@@ -32,25 +45,42 @@ func newTestDB(t *testing.T) *sql.DB {
 // "example.com"，所以每个请求都必须显式覆盖它——不覆盖就等于在测"外站 Host 被拒"。
 const testHost = "127.0.0.1:18080"
 
-// newTestServer 构造一个带内置 secret 分析器的服务，返回 db 供测试直接查库断言。
+// newTestServer 构造一个带内置 secret 分析器的服务，返回 db 供测试直接查默认项目库断言。
 func newTestServer(t *testing.T) (*Server, *sql.DB) {
 	t.Helper()
-	db := newTestDB(t)
-	return New(db, analyzer.NewRegistry(analyzer.NewSecretAnalyzer())), db
+	registry, db := newTestRegistry(t)
+	return New(registry, analyzer.NewRegistry(analyzer.NewSecretAnalyzer())), db
 }
 
 func postJSON(t *testing.T, srv *Server, path string, payload any) *httptest.ResponseRecorder {
+	t.Helper()
+	return sendJSON(t, srv, http.MethodPost, path, payload)
+}
+
+// sendJSON 按任意方法发一个 JSON 请求。PATCH/DELETE 现在也有 body（编辑/删除项目），
+// 而 guard 对它们同样要求 application/json——所以这三个发请求的 helper 共用这一条路径。
+func sendJSON(t *testing.T, srv *Server, method, path string, payload any) *httptest.ResponseRecorder {
 	t.Helper()
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(payload); err != nil {
 		t.Fatalf("encode payload for %s: %v", path, err)
 	}
-	req := httptest.NewRequest(http.MethodPost, path, &buf)
+	req := httptest.NewRequest(method, path, &buf)
 	req.Host = testHost
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	srv.Handler.ServeHTTP(rec, req)
 	return rec
+}
+
+func patchJSON(t *testing.T, srv *Server, path string, payload any) *httptest.ResponseRecorder {
+	t.Helper()
+	return sendJSON(t, srv, http.MethodPatch, path, payload)
+}
+
+func deleteJSON(t *testing.T, srv *Server, path string, payload any) *httptest.ResponseRecorder {
+	t.Helper()
+	return sendJSON(t, srv, http.MethodDelete, path, payload)
 }
 
 func getPath(t *testing.T, srv *Server, path string) *httptest.ResponseRecorder {
@@ -91,8 +121,7 @@ func mustImport(t *testing.T, srv *Server, payload map[string]any) importRespons
 }
 
 func TestImportEndpointCreatesRequest(t *testing.T) {
-	db := newTestDB(t)
-	srv := New(db, analyzer.NewRegistry(analyzer.NewSecretAnalyzer()))
+	srv := mustServer(t)
 	body := `{"raw":"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/import", strings.NewReader(body))
 	req.Host = testHost
@@ -110,8 +139,7 @@ func TestImportEndpointCreatesRequest(t *testing.T) {
 // 首页是**项目管理**：/ 302 到 /projects。项目维度之后"首页"不再是一张工作台，而是一个
 // 选择入口——没有一个项目在上下文里时，工作台那六页没有意义。
 func TestIndexRedirectsToProjects(t *testing.T) {
-	db := newTestDB(t)
-	srv := New(db, analyzer.NewRegistry())
+	srv := mustServer(t)
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Host = testHost
 	rec := httptest.NewRecorder()

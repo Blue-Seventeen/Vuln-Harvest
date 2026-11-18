@@ -29,6 +29,9 @@ type createdProject struct {
 	LastActivity    *string `json:"last_activity"`
 	LastActivityTxt string  `json:"last_activity_text"`
 	ScopeWarning    string  `json:"scope_warning"`
+	// 多库布局新增的两个字段：项目库文件的绝对路径与实测字节数。
+	DBPath    string `json:"db_path"`
+	SizeBytes int64  `json:"size_bytes"`
 }
 
 // createProject 建一个项目；任何非 201 都直接失败。
@@ -491,10 +494,12 @@ func TestRailIsTwoLayered(t *testing.T) {
 // 只是那个项目的授权格说"读不动"（authorized_until 为 null、scope_warning 非空）——
 // 这与把整个项目管理页变成 500 是两件事：后者会让一次历史坏数据看起来像应用坏了。
 func TestProjectsListSurvivesABadScopeJSON(t *testing.T) {
-	srv, db := newTestServer(t)
+	srv, _ := newTestServer(t)
 	p := createProject(t, srv, map[string]any{"name": "坏授权"})
-	if _, err := db.Exec(`UPDATE project SET scope_json='{"authorized_until":' WHERE id=?`, p.ID); err != nil {
-		t.Fatalf("corrupt scope_json: %v", err)
+	// 注册表里的 authorized_until 是被外部改坏的那一格（多库布局不再有 scope_json 列）。
+	if _, err := srv.registry.RegistryDB().Exec(
+		`UPDATE project SET authorized_until='not-a-date' WHERE id=?`, p.ID); err != nil {
+		t.Fatalf("corrupt authorized_until: %v", err)
 	}
 	rec := getPath(t, srv, "/api/projects")
 	if rec.Code != http.StatusOK {
@@ -554,9 +559,18 @@ func listPageOf(t *testing.T, srv *Server, path string) listPage {
 }
 
 // countRows 直接查库数 request 行数（用于证明"被拒绝的导入一行都没写"）。
+// 多库布局下它查的是默认项目的库——被拒绝的导入不写任何项目，所以那一个库是 0 就够证明。
 func countRows(t *testing.T, srv *Server, n *int) error {
 	t.Helper()
-	return srv.db.QueryRow(`SELECT COUNT(*) FROM request`).Scan(n)
+	id, err := srv.registry.DefaultProjectID()
+	if err != nil {
+		return err
+	}
+	db, err := srv.registry.OpenProjectDB(id)
+	if err != nil {
+		return err
+	}
+	return db.QueryRow(`SELECT COUNT(*) FROM request`).Scan(n)
 }
 
 func mustServer(t *testing.T) *Server {

@@ -234,8 +234,8 @@ func TestScopeBarReportsProjectBatchesAndAuthorization(t *testing.T) {
 
 	// 写入授权截止日之后：剩下 10 天（用本地日期算，避免测试自己再实现一遍日期逻辑）。
 	until := time.Now().AddDate(0, 0, 10).Format("2006-01-02")
-	if _, err := db.Exec(`UPDATE project SET scope_json=? WHERE id=?`, `{"authorized_until":"`+until+`"}`, out.CurrentProject); err != nil {
-		t.Fatalf("set scope_json: %v", err)
+	if _, err := srv.registry.RegistryDB().Exec(`UPDATE project SET authorized_until=? WHERE id=?`, until, out.CurrentProject); err != nil {
+		t.Fatalf("set authorized_until: %v", err)
 	}
 	out = get("/api/scope")
 	if out.Authorization == nil {
@@ -267,8 +267,8 @@ func TestScopeBarReportsProjectBatchesAndAuthorization(t *testing.T) {
 func TestBadScopeJSONIsAWarningNotAnOutage(t *testing.T) {
 	srv, db := newTestServer(t)
 	seedRunRow(t, db, "x")
-	if _, err := db.Exec(`UPDATE project SET scope_json='{oops' WHERE id=1`); err != nil {
-		t.Fatalf("corrupt scope_json: %v", err)
+	if _, err := srv.registry.RegistryDB().Exec(`UPDATE project SET authorized_until='{oops' WHERE id=1`); err != nil {
+		t.Fatalf("corrupt authorized_until: %v", err)
 	}
 	resp := getPath(t, srv, "/api/scope")
 	if resp.Code != http.StatusOK {

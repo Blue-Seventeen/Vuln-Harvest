@@ -4,6 +4,11 @@
 // NewListPage 的截断语义；本文件补的是"某一批是哪一批"（?run=）、"这一条请求的全文是什么"
 // （抽屉）、"报告渲染出来长什么样"（预览）。**这里同样没有任何状态变更**：没有 Exec、没有
 // 建批次、没有写库的 store 入口——internal/httpapi/reads_test.go 把本文件也一起扫。
+//
+// 多库布局之后，这里每一个数据端点的作用域解析都是**两步**：注册表回答"哪个项目"
+// （s.scopedProject），store.Registry.OpenProjectDB 回答"那个项目的数据在哪个库"
+// （s.scopedProjectDB）。两步刻意没有合并成一个"猜一个库"的函数：读侧与写侧都必须先
+// 确认项目存在，再拿它的库——一个手误的 id 不许落到默认项目的库上。
 package httpapi
 
 import (
@@ -49,7 +54,7 @@ func projectFromQuery(r *http.Request) (int64, error) {
 // scopedProject 回答"这个请求作用于哪个项目"，是本层项目作用域的唯一入口：
 //
 //   - ?project=N 给了 → 必须存在（不存在是 store.ErrProjectNotFound → 404，**不许**折成默认项目）；
-//   - 没给 → 默认项目（store.DefaultProjectID，名字是 DefaultProjectName 的那一个）。
+//   - 没给 → 默认项目（store.Registry.DefaultProjectID，名字是 DefaultProjectName 的那一个）。
 //
 // # 那条回退是明写的债
 //
@@ -58,17 +63,39 @@ func projectFromQuery(r *http.Request) (int64, error) {
 // 错误（"你没有说哪个项目"），而不是一个默认值。在它还在这里的每一天，它必须是**一个**函数、
 // 写着这句话，而不是散在七八个 handler 里的 `if project == 0 { ... }`。
 //
-// 返回值 0 只可能出现在"库里一个项目都没有"时（被外部改过的库）：调用方按空处理，
-// runFromQuery 会退回整库最近一批——那也是 Migrate 保证不该发生的状态。
+// 返回值 0 只可能出现在"注册表里一个项目都没有"时（操作者删掉了最后一个项目）：调用方
+// 按空处理（空列表 / 空报告 / 404 页面），而不是去打开一个不存在的库。
 func (s *Server) scopedProject(r *http.Request) (int64, error) {
 	id, err := projectFromQuery(r)
 	if err != nil {
 		return 0, err
 	}
-	return store.ResolveProjectID(s.db, id)
+	return s.registry.ResolveProjectID(id)
 }
 
-// writeProjectErr 把 scopedProject 的两类失败折成 400 / 404，其余按 500。
+// scopedProjectDB 是"项目 + 它的数据库"的唯一入口：注册表解析项目，再打开该项目自己的库。
+//
+// 返回的 db 是 Registry 缓存的那个句柄（DELETE 会先关它，所以"关句柄 → 删文件"能成立）。
+// 调用方**不许** Close 它。
+//
+// registry 为空（0）时返回 (0, nil, nil)：这不是错误，而是一个真实状态——每个 handler 对
+// "没有项目"的回答不一样（空列表 / 空报告 / 404 HTML），由调用方决定，不由这里替它选。
+func (s *Server) scopedProjectDB(r *http.Request) (int64, *sql.DB, error) {
+	projectID, err := s.scopedProject(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	if projectID == 0 {
+		return 0, nil, nil
+	}
+	db, err := s.registry.OpenProjectDB(projectID)
+	if err != nil {
+		return 0, nil, err
+	}
+	return projectID, db, nil
+}
+
+// writeProjectErr 把作用域解析的两类失败折成 400 / 404，其余按 500。
 func writeProjectErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errBadProjectParam):
@@ -84,22 +111,27 @@ func writeProjectErr(w http.ResponseWriter, err error) {
 //
 // 默认范围为什么按项目而不是按整库：界面上的范围条当前显示的是"某个项目的某一批"，列表端点
 // 若默认读整库最近一批，会在多项目时显示另一个项目的数据——而界面上没有任何东西说明这一点。
-// 只有一个项目的安装里两种规则给出同一个答案。
-func (s *Server) runFromQuery(r *http.Request, projectID int64) (int64, error) {
-	// projectID == 0 只在"库里一个项目都没有"时出现（被外部改过的库），那时退回整库最近
-	// 一批是唯一说得通的答案。
+// 多库布局之后这条规则不再有"整库"这个歧义选项：每个项目库只装一个项目的数据。
+func (s *Server) runFromQuery(r *http.Request, db *sql.DB, projectID int64) (int64, error) {
 	raw := strings.TrimSpace(r.URL.Query().Get("run"))
 	if raw == "" {
-		if projectID == 0 {
-			return store.LatestRunID(s.db)
+		if projectID == 0 || db == nil {
+			return 0, nil
 		}
-		return store.LatestRunOfProject(s.db, projectID)
+		runID, err := store.LatestRunOfProject(db, projectID)
+		if err != nil {
+			return 0, fmt.Errorf("read the latest run id of project %d: %w", projectID, err)
+		}
+		return runID, nil
 	}
 	id, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || id <= 0 {
 		return 0, fmt.Errorf("%w: run must be a positive integer, got %q", errBadRunParam, raw)
 	}
-	exists, err := store.RunExists(s.db, id)
+	if db == nil {
+		return 0, fmt.Errorf("%w: run %d", errRunNotFound, id)
+	}
+	exists, err := store.RunExists(db, id)
 	if err != nil {
 		return 0, err
 	}
@@ -112,20 +144,18 @@ func (s *Server) runFromQuery(r *http.Request, projectID int64) (int64, error) {
 // runOfProject 是"这个项目里的哪一批"的**唯一**实现：?run=N 或该项目最新一批，并校验
 // 点名的批次确实属于这个项目。
 //
-// 那条校验是项目隔离的读侧：`/api/requests?run=<B 的批次>&project=A` 以前会安静地返回 B 的
-// 数据，而页面上写着 A 的名字。现在它是 404——"A 项目里没有这一批"。
-//
-// 报告导出用它时 projectID 非 0（缺省 = 默认项目），所以报告的范围也是项目内的，
-// 与"报告是一份交付物"并不冲突：交付物的范围就是它所属项目的那一批。
-func (s *Server) runOfProject(r *http.Request, projectID int64) (int64, error) {
-	runID, err := s.runFromQuery(r, projectID)
+// 多库布局之后每个库只装一个项目，这条校验在数据上已经由"打开的是哪个文件"保证；保留它是
+// 因为一个被外部改过/收养来的多项目单库仍然可能存在，而"这个批次属于这个项目"必须在读之前
+// 成立，不能靠"文件里通常只有一个项目"这个假设。
+func (s *Server) runOfProject(r *http.Request, db *sql.DB, projectID int64) (int64, error) {
+	runID, err := s.runFromQuery(r, db, projectID)
 	if err != nil {
 		return 0, err
 	}
-	if runID == 0 || projectID == 0 {
+	if runID == 0 || projectID == 0 || db == nil {
 		return runID, nil
 	}
-	belongs, err := store.RunBelongsToProject(s.db, runID, projectID)
+	belongs, err := store.RunBelongsToProject(db, runID, projectID)
 	if err != nil {
 		return 0, err
 	}
@@ -150,7 +180,7 @@ func writeRunErr(w http.ResponseWriter, err error) {
 // scopeResponse 是范围条需要的全部数据。
 //
 // Authorization 是 *store.Authorization：没有授权数据的项目编成 null，页面据此**不显示**
-// "授权剩 N 天"（而 0 天是一句"今天到期"的断言，见 store.ReadAuthorization）。
+// "授权剩 N 天"（而 0 天是一句"今天到期"的断言，见 store.Registry.Authorization）。
 type scopeResponse struct {
 	Projects       []store.ProjectRow   `json:"projects"`
 	CurrentProject int64                `json:"current_project"`
@@ -172,7 +202,7 @@ func (s *Server) handleScope(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
 	}
-	projects, err := store.LoadProjects(s.db)
+	projects, err := s.registry.LoadProjects()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -186,36 +216,40 @@ func (s *Server) handleScope(w http.ResponseWriter, r *http.Request) {
 
 	// 项目：?project=N 必须存在（404），没给则默认项目。这一步与列表端点共用同一个函数，
 	// 所以"范围条上写着 A"与"列表读的是 A"不可能是两个答案。
-	projectID, err := s.scopedProject(r)
+	projectID, db, err := s.scopedProjectDB(r)
 	if err != nil {
 		writeProjectErr(w, err)
 		return
 	}
+	if projectID == 0 || db == nil {
+		writeJSON(w, resp)
+		return
+	}
 	resp.CurrentProject = projectID
 
-	batches, err := store.LoadBatches(s.db, projectID)
+	batches, err := store.LoadBatches(db, projectID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	resp.Batches = batches
 
-	runID, err := s.runOfProject(r, projectID)
+	runID, err := s.runOfProject(r, db, projectID)
 	if err != nil {
 		writeRunErr(w, err)
 		return
 	}
 	resp.CurrentRun = runID
 
-	scopeJSON, err := store.LoadProjectScopeJSON(s.db, projectID)
+	scopeJSON, err := s.registry.ProjectScopeJSON(projectID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeProjectErr(w, err)
 		return
 	}
 	resp.ScopeJSON = scopeJSON
-	auth, err := store.ReadAuthorization(scopeJSON, time.Now())
+	auth, err := s.registry.Authorization(projectID, time.Now())
 	if err != nil {
-		// 一条坏的 scope_json 不该让整个界面打不开：把它作为一条 warning 交给页面显示，
+		// 一条坏的 authorized_until 不该让整个界面打不开：把它作为一条 warning 交给页面显示，
 		// 而"授权剩 N 天"这一格不出现（不知道就是不知道）。
 		resp.Warnings = append(resp.Warnings, err.Error())
 	} else {
@@ -247,7 +281,7 @@ func (s *Server) handleRequestDetail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "GET only")
 		return
 	}
-	projectID, err := s.scopedProject(r)
+	projectID, db, err := s.scopedProjectDB(r)
 	if err != nil {
 		writeProjectErr(w, err)
 		return
@@ -258,18 +292,20 @@ func (s *Server) handleRequestDetail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("request id must be a positive integer, got %q", raw))
 		return
 	}
-	if projectID != 0 {
-		belongs, err := store.RequestBelongsToProject(s.db, id, projectID)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if !belongs {
-			writeErr(w, http.StatusNotFound, fmt.Sprintf("request %d does not exist in project %d", id, projectID))
-			return
-		}
+	if projectID == 0 || db == nil {
+		writeErr(w, http.StatusNotFound, "no project exists yet, so there is no request to show")
+		return
 	}
-	detail, err := store.LoadRequestDetail(s.db, id)
+	belongs, err := store.RequestBelongsToProject(db, id, projectID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !belongs {
+		writeErr(w, http.StatusNotFound, fmt.Sprintf("request %d does not exist in project %d", id, projectID))
+		return
+	}
+	detail, err := store.LoadRequestDetail(db, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, fmt.Sprintf("request %d does not exist", id))
@@ -278,7 +314,7 @@ func (s *Server) handleRequestDetail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	findings, err := store.LoadFindingsOfRequest(s.db, id)
+	findings, err := store.LoadFindingsOfRequest(db, id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -292,17 +328,21 @@ func (s *Server) handleHosts(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
 	}
-	projectID, err := s.scopedProject(r)
+	projectID, db, err := s.scopedProjectDB(r)
 	if err != nil {
 		writeProjectErr(w, err)
 		return
 	}
-	runID, err := s.runOfProject(r, projectID)
+	if projectID == 0 || db == nil {
+		writeJSON(w, store.NewListPage(int64(0), []store.HostRow{}, store.ListLimit))
+		return
+	}
+	runID, err := s.runOfProject(r, db, projectID)
 	if err != nil {
 		writeRunErr(w, err)
 		return
 	}
-	rows, err := store.LoadHosts(s.db, runID)
+	rows, err := store.LoadHosts(db, runID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -352,21 +392,24 @@ func (s *Server) handleReportPreview(w http.ResponseWriter, r *http.Request) {
 	// 报告的范围与 /api/report.md 完全一致：项目由 scopedProject 解析（缺省 = 默认项目），
 	// ?run= 指定批次（必须是这个项目的批次）。一个"预览的是这批、下载的是另一批"的界面比
 	// 没有预览更糟。
-	projectID, err := s.scopedProject(r)
+	projectID, db, err := s.scopedProjectDB(r)
 	if err != nil {
 		writeProjectErr(w, err)
 		return
 	}
-	runID, err := s.runOfProject(r, projectID)
-	if err != nil {
-		writeRunErr(w, err)
-		return
+	var runID int64
+	if projectID != 0 && db != nil {
+		runID, err = s.runOfProject(r, db, projectID)
+		if err != nil {
+			writeRunErr(w, err)
+			return
+		}
 	}
 	var md string
 	if runID == 0 {
 		md = report.EmptyMarkdown()
 	} else {
-		md, err = report.ExportMarkdown(s.db, runID)
+		md, err = report.ExportMarkdown(db, runID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
