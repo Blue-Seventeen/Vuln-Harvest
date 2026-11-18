@@ -2,10 +2,12 @@ package store
 
 import (
 	"bytes"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,11 +85,18 @@ func TestOpenRegistryAdoptsALegacySingleDatabaseWithoutMovingIt(t *testing.T) {
 	if rec.ID != 1 {
 		t.Fatalf("adopted project id = %d, want the legacy project row's id 1", rec.ID)
 	}
-	if !sameFilePath(rec.DBPath, vhPath) {
-		t.Fatalf("db_path = %q, want the absolute path of vh.db %q", rec.DBPath, vhPath)
+	if rec.DBPath != LegacyDBFileName {
+		t.Fatalf("stored db_path = %q, want the data-dir-relative %q", rec.DBPath, LegacyDBFileName)
 	}
-	if !filepath.IsAbs(rec.DBPath) {
-		t.Fatalf("db_path = %q, want an absolute path (deletion uses it as one)", rec.DBPath)
+	if filepath.IsAbs(rec.DBPath) {
+		t.Fatalf("stored db_path = %q, must be relative so the data directory can be moved", rec.DBPath)
+	}
+	resolved, err := reg.ProjectDBPath(rec.ID)
+	if err != nil {
+		t.Fatalf("ProjectDBPath: %v", err)
+	}
+	if !sameFilePath(resolved, vhPath) {
+		t.Fatalf("resolved db_path = %q, want the absolute path of vh.db %q", resolved, vhPath)
 	}
 	if rec.Name != DefaultProjectName {
 		t.Fatalf("adopted name = %q, want %q", rec.Name, DefaultProjectName)
@@ -386,8 +395,9 @@ func TestDeleteProjectRefusesAPathItDoesNotOwn(t *testing.T) {
 	if _, err := os.Stat(precious); err != nil {
 		t.Fatalf("the refused delete removed a file outside the data dir: %v", err)
 	}
-	if _, err := f.reg.ProjectDBPath(p.ID); err != nil {
-		t.Fatalf("the refused delete removed the registry row: %v", err)
+	var stillThere int
+	if err := f.reg.RegistryDB().QueryRow(`SELECT COUNT(*) FROM project WHERE id=?`, p.ID).Scan(&stillThere); err != nil || stillThere != 1 {
+		t.Fatalf("the refused delete removed the registry row (rows=%d, err=%v)", stillThere, err)
 	}
 
 	// 2) 注册表自己也在数据目录内：它同样不是"这个项目的文件"。
@@ -403,7 +413,7 @@ func TestDeleteProjectRefusesAPathItDoesNotOwn(t *testing.T) {
 	}
 
 	// 3) 另一个项目的数据目录内文件：db_path 在 <data>/ 之内，但形状不是 <id>.db。
-	if _, err := f.reg.RegistryDB().Exec(`UPDATE project SET db_path=? WHERE id=?`, q.DBPath, p.ID); err != nil {
+	if _, err := f.reg.RegistryDB().Exec(`UPDATE project SET db_path=? WHERE id=?`, projectDBRelPath(q.ID), p.ID); err != nil {
 		t.Fatalf("tamper db_path to another project: %v", err)
 	}
 	if err := f.reg.DeleteProject(p.ID, "自己的"); !errors.Is(err, ErrProjectPathRefused) {
@@ -413,8 +423,16 @@ func TestDeleteProjectRefusesAPathItDoesNotOwn(t *testing.T) {
 		t.Fatalf("the refused delete removed another project's database: %v", err)
 	}
 
+	// 4) 相对路径也不许逃出数据目录：解析之后必须仍在 <data>/ 之内。
+	if _, err := f.reg.RegistryDB().Exec(`UPDATE project SET db_path=? WHERE id=?`, "../escape.db", p.ID); err != nil {
+		t.Fatalf("tamper db_path to a relative escape: %v", err)
+	}
+	if err := f.reg.DeleteProject(p.ID, "自己的"); !errors.Is(err, ErrProjectPathRefused) {
+		t.Fatalf("deleting a relative escaping path = %v, want ErrProjectPathRefused", err)
+	}
+
 	// 恢复一个合法的路径之后仍然删得掉（拒绝的是越界，不是这个项目本身）。
-	if _, err := f.reg.RegistryDB().Exec(`UPDATE project SET db_path=? WHERE id=?`, p.DBPath, p.ID); err != nil {
+	if _, err := f.reg.RegistryDB().Exec(`UPDATE project SET db_path=? WHERE id=?`, projectDBRelPath(p.ID), p.ID); err != nil {
 		t.Fatalf("restore db_path: %v", err)
 	}
 	if err := f.reg.DeleteProject(p.ID, "自己的"); err != nil {
@@ -597,13 +615,23 @@ func TestOpenRegistryAdoptsEveryProjectFromALegacySingleDatabase(t *testing.T) {
 		t.Fatalf("%d registry rows after adoption, want 3 (every project row must be adopted)", len(records))
 	}
 
-	// 第一行的 db_path 仍是 vh.db（就地收养）；其余行各自新建一个文件。
+	// 第一行的 db_path 仍是 vh.db（就地收养）；其余行各自新建一个文件。注册表存相对路径，
+	// ProjectDBPath 负责按当前数据目录解析成绝对路径。
 	paths := map[int64]string{}
 	for _, rec := range records {
-		paths[rec.ID] = rec.DBPath
-		if _, err := os.Stat(rec.DBPath); err != nil {
+		if filepath.IsAbs(rec.DBPath) {
 			reg.Close()
-			t.Fatalf("project %d: db_path %q does not exist: %v", rec.ID, rec.DBPath, err)
+			t.Fatalf("project %d stored an absolute db_path %q; the registry must stay relocatable", rec.ID, rec.DBPath)
+		}
+		resolved, err := reg.ProjectDBPath(rec.ID)
+		if err != nil {
+			reg.Close()
+			t.Fatalf("project %d ProjectDBPath: %v", rec.ID, err)
+		}
+		paths[rec.ID] = resolved
+		if _, err := os.Stat(resolved); err != nil {
+			reg.Close()
+			t.Fatalf("project %d: resolved db_path %q does not exist: %v", rec.ID, resolved, err)
 		}
 	}
 	if !sameFilePath(paths[1], vhPath) {
@@ -725,4 +753,196 @@ func snapshotDatabaseBytes(t *testing.T, dir string, projectIDs ...int64) map[st
 		out[path] = b
 	}
 	return out
+}
+
+// ---------------------------------------------------------------------------
+// 可搬移性：注册表存相对路径
+// ---------------------------------------------------------------------------
+
+// seedProjectRequest 在一个项目库里建一个批次并塞一条请求（app 层路径，不是手写 SQL）。
+func seedProjectRequest(t *testing.T, db *sql.DB, host string) {
+	t.Helper()
+	runID, err := EnsureRun(db, "session", host+"-seed")
+	if err != nil {
+		t.Fatalf("EnsureRun: %v", err)
+	}
+	rec := httpreq.Record{
+		Method: "GET", Scheme: "http", HostKey: host, Path: "/one",
+		URLRaw: httpreq.Slice([]byte("http://"+host+"/one"), 0, len("http://"+host+"/one")),
+	}
+	if _, _, err := InsertOrMergeRequest(db, runID, "import", rec, RawRefInline); err != nil {
+		t.Fatalf("InsertOrMergeRequest(%s): %v", host, err)
+	}
+}
+
+func copyDataDir(t *testing.T, src, dst string) {
+	t.Helper()
+	if err := os.CopyFS(dst, os.DirFS(src)); err != nil {
+		t.Fatalf("copy the data directory %s -> %s: %v", src, dst, err)
+	}
+}
+
+// TestRegistryFollowsTheDataDirectoryWhenItIsCopied 是"整个目录搬到新盘"的存储层判据：
+// 注册表里是相对路径，打开副本之后每个项目的绝对路径都落在副本里，数据照常读得到。
+func TestRegistryFollowsTheDataDirectoryWhenItIsCopied(t *testing.T) {
+	f := newRegistryFixture(t)
+	a, err := f.reg.CreateProject("搬移测试", "", "副本")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	dbA, err := f.reg.OpenProjectDB(a.ID)
+	if err != nil {
+		t.Fatalf("OpenProjectDB(A): %v", err)
+	}
+	seedProjectRequest(t, dbA, "moved.example")
+	if err := f.reg.Close(); err != nil {
+		t.Fatalf("close the source registry: %v", err)
+	}
+
+	movedDir := filepath.Join(t.TempDir(), "moved")
+	copyDataDir(t, f.dir, movedDir)
+	moved, err := OpenRegistry(movedDir)
+	if err != nil {
+		t.Fatalf("OpenRegistry(copy): %v", err)
+	}
+	defer moved.Close()
+
+	list, err := moved.LoadProjectSummaries(time.Now())
+	if err != nil {
+		t.Fatalf("LoadProjectSummaries(copy): %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("copy holds %d projects, want 2", len(list))
+	}
+	root := filepath.Clean(movedDir)
+	for _, sum := range list {
+		if !filepath.IsAbs(sum.DBPath) {
+			t.Fatalf("project %d db_path = %q, want an absolute path in the API shape", sum.ID, sum.DBPath)
+		}
+		if rel, err := filepath.Rel(root, sum.DBPath); err != nil || rel == ".." ||
+			strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			t.Fatalf("project %d db_path = %q, want it under the copied data dir %s", sum.ID, sum.DBPath, root)
+		}
+	}
+	// 搬移后的项目仍然查得到它自己的请求。
+	aMoved, err := moved.LoadProjectSummary(a.ID, time.Now())
+	if err != nil {
+		t.Fatalf("LoadProjectSummary(A in copy): %v", err)
+	}
+	if aMoved.RequestCount != 1 {
+		t.Fatalf("project A request_count after the move = %d, want 1", aMoved.RequestCount)
+	}
+	dbAMoved, err := moved.OpenProjectDB(a.ID)
+	if err != nil {
+		t.Fatalf("OpenProjectDB(A in copy): %v", err)
+	}
+	var requests int
+	if err := dbAMoved.QueryRow(`SELECT COUNT(*) FROM request`).Scan(&requests); err != nil || requests != 1 {
+		t.Fatalf("project A database in the copy holds %d requests (err %v), want 1", requests, err)
+	}
+}
+
+// TestOpenRegistryUpgradesAbsolutePathsAndKeepsOutsideOnes 钉住旧注册表的升级：
+// 落在当前目录内的绝对路径改成相对路径；落在目录外的保留原值、给出警告、列表逐项报错，
+// 第二次打开不再改写注册表。绝对路径的两种情形用同一个数据目录一次覆盖。
+func TestOpenRegistryUpgradesAbsolutePathsAndKeepsOutsideOnes(t *testing.T) {
+	f := newRegistryFixture(t)
+	defID, err := f.reg.DefaultProjectID()
+	if err != nil || defID == 0 {
+		t.Fatalf("DefaultProjectID = %d, %v", defID, err)
+	}
+	insideAbs, err := f.reg.ProjectDBPath(defID)
+	if err != nil {
+		t.Fatalf("ProjectDBPath(default): %v", err)
+	}
+	outside, err := f.reg.CreateProject("目录外项目", "", "")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	outsideDir := t.TempDir()
+	outsidePath := filepath.Join(outsideDir, "outside.db")
+	b, err := os.ReadFile(outside.DBPath)
+	if err != nil {
+		t.Fatalf("read the outside project database: %v", err)
+	}
+	if err := os.WriteFile(outsidePath, b, 0o600); err != nil {
+		t.Fatalf("write the outside project database: %v", err)
+	}
+	// 旧格式：两行都存绝对路径；一行在当前目录内，一行在目录外。
+	if _, err := f.reg.RegistryDB().Exec(`UPDATE project SET db_path=? WHERE id=?`, insideAbs, defID); err != nil {
+		t.Fatalf("make the default db_path absolute: %v", err)
+	}
+	if _, err := f.reg.RegistryDB().Exec(`UPDATE project SET db_path=? WHERE id=?`, outsidePath, outside.ID); err != nil {
+		t.Fatalf("make the outside db_path absolute: %v", err)
+	}
+	if err := f.reg.Close(); err != nil {
+		t.Fatalf("close the source registry: %v", err)
+	}
+
+	reg, err := OpenRegistry(f.dir)
+	if err != nil {
+		t.Fatalf("OpenRegistry(upgrade): %v", err)
+	}
+	defer reg.Close()
+	records, err := reg.listProjects()
+	if err != nil {
+		t.Fatalf("listProjects: %v", err)
+	}
+	byID := map[int64]ProjectRecord{}
+	for _, rec := range records {
+		byID[rec.ID] = rec
+	}
+	if got := byID[defID].DBPath; got != projectDBRelPath(defID) {
+		t.Fatalf("inside absolute path stored as %q, want the relative %q", got, projectDBRelPath(defID))
+	}
+	if got := byID[outside.ID].DBPath; got != outsidePath {
+		t.Fatalf("outside absolute path stored as %q, want it left unchanged as %q", got, outsidePath)
+	}
+	warnings := reg.Warnings()
+	if len(warnings) == 0 || !strings.Contains(strings.Join(warnings, "\n"), "outside the current data directory") {
+		t.Fatalf("no warning for the outside db_path; warnings=%q", warnings)
+	}
+	list, err := reg.LoadProjectSummaries(time.Now())
+	if err != nil {
+		t.Fatalf("LoadProjectSummaries: %v", err)
+	}
+	var outsideSummary ProjectSummary
+	for _, sum := range list {
+		if sum.ID == outside.ID {
+			outsideSummary = sum
+		}
+	}
+	if outsideSummary.Error == "" {
+		t.Fatalf("outside project summary has no error: %+v", outsideSummary)
+	}
+	if outsideSummary.DBPath != outsidePath {
+		t.Fatalf("outside project summary db_path = %q, want the original %q", outsideSummary.DBPath, outsidePath)
+	}
+	if _, err := reg.ProjectDBPath(outside.ID); !errors.Is(err, ErrProjectDBOutsideDataDir) {
+		t.Fatalf("ProjectDBPath(outside) = %v, want ErrProjectDBOutsideDataDir", err)
+	}
+	if got, err := reg.LoadProjectSummary(defID, time.Now()); err != nil || got.Error != "" {
+		t.Fatalf("inside project summary after upgrade = %+v, %v; want a normal summary", got, err)
+	}
+
+	// 幂等：第二次打开不改写注册表内容（第一行已相对、第二行保留原值）。
+	if err := reg.Close(); err != nil {
+		t.Fatalf("close after upgrade: %v", err)
+	}
+	before, err := os.ReadFile(filepath.Join(f.dir, RegistryFileName))
+	if err != nil {
+		t.Fatalf("read the upgraded registry: %v", err)
+	}
+	again, err := OpenRegistry(f.dir)
+	if err != nil {
+		t.Fatalf("second OpenRegistry after upgrade: %v", err)
+	}
+	defer again.Close()
+	after, err := os.ReadFile(filepath.Join(f.dir, RegistryFileName))
+	if err != nil {
+		t.Fatalf("read the registry after the second open: %v", err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("the second OpenRegistry rewrote projects.db: the db_path upgrade is not idempotent")
+	}
 }

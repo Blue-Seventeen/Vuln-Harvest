@@ -199,7 +199,7 @@ func (r *Registry) CreateProject(name, authorizedUntil, notes string) (ProjectSu
 		removeProjectFiles(dbPath)
 		return ProjectSummary{}, fmt.Errorf("close the new database of project %q: %w", trimmed, err)
 	}
-	if _, err := tx.Exec(`UPDATE project SET db_path=? WHERE id=?`, dbPath, id); err != nil {
+	if _, err := tx.Exec(`UPDATE project SET db_path=? WHERE id=?`, projectDBRelPath(id), id); err != nil {
 		removeProjectFiles(dbPath)
 		return ProjectSummary{}, fmt.Errorf("record the database path of project %q: %w", trimmed, err)
 	}
@@ -306,7 +306,11 @@ func (r *Registry) DeleteProject(projectID int64, confirm string) error {
 	if strings.TrimSpace(confirm) != rec.Name {
 		return fmt.Errorf("%w: this project is named %q, got %q", ErrProjectConfirmMismatch, rec.Name, confirm)
 	}
-	if err := r.verifyDeletablePath(rec); err != nil {
+	path, err := r.resolveProjectDBPath(rec.DBPath)
+	if err != nil {
+		return fmt.Errorf("%w: project %d (%q): %v", ErrProjectPathRefused, rec.ID, rec.Name, err)
+	}
+	if err := r.verifyDeletablePath(rec, path); err != nil {
 		return err
 	}
 
@@ -323,7 +327,7 @@ func (r *Registry) DeleteProject(projectID int64, confirm string) error {
 		}
 		delete(r.projectDBs, projectID)
 	}
-	if err := removeProjectFiles(rec.DBPath); err != nil {
+	if err := removeProjectFiles(path); err != nil {
 		return fmt.Errorf("delete the database of project %d: %w", projectID, err)
 	}
 	res, err := r.db.Exec(`DELETE FROM project WHERE id=?`, projectID)
@@ -340,19 +344,19 @@ func (r *Registry) DeleteProject(projectID int64, confirm string) error {
 	return nil
 }
 
-// verifyDeletablePath 判定注册表里这一行的 db_path 是不是这个项目自己的文件。
+// verifyDeletablePath 判定解析后的绝对路径是不是这个项目自己的文件。
 //
 // 三个条件，任何一条不成立都拒绝（不删）：
-//  1. 绝对路径、clean 之后仍在 `<data>/` 之内（`..` 不算"在内"）；
+//  1. 路径 clean 之后仍在 `<data>/` 之内（`..` 不算"在内"；越界在 resolveProjectDBPath
+//     那一步已经拒绝，这里再核一次，因为删除是唯一不可撤销的动作）；
 //  2. 不是注册表自己（`<data>/projects.db` 也在数据目录内，删了它等于删掉所有项目）；
 //  3. 形状是本布局写过的两种之一：`<data>/vh.db`（收养来的项目 #1），或
 //     `<data>/projects/<这个项目的 id>.db`。最后这条挡的是"项目 1 的 db_path 被改成
-//     项目 2 的文件"——那种情况下"它自己的 db_path"确实指向一个数据目录内的文件，但那个
-//     文件不属于它。
-func (r *Registry) verifyDeletablePath(rec ProjectRecord) error {
-	path := filepath.Clean(rec.DBPath)
+//     项目 2 的文件"——那种情况下路径确实在数据目录内，但那个文件不属于它。
+func (r *Registry) verifyDeletablePath(rec ProjectRecord, path string) error {
+	path = filepath.Clean(path)
 	if !filepath.IsAbs(path) {
-		return fmt.Errorf("%w: project %d: db_path %q is not absolute", ErrProjectPathRefused, rec.ID, rec.DBPath)
+		return fmt.Errorf("%w: project %d: resolved db_path %q is not absolute", ErrProjectPathRefused, rec.ID, path)
 	}
 	root := filepath.Clean(r.dataDir)
 	rel, err := filepath.Rel(root, path)
@@ -399,11 +403,45 @@ func (r *Registry) LoadProjectSummaries(now time.Time) ([]ProjectSummary, error)
 	for _, rec := range records {
 		sum, err := r.summaryOf(rec, now)
 		if err != nil {
+			// 一个项目库落在旧目录（数据目录被复制/搬走）时，整个项目管理页不该变成 500：
+			// 其余项目照常显示，这一项带上显式错误与它的原路径。其它错误仍然向上抛——
+			// "文件读不了"与"路径需要重新指向"不是同一类问题。
+			if errors.Is(err, ErrProjectDBOutsideDataDir) {
+				out = append(out, r.unavailableSummary(rec, err, now))
+				continue
+			}
 			return nil, err
 		}
 		out = append(out, sum)
 	}
 	return out, nil
+}
+
+// unavailableSummary 为一个解析不到项目库的项目生成卡片：元数据是真的、错误是真的，
+// **三个计数与字节数是 null，不是 0**。0 会读成"这个项目没有数据"，而真相是"没读到"。
+func (r *Registry) unavailableSummary(rec ProjectRecord, cause error, now time.Time) ProjectSummary {
+	display := rec.DBPath
+	if !filepath.IsAbs(display) {
+		display = filepath.Join(r.dataDir, filepath.FromSlash(display))
+	}
+	p := ProjectSummary{
+		ID:               rec.ID,
+		Name:             rec.Name,
+		Status:           rec.Status,
+		Notes:            rec.Notes,
+		CreatedAt:        rec.CreatedAt,
+		CreatedAtText:    LocalTimeText(rec.CreatedAt),
+		DBPath:           display,
+		LastActivityText: "—",
+		Error:            cause.Error(),
+	}
+	if auth, err := authorizationFromColumn(rec.AuthorizedUntil, now); err != nil {
+		p.ScopeWarning = err.Error()
+	} else if auth != nil {
+		until, days := auth.Until, auth.DaysLeft
+		p.AuthorizedUntil, p.DaysLeft = &until, &days
+	}
+	return p
 }
 
 // LoadProjectSummary 读一个项目的卡片读数；不存在时返回 ErrProjectNotFound。
@@ -442,6 +480,10 @@ func loadProjectCounts(db *sql.DB, projectID int64) (projectCounts, error) {
 }
 
 func (r *Registry) summaryOf(rec ProjectRecord, now time.Time) (ProjectSummary, error) {
+	path, err := r.resolveProjectDBPath(rec.DBPath)
+	if err != nil {
+		return ProjectSummary{}, err
+	}
 	db, err := r.OpenProjectDB(rec.ID)
 	if err != nil {
 		return ProjectSummary{}, err
@@ -450,9 +492,9 @@ func (r *Registry) summaryOf(rec ProjectRecord, now time.Time) (ProjectSummary, 
 	if err != nil {
 		return ProjectSummary{}, err
 	}
-	size, err := projectSizeBytes(rec.DBPath)
+	size, err := projectSizeBytes(path)
 	if err != nil {
-		return ProjectSummary{}, fmt.Errorf("measure the database of project %d (%s): %w", rec.ID, rec.DBPath, err)
+		return ProjectSummary{}, fmt.Errorf("measure the database of project %d (%s): %w", rec.ID, path, err)
 	}
 
 	p := ProjectSummary{
@@ -465,7 +507,7 @@ func (r *Registry) summaryOf(rec ProjectRecord, now time.Time) (ProjectSummary, 
 		RunCount:      counts.runs,
 		RequestCount:  counts.requests,
 		FindingCount:  counts.findings,
-		DBPath:        rec.DBPath,
+		DBPath:        path,
 		SizeBytes:     size,
 	}
 	if auth, err := authorizationFromColumn(rec.AuthorizedUntil, now); err != nil {
@@ -683,9 +725,19 @@ func ensureLocalProjectRow(db *sql.DB, rec ProjectRecord) error {
 // 文件系统
 // ---------------------------------------------------------------------------
 
-// projectDBPathFor 是新建项目库的路径：`<data>/projects/<id>.db`。
+// projectDBRelPath 是新建项目库在注册表里的**相对路径**：`projects/<id>.db`。
+//
+// 注册表存相对路径，所以整个数据目录可以被复制/搬移到另一个盘；运行时统一由
+// Registry.resolveProjectDBPath 拼上当前 dataDir。用 "/" 而不是 filepath.Join，是为了让
+// 同一个注册表在 Windows 与 Unix 上都读得懂（解析时从 slash 转回本机分隔符）。
+func projectDBRelPath(projectID int64) string {
+	return projectDBDirName + "/" + fmt.Sprintf("%d.db", projectID)
+}
+
+// projectDBPathFor 是新建项目库文件在磁盘上的绝对路径：`<data>/projects/<id>.db`。
+// 只用于**创建/打开文件**；写进注册表的是 projectDBRelPath。
 func (r *Registry) projectDBPathFor(projectID int64) string {
-	return filepath.Join(r.dataDir, projectDBDirName, fmt.Sprintf("%d.db", projectID))
+	return filepath.Join(r.dataDir, filepath.FromSlash(projectDBRelPath(projectID)))
 }
 
 // projectSizeBytes 量出一个项目数据库在磁盘上的实际字节数：主库 + 存在的 -wal。

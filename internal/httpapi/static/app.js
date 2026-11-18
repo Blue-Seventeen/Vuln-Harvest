@@ -2593,9 +2593,11 @@ async function bootProjects() {
     box.appendChild(head);
 
     const warn = el('p', 'del-warn',
-      '会连同该项目的 ' + p.run_count + ' 个批次 / ' + p.request_count + ' 条请求 / '
-      + p.finding_count + ' 条发现一起删除，不可撤销。该项目的库文件也会从磁盘删除：'
-      + (p.db_path || '路径读不到'));
+      p.error
+        ? '该项目库当前不可用：' + p.error + '。库文件：' + (p.db_path || '路径读不到')
+        : '会连同该项目的 ' + p.run_count + ' 个批次 / ' + p.request_count + ' 条请求 / '
+          + p.finding_count + ' 条发现一起删除，不可撤销。该项目的库文件也会从磁盘删除：'
+          + (p.db_path || '路径读不到'));
     warn.title = warn.textContent;
     box.appendChild(warn);
 
@@ -2801,6 +2803,13 @@ async function bootProjects() {
     nm.title = p.name;
     wrap.appendChild(nm);
     wrap.appendChild(el('span', 'pid', '#' + p.id));
+    if (p.error) {
+      // 项目库在旧位置（数据目录被搬走）时，卡片本身仍在，但明确说"路径不可用"，
+      // 不让下面几列看起来像"这个项目没有数据"。
+      const bad = el('span', 'pid err', '路径不可用');
+      bad.title = p.error;
+      wrap.appendChild(bad);
+    }
     td.appendChild(wrap);
     return td;
   }
@@ -2821,7 +2830,7 @@ async function bootProjects() {
       const nm = el('span', 'nm', p.name);
       nm.title = p.name;
       r1.appendChild(nm);
-      r1.appendChild(el('span', 'req', p.request_count + ' 请求'));
+      r1.appendChild(el('span', 'req', p.error ? '数据库路径不可用' : (p.request_count + ' 请求')));
       task.appendChild(r1);
       const sub = el('div', 'sub', recentText(p) || '—');
       sub.title = recentText(p) || '没有活动记录';

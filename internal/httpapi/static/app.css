@@ -1798,6 +1798,11 @@ textarea.input {
   color: var(--ink-4);
 }
 
+.proj-name .pid.err {
+  color: var(--red);
+  cursor: help;
+}
+
 /* 列宽预算（1440 下表格可用约 878px）：背景 150、路径 315、项目 105、大小 60、
    最近活动 85（显示 MM-DD HH:MM）、操作 85。路径优先，其余按内容收紧。 */
 .proj-grid th,

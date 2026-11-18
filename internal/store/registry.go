@@ -25,10 +25,15 @@
 //
 // # 迁移（就地收养）
 //
-// 若 `<data>/projects.db` 不存在而 `<data>/vh.db` 存在，本层把它**就地收养**为项目 #1：
-// 建注册表、把 vh.db 的 project 表第一行的元数据写进去、db_path 指向 vh.db 的绝对路径。
-// **不复制、不移动、不删除 vh.db**——它继续是项目 #1 的数据文件。收养只做一次：注册表里
-// 已有行时不会再插入（幂等由"先数行数、再在同一个写事务里插入"保证）。
+// 若 `<data>/projects.db` 不存在而 `<data>/vh.db` 存在，本层把它**就地收养**：第一行留在
+// vh.db（db_path 记相对路径 `vh.db`），其余每一行复制到 `<data>/projects/<id>.db`，旧的
+// run/request/finding/finding_event 行**一个都不删**。**不复制、不移动、不删除 vh.db**——
+// 它继续是项目 #1 的数据文件，也是回退路径。收养只做一次：注册表 meta 的
+// legacy_adoption=done 是提交点；中途崩溃可以按项目 id 续跑（已有 id 跳过）。
+//
+// 注册表存相对路径，运行时经 Registry.ProjectDBPath 按当前 dataDir 解析；整个数据目录因此
+// 可以被复制/搬移到另一个盘。旧版注册表里的绝对路径在打开时升级：落在当前目录内的改写成
+// 相对路径，落在目录外的保留原值并逐项报错（绝不悄悄改指）。
 package store
 
 import (
@@ -101,6 +106,13 @@ var (
 	// 或者指向另一个项目的文件）。它是 500 而不是 400：这不是调用方传错了什么，而是服务端
 	// 发现自己的数据不可信，因此**一个文件都不删、一行都不删**。
 	ErrProjectPathRefused = errors.New("refusing to delete: the project's db_path is outside what this project owns")
+
+	// ErrProjectDBOutsideDataDir 是"注册表里的 db_path 解析不到当前数据目录以内"。
+	//
+	// 典型来历：整个数据目录被复制到新位置，而旧版注册表存的是**旧目录**的绝对路径。运行时
+	// 绝不能把这种路径悄悄改指到新目录里的同名文件（那可能打开另一个项目的库），也不能编一个
+	// 0 字节/0 条目的假读数；它必须作为一项显式错误交给上层（项目管理页逐项显示，DELETE 拒绝）。
+	ErrProjectDBOutsideDataDir = errors.New("the project database is outside the current data directory")
 )
 
 // ProjectRecord 是注册表里的一行（项目元数据的权威副本）。
@@ -110,8 +122,13 @@ type ProjectRecord struct {
 	Notes           string
 	Status          string
 	AuthorizedUntil *string
-	DBPath          string
-	CreatedAt       string
+
+	// DBPath 是注册表里**原样存着**的 db_path：正常布局是相对数据目录的路径
+	// （`vh.db` / `projects/3.db`），旧注册表可能仍是绝对路径。要打开/删除/量大小请用
+	// Registry.ProjectDBPath(rec.ID)——它负责解析并拒绝目录外的值。
+	DBPath string
+
+	CreatedAt string
 }
 
 // ProjectPatch 是 PATCH 的已经校验过形状的字段集合。
@@ -142,6 +159,18 @@ type Registry struct {
 	mu         sync.Mutex
 	projectDBs map[int64]*sql.DB
 	closed     bool
+
+	// warnings 是启动时发现、但不足以阻止服务运行的布局问题（目前只有"旧注册表里的
+	// db_path 落在当前数据目录之外"）。serve 打印到 stderr；GET /api/projects 对受影响的
+	// 项目逐项带 error 说明。只由打开路径写，打开完成后只读，不需要额外锁。
+	warnings []string
+}
+
+// Warnings 返回启动时收集的布局警告（副本）。调用方负责打印；store 不写日志。
+func (r *Registry) Warnings() []string {
+	out := make([]string, len(r.warnings))
+	copy(out, r.warnings)
+	return out
 }
 
 // OpenRegistry 打开（必要时创建）数据目录的注册表，并完成迁移/收养。
@@ -215,6 +244,12 @@ func OpenRegistry(dataDir string) (*Registry, error) {
 			return nil, err
 		}
 	}
+	// 旧版注册表存的是绝对路径。搬到新目录后必须重新解析；落在当前目录内的改写成相对路径
+	// （幂等：已经是相对路径的行不碰），落在目录外的保留原值并记一条警告——绝不悄悄改指。
+	if err := r.normalizeProjectDBPaths(); err != nil {
+		r.Close()
+		return nil, err
+	}
 	if err := r.syncProjectDatabases(); err != nil {
 		r.Close()
 		return nil, err
@@ -249,7 +284,8 @@ func (r *Registry) shouldAdoptLegacy(legacyPath string) (bool, error) {
 		return true, nil
 	}
 	var adopted int
-	if err := r.db.QueryRow(`SELECT COUNT(*) FROM project WHERE db_path = ?`, legacyPath).Scan(&adopted); err != nil {
+	if err := r.db.QueryRow(`SELECT COUNT(*) FROM project WHERE db_path = ? OR db_path = ?`,
+		legacyPath, LegacyDBFileName).Scan(&adopted); err != nil {
 		return false, fmt.Errorf("check whether the legacy database was already adopted: %w", err)
 	}
 	return adopted > 0, nil
@@ -313,7 +349,14 @@ func OpenRegistryExisting(dataDir string) (*Registry, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate the project registry %s: %w", regPath, err)
 	}
-	return &Registry{dataDir: root, registryPath: regPath, db: db, projectDBs: map[int64]*sql.DB{}}, nil
+	r := &Registry{dataDir: root, registryPath: regPath, db: db, projectDBs: map[int64]*sql.DB{}}
+	// mcp/purge 也读同一个布局：旧版绝对路径在这里升级成相对路径，否则它们在数据目录被
+	// 复制之后会打开旧位置。这一步与 serve 共用同一个幂等函数。
+	if err := r.normalizeProjectDBPaths(); err != nil {
+		r.Close()
+		return nil, err
+	}
+	return r, nil
 }
 
 // migrateRegistrySchema 应用注册表 schema 并写版本。
@@ -440,16 +483,139 @@ func (r *Registry) Close() error {
 // 项目库的解析：OpenProjectDB / ProjectDBPath 是"传进来哪个 *sql.DB"的唯一入口。
 // ---------------------------------------------------------------------------
 
-// ProjectDBPath 返回一个项目的数据库绝对路径（注册表里存的那一个）。
+// ProjectDBPath 返回一个项目的数据库**绝对路径**：注册表里存的是相对路径（`vh.db` /
+// `projects/3.db`），这里统一按当前数据目录解析。
 //
-// 不存在的项目返回 ErrProjectNotFound。路径本身不做任何拼接：它必须就是注册表里的值，
-// 否则"删掉的"与"注册表说的"会是两个文件。
+// 不存在的项目返回 ErrProjectNotFound。注册表里遗留的、当前目录之外的绝对路径返回
+// ErrProjectDBOutsideDataDir——**不把它悄悄拼到当前目录**，那会打开另一个文件。
 func (r *Registry) ProjectDBPath(projectID int64) (string, error) {
 	rec, err := r.lookupProject(projectID)
 	if err != nil {
 		return "", err
 	}
-	return rec.DBPath, nil
+	return r.resolveProjectDBPath(rec.DBPath)
+}
+
+// resolveProjectDBPath 把注册表里的 db_path 变成绝对路径，并保证它落在当前数据目录内。
+//
+// 相对路径是这一版及以后的正常形态。绝对路径只可能来自旧版注册表里那些"落在旧数据目录"
+// 的行：normalizeProjectDBPaths 会改写成相对路径；改写不了的（目录搬走了）到这里就是显式
+// 错误，而不是"猜一个新位置"。
+func (r *Registry) resolveProjectDBPath(stored string) (string, error) {
+	stored = strings.TrimSpace(stored)
+	if stored == "" {
+		return "", fmt.Errorf("%w: the registry row has an empty db_path", ErrProjectDBOutsideDataDir)
+	}
+	if filepath.IsAbs(stored) {
+		return "", fmt.Errorf("%w: db_path %q is an absolute path outside the current data directory %s "+
+			"(was the data directory moved?); move it back or re-point the project", ErrProjectDBOutsideDataDir, stored, r.dataDir)
+	}
+	clean := filepath.Clean(filepath.FromSlash(stored))
+	if clean == "." || clean == ".." ||
+		strings.HasPrefix(clean, ".."+string(os.PathSeparator)) || filepath.IsAbs(clean) {
+		return "", fmt.Errorf("%w: db_path %q escapes the data directory %s", ErrProjectDBOutsideDataDir, stored, r.dataDir)
+	}
+	root := filepath.Clean(r.dataDir)
+	abs := filepath.Join(root, clean)
+	rel, err := filepath.Rel(root, abs)
+	if err != nil || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("%w: db_path %q resolves to %q, outside %s", ErrProjectDBOutsideDataDir, stored, abs, root)
+	}
+	if sameFilePath(abs, r.registryPath) {
+		return "", fmt.Errorf("%w: db_path %q points at the project registry itself", ErrProjectDBOutsideDataDir, stored)
+	}
+	return abs, nil
+}
+
+// normalizeProjectDBPaths 把旧版注册表里的绝对路径升级成相对路径，并收集不能升级的警告。
+//
+// 规则只有一条：绝对路径落在**当前** data dir 内 → 改写成 `filepath.Rel` 的结果（斜杠分隔，
+// 写入后跨平台可读）；落在当前目录之外 → **一个字节都不改**（保留原值），说清"这个数据目录
+// 被移动过、需要重新指向"。已经是相对路径的行完全不动，所以连续两次启动不会写注册表。
+//
+// 为什么必须留在打开阶段做：相对路径的语义只有在知道"当前数据目录"时才成立。读取路径的每一
+// 处都经过 resolveProjectDBPath，迁移函数只负责把旧形态折叠掉。
+func (r *Registry) normalizeProjectDBPaths() error {
+	rows, err := r.db.Query(`SELECT id, name, db_path FROM project ORDER BY id`)
+	if err != nil {
+		return fmt.Errorf("read the project db_path values: %w", err)
+	}
+	type storedPath struct {
+		id     int64
+		name   string
+		dbPath string
+	}
+	var rowsOut []storedPath
+	for rows.Next() {
+		var p storedPath
+		if err := rows.Scan(&p.id, &p.name, &p.dbPath); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan a project db_path: %w", err)
+		}
+		rowsOut = append(rowsOut, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate the project db_path values: %w", err)
+	}
+	rows.Close()
+
+	root := filepath.Clean(r.dataDir)
+	type pathUpdate struct {
+		id     int64
+		old    string
+		newRel string
+	}
+	var updates []pathUpdate
+	for _, p := range rowsOut {
+		if !filepath.IsAbs(p.dbPath) {
+			// 已经是相对路径：只做一次解析预检，坏值不在这里改，运行时给显式错误。
+			if _, err := r.resolveProjectDBPath(p.dbPath); err != nil {
+				r.warnings = append(r.warnings, fmt.Sprintf("project %d (%q): %v", p.id, p.name, err))
+			}
+			continue
+		}
+		abs := filepath.Clean(p.dbPath)
+		rel, ok := relativeWithin(root, abs)
+		if !ok {
+			r.warnings = append(r.warnings, fmt.Sprintf(
+				"project %d (%q): db_path %q is outside the current data directory %s; it was left unchanged. "+
+					"The data directory appears to have been moved; move it back or re-point this project.",
+				p.id, p.name, p.dbPath, root))
+			continue
+		}
+		updates = append(updates, pathUpdate{id: p.id, old: p.dbPath, newRel: filepath.ToSlash(rel)})
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	tx, err := r.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin the db_path upgrade: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, p := range updates {
+		if _, err := tx.Exec(`UPDATE project SET db_path=? WHERE id=? AND db_path=?`, p.newRel, p.id, p.old); err != nil {
+			return fmt.Errorf("upgrade project %d db_path to %q: %w", p.id, p.newRel, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit the db_path upgrade: %w", err)
+	}
+	return nil
+}
+
+// relativeWithin 回答 abs 是否在 root 之内，并返回相对路径。root/abs 都必须是绝对路径。
+func relativeWithin(root, abs string) (string, bool) {
+	root = filepath.Clean(root)
+	abs = filepath.Clean(abs)
+	rel, err := filepath.Rel(root, abs)
+	if err != nil || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return rel, true
 }
 
 // OpenProjectDB 打开（并缓存）一个项目的数据库。**所有项目内查询都必须经过它。**
@@ -489,18 +655,27 @@ func (r *Registry) syncProjectDatabases() error {
 		return err
 	}
 	for _, rec := range records {
-		db, err := OpenExisting(rec.DBPath)
+		path, err := r.resolveProjectDBPath(rec.DBPath)
 		if err != nil {
-			return fmt.Errorf("project %d (%q): open its database %s: %w", rec.ID, rec.Name, rec.DBPath, err)
+			// 目录搬走后的旧绝对路径：normalize 已经留了警告。启动不该因为一个"需要用户重新
+			// 指向"的项目而整个失败——列表会逐项显示这个错误，其余项目照常服务。
+			if errors.Is(err, ErrProjectDBOutsideDataDir) {
+				continue
+			}
+			return fmt.Errorf("project %d (%q): resolve db_path %q: %w", rec.ID, rec.Name, rec.DBPath, err)
+		}
+		db, err := OpenExisting(path)
+		if err != nil {
+			return fmt.Errorf("project %d (%q): open its database %s: %w", rec.ID, rec.Name, path, err)
 		}
 		if !projectDatabaseIsCurrent(db, rec) {
 			if err := Migrate(db); err != nil {
 				db.Close()
-				return fmt.Errorf("project %d (%q): migrate %s: %w", rec.ID, rec.Name, rec.DBPath, err)
+				return fmt.Errorf("project %d (%q): migrate %s: %w", rec.ID, rec.Name, path, err)
 			}
 			if err := ensureLocalProjectRow(db, rec); err != nil {
 				db.Close()
-				return fmt.Errorf("project %d (%q): sync the project row in %s: %w", rec.ID, rec.Name, rec.DBPath, err)
+				return fmt.Errorf("project %d (%q): sync the project row in %s: %w", rec.ID, rec.Name, path, err)
 			}
 		}
 		r.mu.Lock()
@@ -588,11 +763,12 @@ func (r *Registry) adoptLegacyDatabase() error {
 		if exists {
 			continue // 这一行在之前的启动里已经登记过（幂等的判据就是"注册表里已有该 id"）。
 		}
-		// 第一行沿用 `vh.db` 本身；其余行各自复制到一个新文件。
-		dbPath := vhPath
+		// 第一行沿用 `vh.db` 本身；其余行各自复制到一个新文件。注册表里存相对路径，运行时
+		// 才按当前数据目录解析（整个目录可以被复制/搬移）。
+		dbPath := LegacyDBFileName
 		if i > 0 {
-			dbPath = r.projectDBPathFor(rec.ID)
-			if err := exportLegacyProject(vhPath, dbPath, rec); err != nil {
+			dbPath = projectDBRelPath(rec.ID)
+			if err := exportLegacyProject(vhPath, filepath.Join(r.dataDir, filepath.FromSlash(dbPath)), rec); err != nil {
 				return err
 			}
 		}
@@ -600,7 +776,7 @@ func (r *Registry) adoptLegacyDatabase() error {
 			if i > 0 {
 				// 复制成功但登记失败：不能留下一个没有注册表行的孤儿文件（它会挡住下一次
 				// 重试：重试会先删掉这个"没有登记"的文件再重建）。
-				removeProjectFiles(dbPath)
+				removeProjectFiles(filepath.Join(r.dataDir, filepath.FromSlash(dbPath)))
 			}
 			return err
 		}

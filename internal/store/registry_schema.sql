@@ -7,8 +7,10 @@
 -- 两处刻意的形状：
 --   1. authorized_until 是一列而不是 scope_json：注册表只有一个被解释的字段，编一个 JSON
 --      让读侧再解一遍没有任何好处；NULL 表示"没有授权信息"（不是"剩余 0 天"）；
---   2. db_path 存**绝对路径**：进程的工作目录会变，一个相对路径会在另一次启动里指向另一个
---      文件——而删除接口要按这个路径删文件，指错意味着删错。
+--   2. db_path 存**相对 VHK_DATA_DIR 的路径**（vh.db / projects/3.db）：整个数据目录可以被
+--      复制/搬移到另一个盘，注册表跟着一起走。运行时由 Registry.ProjectDBPath 解析成绝对
+--      路径（API 对外仍返回绝对路径）；旧版的绝对路径在打开时升级，落在当前目录之外的保留
+--      原值并显式报错——绝不悄悄改指。
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL

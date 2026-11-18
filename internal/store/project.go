@@ -16,6 +16,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -64,6 +65,56 @@ type ProjectSummary struct {
 	// 变成一句 500——那两件事（数据有问题 / 应用坏了）必须分得开。读得到的东西照常显示，
 	// 读不动的那一格说清它读不动。
 	ScopeWarning string `json:"scope_warning,omitempty"`
+
+	// Error 非空表示"这张卡片的项目库读不到"（目前是 db_path 落在当前数据目录之外，
+	// 典型原因是整个数据目录被复制/搬走，而注册表里仍是旧目录的绝对路径）。
+	//
+	// 此时 DBPath 仍是原路径（绝对路径），RunCount/RequestCount/FindingCount/SizeBytes
+	// 在 JSON 里是 **null**，不是 0：0 会被读成"项目里没有数据"，而真相是"没读到"。
+	// 用户需要把数据目录搬回原位，或重新指向这个项目。
+	Error string `json:"error,omitempty"`
+}
+
+// MarshalJSON 在 Error != "" 时把四个实测读数写成 null，而不是让 Go 的零值伪装成 0。
+// 其余字段（元数据、授权、原路径、错误说明）照常输出；正常项目的形状不变。
+func (p ProjectSummary) MarshalJSON() ([]byte, error) {
+	if p.Error == "" {
+		type plain ProjectSummary
+		return json.Marshal(plain(p))
+	}
+	return json.Marshal(struct {
+		ID               int64   `json:"id"`
+		Name             string  `json:"name"`
+		Status           string  `json:"status"`
+		Notes            string  `json:"notes"`
+		CreatedAt        string  `json:"created_at"`
+		CreatedAtText    string  `json:"created_at_text"`
+		AuthorizedUntil  *string `json:"authorized_until"`
+		DaysLeft         *int    `json:"days_left"`
+		RunCount         *int64  `json:"run_count"`
+		RequestCount     *int64  `json:"request_count"`
+		FindingCount     *int64  `json:"finding_count"`
+		DBPath           string  `json:"db_path"`
+		SizeBytes        *int64  `json:"size_bytes"`
+		LastActivity     *string `json:"last_activity"`
+		LastActivityText string  `json:"last_activity_text"`
+		ScopeWarning     string  `json:"scope_warning,omitempty"`
+		Error            string  `json:"error"`
+	}{
+		ID:               p.ID,
+		Name:             p.Name,
+		Status:           p.Status,
+		Notes:            p.Notes,
+		CreatedAt:        p.CreatedAt,
+		CreatedAtText:    p.CreatedAtText,
+		AuthorizedUntil:  p.AuthorizedUntil,
+		DaysLeft:         p.DaysLeft,
+		DBPath:           p.DBPath,
+		LastActivity:     p.LastActivity,
+		LastActivityText: p.LastActivityText,
+		ScopeWarning:     p.ScopeWarning,
+		Error:            p.Error,
+	})
 }
 
 // LocalDefaultProjectID 返回**一个项目库内部**默认项目的 id：名字是 DefaultProjectName 的

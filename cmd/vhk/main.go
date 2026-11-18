@@ -194,6 +194,11 @@ func runServe(args []string, stderr io.Writer) int {
 		return 1
 	}
 	defer registry.Close()
+	// 布局警告必须出现在日志里（尤其"数据目录被搬走、db_path 仍指向旧位置"）：否则用户只会
+	// 看到项目页读不到，却不知道原因与补救方式。
+	for _, warning := range registry.Warnings() {
+		fmt.Fprintf(stderr, "warning: %s\n", warning)
+	}
 
 	reg := analyzer.NewRegistry(analyzer.NewSecretAnalyzer())
 	handler := httpapi.New(registry, reg)
