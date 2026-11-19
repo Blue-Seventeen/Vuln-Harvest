@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/httpreq"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
@@ -70,7 +69,7 @@ func TestPurgeWithRegistryTargetsTheDefaultProject(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProjectDBPath(default): %v", err)
 	}
-	other, err := reg.CreateProject("另一个项目", "", "")
+	other, err := reg.CreateProject("另一个项目", "")
 	if err != nil {
 		t.Fatalf("CreateProject: %v", err)
 	}
@@ -104,7 +103,7 @@ func TestPurgeWithRegistryTargetsTheDefaultProject(t *testing.T) {
 		t.Fatalf("OpenRegistryExisting after purge: %v", err)
 	}
 	defer reg.Close()
-	if list, err := reg.LoadProjectSummaries(time.Now()); err != nil || len(list) != 2 {
+	if list, err := reg.LoadProjectSummaries(); err != nil || len(list) != 2 {
 		t.Fatalf("the registry holds %d projects after purging one database (err %v)", len(list), err)
 	}
 }
@@ -124,7 +123,7 @@ func TestPurgeWithRegistryHonoursTheProjectFlag(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProjectDBPath(default): %v", err)
 	}
-	second, err := reg.CreateProject("第二个", "", "")
+	second, err := reg.CreateProject("第二个", "")
 	if err != nil {
 		t.Fatalf("CreateProject: %v", err)
 	}

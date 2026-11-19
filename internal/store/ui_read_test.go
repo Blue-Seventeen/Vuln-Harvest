@@ -71,62 +71,6 @@ func TestRequestRowsCarryTheDisplayStatus(t *testing.T) {
 	}
 }
 
-// TestReadAuthorizationOnlyExistsWhenTheProjectSaysSo 钉住"没有数据就不显示"这条：
-//
-//	{}（或者根本没有 authorized_until）→ nil：界面**不显示**"授权剩 N 天"；
-//	有日期 → 从今天数到那一天（过期是负数）。
-//
-// 让它退化成"0 天"的变异会在这里红：0 天是一句断言（"今天到期"），而 nil 是"不知道"。
-func TestReadAuthorizationOnlyExistsWhenTheProjectSaysSo(t *testing.T) {
-	now := time.Date(2026, 11, 17, 16, 38, 0, 0, time.Local)
-
-	absent := []string{"", "{}", `{"other":"x"}`, "  {}  "}
-	for _, scope := range absent {
-		got, err := ReadAuthorization(scope, now)
-		if err != nil {
-			t.Fatalf("ReadAuthorization(%q) returned an error: %v", scope, err)
-		}
-		if got != nil {
-			t.Fatalf("ReadAuthorization(%q) = %+v, want nil (no authorization data must render as nothing, "+
-				"not as 0 days left)", scope, got)
-		}
-	}
-
-	got, err := ReadAuthorization(`{"authorized_until":"2026-12-31"}`, now)
-	if err != nil {
-		t.Fatalf("ReadAuthorization: %v", err)
-	}
-	if got == nil {
-		t.Fatal("ReadAuthorization returned nil for a project that does have authorized_until")
-	}
-	if got.Until != "2026-12-31" {
-		t.Fatalf("Until = %q, want 2026-12-31", got.Until)
-	}
-	if got.DaysLeft != 44 {
-		t.Fatalf("DaysLeft = %d, want 44 (2026-11-17 → 2026-12-31)", got.DaysLeft)
-	}
-
-	// 今天到期是 0（这是"剩 0 天"唯一合法的来源），过期是负数而不是"0"。
-	if got, err := ReadAuthorization(`{"authorized_until":"2026-11-17"}`, now); err != nil || got == nil || got.DaysLeft != 0 {
-		t.Fatalf("same-day authorization = %+v (err %v), want DaysLeft 0", got, err)
-	}
-	if got, err := ReadAuthorization(`{"authorized_until":"2026-11-10"}`, now); err != nil || got == nil || got.DaysLeft != -7 {
-		t.Fatalf("expired authorization = %+v (err %v), want DaysLeft -7", got, err)
-	}
-
-	// 坏数据必须显式失败，不许被折成"没有授权信息"——那会把一个数据问题伪装成"还没填"。
-	for _, bad := range []string{
-		`{"authorized_until":"31/12/2026"}`,
-		`{"authorized_until":""}`,
-		`{"authorized_until":42}`,
-		`not json`,
-	} {
-		if _, err := ReadAuthorization(bad, now); err == nil {
-			t.Errorf("ReadAuthorization(%q) accepted malformed scope_json", bad)
-		}
-	}
-}
-
 // TestLoadBatchesNumbersThemInsideTheProject 钉住范围条的两件事：批次按项目过滤、序号是
 // **项目内**的第几批（不是 run.id），以及每个批次有多少条请求。
 func TestLoadBatchesNumbersThemInsideTheProject(t *testing.T) {

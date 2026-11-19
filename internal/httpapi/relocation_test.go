@@ -43,12 +43,12 @@ func TestCopiedDataDirectoryReportsPathsUnderTheCopy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenRegistry: %v", err)
 	}
-	a, err := reg.CreateProject("搬移A", "", "")
+	a, err := reg.CreateProject("搬移A", "")
 	if err != nil {
 		reg.Close()
 		t.Fatalf("CreateProject: %v", err)
 	}
-	b, err := reg.CreateProject("搬移B", "", "")
+	b, err := reg.CreateProject("搬移B", "")
 	if err != nil {
 		reg.Close()
 		t.Fatalf("CreateProject: %v", err)
@@ -140,7 +140,7 @@ func TestProjectsListExplainsAStaleAbsolutePathInsteadOfGuessing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenRegistry: %v", err)
 	}
-	p, err := reg.CreateProject("旧位置", "", "")
+	p, err := reg.CreateProject("旧位置", "")
 	if err != nil {
 		reg.Close()
 		t.Fatalf("CreateProject: %v", err)

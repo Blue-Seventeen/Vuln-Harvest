@@ -4,26 +4,27 @@
 -- `<data>/projects/<id>.db`（或从单库布局收养来的 `<data>/vh.db`）里，schema 仍然是
 -- schema_v2.sql 那一份原样（run/project/request/finding/finding_event/meta）。
 --
--- 两处刻意的形状：
---   1. authorized_until 是一列而不是 scope_json：注册表只有一个被解释的字段，编一个 JSON
---      让读侧再解一遍没有任何好处；NULL 表示"没有授权信息"（不是"剩余 0 天"）；
---   2. db_path 存**相对 VHK_DATA_DIR 的路径**（vh.db / projects/3.db）：整个数据目录可以被
---      复制/搬移到另一个盘，注册表跟着一起走。运行时由 Registry.ProjectDBPath 解析成绝对
---      路径（API 对外仍返回绝对路径）；旧版的绝对路径在打开时升级，落在当前目录之外的保留
---      原值并显式报错——绝不悄悄改指。
+-- 一处刻意的形状：
+--   db_path 存**相对 VHK_DATA_DIR 的路径**（vh.db / projects/3.db）：整个数据目录可以被
+--   复制/搬移到另一个盘，注册表跟着一起走。运行时由 Registry.ProjectDBPath 解析成绝对
+--   路径（API 对外仍返回绝对路径）；旧版的绝对路径在打开时升级，落在当前目录之外的保留
+--   原值并显式报错——绝不悄悄改指。
+--
+-- 版本 2 去掉了 v1 的 authorized_until 列（项目授权到期这个概念已整体移除）；旧库在打开
+-- 时先备份，再尝试 DROP COLUMN。迁移是幂等的（见 registry.go 的 migrateRegistrySchema）；
+-- 如果运行时的 SQLite 不支持 DROP COLUMN，列会保留但本 build 永不读写。
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS project (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    name             TEXT NOT NULL,
-    notes            TEXT NOT NULL DEFAULT '',
-    status           TEXT NOT NULL DEFAULT 'active',
-    authorized_until TEXT,
-    db_path          TEXT NOT NULL,
-    created_at       TEXT NOT NULL
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL,
+    notes      TEXT NOT NULL DEFAULT '',
+    status     TEXT NOT NULL DEFAULT 'active',
+    db_path    TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 
 -- 名称唯一的第二道守卫（第一道是 store.Registry 在写事务里的 WHERE NOT EXISTS）。用触发器

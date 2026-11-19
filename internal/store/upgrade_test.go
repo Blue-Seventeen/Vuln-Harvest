@@ -32,7 +32,7 @@ func writeV1Database(t *testing.T, path string) (int64, int64, int64) {
 	}
 
 	res, err := db.Exec(`INSERT INTO run(seed_kind, seed_value, scope_json, started_at, status)
-		VALUES('url', 'http://v1.example', '{"authorized_until":"2026-01-31"}', '2026-01-02T03:04:05Z', 'done')`)
+		VALUES('url', 'http://v1.example', '{}', '2026-01-02T03:04:05Z', 'done')`)
 	if err != nil {
 		t.Fatalf("insert v1 run: %v", err)
 	}

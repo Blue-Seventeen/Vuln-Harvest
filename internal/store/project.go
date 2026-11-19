@@ -19,17 +19,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
-	"time"
 )
 
 // ProjectSummary 是项目在**项目管理页**上的样子，也是 GET /api/projects 的每一项。
 //
 // 元数据来自注册表（projects.db），三个计数与最后活动来自**各自的项目库**。两者都是真的：
 // 一个刚建出来的项目 run_count=0 是真的 0（它还没有批次），不是"没查"。
-//
-// AuthorizedUntil / DaysLeft 是**指针**：nil 表示注册表里没有写授权截止日，界面上那一格
-// **不显示**——"没有授权信息"与"剩余 0 天（今天到期）"是两句不同的话，后者是一句断言。
 type ProjectSummary struct {
 	ID            int64  `json:"id"`
 	Name          string `json:"name"`
@@ -37,9 +32,6 @@ type ProjectSummary struct {
 	Notes         string `json:"notes"`
 	CreatedAt     string `json:"created_at"`
 	CreatedAtText string `json:"created_at_text"`
-
-	AuthorizedUntil *string `json:"authorized_until"`
-	DaysLeft        *int    `json:"days_left"`
 
 	RunCount     int64 `json:"run_count"`
 	RequestCount int64 `json:"request_count"`
@@ -59,13 +51,6 @@ type ProjectSummary struct {
 	LastActivity     *string `json:"last_activity"`
 	LastActivityText string  `json:"last_activity_text"`
 
-	// ScopeWarning 是一条**坏的** authorized_until 的说明（空串 = 没有坏数据）。
-	//
-	// 为什么不是让整个列表失败：项目管理页是首页。一行被外部改坏的日期不该让"打开应用"
-	// 变成一句 500——那两件事（数据有问题 / 应用坏了）必须分得开。读得到的东西照常显示，
-	// 读不动的那一格说清它读不动。
-	ScopeWarning string `json:"scope_warning,omitempty"`
-
 	// Error 非空表示"这张卡片的项目库读不到"（目前是 db_path 落在当前数据目录之外，
 	// 典型原因是整个数据目录被复制/搬走，而注册表里仍是旧目录的绝对路径）。
 	//
@@ -76,7 +61,7 @@ type ProjectSummary struct {
 }
 
 // MarshalJSON 在 Error != "" 时把四个实测读数写成 null，而不是让 Go 的零值伪装成 0。
-// 其余字段（元数据、授权、原路径、错误说明）照常输出；正常项目的形状不变。
+// 其余字段（元数据、原路径、错误说明）照常输出；正常项目的形状不变。
 func (p ProjectSummary) MarshalJSON() ([]byte, error) {
 	if p.Error == "" {
 		type plain ProjectSummary
@@ -89,8 +74,6 @@ func (p ProjectSummary) MarshalJSON() ([]byte, error) {
 		Notes            string  `json:"notes"`
 		CreatedAt        string  `json:"created_at"`
 		CreatedAtText    string  `json:"created_at_text"`
-		AuthorizedUntil  *string `json:"authorized_until"`
-		DaysLeft         *int    `json:"days_left"`
 		RunCount         *int64  `json:"run_count"`
 		RequestCount     *int64  `json:"request_count"`
 		FindingCount     *int64  `json:"finding_count"`
@@ -98,7 +81,6 @@ func (p ProjectSummary) MarshalJSON() ([]byte, error) {
 		SizeBytes        *int64  `json:"size_bytes"`
 		LastActivity     *string `json:"last_activity"`
 		LastActivityText string  `json:"last_activity_text"`
-		ScopeWarning     string  `json:"scope_warning,omitempty"`
 		Error            string  `json:"error"`
 	}{
 		ID:               p.ID,
@@ -107,12 +89,9 @@ func (p ProjectSummary) MarshalJSON() ([]byte, error) {
 		Notes:            p.Notes,
 		CreatedAt:        p.CreatedAt,
 		CreatedAtText:    p.CreatedAtText,
-		AuthorizedUntil:  p.AuthorizedUntil,
-		DaysLeft:         p.DaysLeft,
 		DBPath:           p.DBPath,
 		LastActivity:     p.LastActivity,
 		LastActivityText: p.LastActivityText,
-		ScopeWarning:     p.ScopeWarning,
 		Error:            p.Error,
 	})
 }
@@ -165,15 +144,4 @@ func ResolveLocalProjectID(db *sql.DB, projectID int64) (int64, error) {
 		return 0, fmt.Errorf("look up project %d: %w", projectID, err)
 	}
 	return projectID, nil
-}
-
-// daysBetween 返回从 now 所在的那一天到 day 所在的那一天相差几个日历日（可能为负）。
-//
-// 用两个"当天零点"相减再四舍五入：直接除 24 小时的话，夏令时切换那天会差一个小时，于是
-// 截断成整数就少一天——"授权剩 0 天"与"还剩 1 天"是两种完全不同的判断。
-func daysBetween(now, day time.Time) int {
-	y, m, d := now.In(now.Location()).Date()
-	today := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
-	target := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, now.Location())
-	return int(math.Round(target.Sub(today).Hours() / 24))
 }

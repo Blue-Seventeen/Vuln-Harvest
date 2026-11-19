@@ -2,7 +2,6 @@ package store
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -417,9 +416,26 @@ type ProjectRow struct {
 	Batches       int64  `json:"batches"`
 }
 
-// 项目清单与项目授权范围的读模型在 registry.go（Registry.LoadProjects /
-// Registry.ProjectScopeJSON）：多库布局里它们来自注册表 + 各自的项目库，而不是某一个 *sql.DB
-// 的 project 表。ProjectRow 这个形状留在这里，因为它是范围条的响应形状。
+// 项目清单的读模型在 registry.go（Registry.LoadProjects）：多库布局里它来自注册表 + 各自的
+// 项目库，而不是某一个 *sql.DB 的 project 表。ProjectRow 这个形状留在这里，因为它是范围条
+// 的响应形状。
+
+// LoadProjectScopeJSON 读项目库里历史 scope_json 的**原文**，供目标范围页显示。
+//
+// 它不解释任何键，也不写授权信息：项目授权到期的概念已经移除，新项目的这一列恒为 '{}'；
+// 旧库里的值只作为不透明原文回显，不再参与任何判断。列本身保留是为了不改 schema_v2 的
+// 物理形状（见 schema_v2.sql）。调用方应传入已经按项目作用域打开的 db（HTTP 层持有项目
+// 读写租约），这样不会为了读一格再去拿同一把锁。
+func LoadProjectScopeJSON(db *sql.DB, projectID int64) (string, error) {
+	var raw string
+	if err := db.QueryRow(`SELECT scope_json FROM project WHERE id=?`, projectID).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", fmt.Errorf("%w: project %d", ErrProjectNotFound, projectID)
+		}
+		return "", fmt.Errorf("read scope_json of project %d: %w", projectID, err)
+	}
+	return raw, nil
+}
 
 // BatchRow 是一个采集批次在范围条里的样子。
 //
@@ -516,54 +532,6 @@ func RequestBelongsToProject(db *sql.DB, requestID, projectID int64) (bool, erro
 	}
 	return true, nil
 }
-
-// Authorization 是项目授权范围的显示形态（"授权剩 N 天"）。
-//
-// 它只在 scope_json 里**真的写了** authorized_until 时才存在：没有这个键的项目返回 nil，
-// 界面因此不显示这一格。不显示与"剩余 0 天"是两件不同的事——后者是一句断言，前者是"不知道"。
-type Authorization struct {
-	Until    string `json:"until"`     // YYYY-MM-DD，本地日期
-	DaysLeft int    `json:"days_left"` // 负数表示已经过期；0 表示今天到期
-}
-
-// scopeAuthorizedUntil 是 scope_json 里目前唯一被解释的键。
-const scopeAuthorizedUntil = "authorized_until"
-
-// ReadAuthorization 从 scope_json 里读授权截止日。
-//
-// 三种结局都说得清：
-//   - 没有这个键（包括 '{}'、空串）：返回 (nil, nil) —— "没有授权信息"，界面不显示；
-//   - 有这个键但格式不是 YYYY-MM-DD：返回错误（这是一条坏数据，不该被静默当成"没有"）；
-//   - 有且合法：返回截止日与"从 today 所在的那一天到截止日还有几天"，过期是负数。
-//
-// now 由调用方给：这层不看时钟，于是"同一份数据在同一秒里读两次得到同一个答案"这件事可以被
-// 单元测试钉住。
-func ReadAuthorization(scopeJSON string, now time.Time) (*Authorization, error) {
-	trimmed := strings.TrimSpace(scopeJSON)
-	if trimmed == "" || trimmed == "{}" {
-		return nil, nil
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(trimmed), &fields); err != nil {
-		return nil, fmt.Errorf("project.scope_json is not a JSON object: %w", err)
-	}
-	raw, ok := fields[scopeAuthorizedUntil]
-	if !ok {
-		return nil, nil
-	}
-	var until string
-	if err := json.Unmarshal(raw, &until); err != nil || strings.TrimSpace(until) == "" {
-		return nil, fmt.Errorf("project.scope_json has %s but it is not a non-empty string", scopeAuthorizedUntil)
-	}
-	day, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(until), now.Location())
-	if err != nil {
-		return nil, fmt.Errorf("project.scope_json %s=%q is not a YYYY-MM-DD date: %w",
-			scopeAuthorizedUntil, until, err)
-	}
-	return &Authorization{Until: day.Format("2006-01-02"), DaysLeft: daysBetween(now, day)}, nil
-}
-
-// daysBetween 在 project.go（与 Registry 的授权列解析共用同一个日历差计算）。
 
 // RequestDetail 是一条请求的**全量证据**，供界面的详情抽屉使用。
 //

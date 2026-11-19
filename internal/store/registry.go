@@ -39,7 +39,6 @@ package store
 import (
 	"database/sql"
 	_ "embed"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -68,8 +67,13 @@ const (
 
 	// registryVersion 是注册表 schema 的版本。与项目库的 schemaVersion 是两件事：
 	// 注册表只回答"有哪些项目"，项目库才存证据。
-	registryVersion = "1"
+	//
+	// 版本 2：删除 v1 的 project.authorized_until 列（项目授权到期整体移除）。
+	registryVersion = "2"
 )
+
+// registryPreviousVersion 是上一版注册表的版本；只有它允许被就地升级。
+const registryPreviousVersion = "1"
 
 // registryVersionKey 是注册表 meta 里记录版本的键。
 const registryVersionKey = "registry_version"
@@ -92,9 +96,6 @@ var (
 
 	// ErrProjectNotFound 是"点名了一个不存在的项目"。它**不许**退化成默认项目。
 	ErrProjectNotFound = errors.New("project not found")
-
-	// ErrProjectDateInvalid 是 authorized_until 不是 YYYY-MM-DD。
-	ErrProjectDateInvalid = errors.New("authorized_until must be a YYYY-MM-DD date")
 
 	// ErrProjectConfirmMismatch 是 DELETE 的二次确认名字对不上。它是 400（调用方没确认对），
 	// 与"项目不存在"（404）分开：后者不是一次确认失败，而是点错了项目。
@@ -124,11 +125,10 @@ var (
 
 // ProjectRecord 是注册表里的一行（项目元数据的权威副本）。
 type ProjectRecord struct {
-	ID              int64
-	Name            string
-	Notes           string
-	Status          string
-	AuthorizedUntil *string
+	ID     int64
+	Name   string
+	Notes  string
+	Status string
 
 	// DBPath 是注册表里**原样存着**的 db_path：正常布局是相对数据目录的路径
 	// （`vh.db` / `projects/3.db`），旧注册表可能仍是绝对路径。要打开/删除/量大小请用
@@ -138,16 +138,10 @@ type ProjectRecord struct {
 	CreatedAt string
 }
 
-// ProjectPatch 是 PATCH 的已经校验过形状的字段集合。
-//
-// Name / Notes 用指针：nil = "这次没有改它"。AuthorizedUntilSet 与 AuthorizedUntil 是一对：
-// Set=true、Until=nil 表示显式传了 null（清空）；Set=true、Until 非 nil 表示改成一个日期。
-// 用两个字段而不是 **string：nil 指针分不开"没给"与"显式 null"。
+// ProjectPatch 是 PATCH 的已经校验过形状的字段集合：nil = 这次没有改它。
 type ProjectPatch struct {
-	Name               *string
-	Notes              *string
-	AuthorizedUntilSet bool
-	AuthorizedUntil    *string
+	Name  *string
+	Notes *string
 }
 
 // Registry 是 `<data>/projects.db` 的句柄，外加它缓存的项目库句柄。
@@ -224,7 +218,7 @@ func OpenRegistry(dataDir string) (*Registry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open the project registry %s: %w", regPath, err)
 	}
-	if err := migrateRegistrySchema(db); err != nil {
+	if err := migrateRegistrySchema(db, regPath); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate the project registry %s: %w", regPath, err)
 	}
@@ -357,7 +351,7 @@ func OpenRegistryExisting(dataDir string) (*Registry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open the project registry %s: %w", regPath, err)
 	}
-	if err := migrateRegistrySchema(db); err != nil {
+	if err := migrateRegistrySchema(db, regPath); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate the project registry %s: %w", regPath, err)
 	}
@@ -377,11 +371,30 @@ func OpenRegistryExisting(dataDir string) (*Registry, error) {
 // 版本已经是本 build 的版本时**一个字节都不写**：`serve` 每次启动都会走到这里，而一个纯粹的
 // 读不该让注册表文件的 mtime/内容变化（幂等验收拿文件指纹比）。版本不对或 meta 还不存在时
 // 才跑 DDL（全部 IF NOT EXISTS）并 upsert 版本行。
-func migrateRegistrySchema(db *sql.DB) error {
+func migrateRegistrySchema(db *sql.DB, regPath string) error {
 	var current string
 	err := db.QueryRow(`SELECT value FROM meta WHERE key=?`, registryVersionKey).Scan(&current)
 	if err == nil && current == registryVersion {
 		return nil
+	}
+	hasUntil, err := registryColumnExists(db, "project", "authorized_until")
+	if err != nil {
+		return fmt.Errorf("inspect the registry schema: %w", err)
+	}
+	if hasUntil {
+		// 删列前先备份整份注册表。VACUUM INTO 在同一个连接上生成一致快照（包含已提交的
+		// WAL），比复制主库文件更可靠；备份失败就不删列，宁可让 serve 报错也不做不可逆动作。
+		backup := regPath + ".bak-" + time.Now().UTC().Format("20060102-150405.000000000")
+		if _, err := db.Exec(`VACUUM INTO ?`, backup); err != nil {
+			return fmt.Errorf("back up the registry to %s before dropping authorized_until: %w", backup, err)
+		}
+		if _, err := db.Exec(`ALTER TABLE project DROP COLUMN authorized_until`); err != nil {
+			if !isDropColumnUnsupported(err) && !strings.Contains(strings.ToLower(err.Error()), "no such column") {
+				return fmt.Errorf("drop project.authorized_until after backing it up: %w", err)
+			}
+			// 旧 SQLite 不支持 DROP COLUMN：保留这一列，但本 build 不读也不写它。
+			// 版本仍然升到 2，避免每次启动都重试（迁移完成标记见 meta）。
+		}
 	}
 	tx, err := db.Begin()
 	if err != nil {
@@ -450,11 +463,48 @@ func probeRegistryDatabase(regPath string) error {
 		}
 		return fmt.Errorf("read registry_version on the probe copy: %w", err)
 	}
-	if version != registryVersion {
+	if version != registryVersion && version != registryPreviousVersion {
 		return fmt.Errorf("this project registry records layout version %q and this build writes %q: "+
 			"there is no migration path between them", version, registryVersion)
 	}
 	return nil
+}
+
+// registryColumnExists 报告 table 是否有 column。table 不存在时返回 false（不是错误）：
+// 全新注册表的迁移路径要先建表，再讨论列。
+func registryColumnExists(db *sql.DB, table, column string) (bool, error) {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultV   sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultV, &primaryKey); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+// isDropColumnUnsupported 只把"这个 SQLite 不认识 DROP COLUMN"当成可接受的回退；
+// 锁冲突、磁盘错误等必须让启动失败，而不是悄悄把版本标成 2、留下一列半迁移状态。
+func isDropColumnUnsupported(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "syntax error") || strings.Contains(msg, "near \"drop\"")
 }
 
 // RegistryPath 是 `<data>/projects.db` 的绝对路径（诊断输出用）。
@@ -762,7 +812,7 @@ func projectDatabaseIsCurrent(db *sql.DB, rec ProjectRecord) bool {
 	return name == rec.Name &&
 		notes == rec.Notes &&
 		status == rec.Status &&
-		scope == scopeJSONFromUntil(rec.AuthorizedUntil) &&
+		scope == "{}" &&
 		createdAt == rec.CreatedAt
 }
 
@@ -843,10 +893,9 @@ func (r *Registry) adoptLegacyDatabase() error {
 	return nil
 }
 
-// readLegacyProjects 按 id 升序读出单库里的全部 project 行，并把 scope_json 折成
-// authorized_until（与注册表的列同名同义）。
+// readLegacyProjects 按 id 升序读出单库里的全部 project 行。
 func readLegacyProjects(db *sql.DB) ([]ProjectRecord, error) {
-	rows, err := db.Query(`SELECT id, name, status, scope_json, created_at, notes
+	rows, err := db.Query(`SELECT id, name, status, created_at, notes
 		FROM project ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("read the project rows: %w", err)
@@ -855,23 +904,22 @@ func readLegacyProjects(db *sql.DB) ([]ProjectRecord, error) {
 	out := make([]ProjectRecord, 0, 4)
 	for rows.Next() {
 		var (
-			rec          ProjectRecord
-			scopeJSON    string
-			name, status string
-			createdAt    string
-			notes        string
-			id           int64
+			rec       ProjectRecord
+			name      string
+			status    string
+			createdAt string
+			notes     string
+			id        int64
 		)
-		if err := rows.Scan(&id, &name, &status, &scopeJSON, &createdAt, &notes); err != nil {
+		if err := rows.Scan(&id, &name, &status, &createdAt, &notes); err != nil {
 			return nil, fmt.Errorf("scan a project row: %w", err)
 		}
 		rec = ProjectRecord{
-			ID:              id,
-			Name:            name,
-			Status:          status,
-			AuthorizedUntil: authorizedUntilFromScopeJSON(scopeJSON),
-			CreatedAt:       createdAt,
-			Notes:           notes,
+			ID:        id,
+			Name:      name,
+			Status:    status,
+			CreatedAt: createdAt,
+			Notes:     notes,
 		}
 		out = append(out, rec)
 	}
@@ -884,9 +932,9 @@ func readLegacyProjects(db *sql.DB) ([]ProjectRecord, error) {
 // insertAdoptedProject 把一行 legacy project 登记进注册表。db_path 由调用方决定：
 // 第一行是 vh.db，其余行是复制出来的新文件。
 func (r *Registry) insertAdoptedProject(rec ProjectRecord, dbPath string) error {
-	_, err := r.db.Exec(`INSERT INTO project(id, name, notes, status, authorized_until, db_path, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?)`,
-		rec.ID, rec.Name, rec.Notes, rec.Status, nullableString(rec.AuthorizedUntil), dbPath, rec.CreatedAt)
+	_, err := r.db.Exec(`INSERT INTO project(id, name, notes, status, db_path, created_at)
+		VALUES(?, ?, ?, ?, ?, ?)`,
+		rec.ID, rec.Name, rec.Notes, rec.Status, dbPath, rec.CreatedAt)
 	if err != nil {
 		return fmt.Errorf("adopt project %d (%q) into the registry: %w", rec.ID, rec.Name, err)
 	}
@@ -913,7 +961,7 @@ func exportLegacyProject(legacyPath, destPath string, rec ProjectRecord) error {
 	if err := removeProjectFiles(destPath); err != nil {
 		return fmt.Errorf("adopt project %d: clear a leftover file at %s: %w", rec.ID, destPath, err)
 	}
-	dest, err := createProjectDatabase(destPath, rec.ID, rec.Name, rec.Notes, rec.Status, rec.AuthorizedUntil, rec.CreatedAt)
+	dest, err := createProjectDatabase(destPath, rec.ID, rec.Name, rec.Notes, rec.Status, rec.CreatedAt)
 	if err != nil {
 		return err
 	}
@@ -1046,38 +1094,6 @@ func probeAdoptableDatabase(dbPath string) error {
 	return nil
 }
 
-// authorizedUntilFromScopeJSON 从项目库的 scope_json 里解出 authorized_until。
-//
-// 只认**恰好一个键**的形状：{"authorized_until":"YYYY-MM-DD"}。注册表里没有地方放第二种
-// scope 键，把一段带额外键的 JSON 截成一半再声称"迁过来了"是一种编造；这种形状下
-// authorized_until 记 NULL（"没有授权信息"），原始 JSON 仍然原样留在项目库里。
-// 日期格式不合法时同样记 NULL：迁移不为了让一列好看而拒绝打开一个装着证据的库。
-func authorizedUntilFromScopeJSON(scopeJSON string) *string {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(strings.TrimSpace(scopeJSON)), &fields); err != nil {
-		return nil
-	}
-	if len(fields) != 1 {
-		return nil
-	}
-	raw, ok := fields[scopeAuthorizedUntil]
-	if !ok {
-		return nil
-	}
-	var until string
-	if err := json.Unmarshal(raw, &until); err != nil {
-		return nil
-	}
-	until = strings.TrimSpace(until)
-	if until == "" {
-		return nil
-	}
-	if _, err := time.ParseInLocation("2006-01-02", until, time.Local); err != nil {
-		return nil
-	}
-	return &until
-}
-
 // createDefaultProject 在空注册表里建出默认项目，其数据库是 `<data>/projects/1.db`。
 func (r *Registry) createDefaultProject() error {
 	ts := now()
@@ -1086,8 +1102,8 @@ func (r *Registry) createDefaultProject() error {
 		return fmt.Errorf("begin the create-default-project transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	res, err := tx.Exec(`INSERT INTO project(name, notes, status, authorized_until, db_path, created_at)
-		SELECT ?, '', 'active', NULL, '', ?
+	res, err := tx.Exec(`INSERT INTO project(name, notes, status, db_path, created_at)
+		SELECT ?, '', 'active', '', ?
 		WHERE NOT EXISTS (SELECT 1 FROM project WHERE name = ?)`,
 		DefaultProjectName, ts, DefaultProjectName)
 	if err != nil {
@@ -1105,7 +1121,7 @@ func (r *Registry) createDefaultProject() error {
 		return fmt.Errorf("last insert id for the default project: %w", err)
 	}
 	dbPath := r.projectDBPathFor(id)
-	db, err := createProjectDatabase(dbPath, id, DefaultProjectName, "", "active", nil, ts)
+	db, err := createProjectDatabase(dbPath, id, DefaultProjectName, "", "active", ts)
 	if err != nil {
 		return err
 	}

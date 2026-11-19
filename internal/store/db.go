@@ -941,7 +941,7 @@ func requireUpgradableVersion(q queryRower) error {
 // 两处说法必须一致。
 //
 // scope_json 用的是 ALTER TABLE ... DROP COLUMN（SQLite 3.35+）。v1 里没有任何代码写过这一列，
-// 所以丢掉的只可能是 '{}' 这个默认值；它挪到 project 之后，"授权剩 N 天"才有唯一的来源。
+// 所以丢掉的只可能是 '{}' 这个默认值；v2 的 project 仍保留一个不解释的历史 scope_json 列。
 func prepareRunTableForV2(tx *sql.Tx) error {
 	cols, err := tableColumns(tx, "run")
 	if err != nil {

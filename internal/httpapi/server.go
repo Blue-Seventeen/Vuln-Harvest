@@ -94,7 +94,7 @@ func New(registry *store.Registry, reg *analyzer.Registry) *Server {
 	mux.HandleFunc("/api/requests/{id}", s.handleRequestDetail)
 	mux.HandleFunc("/api/findings", s.handleFindings)
 	mux.HandleFunc("/api/hosts", s.handleHosts)
-	// 顶部范围条（项目 ▾ / 批次 ▾ / 授权剩 N 天）的数据源。
+	// 顶部范围条（项目 ▾ / 批次 ▾）的数据源。
 	mux.HandleFunc("/api/scope", s.handleScope)
 	mux.HandleFunc("/api/analyzers", s.handleAnalyzers)
 	// 运行时事实：数据目录、schema 版本、构建版本、真实表行数、MCP 工具名。

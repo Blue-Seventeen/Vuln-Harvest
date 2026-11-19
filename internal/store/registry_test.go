@@ -34,8 +34,8 @@ func openLegacyV2(t *testing.T, dir string) string {
 	if err := Migrate(db); err != nil {
 		t.Fatalf("migrate the legacy database: %v", err)
 	}
-	// 授权放在 scope_json 里：收养时它要挪到注册表的 authorized_until 列。
-	if _, err := db.Exec(`UPDATE project SET scope_json='{"authorized_until":"2026-12-31"}' WHERE id=1`); err != nil {
+	// scope_json 是 v2 的历史列；收养不再从它解出授权信息。
+	if _, err := db.Exec(`UPDATE project SET scope_json='{}' WHERE id=1`); err != nil {
 		t.Fatalf("write the legacy scope_json: %v", err)
 	}
 	runID, err := EnsureRun(db, "session", "seed")
@@ -52,6 +52,115 @@ func openLegacyV2(t *testing.T, dir string) string {
 		t.Fatalf("close the legacy database: %v", err)
 	}
 	return dbPath
+}
+
+func TestOpenRegistryDropsTheLegacyAuthorizationColumnAfterBackingUp(t *testing.T) {
+	dir := t.TempDir()
+	openLegacyV2(t, dir)
+
+	// 手工造一个 v1 注册表：project 表还有 authorized_until，meta 记 registry_version=1。
+	registryPath := filepath.Join(dir, RegistryFileName)
+	old, err := Open(registryPath)
+	if err != nil {
+		t.Fatalf("open the v1 registry: %v", err)
+	}
+	if _, err := old.Exec(`
+		CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		CREATE TABLE project (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL,
+			notes TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'active',
+			authorized_until TEXT,
+			db_path TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		);
+		INSERT INTO meta(key, value) VALUES('registry_version', '1');
+		INSERT INTO project(id, name, notes, status, authorized_until, db_path, created_at)
+			VALUES(1, '默认项目', '', 'active', '2026-12-31', 'vh.db', '2026-01-01T00:00:00Z');`); err != nil {
+		t.Fatalf("write the v1 registry: %v", err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatalf("close the v1 registry: %v", err)
+	}
+
+	reg, err := OpenRegistry(dir)
+	if err != nil {
+		t.Fatalf("OpenRegistry must upgrade a v1 registry: %v", err)
+	}
+	projects, err := reg.LoadProjects()
+	if err != nil {
+		t.Fatalf("LoadProjects after migration: %v", err)
+	}
+	if len(projects) != 1 || projects[0].Name != DefaultProjectName || projects[0].Batches != 1 {
+		t.Fatalf("projects after migration = %+v, want the default project with its run", projects)
+	}
+	if projects[0].ID != 1 {
+		t.Fatalf("project id = %d, want 1 (the row must survive)", projects[0].ID)
+	}
+	summary, err := reg.LoadProjectSummary(1)
+	if err != nil {
+		t.Fatalf("LoadProjectSummary after migration: %v", err)
+	}
+	if summary.RunCount != 1 || summary.RequestCount != 2 {
+		t.Fatalf("migrated counts = runs %d / requests %d, want 1 / 2 (project data must survive)",
+			summary.RunCount, summary.RequestCount)
+	}
+	var dbPath string
+	if err := reg.RegistryDB().QueryRow(`SELECT db_path FROM project WHERE id=1`).Scan(&dbPath); err != nil {
+		t.Fatalf("read the migrated row: %v", err)
+	}
+	if dbPath != LegacyDBFileName {
+		t.Fatalf("db_path after migration = %q, want %q", dbPath, LegacyDBFileName)
+	}
+	if has, err := registryColumnExists(reg.RegistryDB(), "project", "authorized_until"); err != nil || has {
+		t.Fatalf("authorized_until column still present (has=%v, err=%v)", has, err)
+	}
+
+	backups, err := filepath.Glob(filepath.Join(dir, "projects.db.bak-*"))
+	if err != nil {
+		t.Fatalf("glob backups: %v", err)
+	}
+	if len(backups) != 1 {
+		t.Fatalf("%d registry backups, want exactly 1 before dropping the column", len(backups))
+	}
+	backup, err := OpenBare(backups[0])
+	if err != nil {
+		t.Fatalf("open the backup: %v", err)
+	}
+	var backupUntil string
+	if err := backup.QueryRow(`SELECT authorized_until FROM project WHERE id=1`).Scan(&backupUntil); err != nil {
+		backup.Close()
+		t.Fatalf("the backup must still contain the old column and value: %v", err)
+	}
+	if backupUntil != "2026-12-31" {
+		backup.Close()
+		t.Fatalf("backup authorized_until = %q, want 2026-12-31", backupUntil)
+	}
+	backup.Close()
+	if err := reg.Close(); err != nil {
+		t.Fatalf("close the migrated registry: %v", err)
+	}
+
+	// 第二次启动：版本已经是 2，不再备份、不再删列，也不报错。
+	again, err := OpenRegistry(dir)
+	if err != nil {
+		t.Fatalf("OpenRegistry must be idempotent: %v", err)
+	}
+	defer again.Close()
+	backupsAgain, err := filepath.Glob(filepath.Join(dir, "projects.db.bak-*"))
+	if err != nil {
+		t.Fatalf("glob backups again: %v", err)
+	}
+	if len(backupsAgain) != 1 {
+		t.Fatalf("%d backups after the second start, want no new backup", len(backupsAgain))
+	}
+	if has, err := registryColumnExists(again.RegistryDB(), "project", "authorized_until"); err != nil || has {
+		t.Fatalf("authorized_until came back after the second start (has=%v, err=%v)", has, err)
+	}
+	if _, err := again.LoadProjects(); err != nil {
+		t.Fatalf("LoadProjects after the second start: %v", err)
+	}
 }
 
 func TestOpenRegistryAdoptsALegacySingleDatabaseWithoutMovingIt(t *testing.T) {
@@ -101,9 +210,6 @@ func TestOpenRegistryAdoptsALegacySingleDatabaseWithoutMovingIt(t *testing.T) {
 	}
 	if rec.Name != DefaultProjectName {
 		t.Fatalf("adopted name = %q, want %q", rec.Name, DefaultProjectName)
-	}
-	if rec.AuthorizedUntil == nil || *rec.AuthorizedUntil != "2026-12-31" {
-		t.Fatalf("authorized_until = %v, want it decoded out of the legacy scope_json", rec.AuthorizedUntil)
 	}
 
 	// 旧数据仍然查得到：收养不搬迁、不改写请求行。
@@ -177,15 +283,25 @@ func TestOpenRegistryCreatesTheDefaultProjectDatabase(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, LegacyDBFileName)); !os.IsNotExist(err) {
 		t.Fatalf("a fresh data directory must not get a vh.db (stat err %v)", err)
 	}
+	if has, err := registryColumnExists(reg.RegistryDB(), "project", "authorized_until"); err != nil || has {
+		t.Fatalf("a fresh registry still has authorized_until (has=%v, err=%v)", has, err)
+	}
+	var version string
+	if err := reg.RegistryDB().QueryRow(`SELECT value FROM meta WHERE key=?`, registryVersionKey).Scan(&version); err != nil {
+		t.Fatalf("read registry_version: %v", err)
+	}
+	if version != registryVersion {
+		t.Fatalf("registry_version = %q, want %q", version, registryVersion)
+	}
 }
 
 func TestTwoProjectDatabasesAreIsolated(t *testing.T) {
 	f := newRegistryFixture(t)
-	a, err := f.reg.CreateProject("A", "", "")
+	a, err := f.reg.CreateProject("A", "")
 	if err != nil {
 		t.Fatalf("create A: %v", err)
 	}
-	b, err := f.reg.CreateProject("B", "", "")
+	b, err := f.reg.CreateProject("B", "")
 	if err != nil {
 		t.Fatalf("create B: %v", err)
 	}
@@ -222,7 +338,7 @@ func TestTwoProjectDatabasesAreIsolated(t *testing.T) {
 	}
 
 	// 两个卡片各自从自己的库读数，谁也不把对方的行算进来。
-	list, err := f.reg.LoadProjectSummaries(time.Now())
+	list, err := f.reg.LoadProjectSummaries()
 	if err != nil {
 		t.Fatalf("LoadProjectSummaries: %v", err)
 	}
@@ -242,7 +358,7 @@ func TestTwoProjectDatabasesAreIsolated(t *testing.T) {
 
 func TestUpdateProjectChangesOnlyTheProvidedFields(t *testing.T) {
 	f := newRegistryFixture(t)
-	p, err := f.reg.CreateProject("原名", "2026-12-31", "旧备注")
+	p, err := f.reg.CreateProject("原名", "旧备注")
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -252,7 +368,7 @@ func TestUpdateProjectChangesOnlyTheProvidedFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rename: %v", err)
 	}
-	if got.Name != "新名" || got.Notes != "旧备注" || got.AuthorizedUntil == nil || *got.AuthorizedUntil != "2026-12-31" {
+	if got.Name != "新名" || got.Notes != "旧备注" {
 		t.Fatalf("rename changed more than the name: %+v", got)
 	}
 
@@ -261,34 +377,12 @@ func TestUpdateProjectChangesOnlyTheProvidedFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("set notes: %v", err)
 	}
-	if got.Notes != "新备注" || got.Name != "新名" || got.AuthorizedUntil == nil {
+	if got.Notes != "新备注" || got.Name != "新名" {
 		t.Fatalf("set notes changed other fields: %+v", got)
 	}
 
-	// 显式 null 清空授权：authorized_until / days_left 回到 nil，scope 回到 '{}'。
-	got, err = f.reg.UpdateProject(p.ID, ProjectPatch{AuthorizedUntilSet: true})
-	if err != nil {
-		t.Fatalf("clear the authorization: %v", err)
-	}
-	if got.AuthorizedUntil != nil || got.DaysLeft != nil {
-		t.Fatalf("cleared authorization still reports %v / %v", got.AuthorizedUntil, got.DaysLeft)
-	}
-	scope, err := f.reg.ProjectScopeJSON(p.ID)
-	if err != nil || scope != "{}" {
-		t.Fatalf("scope JSON after clearing = %q, %v; want {}", scope, err)
-	}
-
-	// 换成另一个真实存在日期。
-	until := "2027-01-01"
-	got, err = f.reg.UpdateProject(p.ID, ProjectPatch{AuthorizedUntilSet: true, AuthorizedUntil: &until})
-	if err != nil {
-		t.Fatalf("set the authorization: %v", err)
-	}
-	if got.AuthorizedUntil == nil || *got.AuthorizedUntil != "2027-01-01" {
-		t.Fatalf("authorized_until = %v, want 2027-01-01", got.AuthorizedUntil)
-	}
-
-	// 项目库里的影子行必须跟着改名（否则 run 的外键/触发器与界面会各看一份）。
+	// 项目库里的影子行必须跟着改名（否则 run 的外键/触发器与界面会各看一份）。scope_json
+	// 是历史列，恒为 '{}'。
 	local, err := f.reg.OpenProjectDB(p.ID)
 	if err != nil {
 		t.Fatalf("open the project database: %v", err)
@@ -297,12 +391,12 @@ func TestUpdateProjectChangesOnlyTheProvidedFields(t *testing.T) {
 	if err := local.QueryRow(`SELECT name, scope_json FROM project WHERE id=?`, p.ID).Scan(&localName, &localScope); err != nil {
 		t.Fatalf("read the local project row: %v", err)
 	}
-	if localName != "新名" || localScope != `{"authorized_until":"2027-01-01"}` {
+	if localName != "新名" || localScope != `{}` {
 		t.Fatalf("the project database still carries %q / %q", localName, localScope)
 	}
 
-	// 三条拒绝：重名、空名、坏日期。拒绝之后注册表保持原样。
-	other, err := f.reg.CreateProject("另一个", "", "")
+	// 两条拒绝：重名、空名。拒绝之后注册表保持原样。
+	other, err := f.reg.CreateProject("另一个", "")
 	if err != nil {
 		t.Fatalf("create other: %v", err)
 	}
@@ -313,10 +407,6 @@ func TestUpdateProjectChangesOnlyTheProvidedFields(t *testing.T) {
 	empty := "   "
 	if _, err := f.reg.UpdateProject(p.ID, ProjectPatch{Name: &empty}); !errors.Is(err, ErrProjectNameRequired) {
 		t.Fatalf("renaming to an empty name = %v, want ErrProjectNameRequired", err)
-	}
-	bad := "2026-02-30"
-	if _, err := f.reg.UpdateProject(p.ID, ProjectPatch{AuthorizedUntilSet: true, AuthorizedUntil: &bad}); !errors.Is(err, ErrProjectDateInvalid) {
-		t.Fatalf("setting an impossible date = %v, want ErrProjectDateInvalid", err)
 	}
 	if _, err := f.reg.UpdateProject(999, ProjectPatch{Notes: &notes}); !errors.Is(err, ErrProjectNotFound) {
 		t.Fatalf("updating a missing project = %v, want ErrProjectNotFound", err)
@@ -329,7 +419,7 @@ func TestUpdateProjectChangesOnlyTheProvidedFields(t *testing.T) {
 
 func TestDeleteProjectNeedsTheNameAndRemovesTheFile(t *testing.T) {
 	f := newRegistryFixture(t)
-	p, err := f.reg.CreateProject("要删的", "", "")
+	p, err := f.reg.CreateProject("要删的", "")
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -361,7 +451,7 @@ func TestDeleteProjectNeedsTheNameAndRemovesTheFile(t *testing.T) {
 	if ok, err := f.reg.ProjectExists(p.ID); err != nil || ok {
 		t.Fatalf("the registry row survives the delete (exists=%v, err=%v)", ok, err)
 	}
-	if _, err := f.reg.LoadProjectSummary(p.ID, time.Now()); !errors.Is(err, ErrProjectNotFound) {
+	if _, err := f.reg.LoadProjectSummary(p.ID); !errors.Is(err, ErrProjectNotFound) {
 		t.Fatalf("LoadProjectSummary after delete = %v, want ErrProjectNotFound", err)
 	}
 	if err := f.reg.DeleteProject(p.ID, "要删的"); !errors.Is(err, ErrProjectNotFound) {
@@ -371,11 +461,11 @@ func TestDeleteProjectNeedsTheNameAndRemovesTheFile(t *testing.T) {
 
 func TestDeleteProjectRefusesAPathItDoesNotOwn(t *testing.T) {
 	f := newRegistryFixture(t)
-	p, err := f.reg.CreateProject("自己的", "", "")
+	p, err := f.reg.CreateProject("自己的", "")
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	q, err := f.reg.CreateProject("另一个项目", "", "")
+	q, err := f.reg.CreateProject("另一个项目", "")
 	if err != nil {
 		t.Fatalf("create other: %v", err)
 	}
@@ -450,7 +540,7 @@ func TestDeletingTheLastProjectLeavesAnEmptyRegistry(t *testing.T) {
 	if err := f.reg.DeleteProject(def, DefaultProjectName); err != nil {
 		t.Fatalf("delete the last project: %v", err)
 	}
-	list, err := f.reg.LoadProjectSummaries(time.Now())
+	list, err := f.reg.LoadProjectSummaries()
 	if err != nil {
 		t.Fatalf("LoadProjectSummaries: %v", err)
 	}
@@ -466,7 +556,7 @@ func TestDeletingTheLastProjectLeavesAnEmptyRegistry(t *testing.T) {
 		t.Fatalf("OpenRegistry after deleting everything: %v", err)
 	}
 	defer again.Close()
-	if list, err := again.LoadProjectSummaries(time.Now()); err != nil || len(list) != 0 {
+	if list, err := again.LoadProjectSummaries(); err != nil || len(list) != 0 {
 		t.Fatalf("reopened registry holds %d projects (%v), want 0", len(list), err)
 	}
 	if id, err := again.DefaultProjectID(); err != nil || id != 0 {
@@ -488,7 +578,7 @@ type threeProjectCounts struct{ runs, requests, findings, events int }
 //	#3 客户A-2026  1 run / 2 requests / 0 findings        （第三行 → projects/3.db）
 //
 // 三条不同的请求数量可以证明"项目 #1 的计数没有被另外两个项目污染"：迁移前全库 5 条，项目 #1
-// 只有 2 条。finding_event 与授权日期各有一条，用来证明非第一行的附属表与 scope_json 也搬了。
+// 只有 2 条。finding_event 用来证明非第一行的附属表也搬了。
 func openThreeProjectLegacyDB(t *testing.T, dir string) (vhPath string, want map[int64]threeProjectCounts) {
 	t.Helper()
 	vhPath = filepath.Join(dir, LegacyDBFileName)
@@ -512,10 +602,6 @@ func openThreeProjectLegacyDB(t *testing.T, dir string) (vhPath string, want map
 			VALUES(?, ?, 'active', '{}', ?, ?)`, p.id, p.name, ts, p.note); err != nil {
 			t.Fatalf("insert project %d: %v", p.id, err)
 		}
-	}
-	// 项目 #2 的授权放在 scope_json 里：收养时要解到注册表的 authorized_until 列。
-	if _, err := db.Exec(`UPDATE project SET scope_json='{"authorized_until":"2026-12-31"}' WHERE id=2`); err != nil {
-		t.Fatalf("set project 2 scope: %v", err)
 	}
 
 	insertRun := func(projectID int64, seed string) int64 {
@@ -646,11 +732,6 @@ func TestOpenRegistryAdoptsEveryProjectFromALegacySingleDatabase(t *testing.T) {
 			t.Fatalf("project %d db_path = %q, want %q", id, paths[id], wantPath)
 		}
 	}
-	// 授权日期从 scope_json 解到了注册表。
-	if records[1].AuthorizedUntil == nil || *records[1].AuthorizedUntil != "2026-12-31" {
-		reg.Close()
-		t.Fatalf("project 2 authorized_until = %v, want it decoded out of scope_json", records[1].AuthorizedUntil)
-	}
 
 	// 每个项目库里的四张表行数与迁移前各自的数字一致。
 	for id, counts := range want {
@@ -662,7 +743,7 @@ func TestOpenRegistryAdoptsEveryProjectFromALegacySingleDatabase(t *testing.T) {
 
 	// 项目 #1 的卡片读数只数它自己（2 条），不能因为 vh.db 里还躺着另外两个项目的请求
 	// 就变成全库的 5 条——这是"旧行不删"与"按 project_id 过滤"两条同时成立的地方。
-	list, err := reg.LoadProjectSummaries(time.Now())
+	list, err := reg.LoadProjectSummaries()
 	if err != nil {
 		reg.Close()
 		t.Fatalf("LoadProjectSummaries: %v", err)
@@ -788,7 +869,7 @@ func copyDataDir(t *testing.T, src, dst string) {
 // 这不是"重试碰运气"：删除在拿到项目写锁之前不会去碰文件。
 func TestDeleteProjectWaitsForAnActiveDatabaseUse(t *testing.T) {
 	f := newRegistryFixture(t)
-	p, err := f.reg.CreateProject("删除时仍被打开", "", "")
+	p, err := f.reg.CreateProject("删除时仍被打开", "")
 	if err != nil {
 		t.Fatalf("CreateProject: %v", err)
 	}
@@ -837,11 +918,11 @@ func TestDeleteProjectWaitsForAnActiveDatabaseUse(t *testing.T) {
 // 删除 A 不该等 B、也不该让 B 失联。
 func TestDeletingOneProjectDoesNotCloseAnother(t *testing.T) {
 	f := newRegistryFixture(t)
-	a, err := f.reg.CreateProject("要删的", "", "")
+	a, err := f.reg.CreateProject("要删的", "")
 	if err != nil {
 		t.Fatalf("CreateProject(A): %v", err)
 	}
-	b, err := f.reg.CreateProject("要留的", "", "")
+	b, err := f.reg.CreateProject("要留的", "")
 	if err != nil {
 		t.Fatalf("CreateProject(B): %v", err)
 	}
@@ -878,7 +959,7 @@ func TestDeleteProjectReportsABusyFileAsATypedError(t *testing.T) {
 		t.Skip("Windows-only: an open file cannot be removed while another handle lacks FILE_SHARE_DELETE")
 	}
 	f := newRegistryFixture(t)
-	p, err := f.reg.CreateProject("被独占的项目", "", "")
+	p, err := f.reg.CreateProject("被独占的项目", "")
 	if err != nil {
 		t.Fatalf("CreateProject: %v", err)
 	}
@@ -901,7 +982,7 @@ func TestDeleteProjectReportsABusyFileAsATypedError(t *testing.T) {
 // 注册表里是相对路径，打开副本之后每个项目的绝对路径都落在副本里，数据照常读得到。
 func TestRegistryFollowsTheDataDirectoryWhenItIsCopied(t *testing.T) {
 	f := newRegistryFixture(t)
-	a, err := f.reg.CreateProject("搬移测试", "", "副本")
+	a, err := f.reg.CreateProject("搬移测试", "副本")
 	if err != nil {
 		t.Fatalf("CreateProject: %v", err)
 	}
@@ -922,7 +1003,7 @@ func TestRegistryFollowsTheDataDirectoryWhenItIsCopied(t *testing.T) {
 	}
 	defer moved.Close()
 
-	list, err := moved.LoadProjectSummaries(time.Now())
+	list, err := moved.LoadProjectSummaries()
 	if err != nil {
 		t.Fatalf("LoadProjectSummaries(copy): %v", err)
 	}
@@ -940,7 +1021,7 @@ func TestRegistryFollowsTheDataDirectoryWhenItIsCopied(t *testing.T) {
 		}
 	}
 	// 搬移后的项目仍然查得到它自己的请求。
-	aMoved, err := moved.LoadProjectSummary(a.ID, time.Now())
+	aMoved, err := moved.LoadProjectSummary(a.ID)
 	if err != nil {
 		t.Fatalf("LoadProjectSummary(A in copy): %v", err)
 	}
@@ -970,7 +1051,7 @@ func TestOpenRegistryUpgradesAbsolutePathsAndKeepsOutsideOnes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProjectDBPath(default): %v", err)
 	}
-	outside, err := f.reg.CreateProject("目录外项目", "", "")
+	outside, err := f.reg.CreateProject("目录外项目", "")
 	if err != nil {
 		t.Fatalf("CreateProject: %v", err)
 	}
@@ -1017,7 +1098,7 @@ func TestOpenRegistryUpgradesAbsolutePathsAndKeepsOutsideOnes(t *testing.T) {
 	if len(warnings) == 0 || !strings.Contains(strings.Join(warnings, "\n"), "outside the current data directory") {
 		t.Fatalf("no warning for the outside db_path; warnings=%q", warnings)
 	}
-	list, err := reg.LoadProjectSummaries(time.Now())
+	list, err := reg.LoadProjectSummaries()
 	if err != nil {
 		t.Fatalf("LoadProjectSummaries: %v", err)
 	}
@@ -1036,7 +1117,7 @@ func TestOpenRegistryUpgradesAbsolutePathsAndKeepsOutsideOnes(t *testing.T) {
 	if _, err := reg.ProjectDBPath(outside.ID); !errors.Is(err, ErrProjectDBOutsideDataDir) {
 		t.Fatalf("ProjectDBPath(outside) = %v, want ErrProjectDBOutsideDataDir", err)
 	}
-	if got, err := reg.LoadProjectSummary(defID, time.Now()); err != nil || got.Error != "" {
+	if got, err := reg.LoadProjectSummary(defID); err != nil || got.Error != "" {
 		t.Fatalf("inside project summary after upgrade = %+v, %v; want a normal summary", got, err)
 	}
 

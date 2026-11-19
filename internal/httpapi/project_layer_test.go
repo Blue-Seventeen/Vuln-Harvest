@@ -21,14 +21,11 @@ type createdProject struct {
 	Name            string  `json:"name"`
 	Status          string  `json:"status"`
 	Notes           string  `json:"notes"`
-	AuthorizedUntil *string `json:"authorized_until"`
-	DaysLeft        *int    `json:"days_left"`
 	RunCount        int64   `json:"run_count"`
 	RequestCount    int64   `json:"request_count"`
 	FindingCount    int64   `json:"finding_count"`
 	LastActivity    *string `json:"last_activity"`
 	LastActivityTxt string  `json:"last_activity_text"`
-	ScopeWarning    string  `json:"scope_warning"`
 	// 多库布局新增的两个字段：项目库文件的绝对路径与实测字节数。
 	DBPath    string `json:"db_path"`
 	SizeBytes int64  `json:"size_bytes"`
@@ -69,6 +66,32 @@ func importInto(t *testing.T, srv *Server, projectID int64, raw string, extra ma
 	return out
 }
 
+// TestCreateProjectWithoutAuthorizationField 是移除授权到期后的正向契约：POST 只带
+// name/notes 就能建项目，响应与列表里都不再出现授权字段。
+func TestCreateProjectWithoutAuthorizationField(t *testing.T) {
+	srv, _ := newTestServer(t)
+	rec := postJSON(t, srv, "/api/projects", map[string]any{"name": "无授权字段", "notes": "只填备注"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/projects without authorized_until -> %d: %s", rec.Code, rec.Body.String())
+	}
+	var item map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &item); err != nil {
+		t.Fatalf("decode created project: %v", err)
+	}
+	for _, field := range []string{"authorized_until", "days_left"} {
+		if _, ok := item[field]; ok {
+			t.Fatalf("created project still contains removed field %q: %s", field, rec.Body.String())
+		}
+	}
+	list := getPath(t, srv, "/api/projects")
+	if list.Code != http.StatusOK {
+		t.Fatalf("GET /api/projects -> %d: %s", list.Code, list.Body.String())
+	}
+	if strings.Contains(list.Body.String(), "authorized_until") || strings.Contains(list.Body.String(), "days_left") {
+		t.Fatalf("GET /api/projects still exposes removed authorization keys: %s", list.Body.String())
+	}
+}
+
 // TestProjectsListCarriesEveryCardField 钉住 GET /api/projects 的字段集合。
 //
 // 卡片的每一格都必须能从这一个响应里拿到：少一个字段，页面就只能去猜或者去读别的端点，
@@ -89,7 +112,7 @@ func TestProjectsListCarriesEveryCardField(t *testing.T) {
 		t.Fatalf("%d projects, want 1 (the default project Migrate creates)", len(out.Items))
 	}
 	for _, field := range []string{
-		"id", "name", "status", "authorized_until", "days_left",
+		"id", "name", "status",
 		"run_count", "request_count", "finding_count", "last_activity",
 		// 显示形态也由服务端给（与状态码 0 显示 "—" 同一条规矩）。
 		"last_activity_text",
@@ -98,10 +121,11 @@ func TestProjectsListCarriesEveryCardField(t *testing.T) {
 			t.Errorf("GET /api/projects item has no %q: the project card renders that field", field)
 		}
 	}
-	// 默认项目没有授权数据：authorized_until / days_left 必须是 null，而不是 "0 天"。
-	if string(out.Items[0]["authorized_until"]) != "null" || string(out.Items[0]["days_left"]) != "null" {
-		t.Errorf("a project without authorized_until must report null, got %s / %s",
-			out.Items[0]["authorized_until"], out.Items[0]["days_left"])
+	// 授权到期整体移除：JSON 里不许再出现这两个键（不是 null，是**没有这个键**）。
+	for _, field := range []string{"authorized_until", "days_left", "scope_warning"} {
+		if _, ok := out.Items[0][field]; ok {
+			t.Errorf("GET /api/projects item still contains removed field %q: %s", field, rec.Body.String())
+		}
 	}
 	if got := string(out.Items[0]["last_activity"]); got != "null" {
 		t.Errorf("a project with no activity must report null last_activity, got %s", got)
@@ -111,20 +135,17 @@ func TestProjectsListCarriesEveryCardField(t *testing.T) {
 	}
 }
 
-// TestCreateProjectRefusesDuplicatesAndEmptyNames 钉住新建项目的三条硬规则：
-// 名称必填、重名拒绝（不静默改名）、日期必须是真实存在的 YYYY-MM-DD。
+// TestCreateProjectRefusesDuplicatesAndEmptyNames 钉住新建项目的两条硬规则：
+// 名称必填、重名拒绝（不静默改名）。
 func TestCreateProjectRefusesDuplicatesAndEmptyNames(t *testing.T) {
 	srv, _ := newTestServer(t)
 
-	first := createProject(t, srv, map[string]any{"name": "客户 A", "authorized_until": "2026-12-31", "notes": "附件 2"})
+	first := createProject(t, srv, map[string]any{"name": "客户 A", "notes": "附件 2"})
 	if first.Name != "客户 A" || first.Status != "active" {
 		t.Fatalf("created = %+v, want name 客户 A / status active", first)
 	}
-	if first.AuthorizedUntil == nil || *first.AuthorizedUntil != "2026-12-31" {
-		t.Fatalf("authorized_until = %v, want 2026-12-31", first.AuthorizedUntil)
-	}
-	if first.DaysLeft == nil {
-		t.Fatal("days_left is null for a project that has an authorized_until")
+	if first.Notes != "附件 2" {
+		t.Fatalf("notes = %q, want 附件 2", first.Notes)
 	}
 
 	// 重名 → 409，而且那句话要说清是名字冲突。
@@ -139,8 +160,8 @@ func TestCreateProjectRefusesDuplicatesAndEmptyNames(t *testing.T) {
 	if rec := postJSON(t, srv, "/api/projects", map[string]any{"name": "   "}); rec.Code != http.StatusBadRequest {
 		t.Errorf("empty name -> %d, want 400: %s", rec.Code, rec.Body.String())
 	}
-	if rec := postJSON(t, srv, "/api/projects", map[string]any{"name": "坏日期", "authorized_until": "2026-02-30"}); rec.Code != http.StatusBadRequest {
-		t.Errorf("impossible date -> %d, want 400: %s", rec.Code, rec.Body.String())
+	if rec := postJSON(t, srv, "/api/projects", map[string]any{"name": "老字段", "authorized_until": "2026-12-31"}); rec.Code != http.StatusBadRequest {
+		t.Errorf("removed authorized_until on create -> %d, want 400: %s", rec.Code, rec.Body.String())
 	}
 	// 未知字段是 400（与 /api/import 同一条解码纪律）。
 	if rec := postJSON(t, srv, "/api/projects", map[string]any{"name": "x", "authorised_until": "2026-12-31"}); rec.Code != http.StatusBadRequest {
@@ -431,7 +452,6 @@ func TestProjectsPageIsARealPage(t *testing.T) {
 		`id="project-rows"`, // 一行一项目的表格容器
 		`id="project-form"`,
 		`id="new-name"`,  // 名称（必填）
-		`id="new-until"`, // 授权到期日
 		`id="new-notes"`, // 备注
 		`type="submit"`,
 		`id="list-status"`,
@@ -483,7 +503,7 @@ func TestRailIsTwoLayered(t *testing.T) {
 		t.Error("renderRail reaches PROJECT_PAGES without an earlier return: a global page would show project items")
 	}
 
-	// 顶栏同理：全局页上没有项目名与授权胶囊。
+	// 顶栏同理：全局页上没有项目名，项目页里有回到项目管理的入口。
 	top := functionBody(t, js, "renderTop")
 	if !strings.Contains(top, "inProject()") {
 		t.Error("renderTop does not branch on the layer: a global page would render a project name and an auth pill")
@@ -493,41 +513,35 @@ func TestRailIsTwoLayered(t *testing.T) {
 	}
 }
 
-// TestProjectsListSurvivesABadScopeJSON 钉住"一条坏数据不该让首页打不开"。
-//
-// scope_json 是被外部改过的库最可能出现坏值的地方。它坏掉时 /api/projects 必须仍然是 200，
-// 只是那个项目的授权格说"读不动"（authorized_until 为 null、scope_warning 非空）——
-// 这与把整个项目管理页变成 500 是两件事：后者会让一次历史坏数据看起来像应用坏了。
-func TestProjectsListSurvivesABadScopeJSON(t *testing.T) {
+// TestProjectsListHasNoAuthorizationFields 钉住"项目授权到期"整体移除：列表里的每一项都
+// 不再有 authorized_until / days_left（也不是 null，而是没有这个键）。
+func TestProjectsListHasNoAuthorizationFields(t *testing.T) {
 	srv, _ := newTestServer(t)
-	p := createProject(t, srv, map[string]any{"name": "坏授权"})
-	// 注册表里的 authorized_until 是被外部改坏的那一格（多库布局不再有 scope_json 列）。
-	if _, err := srv.registry.RegistryDB().Exec(
-		`UPDATE project SET authorized_until='not-a-date' WHERE id=?`, p.ID); err != nil {
-		t.Fatalf("corrupt authorized_until: %v", err)
-	}
+	p := createProject(t, srv, map[string]any{"name": "无授权"})
 	rec := getPath(t, srv, "/api/projects")
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /api/projects with a corrupt scope_json -> %d, want 200: %s", rec.Code, rec.Body.String())
+		t.Fatalf("GET /api/projects -> %d, want 200: %s", rec.Code, rec.Body.String())
 	}
 	var out struct {
-		Items []createdProject `json:"items"`
+		Items []map[string]json.RawMessage `json:"items"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
 	var found bool
 	for _, item := range out.Items {
-		if item.ID != p.ID {
+		var id int64
+		if err := json.Unmarshal(item["id"], &id); err != nil {
+			t.Fatalf("decode item id: %v", err)
+		}
+		if id != p.ID {
 			continue
 		}
 		found = true
-		if item.AuthorizedUntil != nil || item.DaysLeft != nil {
-			t.Fatalf("a corrupt scope_json must not report an authorization, got %v / %v",
-				item.AuthorizedUntil, item.DaysLeft)
-		}
-		if item.ScopeWarning == "" {
-			t.Fatal("a corrupt scope_json must be reported in scope_warning, not silently treated as \"no authorization\"")
+		for _, field := range []string{"authorized_until", "days_left", "scope_warning"} {
+			if _, ok := item[field]; ok {
+				t.Fatalf("project item still contains removed field %q: %s", field, rec.Body.String())
+			}
 		}
 	}
 	if !found {

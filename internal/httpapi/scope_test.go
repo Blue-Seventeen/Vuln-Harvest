@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/httpreq"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
@@ -174,8 +173,8 @@ func TestRequestDetailRejectsBadIDs(t *testing.T) {
 	}
 }
 
-// TestScopeBarReportsProjectBatchesAndAuthorization 是范围条的数据契约。
-func TestScopeBarReportsProjectBatchesAndAuthorization(t *testing.T) {
+// TestScopeBarReportsProjectBatches 是范围条的数据契约。
+func TestScopeBarReportsProjectBatches(t *testing.T) {
 	srv, db := newTestServer(t)
 	first := seedRunRow(t, db, "first")
 	second := seedRunRow(t, db, "second")
@@ -184,13 +183,11 @@ func TestScopeBarReportsProjectBatchesAndAuthorization(t *testing.T) {
 	seedRequestRow(t, db, second, "c.example", "/c")
 
 	type scopeJSON struct {
-		Projects       []store.ProjectRow   `json:"projects"`
-		CurrentProject int64                `json:"current_project"`
-		Batches        []store.BatchRow     `json:"batches"`
-		CurrentRun     int64                `json:"current_run"`
-		Authorization  *store.Authorization `json:"authorization"`
-		ScopeJSON      string               `json:"scope_json"`
-		Warnings       []string             `json:"warnings"`
+		Projects       []store.ProjectRow `json:"projects"`
+		CurrentProject int64              `json:"current_project"`
+		Batches        []store.BatchRow   `json:"batches"`
+		CurrentRun     int64              `json:"current_run"`
+		Warnings       []string           `json:"warnings"`
 	}
 	get := func(path string) scopeJSON {
 		t.Helper()
@@ -205,7 +202,6 @@ func TestScopeBarReportsProjectBatchesAndAuthorization(t *testing.T) {
 		return out
 	}
 
-	// 默认项目里没有授权数据：authorization 必须是 null，而不是"剩 0 天"。
 	out := get("/api/scope")
 	if len(out.Projects) != 1 || out.Projects[0].Name != store.DefaultProjectName {
 		t.Fatalf("projects = %+v, want the single 默认项目", out.Projects)
@@ -228,25 +224,6 @@ func TestScopeBarReportsProjectBatchesAndAuthorization(t *testing.T) {
 	if out.CurrentRun != second {
 		t.Fatalf("current_run = %d, want the latest batch %d", out.CurrentRun, second)
 	}
-	if out.Authorization != nil {
-		t.Fatalf("authorization = %+v, want null: an empty scope_json must render as nothing, not 0 days", out.Authorization)
-	}
-
-	// 写入授权截止日之后：剩下 10 天（用本地日期算，避免测试自己再实现一遍日期逻辑）。
-	until := time.Now().AddDate(0, 0, 10).Format("2006-01-02")
-	if _, err := srv.registry.RegistryDB().Exec(`UPDATE project SET authorized_until=? WHERE id=?`, until, out.CurrentProject); err != nil {
-		t.Fatalf("set authorized_until: %v", err)
-	}
-	out = get("/api/scope")
-	if out.Authorization == nil {
-		t.Fatalf("authorization is null although scope_json has authorized_until (scope_json=%q)", out.ScopeJSON)
-	}
-	if out.Authorization.Until != until || out.Authorization.DaysLeft != 10 {
-		t.Fatalf("authorization = %+v, want until %s with 10 days left", out.Authorization, until)
-	}
-	if out.ScopeJSON == "" {
-		t.Error("scope_json is not echoed back: 目标范围页要显示这一格里到底存着什么")
-	}
 
 	// ?run= 选批次。
 	out = get(fmt.Sprintf("/api/scope?run=%d", first))
@@ -262,31 +239,28 @@ func TestScopeBarReportsProjectBatchesAndAuthorization(t *testing.T) {
 	}
 }
 
-// TestBadScopeJSONIsAWarningNotAnOutage 钉住"坏数据不影响打开页面"：scope_json 读不动时
-// authorization 是 null，并带一条 warning，而不是 500。
-func TestBadScopeJSONIsAWarningNotAnOutage(t *testing.T) {
+// TestScopeResponseHasNoAuthorizationFields 钉住"项目授权到期"整体移除：范围条不再有
+// authorization；scope_json 只作为项目库历史列的原文回显，不再带授权含义。
+func TestScopeResponseHasNoAuthorizationFields(t *testing.T) {
 	srv, db := newTestServer(t)
 	seedRunRow(t, db, "x")
-	if _, err := srv.registry.RegistryDB().Exec(`UPDATE project SET authorized_until='{oops' WHERE id=1`); err != nil {
-		t.Fatalf("corrupt authorized_until: %v", err)
-	}
 	resp := getPath(t, srv, "/api/scope")
 	if resp.Code != http.StatusOK {
-		t.Fatalf("GET /api/scope -> %d, want 200 (a bad scope_json must not make the UI unreachable): %s",
-			resp.Code, resp.Body.String())
+		t.Fatalf("GET /api/scope -> %d: %s", resp.Code, resp.Body.String())
 	}
-	var out struct {
-		Authorization *store.Authorization `json:"authorization"`
-		Warnings      []string             `json:"warnings"`
-	}
-	if err := json.Unmarshal(resp.Body.Bytes(), &out); err != nil {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(resp.Body.Bytes(), &raw); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if out.Authorization != nil {
-		t.Fatalf("authorization = %+v, want null when scope_json cannot be parsed", out.Authorization)
+	if _, ok := raw["authorization"]; ok {
+		t.Fatalf("scope response still contains authorization: %s", resp.Body.String())
 	}
-	if len(out.Warnings) == 0 {
-		t.Fatal("no warning was reported for an unparseable scope_json")
+	var scopeJSON string
+	if err := json.Unmarshal(raw["scope_json"], &scopeJSON); err != nil {
+		t.Fatalf("decode scope_json: %v", err)
+	}
+	if scopeJSON != "{}" {
+		t.Fatalf("scope_json = %q, want the historical empty object", scopeJSON)
 	}
 }
 

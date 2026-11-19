@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
 )
@@ -122,7 +121,7 @@ func TestRevealProjectRefusesAnEscapedPathAndNeverCallsTheOpener(t *testing.T) {
 		t.Fatalf("opener was called with an escaped path: %v", calls)
 	}
 	// 注册表行仍然在（reveal 不是删除，不动任何东西）。
-	if _, err := srv.registry.LoadProjectSummary(id, time.Now()); !errors.Is(err, store.ErrProjectDBOutsideDataDir) {
+	if _, err := srv.registry.LoadProjectSummary(id); !errors.Is(err, store.ErrProjectDBOutsideDataDir) {
 		t.Fatalf("registry row disappeared after reveal refusal: %v", err)
 	}
 }

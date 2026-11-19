@@ -21,7 +21,7 @@ import (
 
 // listProjects 按 id 升序读全部项目。空集合返回长度 0 的切片（不是 nil）。
 func (r *Registry) listProjects() ([]ProjectRecord, error) {
-	rows, err := r.db.Query(`SELECT id, name, notes, status, authorized_until, db_path, created_at
+	rows, err := r.db.Query(`SELECT id, name, notes, status, db_path, created_at
 		FROM project ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("list projects: %w", err)
@@ -43,7 +43,7 @@ func (r *Registry) listProjects() ([]ProjectRecord, error) {
 
 // lookupProject 读一个项目；不存在时返回 ErrProjectNotFound。
 func (r *Registry) lookupProject(projectID int64) (ProjectRecord, error) {
-	row := r.db.QueryRow(`SELECT id, name, notes, status, authorized_until, db_path, created_at
+	row := r.db.QueryRow(`SELECT id, name, notes, status, db_path, created_at
 		FROM project WHERE id=?`, projectID)
 	rec, err := scanProjectRecord(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -61,16 +61,9 @@ type scanner interface {
 }
 
 func scanProjectRecord(s scanner) (ProjectRecord, error) {
-	var (
-		rec   ProjectRecord
-		until sql.NullString
-	)
-	if err := s.Scan(&rec.ID, &rec.Name, &rec.Notes, &rec.Status, &until, &rec.DBPath, &rec.CreatedAt); err != nil {
+	var rec ProjectRecord
+	if err := s.Scan(&rec.ID, &rec.Name, &rec.Notes, &rec.Status, &rec.DBPath, &rec.CreatedAt); err != nil {
 		return ProjectRecord{}, err
-	}
-	if until.Valid {
-		v := until.String
-		rec.AuthorizedUntil = &v
 	}
 	return rec, nil
 }
@@ -143,23 +136,18 @@ func (r *Registry) ProjectExists(projectID int64) (bool, error) {
 
 // CreateProject 建一个项目：注册表一行 + 它自己的数据库文件，返回它的卡片读数。
 //
-// 三条规则在注册表的写事务里成立（并发也不会建出两个同名项目）：
+// 两条规则在注册表的写事务里成立（并发也不会建出两个同名项目）：
 //   - 名称去首尾空白后必须非空（ErrProjectNameRequired）；
-//   - authorized_until 只能是 YYYY-MM-DD 或 NULL；
 //   - 名称唯一（ErrProjectNameTaken）。判据是 `WHERE NOT EXISTS`，受影响行数为 0 就是重名；
 //     registry_schema.sql 的触发器是第二道（它挡的是绕过本函数直接 INSERT 的写入）。
 //
 // 项目库文件的创建在事务里无法回滚（文件系统不是 SQL）；失败时先回滚注册表行、再删掉
 // 半成品文件。最坏情况是进程在两步之间崩掉：磁盘上留下一个孤儿 .db，而注册表里没有它——
 // 那比"注册表记着一个不存在的库"安全（后者会让启动失败）。
-func (r *Registry) CreateProject(name, authorizedUntil, notes string) (ProjectSummary, error) {
+func (r *Registry) CreateProject(name, notes string) (ProjectSummary, error) {
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
 		return ProjectSummary{}, ErrProjectNameRequired
-	}
-	until, err := validatedAuthorizedUntil(authorizedUntil)
-	if err != nil {
-		return ProjectSummary{}, err
 	}
 	notes = strings.TrimSpace(notes)
 	ts := now()
@@ -169,10 +157,10 @@ func (r *Registry) CreateProject(name, authorizedUntil, notes string) (ProjectSu
 		return ProjectSummary{}, fmt.Errorf("begin the create-project transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	res, err := tx.Exec(`INSERT INTO project(name, notes, status, authorized_until, db_path, created_at)
-		SELECT ?, ?, 'active', ?, '', ?
+	res, err := tx.Exec(`INSERT INTO project(name, notes, status, db_path, created_at)
+		SELECT ?, ?, 'active', '', ?
 		WHERE NOT EXISTS (SELECT 1 FROM project WHERE name = ?)`,
-		trimmed, notes, nullableString(until), ts, trimmed)
+		trimmed, notes, ts, trimmed)
 	if err != nil {
 		if isProjectNameConflict(err) {
 			return ProjectSummary{}, fmt.Errorf("%w: %q", ErrProjectNameTaken, trimmed)
@@ -191,7 +179,7 @@ func (r *Registry) CreateProject(name, authorizedUntil, notes string) (ProjectSu
 		return ProjectSummary{}, fmt.Errorf("last insert id for project %q: %w", trimmed, err)
 	}
 	dbPath := r.projectDBPathFor(id)
-	db, err := createProjectDatabase(dbPath, id, trimmed, notes, "active", until, ts)
+	db, err := createProjectDatabase(dbPath, id, trimmed, notes, "active", ts)
 	if err != nil {
 		return ProjectSummary{}, err
 	}
@@ -207,7 +195,7 @@ func (r *Registry) CreateProject(name, authorizedUntil, notes string) (ProjectSu
 		removeProjectFiles(dbPath)
 		return ProjectSummary{}, fmt.Errorf("commit the created project (nothing was written): %w", err)
 	}
-	return r.LoadProjectSummary(id, time.Now())
+	return r.LoadProjectSummary(id)
 }
 
 // UpdateProject 只改传了的字段，返回更新后的卡片读数。
@@ -230,18 +218,6 @@ func (r *Registry) UpdateProject(projectID int64, patch ProjectPatch) (ProjectSu
 	if patch.Notes != nil {
 		notes = strings.TrimSpace(*patch.Notes)
 	}
-	until := rec.AuthorizedUntil
-	if patch.AuthorizedUntilSet {
-		if patch.AuthorizedUntil == nil {
-			until = nil
-		} else {
-			v, err := validatedAuthorizedUntil(*patch.AuthorizedUntil)
-			if err != nil {
-				return ProjectSummary{}, err
-			}
-			until = v
-		}
-	}
 
 	tx, err := r.db.Begin()
 	if err != nil {
@@ -260,8 +236,8 @@ func (r *Registry) UpdateProject(projectID int64, patch ProjectPatch) (ProjectSu
 			return ProjectSummary{}, fmt.Errorf("check whether project name %q is taken: %w", name, err)
 		}
 	}
-	res, err := tx.Exec(`UPDATE project SET name=?, notes=?, authorized_until=? WHERE id=?`,
-		name, notes, nullableString(until), projectID)
+	res, err := tx.Exec(`UPDATE project SET name=?, notes=? WHERE id=?`,
+		name, notes, projectID)
 	if err != nil {
 		if isProjectNameConflict(err) {
 			return ProjectSummary{}, fmt.Errorf("%w: %q", ErrProjectNameTaken, name)
@@ -280,7 +256,7 @@ func (r *Registry) UpdateProject(projectID int64, patch ProjectPatch) (ProjectSu
 	}
 
 	updated := ProjectRecord{ID: rec.ID, Name: name, Notes: notes, Status: rec.Status,
-		AuthorizedUntil: until, DBPath: rec.DBPath, CreatedAt: rec.CreatedAt}
+		DBPath: rec.DBPath, CreatedAt: rec.CreatedAt}
 	db, release, err := r.AcquireProjectDB(projectID)
 	if err != nil {
 		return ProjectSummary{}, err
@@ -291,7 +267,7 @@ func (r *Registry) UpdateProject(projectID int64, patch ProjectPatch) (ProjectSu
 			"still carries the old project row (fix %s): %w", projectID, rec.DBPath, err)
 	}
 	release()
-	return r.LoadProjectSummary(projectID, time.Now())
+	return r.LoadProjectSummary(projectID)
 }
 
 // DeleteProject 删除一个项目：先关闭项目库句柄，再删它的数据库文件（含 -wal/-shm/-journal），
@@ -398,30 +374,27 @@ func (r *Registry) verifyDeletablePath(rec ProjectRecord, path string) error {
 }
 
 // ---------------------------------------------------------------------------
-// 项目读模型：卡片读数、范围条、授权
+// 项目读模型：卡片读数、范围条
 // ---------------------------------------------------------------------------
 
 // LoadProjectSummaries 按 id 升序读全部项目的卡片读数。
 //
-// 元数据（名称/备注/状态/授权/创建时间）来自注册表；三个计数与最后活动来自**各自的项目
-// 库**（store.LoadX 那一组函数不认识注册表，本层负责把正确的 *sql.DB 交给它们）。
-//
-// now 由调用方给，理由与 ReadAuthorization 相同：这一层不看时钟，"同一份数据在同一秒里读
-// 两次得到同一个答案"因此可以被单元测试钉住。
-func (r *Registry) LoadProjectSummaries(now time.Time) ([]ProjectSummary, error) {
+// 元数据（名称/备注/状态/创建时间）来自注册表；三个计数与最后活动来自**各自的项目库**
+// （store.LoadX 那一组函数不认识注册表，本层负责把正确的 *sql.DB 交给它们）。
+func (r *Registry) LoadProjectSummaries() ([]ProjectSummary, error) {
 	records, err := r.listProjects()
 	if err != nil {
 		return nil, err
 	}
 	out := make([]ProjectSummary, 0, len(records))
 	for _, rec := range records {
-		sum, err := r.summaryOf(rec, now)
+		sum, err := r.summaryOf(rec)
 		if err != nil {
 			// 一个项目库落在旧目录（数据目录被复制/搬走）时，整个项目管理页不该变成 500：
 			// 其余项目照常显示，这一项带上显式错误与它的原路径。其它错误仍然向上抛——
 			// "文件读不了"与"路径需要重新指向"不是同一类问题。
 			if errors.Is(err, ErrProjectDBOutsideDataDir) {
-				out = append(out, r.unavailableSummary(rec, err, now))
+				out = append(out, r.unavailableSummary(rec, err))
 				continue
 			}
 			return nil, err
@@ -433,12 +406,12 @@ func (r *Registry) LoadProjectSummaries(now time.Time) ([]ProjectSummary, error)
 
 // unavailableSummary 为一个解析不到项目库的项目生成卡片：元数据是真的、错误是真的，
 // **三个计数与字节数是 null，不是 0**。0 会读成"这个项目没有数据"，而真相是"没读到"。
-func (r *Registry) unavailableSummary(rec ProjectRecord, cause error, now time.Time) ProjectSummary {
+func (r *Registry) unavailableSummary(rec ProjectRecord, cause error) ProjectSummary {
 	display := rec.DBPath
 	if !filepath.IsAbs(display) {
 		display = filepath.Join(r.dataDir, filepath.FromSlash(display))
 	}
-	p := ProjectSummary{
+	return ProjectSummary{
 		ID:               rec.ID,
 		Name:             rec.Name,
 		Status:           rec.Status,
@@ -449,22 +422,15 @@ func (r *Registry) unavailableSummary(rec ProjectRecord, cause error, now time.T
 		LastActivityText: "—",
 		Error:            cause.Error(),
 	}
-	if auth, err := authorizationFromColumn(rec.AuthorizedUntil, now); err != nil {
-		p.ScopeWarning = err.Error()
-	} else if auth != nil {
-		until, days := auth.Until, auth.DaysLeft
-		p.AuthorizedUntil, p.DaysLeft = &until, &days
-	}
-	return p
 }
 
 // LoadProjectSummary 读一个项目的卡片读数；不存在时返回 ErrProjectNotFound。
-func (r *Registry) LoadProjectSummary(projectID int64, now time.Time) (ProjectSummary, error) {
+func (r *Registry) LoadProjectSummary(projectID int64) (ProjectSummary, error) {
 	rec, err := r.lookupProject(projectID)
 	if err != nil {
 		return ProjectSummary{}, err
 	}
-	return r.summaryOf(rec, now)
+	return r.summaryOf(rec)
 }
 
 // projectCounts 是一个项目库里的三个计数与两个"最近时刻"。
@@ -493,7 +459,7 @@ func loadProjectCounts(db *sql.DB, projectID int64) (projectCounts, error) {
 	return c, nil
 }
 
-func (r *Registry) summaryOf(rec ProjectRecord, now time.Time) (ProjectSummary, error) {
+func (r *Registry) summaryOf(rec ProjectRecord) (ProjectSummary, error) {
 	path, err := r.resolveProjectDBPath(rec.DBPath)
 	if err != nil {
 		return ProjectSummary{}, err
@@ -524,14 +490,6 @@ func (r *Registry) summaryOf(rec ProjectRecord, now time.Time) (ProjectSummary, 
 		FindingCount:  counts.findings,
 		DBPath:        path,
 		SizeBytes:     size,
-	}
-	if auth, err := authorizationFromColumn(rec.AuthorizedUntil, now); err != nil {
-		// 一条坏的 authorized_until 不该让项目管理页（应用首页）变成 500：读得到的东西照常
-		// 显示，读不动的那一格说清它读不动。与 scope_json 时代同一个取舍。
-		p.ScopeWarning = err.Error()
-	} else if auth != nil {
-		until, days := auth.Until, auth.DaysLeft
-		p.AuthorizedUntil, p.DaysLeft = &until, &days
 	}
 
 	latest := ""
@@ -577,76 +535,6 @@ func (r *Registry) LoadProjects() ([]ProjectRow, error) {
 	return out, nil
 }
 
-// ProjectScopeJSON 返回一个项目的授权范围在当前布局下的**等价值**：没有授权时是 '{}'，
-// 有授权时是 {"authorized_until":"YYYY-MM-DD"}。
-//
-// 注册表没有 scope_json 列（见 registry_schema.sql 的说明），界面上的"目标范围"页要显示
-// "这一格里到底存着什么"；它显示的因此是注册表里那个被解释的字段，而不是另一份可能分叉的
-// JSON 副本。坏日期的原文照样返回，由 Authorization 报出读不动的 warning。
-func (r *Registry) ProjectScopeJSON(projectID int64) (string, error) {
-	rec, err := r.lookupProject(projectID)
-	if err != nil {
-		return "", err
-	}
-	return scopeJSONFromUntil(rec.AuthorizedUntil), nil
-}
-
-// Authorization 从注册表的 authorized_until 列折出"授权剩 N 天"。
-//
-// 三种结局与 ReadAuthorization 完全一致：没有值（NULL）→ (nil, nil)；格式不对 → 错误；
-// 合法 → Authorization。now 由调用方给（这一层不看时钟）。
-func (r *Registry) Authorization(projectID int64, now time.Time) (*Authorization, error) {
-	rec, err := r.lookupProject(projectID)
-	if err != nil {
-		return nil, err
-	}
-	return authorizationFromColumn(rec.AuthorizedUntil, now)
-}
-
-// authorizationFromColumn 是 authorized_until 列的解析器：只接受 YYYY-MM-DD。
-func authorizationFromColumn(until *string, now time.Time) (*Authorization, error) {
-	if until == nil {
-		return nil, nil
-	}
-	raw := strings.TrimSpace(*until)
-	if raw == "" {
-		return nil, fmt.Errorf("project.authorized_until is empty: expected a YYYY-MM-DD date or NULL")
-	}
-	day, err := time.ParseInLocation("2006-01-02", raw, now.Location())
-	if err != nil {
-		return nil, fmt.Errorf("project.authorized_until=%q is not a YYYY-MM-DD date: %w", raw, err)
-	}
-	return &Authorization{Until: day.Format("2006-01-02"), DaysLeft: daysBetween(now, day)}, nil
-}
-
-// scopeJSONFromUntil 把 authorized_until 列编成界面看的那一格。
-func scopeJSONFromUntil(until *string) string {
-	if until == nil || strings.TrimSpace(*until) == "" {
-		return "{}"
-	}
-	return fmt.Sprintf(`{"%s":%q}`, scopeAuthorizedUntil, strings.TrimSpace(*until))
-}
-
-// validatedAuthorizedUntil 校验并折成列值。空串 → NULL（"没有授权信息"），
-// 非空必须是真实存在的 YYYY-MM-DD。
-func validatedAuthorizedUntil(raw string) (*string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil, nil
-	}
-	if _, err := time.ParseInLocation("2006-01-02", trimmed, time.Local); err != nil {
-		return nil, fmt.Errorf("%w: got %q", ErrProjectDateInvalid, raw)
-	}
-	return &trimmed, nil
-}
-
-func nullableString(v *string) any {
-	if v == nil {
-		return nil
-	}
-	return *v
-}
-
 // isProjectNameConflict 认出触发器/唯一约束的重名错误。生产路径上第一道
 // WHERE NOT EXISTS 已经拦住了它；这条只兜并发窗口。
 func isProjectNameConflict(err error) bool {
@@ -661,7 +549,7 @@ func isProjectNameConflict(err error) bool {
 
 // createProjectDatabase 建一个全新的项目库：Open（会创建文件）+ Migrate + 写入影子 project 行。
 // 它只在"这个文件不存在、要被建出来"的路径上调用（新建项目 / 建默认项目）。
-func createProjectDatabase(dbPath string, id int64, name, notes, status string, until *string, createdAt string) (*sql.DB, error) {
+func createProjectDatabase(dbPath string, id int64, name, notes, status, createdAt string) (*sql.DB, error) {
 	db, err := Open(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("create the database of project %d at %s: %w", id, dbPath, err)
@@ -671,7 +559,7 @@ func createProjectDatabase(dbPath string, id int64, name, notes, status string, 
 		removeProjectFiles(dbPath)
 		return nil, fmt.Errorf("create the database of project %d: apply the schema: %w", id, err)
 	}
-	if err := replaceLocalProjectRow(db, id, name, notes, status, until, createdAt); err != nil {
+	if err := replaceLocalProjectRow(db, id, name, notes, status, createdAt); err != nil {
 		db.Close()
 		removeProjectFiles(dbPath)
 		return nil, fmt.Errorf("create the database of project %d: write its project row: %w", id, err)
@@ -682,8 +570,9 @@ func createProjectDatabase(dbPath string, id int64, name, notes, status string, 
 // replaceLocalProjectRow 在**刚建出来**的项目库里写影子 project 行。
 //
 // Migrate 会给新库建一条默认项目（id=1）；这里的 id 可能不是 1，所以先清空再按注册表的
-// id 写入。只允许在空库上调用——调用方是 createProjectDatabase。
-func replaceLocalProjectRow(db *sql.DB, id int64, name, notes, status string, until *string, createdAt string) error {
+// id 写入。只允许在空库上调用——调用方是 createProjectDatabase。scope_json 是历史列，
+// 不再解释任何授权键，统一写 '{}'。
+func replaceLocalProjectRow(db *sql.DB, id int64, name, notes, status, createdAt string) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin the project-row transaction: %w", err)
@@ -693,8 +582,8 @@ func replaceLocalProjectRow(db *sql.DB, id int64, name, notes, status string, un
 		return fmt.Errorf("clear the schema's default project row: %w", err)
 	}
 	if _, err := tx.Exec(`INSERT INTO project(id, name, status, scope_json, created_at, notes)
-		VALUES(?, ?, ?, ?, ?, ?)`,
-		id, name, status, scopeJSONFromUntil(until), createdAt, notes); err != nil {
+		VALUES(?, ?, ?, '{}', ?, ?)`,
+		id, name, status, createdAt, notes); err != nil {
 		return fmt.Errorf("write project %d: %w", id, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -706,8 +595,8 @@ func replaceLocalProjectRow(db *sql.DB, id int64, name, notes, status string, un
 // ensureLocalProjectRow 让项目库里的影子 project 行与注册表一致。
 //
 // 它同时是"一个注册表行存在、项目库里却没有 project 行"的修复路径（那种库会让
-// run_project_must_exist_insert 拒绝每一次写入）。注册表是权威：名字/备注/状态/授权
-// 以注册表为准，项目库只是照着抄一份。
+// run_project_must_exist_insert 拒绝每一次写入）。注册表是权威：名字/备注/状态以注册表
+// 为准；scope_json 是历史列，统一写 '{}'，不再承载授权信息。
 func ensureLocalProjectRow(db *sql.DB, rec ProjectRecord) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -718,8 +607,8 @@ func ensureLocalProjectRow(db *sql.DB, rec ProjectRecord) error {
 	err = tx.QueryRow(`SELECT 1 FROM project WHERE id=?`, rec.ID).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		if _, err := tx.Exec(`INSERT INTO project(id, name, status, scope_json, created_at, notes)
-			VALUES(?, ?, ?, ?, ?, ?)`,
-			rec.ID, rec.Name, rec.Status, scopeJSONFromUntil(rec.AuthorizedUntil), rec.CreatedAt, rec.Notes); err != nil {
+			VALUES(?, ?, ?, '{}', ?, ?)`,
+			rec.ID, rec.Name, rec.Status, rec.CreatedAt, rec.Notes); err != nil {
 			return fmt.Errorf("insert project %d: %w", rec.ID, err)
 		}
 		return tx.Commit()
@@ -727,8 +616,8 @@ func ensureLocalProjectRow(db *sql.DB, rec ProjectRecord) error {
 	if err != nil {
 		return fmt.Errorf("look up project %d: %w", rec.ID, err)
 	}
-	if _, err := tx.Exec(`UPDATE project SET name=?, status=?, scope_json=?, created_at=?, notes=? WHERE id=?`,
-		rec.Name, rec.Status, scopeJSONFromUntil(rec.AuthorizedUntil), rec.CreatedAt, rec.Notes, rec.ID); err != nil {
+	if _, err := tx.Exec(`UPDATE project SET name=?, status=?, scope_json='{}', created_at=?, notes=? WHERE id=?`,
+		rec.Name, rec.Status, rec.CreatedAt, rec.Notes, rec.ID); err != nil {
 		return fmt.Errorf("update project %d: %w", rec.ID, err)
 	}
 	if err := tx.Commit(); err != nil {

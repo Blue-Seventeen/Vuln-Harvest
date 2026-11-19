@@ -17,7 +17,7 @@ import (
 func TestDeleteProjectAfterTheListOpenedItsDatabase(t *testing.T) {
 	srv, _ := newTestServer(t)
 	created := postJSON(t, srv, "/api/projects", map[string]any{
-		"name": "打开后删除", "notes": "", "authorized_until": nil,
+		"name": "打开后删除", "notes": "",
 	})
 	if created.Code != http.StatusCreated {
 		t.Fatalf("POST /api/projects -> %d: %s", created.Code, created.Body.String())
@@ -56,7 +56,7 @@ func TestDeleteProjectBusyFileGivesAReadableChineseError(t *testing.T) {
 		t.Skip("Windows-only: an open file cannot be removed while another handle lacks FILE_SHARE_DELETE")
 	}
 	srv, _ := newTestServer(t)
-	created := postJSON(t, srv, "/api/projects", map[string]any{"name": "busy", "notes": "", "authorized_until": nil})
+	created := postJSON(t, srv, "/api/projects", map[string]any{"name": "busy", "notes": ""})
 	if created.Code != http.StatusCreated {
 		t.Fatalf("POST /api/projects -> %d: %s", created.Code, created.Body.String())
 	}

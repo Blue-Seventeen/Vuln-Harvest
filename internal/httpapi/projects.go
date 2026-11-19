@@ -6,7 +6,7 @@
 // 弃权——而"读端点不许写库"正是它存在的理由。
 //
 // 多库布局之后，卡片上的每个数字各有来源，而且这个来源是**逐项说清**的：
-//   - id/name/notes/status/authorized_until/created_at 来自注册表（projects.db）；
+//   - id/name/notes/status/created_at 来自注册表（projects.db）；
 //   - run_count/request_count/finding_count/last_activity 来自**各自的项目库**；
 //   - db_path/size_bytes 是那个项目库文件的绝对路径与实测字节数。
 //
@@ -16,7 +16,6 @@ package httpapi
 
 import (
 	"net/http"
-	"time"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
 )
@@ -35,9 +34,8 @@ type projectListResponse struct {
 // 参数一个也没有：项目管理页要的是"全部项目"，按项目过滤的项目列表是同一个集合的子集，
 // 而多一个参数就多一个"页面上显示的和 API 说的是两件事"的机会。
 //
-// 一项坏数据（例如注册表里 authorized_until 被外部改成坏日期）不会让首页 500：它只让那一张
-// 卡片的授权格显示"读不动"（见 ProjectSummary.ScopeWarning）。真正的读故障（注册表或某个
-// 项目库读不动）才是 500——那种事需要被看见，而不是被折成一张空卡片。
+// 一项坏数据不会让首页 500：真正的读故障（注册表或某个项目库读不动）才是 500——那种事需要
+// 被看见，而不是被折成一张空卡片。
 func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
@@ -46,7 +44,7 @@ func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "GET only")
 		return
 	}
-	items, err := s.registry.LoadProjectSummaries(time.Now())
+	items, err := s.registry.LoadProjectSummaries()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

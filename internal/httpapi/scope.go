@@ -1,4 +1,4 @@
-// 本文件是界面专用的读端点：范围条（项目/批次/授权）、请求详情抽屉、主机清单、报告预览。
+// 本文件是界面专用的读端点：范围条（项目/批次）、请求详情抽屉、主机清单、报告预览。
 //
 // 与 lists.go 的关系：那三个列表端点（requests/findings/hosts）共用 store 的 loader 与
 // NewListPage 的截断语义；本文件补的是"某一批是哪一批"（?run=）、"这一条请求的全文是什么"
@@ -18,7 +18,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/capability"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/report"
@@ -178,20 +177,16 @@ func writeRunErr(w http.ResponseWriter, err error) {
 }
 
 // scopeResponse 是范围条需要的全部数据。
-//
-// Authorization 是 *store.Authorization：没有授权数据的项目编成 null，页面据此**不显示**
-// "授权剩 N 天"（而 0 天是一句"今天到期"的断言，见 store.Registry.Authorization）。
 type scopeResponse struct {
-	Projects       []store.ProjectRow   `json:"projects"`
-	CurrentProject int64                `json:"current_project"`
-	Batches        []store.BatchRow     `json:"batches"`
-	CurrentRun     int64                `json:"current_run"`
-	Authorization  *store.Authorization `json:"authorization"`
-	ScopeJSON      string               `json:"scope_json"`
-	Warnings       []string             `json:"warnings"`
+	Projects       []store.ProjectRow `json:"projects"`
+	CurrentProject int64              `json:"current_project"`
+	Batches        []store.BatchRow   `json:"batches"`
+	CurrentRun     int64              `json:"current_run"`
+	ScopeJSON      string             `json:"scope_json"`
+	Warnings       []string           `json:"warnings"`
 }
 
-// handleScope 给顶部范围条供数据：项目清单、当前项目的批次清单、当前批次、授权剩余天数。
+// handleScope 给顶部范围条供数据：项目清单、当前项目的批次清单、当前批次。
 //
 // 参数：?project=N 选项目（缺省 = 默认项目，见 scopedProject 的那段债），?run=N 选批次
 // （缺省 = 该项目最新一批）。
@@ -244,20 +239,14 @@ func (s *Server) handleScope(w http.ResponseWriter, r *http.Request) {
 	}
 	resp.CurrentRun = runID
 
-	scopeJSON, err := s.registry.ProjectScopeJSON(projectID)
+	// 目标范围页要显示项目库里的原文；读不出来是真正的故障，不是授权问题。
+	scopeJSON, err := store.LoadProjectScopeJSON(db, projectID)
 	if err != nil {
 		writeProjectErr(w, err)
 		return
 	}
 	resp.ScopeJSON = scopeJSON
-	auth, err := s.registry.Authorization(projectID, time.Now())
-	if err != nil {
-		// 一条坏的 authorized_until 不该让整个界面打不开：把它作为一条 warning 交给页面显示，
-		// 而"授权剩 N 天"这一格不出现（不知道就是不知道）。
-		resp.Warnings = append(resp.Warnings, err.Error())
-	} else {
-		resp.Authorization = auth
-	}
+
 	writeJSON(w, resp)
 }
 

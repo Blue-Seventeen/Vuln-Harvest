@@ -6,9 +6,8 @@
 //
 // 校验分三层，各自说清自己的那件事：
 //   - 这一层：HTTP 形状（只收 POST、只收这个结构、未知字段是 400）；
-//   - store.Registry.CreateProject：名称非空、重名拒绝、日期格式（ErrProjectNameRequired /
-//     ErrProjectNameTaken / ErrProjectDateInvalid），并在同一个写事务里先插注册表、再建
-//     项目库文件；
+//   - store.Registry.CreateProject：名称非空、重名拒绝（ErrProjectNameRequired /
+//     ErrProjectNameTaken），并在同一个写事务里先插注册表、再建项目库文件；
 //   - registry_schema.sql 的 project.name 唯一触发器：绕过上面两层直接 INSERT 的写入
 //     （这是第二道，不是第一道）。
 package httpapi
@@ -24,21 +23,17 @@ import (
 
 // createProjectInput 是 POST /api/projects 的请求体。
 //
-// 三个字段都是**字符串**而不是指针：这个端点没有"省略 = 保留旧值"的合并语义（每次调用都是
+// 两个字段都是**字符串**而不是指针：这个端点没有"省略 = 保留旧值"的合并语义（每次调用都是
 // 新建一行），所以"没给"就等于"空"这一件事，用不着那套三态区分（对比 IngestInput 的响应证据）。
-//
-// AuthorizedUntil 是 YYYY-MM-DD 或者空串（空串 = 这个项目还没有授权信息，注册表里记 NULL）。
-// Notes 是自由文本。
 type createProjectInput struct {
-	Name            string `json:"name"`
-	AuthorizedUntil string `json:"authorized_until"`
-	Notes           string `json:"notes"`
+	Name  string `json:"name"`
+	Notes string `json:"notes"`
 }
 
 // handleCreateProject 建一个项目并返回它的卡片读数（与 GET /api/projects 的一项同形，201）。
 //
-// 三种失败各有状态码，措辞不重复：
-//   - 名称空 / 日期格式不对 → 400（调用方传错）；
+// 两种失败各有状态码，措辞不重复：
+//   - 名称空 → 400（调用方传错）；
 //   - 重名 → 409（冲突，而不是"另一个 400"：这不是语法错误，是这个注册表里已经有这个东西）；
 //   - 其余 → 500。
 //
@@ -56,10 +51,10 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	created, err := s.registry.CreateProject(in.Name, in.AuthorizedUntil, in.Notes)
+	created, err := s.registry.CreateProject(in.Name, in.Notes)
 	if err != nil {
 		switch {
-		case errors.Is(err, store.ErrProjectNameRequired), errors.Is(err, store.ErrProjectDateInvalid):
+		case errors.Is(err, store.ErrProjectNameRequired):
 			writeErr(w, http.StatusBadRequest, err.Error())
 		case errors.Is(err, store.ErrProjectNameTaken):
 			writeErr(w, http.StatusConflict, err.Error())

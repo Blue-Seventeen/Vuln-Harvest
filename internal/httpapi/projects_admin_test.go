@@ -87,11 +87,11 @@ func TestProjectsListReportsEveryProjectsOwnDatabase(t *testing.T) {
 	}
 }
 
-// TestPatchProjectOnlyChangesProvidedFields 钉住 PATCH 的合并语义与三条拒绝。
+// TestPatchProjectOnlyChangesProvidedFields 钉住 PATCH 的合并语义与拒绝。
 func TestPatchProjectOnlyChangesProvidedFields(t *testing.T) {
 	srv, _ := newTestServer(t)
 	p := createProject(t, srv, map[string]any{
-		"name": "原名", "authorized_until": "2026-12-31", "notes": "旧备注",
+		"name": "原名", "notes": "旧备注",
 	})
 	path := "/api/projects/" + itoa(p.ID)
 
@@ -101,7 +101,7 @@ func TestPatchProjectOnlyChangesProvidedFields(t *testing.T) {
 		t.Fatalf("PATCH name -> %d: %s", rec.Code, rec.Body.String())
 	}
 	got := decodeProject(t, rec.Body.Bytes())
-	if got.Name != "新名" || got.Notes != "旧备注" || got.AuthorizedUntil == nil || *got.AuthorizedUntil != "2026-12-31" {
+	if got.Name != "新名" || got.Notes != "旧备注" {
 		t.Fatalf("PATCH name changed more than the name: %+v", got)
 	}
 
@@ -114,38 +114,6 @@ func TestPatchProjectOnlyChangesProvidedFields(t *testing.T) {
 		t.Fatalf("PATCH notes = %+v", got)
 	}
 
-	// authorized_until: null = 清空。
-	rec = patchJSON(t, srv, path, map[string]any{"authorized_until": nil})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("PATCH authorized_until=null -> %d: %s", rec.Code, rec.Body.String())
-	}
-	got = decodeProject(t, rec.Body.Bytes())
-	if got.AuthorizedUntil != nil || got.DaysLeft != nil {
-		t.Fatalf("cleared authorization still reports %v / %v", got.AuthorizedUntil, got.DaysLeft)
-	}
-	scope := getPath(t, srv, "/api/scope?project="+itoa(p.ID))
-	if scope.Code != http.StatusOK {
-		t.Fatalf("GET /api/scope -> %d: %s", scope.Code, scope.Body.String())
-	}
-	var sc struct {
-		ScopeJSON string `json:"scope_json"`
-	}
-	if err := json.Unmarshal(scope.Body.Bytes(), &sc); err != nil {
-		t.Fatalf("decode scope: %v", err)
-	}
-	if sc.ScopeJSON != "{}" {
-		t.Fatalf("scope_json after clearing = %q, want {}", sc.ScopeJSON)
-	}
-
-	// 改成一个新日期。
-	rec = patchJSON(t, srv, path, map[string]any{"authorized_until": "2027-01-01"})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("PATCH a date -> %d: %s", rec.Code, rec.Body.String())
-	}
-	if got := decodeProject(t, rec.Body.Bytes()); got.AuthorizedUntil == nil || *got.AuthorizedUntil != "2027-01-01" {
-		t.Fatalf("authorized_until = %v, want 2027-01-01", got.AuthorizedUntil)
-	}
-
 	// 重名 → 409（不是静默改名；返回的必须是同一个 409 措辞）。
 	createProject(t, srv, map[string]any{"name": "另一个"})
 	dup := patchJSON(t, srv, path, map[string]any{"name": "另一个"})
@@ -156,15 +124,14 @@ func TestPatchProjectOnlyChangesProvidedFields(t *testing.T) {
 		t.Fatalf("duplicate-name error = %q", msg)
 	}
 
-	// 空名 / 坏日期 / 未知字段都是 400。
+	// 空名 / 已移除的授权字段 / 未知字段都是 400。
 	for name, body := range map[string]map[string]any{
-		"empty name": map[string]any{"name": "   "},
-		"bad date":   map[string]any{"authorized_until": "2026-02-30"},
-		"empty date": map[string]any{"authorized_until": "   "},
+		"empty name":                    map[string]any{"name": "   "},
+		"removed authorized_until":      map[string]any{"authorized_until": "2026-12-31"},
+		"removed authorized_until null": map[string]any{"authorized_until": nil},
 		"unknown key": map[string]any{
 			"authorised_until": "2026-12-31",
 		},
-		"wrong type": map[string]any{"authorized_until": 123},
 	} {
 		if rec := patchJSON(t, srv, path, body); rec.Code != http.StatusBadRequest {
 			t.Errorf("PATCH with %s -> %d, want 400: %s", name, rec.Code, rec.Body.String())

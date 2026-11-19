@@ -1,14 +1,13 @@
--- schema v2：在 v1 之上加一层"项目"，并把授权范围从 run 挪到 project。
+-- schema v2：在 v1 之上加一层"项目"。
 --
 -- 与 v1 的三处差别（其余逐字未动）：
---   1. 新表 project：一个项目承载多个采集批次（run），授权范围（scope_json）属于项目，
---      而不是属于某一次采集；
+--   1. 新表 project：一个项目承载多个采集批次（run）；
 --   2. run 加 project_id；run 上那份 scope_json 去掉（v1 里没有任何代码写过它，见下）；
 --   3. run.project_id 的存在性由触发器守着（理由见文件末尾）。
 --
--- 为什么 scope_json 从 run 移到 project：授权是"对这批目标可以做到哪一天"这类跨批次的事实，
--- 挂在 run 上意味着每一批都要重填一次，而 v1 里没有任何写入通道——它从第一天起就是 '{}'，
--- 一次都没有被读过。挪到 project 之后，"授权剩 N 天"这类显示才有唯一的来源。
+-- project.scope_json 是 v2 留下的**历史列**：项目授权到期这个概念已经整体移除，本 build
+-- 不再解释或写入任何授权键，新行统一写 '{}'。列保留是为了不改 schema_v2 的物理形状
+-- （旧库不因为升级而重建表）；目标范围页只把它当不透明原文回显。
 --
 -- 迁移 v1 库的路径在 db.go 的 migrateSchema 里：加表、加列、挪字段都在一个事务里完成，
 -- 不需要用户删库。
@@ -20,9 +19,8 @@ CREATE TABLE IF NOT EXISTS meta (
 
 -- project 是顶层容器：请求仍然挂在 run 上（"一个批次采集到什么"），run 属于一个项目。
 --
--- scope_json 的形状由读侧解释（internal/store/project.go 的 ReadAuthorization）：本 build
--- 只认 {"authorized_until":"YYYY-MM-DD"} 一个键，没有这个键就等于"没有授权信息"——不是
--- "剩余 0 天"。空值必须能被表达出来，所以这一列不许写成 NOT NULL 的语义默认值 '0'。
+-- scope_json 不再被解释；新库建这一列只是为了保持 v2 列集合不变，值恒为 '{}'。
+-- 目标范围页只回显原文，不从里面读任何授权字段。
 CREATE TABLE IF NOT EXISTS project (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     name       TEXT NOT NULL,

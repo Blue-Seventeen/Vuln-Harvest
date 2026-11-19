@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/httpreq"
 )
@@ -55,9 +54,8 @@ func projectFixture(t *testing.T) *registryFixture {
 
 func TestCreateProjectStoresNameScopeAndNotes(t *testing.T) {
 	f := projectFixture(t)
-	now := time.Date(2026, 11, 18, 10, 0, 0, 0, time.Local)
 
-	p, err := f.reg.CreateProject("  客户 A  ", "2026-12-31", "合同附件 2")
+	p, err := f.reg.CreateProject("  客户 A  ", "合同附件 2")
 	if err != nil {
 		t.Fatalf("CreateProject: %v", err)
 	}
@@ -69,9 +67,6 @@ func TestCreateProjectStoresNameScopeAndNotes(t *testing.T) {
 	}
 	if p.Notes != "合同附件 2" {
 		t.Fatalf("notes = %q", p.Notes)
-	}
-	if p.AuthorizedUntil == nil || *p.AuthorizedUntil != "2026-12-31" {
-		t.Fatalf("authorized_until = %v, want 2026-12-31", p.AuthorizedUntil)
 	}
 	// db_path 是项目库的绝对路径，且真的在磁盘上；size_bytes 是 os.Stat 量出来的。
 	if !filepath.IsAbs(p.DBPath) {
@@ -87,22 +82,8 @@ func TestCreateProjectStoresNameScopeAndNotes(t *testing.T) {
 		t.Fatalf("db_path directory = %q, want %q", got, want)
 	}
 
-	// 授权范围在注册表里是一列，在界面看到的 scope_json 里是同一个事实的等价写法。
-	scope, err := f.reg.ProjectScopeJSON(p.ID)
-	if err != nil {
-		t.Fatalf("ProjectScopeJSON: %v", err)
-	}
-	if strings.TrimSpace(scope) != `{"authorized_until":"2026-12-31"}` {
-		t.Fatalf("scope JSON = %q, want authorized_until", scope)
-	}
-	auth, err := f.reg.Authorization(p.ID, now)
-	if err != nil {
-		t.Fatalf("Authorization: %v", err)
-	}
-	if auth == nil || auth.Until != "2026-12-31" {
-		t.Fatalf("authorization = %+v, want until 2026-12-31", auth)
-	}
-	// 项目库里的影子行必须跟着注册表：run.project_id 的外键/触发器指着它。
+	// 项目库里的影子行必须跟着注册表：run.project_id 的外键/触发器指着它。scope_json 是
+	// 历史列，不再解释任何授权键，写 '{}'。
 	local, err := f.reg.OpenProjectDB(p.ID)
 	if err != nil {
 		t.Fatalf("OpenProjectDB: %v", err)
@@ -111,44 +92,34 @@ func TestCreateProjectStoresNameScopeAndNotes(t *testing.T) {
 	if err := local.QueryRow(`SELECT scope_json FROM project WHERE id=?`, p.ID).Scan(&localScope); err != nil {
 		t.Fatalf("read the project row of the new database: %v", err)
 	}
-	if localScope != scope {
-		t.Fatalf("the project database carries scope_json %q, the registry says %q", localScope, scope)
+	rawScope, err := LoadProjectScopeJSON(local, p.ID)
+	if err != nil {
+		t.Fatalf("LoadProjectScopeJSON: %v", err)
+	}
+	if strings.TrimSpace(localScope) != "{}" || strings.TrimSpace(rawScope) != "{}" {
+		t.Fatalf("the project database carries scope_json %q / %q, want the historical empty object",
+			localScope, rawScope)
 	}
 
-	// 没给授权日期时注册表记 NULL：这一格"没有授权信息"，不是 {"authorized_until":""}。
-	q, err := f.reg.CreateProject("没有授权日", "", "")
+	q, err := f.reg.CreateProject("没有备注", "")
 	if err != nil {
-		t.Fatalf("CreateProject(no date): %v", err)
-	}
-	empty, err := f.reg.ProjectScopeJSON(q.ID)
-	if err != nil {
-		t.Fatalf("ProjectScopeJSON: %v", err)
-	}
-	if strings.TrimSpace(empty) != "{}" {
-		t.Fatalf("scope JSON = %q, want {}", empty)
-	}
-	if q.AuthorizedUntil != nil || q.DaysLeft != nil {
-		t.Fatalf("a project without authorized_until must have nil date fields, got %v / %v",
-			q.AuthorizedUntil, q.DaysLeft)
+		t.Fatalf("CreateProject(no notes): %v", err)
 	}
 	if q.LastActivity != nil || q.LastActivityText != "—" {
 		t.Fatalf("a project with no activity must render —, got %v / %q", q.LastActivity, q.LastActivityText)
 	}
 }
 
-func TestCreateProjectRejectsEmptyNameBadDateAndDuplicates(t *testing.T) {
+func TestCreateProjectRejectsEmptyNameAndDuplicates(t *testing.T) {
 	f := projectFixture(t)
 
-	if _, err := f.reg.CreateProject("   ", "", ""); !errors.Is(err, ErrProjectNameRequired) {
+	if _, err := f.reg.CreateProject("   ", ""); !errors.Is(err, ErrProjectNameRequired) {
 		t.Fatalf("empty name error = %v, want ErrProjectNameRequired", err)
 	}
-	if _, err := f.reg.CreateProject("坏日期", "2026-02-30", ""); !errors.Is(err, ErrProjectDateInvalid) {
-		t.Fatalf("bad date error = %v, want ErrProjectDateInvalid", err)
-	}
-	if _, err := f.reg.CreateProject("重名", "", ""); err != nil {
+	if _, err := f.reg.CreateProject("重名", ""); err != nil {
 		t.Fatalf("first create: %v", err)
 	}
-	if _, err := f.reg.CreateProject("重名", "", ""); !errors.Is(err, ErrProjectNameTaken) {
+	if _, err := f.reg.CreateProject("重名", ""); !errors.Is(err, ErrProjectNameTaken) {
 		t.Fatalf("duplicate error = %v, want ErrProjectNameTaken", err)
 	}
 	// 拒绝而不是自动改名：注册表里必须仍然只有一行"重名"。
@@ -173,11 +144,11 @@ func TestCreateProjectRejectsEmptyNameBadDateAndDuplicates(t *testing.T) {
 
 func TestLoadProjectSummariesCountsPerProject(t *testing.T) {
 	f := projectFixture(t)
-	a, err := f.reg.CreateProject("A", "", "")
+	a, err := f.reg.CreateProject("A", "")
 	if err != nil {
 		t.Fatalf("create A: %v", err)
 	}
-	b, err := f.reg.CreateProject("B", "", "")
+	b, err := f.reg.CreateProject("B", "")
 	if err != nil {
 		t.Fatalf("create B: %v", err)
 	}
@@ -209,7 +180,7 @@ func TestLoadProjectSummariesCountsPerProject(t *testing.T) {
 		f.t.Fatalf("insert into B: %v", err)
 	}
 
-	list, err := f.reg.LoadProjectSummaries(time.Now())
+	list, err := f.reg.LoadProjectSummaries()
 	if err != nil {
 		t.Fatalf("LoadProjectSummaries: %v", err)
 	}
@@ -244,7 +215,7 @@ func TestLoadProjectSummariesCountsPerProject(t *testing.T) {
 	}
 
 	// 单项目读：不存在的项目是 ErrProjectNotFound，不是"零个项目"。
-	if _, err := f.reg.LoadProjectSummary(999, time.Now()); !errors.Is(err, ErrProjectNotFound) {
+	if _, err := f.reg.LoadProjectSummary(999); !errors.Is(err, ErrProjectNotFound) {
 		t.Fatalf("LoadProjectSummary(999) = %v, want ErrProjectNotFound", err)
 	}
 }
@@ -297,11 +268,11 @@ func TestDefaultProjectAndResolve(t *testing.T) {
 
 func TestInsertOrMergeIntoProjectRunKeepsBatchesPerProject(t *testing.T) {
 	f := projectFixture(t)
-	a, err := f.reg.CreateProject("A", "", "")
+	a, err := f.reg.CreateProject("A", "")
 	if err != nil {
 		t.Fatalf("create A: %v", err)
 	}
-	b, err := f.reg.CreateProject("B", "", "")
+	b, err := f.reg.CreateProject("B", "")
 	if err != nil {
 		t.Fatalf("create B: %v", err)
 	}
@@ -377,7 +348,7 @@ func TestInsertOrMergeIntoDefaultRunGoesToTheDefaultProject(t *testing.T) {
 		t.Fatalf("DefaultProjectID: %v", err)
 	}
 	// 先建另一个项目并让它有一批数据：默认项目的规则不许被"整库最新一批"带走。
-	other, err := f.reg.CreateProject("另一个项目", "", "")
+	other, err := f.reg.CreateProject("另一个项目", "")
 	if err != nil {
 		t.Fatalf("create other: %v", err)
 	}
