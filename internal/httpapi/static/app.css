@@ -2100,16 +2100,6 @@ body.modal-open {
   width: 160px;
 }
 
-/* .proj-form 的两条规则在文件里更靠后（208px 输入宽、按钮右推）：这里提高一级特异性，
-   否则编辑行的三个字段加保存/取消会挤出面板右缘。 */
-.proj-form.row-form .input {
-  width: 160px;
-}
-
-.proj-form.row-form .btn {
-  margin-left: 0;
-}
-
 .row-form .btn {
   margin-left: 0;
 }
@@ -2156,44 +2146,6 @@ body.modal-open {
   width: 220px;
 }
 
-.proj-form {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 10px;
-  min-height: 46px;
-  padding: 10px 11px;
-  border: 1px solid var(--line);
-  border-radius: 0;
-  background: rgba(11, 17, 25, .8);
-}
-
-.proj-form label {
-  font-family: var(--mono);
-  font-size: 11px;
-  letter-spacing: .08em;
-  color: var(--ink-4);
-  white-space: nowrap;
-}
-
-.proj-form .input {
-  width: 208px;
-}
-
-.proj-form .input.w-num {
-  width: 148px;
-}
-
-/* "新建"是这一页唯一的主按钮：右推，与表单字段分开。 */
-.proj-form .btn {
-  margin-left: auto;
-}
-
-/* 新建失败的说明行：红色，与"新建中…"的普通灰阶分开。 */
-.msg-note.is-error {
-  color: var(--red);
-}
-
 /* 项目管理底部的库清单：表格贴面板边，左缘与 main 内容左缘重合。
    .panel > .c 默认有 11px 内边距、外面还有 1px 边框；这两下会让表格比对齐基准右移 12px。
    去掉内边距、再用 -1px 抵消面板边框，表格就从 main 的左边缘开始。 */
@@ -2212,8 +2164,6 @@ body.modal-open {
   .proj-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .proj-head .sec-h { flex-wrap: wrap; }
   .proj-head .input { width: 100%; margin-left: 0; }
-  .proj-form .input { width: 100%; }
-  .proj-form .btn { margin-left: 0; }
 }
 
 .statusline {

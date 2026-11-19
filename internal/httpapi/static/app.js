@@ -2307,18 +2307,15 @@ async function bootReport() {
 // ---------------------------------------------------------------- 页面：项目管理
 // 这是应用的首页（/ 302 到这里）。它是**全局页**：左栏四项、顶栏没有项目名。
 // 页面照 Yakit 组织：抬头（标题 + 共 N 个 + 搜索）→ 四个操作块（只有「新建项目」可用，
-// 其余三个明确未实现）→ 可展开的内联新建表单 → 一行一项目的表格（项目 / 项目背景 /
-// 存储路径 / 占用大小 / 最近活动 / 编辑·删除·进入）。
+// 其余三个明确未实现）→ 一行一项目的表格（项目 / 项目背景 / 存储路径 / 占用大小 /
+// 最近活动 / 编辑·删除·进入）。三个写操作（新建、编辑、删除）都走同一个居中模态壳。
 //
 // 每个项目是一个独立的 SQLite 文件：db_path 与 size_bytes 都是后端实测值，界面只负责
 // 格式化与展开/复制，不自己拼路径、不估算大小。编辑走 PATCH、删除走 DELETE（confirm 是
 // 项目名），两个动作都只改本地这一行，不整页刷新。
 async function bootProjects() {
   const status = $('list-status');
-  const form = $('project-form');
-  const note = $('create-note');
   const rowsBox = $('project-rows');
-  const panel = $('new-project');
   const actNew = $('act-new');
   const search = $('project-search');
 
@@ -2329,22 +2326,6 @@ async function bootProjects() {
   for (const btn of document.querySelectorAll('.act[data-icon]')) {
     const box = btn.querySelector('.act-ic');
     if (box) box.appendChild(actionIcon(btn.dataset.icon));
-  }
-
-  function setNote(node, text, isError) {
-    if (!node) return;
-    node.textContent = text;
-    node.className = isError ? 'msg-note is-error' : 'msg-note';
-  }
-
-  function showForm(open) {
-    if (!panel || !actNew) return;
-    panel.hidden = !open;
-    actNew.setAttribute('aria-expanded', open ? 'true' : 'false');
-    if (open) {
-      const name = $('new-name');
-      if (name) name.focus();
-    }
   }
 
   // formatBytes 只做"人读的显示"：B / KB / MB，一位小数；0 与读不到都是 "—"（读不到不是 0）。
@@ -2401,8 +2382,8 @@ async function bootProjects() {
     return b;
   }
 
-  // createModal 是删除/编辑共用的模态壳：遮罩、居中、aria、body 锁滚动、焦点循环、
-  // Esc/遮罩/取消关闭、提交中锁关闭。业务只提供标题、正文和主按钮回调，避免两套行为分叉。
+  // createModal 是新建/删除/编辑共用的模态壳：遮罩、居中、aria、body 锁滚动、焦点循环、
+  // Esc/遮罩/取消关闭、提交中锁关闭。业务只提供标题、正文和主按钮回调，避免多套行为分叉。
   function createModal(opts) {
     const scrim = el('div', 'modal-scrim');
     scrim.id = opts.scrimId;
@@ -2522,6 +2503,83 @@ async function bootProjects() {
     document.addEventListener('keydown', onKey, true);
     if (opts.initialFocus) opts.initialFocus.focus();
     return api;
+  }
+
+  // 新建模态：与编辑/删除同一个壳。字段只有名称（必填）与备注；名称空时主按钮不可用。
+  // 成功后只用 201 返回的那一行更新本地列表——与编辑/删除一样不整页刷新，所以刚建出来的
+  // 行立刻可见，也不会把搜索/排序状态冲掉。
+  function openCreateModal(trigger) {
+    if (document.getElementById('create-modal')) return;
+
+    const name = el('input', 'input');
+    name.id = 'new-name';
+    name.type = 'text';
+    name.maxLength = 80;
+    name.required = true;
+    name.autocomplete = 'off';
+    name.placeholder = '例：客户 A · 生产环境';
+    const notes = el('input', 'input');
+    notes.id = 'new-notes';
+    notes.type = 'text';
+    notes.maxLength = 200;
+    notes.autocomplete = 'off';
+    notes.placeholder = '例：复测范围见附件 2';
+
+    const field = (labelText, control) => {
+      const wrap = el('label', 'modal-field');
+      wrap.appendChild(el('span', 'modal-field-label', labelText));
+      wrap.appendChild(control);
+      return wrap;
+    };
+
+    const modal = createModal({
+      scrimId: 'create-scrim', dialogId: 'create-modal', titleId: 'create-title',
+      title: '新建项目',
+      cancelId: 'create-cancel', primaryId: 'create-do', errorId: 'create-note',
+      primaryLabel: '创建', busyLabel: '创建中…',
+      primaryDisabled: () => name.value.trim() === '',
+      initialFocus: name, returnFocus: trigger,
+      renderBody(body) {
+        body.appendChild(field('名称', name));
+        body.appendChild(field('备注', notes));
+        body.appendChild(el('p', 'msg-note', '名称必填；备注可选。'));
+      },
+      onPrimary: async ({ setBusy, setError, finish }) => {
+        const trimmed = name.value.trim();
+        if (trimmed === '') {
+          setError('名称不能为空');
+          name.focus();
+          return;
+        }
+        const payload = { name: trimmed };
+        const note = notes.value.trim();
+        if (note) payload.notes = note;
+        setBusy(true);
+        setError('');
+        let created;
+        try {
+          created = await postJSON('/api/projects', payload);
+        } catch (e) {
+          setBusy(false);
+          const msg = e.status === 409 ? '项目名已被占用'
+            : e.status === 400 ? '名称不能为空'
+              : (e.serverError || e.message);
+          setError(msg);
+          name.focus();
+          return;
+        }
+        items = items.concat([created]);
+        renderRows();
+        renderActivity(items);
+        setStatus(status, '已新建项目「' + created.name + '」（#' + created.id + '）。', false);
+        finish();
+      }
+    });
+    name.addEventListener('input', () => {
+      modal.setError('');
+      modal.refreshPrimary();
+    });
+    notes.addEventListener('input', () => modal.setError(''));
   }
 
   // 删除模态：警告写清会连带删掉多少批次/请求/发现与磁盘上的库文件；输入必须逐字一致。
@@ -2997,7 +3055,7 @@ async function bootProjects() {
   }
 
   if (actNew) {
-    actNew.addEventListener('click', () => showForm(!panel || panel.hidden));
+    actNew.addEventListener('click', () => openCreateModal(actNew));
   }
   if (search) {
     search.addEventListener('input', () => {
@@ -3016,32 +3074,6 @@ async function bootProjects() {
         sortDir = sortDir === 'asc' ? 'desc' : 'asc';
         renderRows();
       }
-    });
-  }
-
-  if (form) {
-    form.addEventListener('submit', async (ev) => {
-      ev.preventDefault();
-      const name = $('new-name').value.trim();
-      if (name === '') {
-        setNote(note, '名称必填：项目靠名字被指认，空名字的项目在任何列表里都无法被选中。', true);
-        return;
-      }
-      const payload = { name: name };
-      const notes = $('new-notes').value.trim();
-      if (notes) payload.notes = notes;
-      setNote(note, '新建中…', false);
-      let created;
-      try {
-        created = await postJSON('/api/projects', payload);
-      } catch (err) {
-        setNote(note, '新建失败：' + err.message, true);
-        return;
-      }
-      form.reset();
-      showForm(false);
-      await load();
-      setStatus(status, '已新建项目「' + created.name + '」（#' + created.id + '）。', false);
     });
   }
 

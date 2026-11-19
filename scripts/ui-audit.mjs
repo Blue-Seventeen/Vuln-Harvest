@@ -922,12 +922,12 @@ async function main(argv) {
         const cells = rows.length ? [...rows[0].children] : [];
         const btn = (id) => {
           const b = document.getElementById(id);
-          return b ? { disabled: b.disabled, aria: b.getAttribute('aria-disabled') } : null;
+          return b ? { disabled: b.disabled, aria: b.getAttribute('aria-disabled'), popup: b.getAttribute('aria-haspopup') } : null;
         };
         return {
           count: t('#project-count'),
           search: !!document.querySelector('#project-search'),
-          formInputs: [...document.querySelectorAll('#project-form input')].map((n) => ({ id: n.id, type: n.type })),
+          inlineForm: !!document.querySelector('#project-form') || !!document.querySelector('#new-project'),
           buttons: { new: btn('act-new'), temp: btn('act-temp'), folder: btn('act-folder'), imported: btn('act-import') },
           headers: [...document.querySelectorAll('.proj-grid thead th')].map((th) => th.textContent.replace(/[▲▼\\s]/g, '')),
           rows: rows.length,
@@ -957,6 +957,8 @@ async function main(argv) {
       })()`);
       /* 项目页照 Yakit 的四个色块操作行 + 六列表格：
          - 只有「新建项目」可用；临时项目/新建文件夹/导入必须是 disabled + aria-disabled；
+         - 「新建项目」带 aria-haspopup="dialog"，页面上**没有**内联表单（新建走模态框，
+           模态的交互/请求/409/201 另有 projects-create-modal 一项）；
          - 表头必须是 项目 / 项目背景 / 存储路径 / 占用大小 / 最近活动 / 操作，
            批次/请求/发现三列是用户明确换掉的，出现即红；
          - 存储路径的**可见文本可以是单行省略（含 …）**，但 title 必须等于 API 的 db_path 全串，
@@ -970,10 +972,8 @@ async function main(argv) {
       add('projects', !!(projects
         && /^共 \d+ 个$/.test(projects.count)
         && projects.search
-        && projects.formInputs && projects.formInputs.length === 2
-        && projects.formInputs[0].id === 'new-name' && projects.formInputs[1].id === 'new-notes'
-        && !projects.formInputs.some((n) => n.type === 'date' || n.id === 'new-until')
-        && projects.buttons.new && !projects.buttons.new.disabled
+        && projects.inlineForm === false
+        && projects.buttons.new && !projects.buttons.new.disabled && projects.buttons.new.popup === 'dialog'
         && ['temp', 'folder', 'imported'].every((k) => projects.buttons[k] && projects.buttons[k].disabled && projects.buttons[k].aria === 'true')
         && projects.headers.length === 6
         && ['项目', '项目背景', '存储路径', '占用大小', '最近活动', '操作'].every((h, i) => projects.headers[i] === h)
@@ -1130,11 +1130,11 @@ async function main(argv) {
         && reveal.err501 && !reveal.err501.hidden && /当前系统不支持打开文件管理器/.test(reveal.err501.text)),
       reveal);
 
-      /* 三个"未实现"块必须真的什么都不做：点它们之前与之后，URL、新建表单的开合、
+      /* 三个"未实现"块必须真的什么都不做：点它们之前与之后，URL、新建模态框的存在、
          项目行数都必须一样。 */
       const beforeClick = await cdp.evaluate(`(() => ({
         url: location.pathname + location.search,
-        formOpen: !document.querySelector('#new-project').hidden,
+        createOpen: !!document.querySelector('#create-modal'),
         rows: document.querySelectorAll('#project-rows > tr:not(.row-panel)').length
       }))()`);
       await cdp.evaluate(`document.querySelector('#act-temp').click()`);
@@ -1143,12 +1143,12 @@ async function main(argv) {
       await settle();
       const afterClick = await cdp.evaluate(`(() => ({
         url: location.pathname + location.search,
-        formOpen: !document.querySelector('#new-project').hidden,
+        createOpen: !!document.querySelector('#create-modal'),
         rows: document.querySelectorAll('#project-rows > tr:not(.row-panel)').length
       }))()`);
       add('projects-actions', !!(beforeClick && afterClick
         && beforeClick.url === afterClick.url
-        && beforeClick.formOpen === afterClick.formOpen && beforeClick.formOpen === false
+        && beforeClick.createOpen === afterClick.createOpen && beforeClick.createOpen === false
         && beforeClick.rows === afterClick.rows),
       { beforeClick, afterClick });
 
@@ -1491,25 +1491,220 @@ async function main(argv) {
         && delFail.after.confirmDisabled === false && delFail.after.inputDisabled === false),
       delFail);
 
-      /* 内联新建表单：默认收起；点「新建项目」后在操作行与表格之间展开。 */
+      /* 新建：点「新建项目」必须弹**居中模态框**（不是内联表单）。空名称主按钮禁用，
+         填名称后可用；Esc/遮罩关闭且焦点回到触发按钮；POST 只发 name/notes；
+         409 留在框内显示原文，201 关闭模态、新行出现（用返回的那一行更新本地列表）。 */
+      const beforeCreateRows = await cdp.evaluate(`document.querySelectorAll('#project-rows > tr:not(.row-panel)').length`);
       await cdp.evaluate(`document.querySelector('#act-new').click()`);
-      await settle();
-      const formOpen = await cdp.evaluate(`(() => {
-        const panel = document.querySelector('#new-project');
-        const table = document.querySelector('.proj-grid');
-        const toggle = document.querySelector('#act-new');
+      await sleep(120);
+      const createModal = await cdp.evaluate(`(() => {
+        const scrim = document.querySelector('#create-scrim');
+        const dlg = document.querySelector('#create-modal');
+        const name = document.querySelector('#new-name');
+        const notes = document.querySelector('#new-notes');
+        const doBtn = document.querySelector('#create-do');
+        const cancel = document.querySelector('#create-cancel');
+        const hint = dlg ? dlg.querySelector('.msg-note') : null;
+        if (!scrim || !dlg || !name || !notes || !doBtn || !cancel) return { open: false };
+        const r = dlg.getBoundingClientRect();
+        const cr = cancel.getBoundingClientRect();
+        const dr = doBtn.getBoundingClientRect();
         return {
-          open: !!panel && !panel.hidden,
-          expanded: toggle ? toggle.getAttribute('aria-expanded') : null,
-          above: !!(panel && table && panel.getBoundingClientRect().bottom <= table.getBoundingClientRect().top + 1),
-          name: !!document.querySelector('#new-name')
+          open: true, scrim: !!scrim, dialog: !!dlg,
+          role: dlg.getAttribute('role'), ariaModal: dlg.getAttribute('aria-modal'),
+          title: document.querySelector('#create-title') ? document.querySelector('#create-title').textContent : '',
+          inputs: [...dlg.querySelectorAll('input')].map((n) => ({ id: n.id, type: n.type, max: n.maxLength })),
+          nameValue: name.value, notesValue: notes.value,
+          focusName: document.activeElement === name,
+          confirmText: doBtn.textContent, confirmDisabled: doBtn.disabled,
+          cancelText: cancel.textContent,
+          buttonsEqual: Math.abs(cr.width - dr.width) <= 1,
+          hint: hint ? hint.textContent : '',
+          bodyLocked: document.body.classList.contains('modal-open'),
+          bodyOverflow: getComputedStyle(document.body).overflow,
+          centerX: (r.left + r.right) / 2, centerY: (r.top + r.bottom) / 2, vw: innerWidth, vh: innerHeight
         };
       })()`);
+      const createTyped = await cdp.evaluate(`(() => {
+        const n = document.querySelector('#new-name');
+        n.value = '审计新建项目';
+        n.dispatchEvent(new Event('input', { bubbles: true }));
+        const notes = document.querySelector('#new-notes');
+        notes.value = '审计模态创建';
+        notes.dispatchEvent(new Event('input', { bubbles: true }));
+        return { enabled: !document.querySelector('#create-do').disabled };
+      })()`);
+      await cdp.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+      await sleep(120);
+      const createEsc = await cdp.evaluate(`(() => ({
+        open: !!document.querySelector('#create-modal'),
+        focusId: document.activeElement ? document.activeElement.id : '',
+        focusText: document.activeElement ? document.activeElement.textContent.replace(/\\s+/g, ' ').trim() : '',
+        bodyLocked: document.body.classList.contains('modal-open')
+      }))()`);
       await cdp.evaluate(`document.querySelector('#act-new').click()`);
-      await settle();
-      const formClosed = await cdp.evaluate(`document.querySelector('#new-project').hidden`);
-      add('projects-inline-form', !!(formOpen && formOpen.open && formOpen.expanded === 'true'
-        && formOpen.above && formOpen.name && formClosed), { formOpen, formClosed });
+      await sleep(120);
+      await cdp.evaluate(`document.querySelector('#create-scrim').dispatchEvent(new MouseEvent('click', { bubbles: true }))`);
+      await sleep(120);
+      const createScrim = await cdp.evaluate(`(() => ({
+        open: !!document.querySelector('#create-modal'),
+        focusId: document.activeElement ? document.activeElement.id : ''
+      }))()`);
+
+      let createFail = {};
+      try {
+        await cdp.evaluate(`document.querySelector('#act-new').click()`);
+        await sleep(120);
+        await cdp.evaluate(`(() => {
+          const n = document.querySelector('#new-name');
+          n.value = '审计重复项目';
+          n.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*api/projects', requestStage: 'Request' }] });
+        cdp.events.length = 0;
+        await cdp.evaluate(`document.querySelector('#create-do').click()`);
+        const paused = await waitFor(() => cdp.events.find((e) => e.method === 'Fetch.requestPaused'
+          && e.params && e.params.request.method === 'POST'
+          && /\/api\/projects$/.test(new URL(e.params.request.url).pathname)), { timeoutMs: 4000, label: 'create POST 409' });
+        const headers = paused.params.request.headers || {};
+        const ctKey = Object.keys(headers).find((k) => k.toLowerCase() === 'content-type');
+        createFail.request = {
+          method: paused.params.request.method,
+          path: new URL(paused.params.request.url).pathname,
+          contentType: ctKey ? headers[ctKey] : '',
+          body: paused.params.request.postData || ''
+        };
+        createFail.busy = await cdp.evaluate(`(() => ({
+          open: !!document.querySelector('#create-modal'),
+          confirmText: document.querySelector('#create-do') ? document.querySelector('#create-do').textContent : '',
+          confirmDisabled: document.querySelector('#create-do') ? document.querySelector('#create-do').disabled : null,
+          nameDisabled: document.querySelector('#new-name') ? document.querySelector('#new-name').disabled : null,
+          notesDisabled: document.querySelector('#new-notes') ? document.querySelector('#new-notes').disabled : null,
+          cancelDisabled: document.querySelector('#create-cancel') ? document.querySelector('#create-cancel').disabled : null
+        }))()`);
+        await cdp.send('Fetch.fulfillRequest', {
+          requestId: paused.params.requestId,
+          responseCode: 409,
+          responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+          body: Buffer.from(JSON.stringify({ error: 'project name taken' })).toString('base64')
+        });
+        await sleep(500);
+        createFail.after = await cdp.evaluate(`(() => ({
+          open: !!document.querySelector('#create-modal'),
+          note: document.querySelector('#create-note') ? document.querySelector('#create-note').textContent : '',
+          noteHidden: document.querySelector('#create-note') ? document.querySelector('#create-note').hidden : null,
+          confirmDisabled: document.querySelector('#create-do') ? document.querySelector('#create-do').disabled : null,
+          nameDisabled: document.querySelector('#new-name') ? document.querySelector('#new-name').disabled : null,
+          cancelDisabled: document.querySelector('#create-cancel') ? document.querySelector('#create-cancel').disabled : null
+        }))()`);
+      } catch (e) {
+        createFail.error = e.message;
+      } finally {
+        try { await cdp.send('Fetch.disable'); } catch { /* ignore */ }
+        await cdp.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+        await sleep(120);
+      }
+
+      let createOk = {};
+      try {
+        await cdp.evaluate(`document.querySelector('#act-new').click()`);
+        await sleep(120);
+        await cdp.evaluate(`(() => {
+          const n = document.querySelector('#new-name');
+          n.value = '审计新建项目';
+          n.dispatchEvent(new Event('input', { bubbles: true }));
+          const m = document.querySelector('#new-notes');
+          m.value = '审计模态创建';
+          m.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*api/projects', requestStage: 'Request' }] });
+        cdp.events.length = 0;
+        await cdp.evaluate(`document.querySelector('#create-do').click()`);
+        const paused = await waitFor(() => cdp.events.find((e) => e.method === 'Fetch.requestPaused'
+          && e.params && e.params.request.method === 'POST'
+          && /\/api\/projects$/.test(new URL(e.params.request.url).pathname)), { timeoutMs: 4000, label: 'create POST 201' });
+        const headers = paused.params.request.headers || {};
+        const ctKey = Object.keys(headers).find((k) => k.toLowerCase() === 'content-type');
+        createOk.request = {
+          method: paused.params.request.method,
+          path: new URL(paused.params.request.url).pathname,
+          contentType: ctKey ? headers[ctKey] : '',
+          body: paused.params.request.postData || ''
+        };
+        const fakeCreated = {
+          id: 999999, name: '审计新建项目', status: 'active', notes: '审计模态创建',
+          created_at: '2026-11-19T06:00:00Z', created_at_text: '2026-11-19 14:00',
+          run_count: 0, request_count: 0, finding_count: 0,
+          db_path: 'G:\\audit\\projects\\999999.db', size_bytes: 1234,
+          last_activity: null, last_activity_text: '—'
+        };
+        await cdp.send('Fetch.fulfillRequest', {
+          requestId: paused.params.requestId,
+          responseCode: 201,
+          responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+          body: Buffer.from(JSON.stringify(fakeCreated)).toString('base64')
+        });
+        await sleep(600);
+        createOk.after = await cdp.evaluate(`(() => {
+          const rows = [...document.querySelectorAll('#project-rows > tr:not(.row-panel)')];
+          const names = rows.map((tr) => { const n = tr.querySelector('.pn'); return n ? n.textContent.trim() : ''; });
+          return {
+            modalOpen: !!document.querySelector('#create-modal'),
+            bodyLocked: document.body.classList.contains('modal-open'),
+            rows: rows.length, names,
+            focusId: document.activeElement ? document.activeElement.id : '',
+            status: document.querySelector('#list-status') ? document.querySelector('#list-status').textContent : ''
+          };
+        })()`);
+      } catch (e) {
+        createOk.error = e.message;
+      } finally {
+        try { await cdp.send('Fetch.disable'); } catch { /* ignore */ }
+        await cdp.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+        await sleep(120);
+      }
+
+      const parseJsonBody = (req) => {
+        try { return JSON.parse(req.body || '{}'); } catch { return null; }
+      };
+      const failBody = createFail.request ? parseJsonBody(createFail.request) : null;
+      const okBody = createOk.request ? parseJsonBody(createOk.request) : null;
+      add('projects-create-modal', !!(createModal.open && createModal.scrim && createModal.dialog
+        && createModal.role === 'dialog' && createModal.ariaModal === 'true'
+        && createModal.title === '新建项目'
+        && createModal.inputs.length === 2
+        && createModal.inputs[0].id === 'new-name' && createModal.inputs[0].type === 'text' && createModal.inputs[0].max === 80
+        && createModal.inputs[1].id === 'new-notes' && createModal.inputs[1].type === 'text' && createModal.inputs[1].max === 200
+        && !createModal.inputs.some((n) => n.type === 'date')
+        && createModal.nameValue === '' && createModal.notesValue === ''
+        && createModal.focusName && createModal.bodyLocked && createModal.bodyOverflow === 'hidden'
+        && createModal.confirmText === '创建' && createModal.confirmDisabled === true
+        && createModal.cancelText === '取消' && createModal.buttonsEqual
+        && /名称必填/.test(createModal.hint)
+        && Math.abs(createModal.centerX - createModal.vw / 2) <= 24
+        && Math.abs(createModal.centerY - createModal.vh / 2) <= 24
+        && createTyped.enabled === true
+        && !createEsc.open && createEsc.focusId === 'act-new' && !createEsc.bodyLocked
+        && !createScrim.open && createScrim.focusId === 'act-new'
+        && createFail.request && createFail.request.method === 'POST' && createFail.request.path === '/api/projects'
+        && /application\/json/i.test(createFail.request.contentType)
+        && failBody && failBody.name === '审计重复项目' && !('notes' in failBody) && !failBody.authorized_until
+        && createFail.busy && createFail.busy.open && createFail.busy.confirmText === '创建中…'
+        && createFail.busy.confirmDisabled === true && createFail.busy.nameDisabled === true
+        && createFail.busy.notesDisabled === true && createFail.busy.cancelDisabled === true
+        && createFail.after && createFail.after.open && createFail.after.noteHidden === false
+        && createFail.after.note === '项目名已被占用'
+        && createFail.after.confirmDisabled === false && createFail.after.nameDisabled === false
+        && createFail.after.cancelDisabled === false
+        && createOk.request && createOk.request.method === 'POST' && createOk.request.path === '/api/projects'
+        && /application\/json/i.test(createOk.request.contentType)
+        && okBody && okBody.name === '审计新建项目' && okBody.notes === '审计模态创建' && !okBody.authorized_until
+        && createOk.after && createOk.after.modalOpen === false && createOk.after.bodyLocked === false
+        && createOk.after.rows === beforeCreateRows + 1
+        && createOk.after.names.indexOf('审计新建项目') >= 0
+        && createOk.after.focusId === 'act-new'
+        && /已新建项目「审计新建项目」/.test(createOk.after.status)),
+      { createModal, createTyped, createEsc, createScrim, createFail, createOk, beforeCreateRows });
 
       await visit('/no-such-page');
       const nf = {

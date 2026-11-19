@@ -434,30 +434,34 @@ func TestProjectPageRoutes(t *testing.T) {
 }
 
 // TestProjectsPageIsARealPage 钉住项目管理页的 DOM 形状：Yakit 式抬头（标题 + 总数 + 搜索）、
-// 四个操作块（三个明确未实现且 disabled）、表格上方的新建按钮与内联表单、一行一项目的
-// 表格容器，以及一句诚实的空态引导。
+// 四个操作块（三个明确未实现且 disabled）、一行一项目的表格容器，以及一句诚实的空态引导。
 //
+// 新建项目走**居中模态框**（按钮带 aria-haspopup="dialog"，模态壳由 app.js 的 createModal
+// 生成）：页面上不许再出现内联表单——那条路径与编辑/删除是两套交互，已经整体删掉。
 // 它是**全局页**：所以它的静态 HTML 里没有项目内那六页的入口（左栏由 app.js 按层画，
 // 见 TestRailIsTwoLayered 与 ui-audit 的 nav-layer 检查）。
 func TestProjectsPageIsARealPage(t *testing.T) {
 	body := getPath(t, mustServer(t), "/projects").Body.String()
 	for _, want := range []string{
-		`id="project-count"`,  // 抬头里的「共 N 个」
-		`id="project-search"`, // 抬头右侧的客户端搜索
-		`id="act-new"`,        // 四个操作块里唯一可用的
-		`id="act-temp"`,       // 下面三个是 disabled + aria-disabled 的"未实现"
+		`id="project-count"`,     // 抬头里的「共 N 个」
+		`id="project-search"`,    // 抬头右侧的客户端搜索
+		`id="act-new"`,           // 四个操作块里唯一可用的
+		`aria-haspopup="dialog"`, // 新建项目打开的是模态框，不是内联表单
+		`id="act-temp"`,          // 下面三个是 disabled + aria-disabled 的"未实现"
 		`id="act-folder"`,
 		`id="act-import"`,
 		`disabled aria-disabled="true"`,
 		`id="project-rows"`, // 一行一项目的表格容器
-		`id="project-form"`,
-		`id="new-name"`,  // 名称（必填）
-		`id="new-notes"`, // 备注
-		`type="submit"`,
 		`id="list-status"`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("projects.html is missing %q", want)
+		}
+	}
+	// 内联新建表单已经被模态框取代：它的 DOM（panel / form / 两个输入 / 提交按钮）不许回来。
+	for _, banned := range []string{`id="new-project"`, `id="project-form"`, `id="new-name"`, `id="new-notes"`, `id="project-create"`} {
+		if strings.Contains(body, banned) {
+			t.Errorf("projects.html still contains %q: creating a project is a modal, not an inline form", banned)
 		}
 	}
 	// 用户明确要求删掉的「汇总」区块（四块 tile）不许偷偷回来：它在别的页面没有用途。

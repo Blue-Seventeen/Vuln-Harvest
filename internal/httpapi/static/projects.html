@@ -24,7 +24,7 @@
 </section>
 
 <section class="proj-actions" aria-label="项目操作">
-  <button class="act is-live" id="act-new" type="button" data-icon="new" aria-expanded="false" aria-controls="new-project">
+  <button class="act is-live" id="act-new" type="button" data-icon="new" aria-haspopup="dialog">
     <span class="act-ic"></span>
     <span class="act-body"><span class="act-t">新建项目</span><span class="act-s">创建独立库文件</span></span>
   </button>
@@ -42,16 +42,7 @@
   </button>
 </section>
 
-<section class="proj-new" id="new-project" hidden>
-  <form class="proj-form" id="project-form">
-    <label for="new-name">名称</label>
-    <input class="input" id="new-name" name="name" type="text" maxlength="80" autocomplete="off" placeholder="例：客户 A · 生产环境">
-    <label for="new-notes">备注</label>
-    <input class="input" id="new-notes" name="notes" type="text" maxlength="200" autocomplete="off" placeholder="例：复测范围见附件 2">
-    <button class="btn btn-primary" id="project-create" type="submit">新建项目</button>
-  </form>
-  <p class="msg-note" id="create-note">名称必填；备注可选。</p>
-</section>
+
 
 <section class="page-fill">
   <div class="tablewrap fill">
