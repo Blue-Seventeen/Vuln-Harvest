@@ -379,10 +379,11 @@ func TestProjectPageLinksCarryTheProjectPrefix(t *testing.T) {
 // projects.html 从这份名单里**移出**了：它现在是真功能（卡片 + 新建表单 + 进入），不是一张
 // 说明"将来放什么"的占位页。它的内容要求（空态、卡片字段、新建表单）由
 // project_layer_test.go 里的用例钉。
+// kb.html 也从这份名单里**移出**了：知识中心现在是真功能（六类书架 + 列表 + 筛选 + 详情），
+// 它的内容要求由 kb_page_test.go 里的用例钉。
 var honestPages = map[string]string{
 	"plugins.html":  "外部适配器未实现",
 	"models.html":   "内置推理未实现",
-	"kb.html":       "知识库在 M2",
 	"overview.html": "多批次趋势与主动探测面未实现",
 	"scope.html":    "写入接口与范围模型未实现",
 }

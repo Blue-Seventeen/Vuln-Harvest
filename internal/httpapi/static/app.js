@@ -3187,65 +3187,350 @@ async function bootModels() {
   }
 }
 
-// ---------------------------------------------------------------- 页面：知识中心（诚实空态 + 真数据）
-// 三栏：为什么空（spec §8）/ 我们实际有什么（schema 里真实存在、可被 query.* 检索的证据表）/
-// 库里有什么（全部真实表 + spec §8 四张未建表 + schema 版本）。
+// ---------------------------------------------------------------- 页面：知识中心
+// 数据来自三条只读端点：/api/kb/summary（六类计数、根目录、坏文件）、/api/kb/entries
+// （筛选后的列表）、/api/kb/entry（单条详情）。知识以文件为准——服务端每次请求都重新扫目录，
+// 所以这里不做"上次的索引"这种缓存：页面显示的就是磁盘上现在有什么。
+//
+// 两件不同的事分开显示：**没有知识**（说明怎么放第一条）与**有文件但读不动**（列出路径与原因）。
+// 把后者做成"加载失败"会让一条写坏的知识看起来像整个功能坏了。
 async function bootKb() {
-  const meta = await loadMeta();
-  const tables = metaTables(meta);
-  const tools = metaToolNames(meta) || [];
+  const status = $('kb-statusline');
+  const rows = $('kb-rows');
+  const search = $('kb-search');
+  const statusSel = $('kb-status');
+  const tabs = $('kb-tabs');
+  const problems = $('kb-problems');
+  const drawer = $('kb-drawer');
+  const scrim = $('kb-drawer-scrim');
+  const closeBtn = $('kb-drawer-close');
+  const detailBody = $('kb-detail-body');
+  const detailHead = $('kb-detail-head');
+  const detailId = $('kb-detail-id');
+  const detailFoot = $('kb-detail-foot');
 
-  const ev = $('kb-evidence');
-  if (ev) {
-    clear(ev);
-    if (!tables) {
-      setText('kb-evidence-count', '—');
-      ev.appendChild(el('div', 'notice is-error', '库表清单读不到：'
-        + (meta && meta.error ? meta.error : '响应形状不对')));
-    } else {
-      let found = 0;
-      for (const name of ['request', 'finding', 'project', 'run', 'finding_event']) {
-        const n = metaCount(meta, name);
-        if (n !== null) {
-          found++;
-          appendMetaRow(ev, name, n, true);
+  let kind = '';
+  let query = '';
+  let statusMode = '';
+  let items = [];
+  let summary = null;
+  let selected = '';
+
+  const STATUS_TEXT = { active: '在用', draft: '草稿', deprecated: '已过时' };
+  const RISK_TEXT = { safe: '安全', caution: '小心', destructive: '破坏性' };
+
+  const narrow = () => (typeof window !== 'undefined' && window.matchMedia
+    ? window.matchMedia('(max-width: 1180px)').matches
+    : false);
+
+  function openDrawer() {
+    if (!narrow() || !drawer) return;
+    drawer.classList.add('open');
+    if (scrim) scrim.classList.add('on');
+  }
+
+  function closeDrawer() {
+    if (!drawer) return;
+    drawer.classList.remove('open');
+    if (scrim) scrim.classList.remove('on');
+  }
+
+  if (closeBtn) closeBtn.addEventListener('click', () => {
+    closeDrawer();
+    const tr = rows.querySelector('tr.is-selected');
+    if (tr) tr.focus();
+  });
+  if (scrim) scrim.addEventListener('click', closeDrawer);
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && drawer && drawer.classList.contains('open')) {
+      ev.preventDefault();
+      closeDrawer();
+      const tr = rows.querySelector('tr.is-selected');
+      if (tr) tr.focus();
+    }
+  });
+
+  // 筛选条件拼成查询串。三个状态模式各自要说清"排不排除"：
+  //   ''（默认）      → 不含草稿、不含已过时
+  //   all            → 全含
+  //   draft / deprecated → 含草稿与已过时，再用 status 收窄到那一种
+  // 这不是"复用"能省掉的：服务端两个开关（include_draft / include_old）本来就独立。
+  function listQuery() {
+    const p = new URLSearchParams();
+    if (kind) p.set('kind', kind);
+    if (query) p.set('query', query);
+    if (statusMode === 'all') {
+      p.set('include_draft', '1');
+      p.set('include_old', '1');
+    } else if (statusMode === 'draft' || statusMode === 'deprecated') {
+      p.set('include_draft', '1');
+      p.set('include_old', '1');
+      p.set('status', statusMode);
+    }
+    return p.toString();
+  }
+
+  function renderTabs() {
+    if (!tabs) return;
+    for (const btn of tabs.querySelectorAll('[data-kind]')) {
+      const on = (btn.dataset.kind || '') === kind;
+      btn.classList.toggle('on', on);
+      btn.setAttribute('aria-selected', on ? 'true' : 'false');
+      btn.tabIndex = on ? 0 : -1;
+    }
+    const counts = (summary && summary.counts) || {};
+    let all = 0;
+    for (const k of ['dictionary', 'fingerprint', 'vulnerability', 'skill', 'playbook', 'tool']) {
+      all += Number(counts[k] || 0);
+      setText('kb-n-' + k, String(counts[k] || 0));
+    }
+    setText('kb-n-all', String(all));
+    setText('kb-count', all ? '共 ' + all + ' 条' : '共 0 条');
+  }
+
+  // renderProblems 只在有坏文件时出现：路径 + 原因，一个文件一行。不折叠、不汇总成一句
+  // "有 N 个文件读不动"——作者需要知道是哪一个。
+  function renderProblems() {
+    if (!problems) return;
+    clear(problems);
+    const errs = (summary && Array.isArray(summary.errors)) ? summary.errors : [];
+    if (!errs.length) return;
+    const box = el('div', 'notice is-error kb-problem');
+    box.appendChild(el('div', '', '有 ' + errs.length + ' 个条目文件读不动（不会显示在列表里）：'));
+    const ul = el('ul', 'kb-problem-list');
+    for (const e of errs.slice(0, 8)) {
+      const li = el('li', '', String(e.path || '?') + ' —— ' + String(e.error || '没有给出原因'));
+      ul.appendChild(li);
+    }
+    if (errs.length > 8) ul.appendChild(el('li', '', '另有 ' + (errs.length - 8) + ' 个未显示'));
+    box.appendChild(ul);
+    problems.appendChild(box);
+  }
+
+  function renderRows() {
+    if (!rows) return;
+    clear(rows);
+    const errs = (summary && Array.isArray(summary.errors)) ? summary.errors : [];
+    const total = (summary && typeof summary.total === 'number') ? summary.total : null;
+
+    if (summary && !summary.exists) {
+      emptyRow(rows, 6, '还没有知识库目录',
+        '知识以文件为准：在 ' + (summary.root || '数据目录/kb') + '/entries/<类别>/<编号>.md 放一个条目，刷新就能看到。');
+    } else if (total === 0 && !errs.length) {
+      emptyRow(rows, 6, '知识库里还没有条目',
+        '目录已经有了，但里面没有合法的 .md 条目。第一条放进去后它会出现在这里。');
+    } else if (total === 0 && errs.length) {
+      emptyRow(rows, 6, '没有可显示的条目（有文件读不动）', '见上方提示：那些文件需要先修好。');
+    } else if (!items.length) {
+      emptyRow(rows, 6, '当前筛选没有匹配的知识', '放宽类别 / 关键词，或把状态切到「全部状态」。');
+    }
+
+    for (const it of items) {
+      const tr = el('tr', 'is-clickable' + (it.id === selected ? ' is-selected' : ''));
+      tr.setAttribute('data-id', it.id);
+      tr.tabIndex = 0;
+      tr.setAttribute('role', 'button');
+      tr.setAttribute('aria-label', it.title + ' · ' + it.kind_label);
+
+      const nameCell = el('td', 'kb-name-cell');
+      nameCell.appendChild(el('div', 'kb-title', it.pinned ? '★ ' + it.title : it.title));
+      if (it.summary) nameCell.appendChild(el('div', 'kb-summary', it.summary));
+      tr.appendChild(nameCell);
+
+      tr.appendChild(el('td', '', it.kind_label));
+      tr.appendChild(el('td', '', STATUS_TEXT[it.status] || it.status));
+      tr.appendChild(el('td', 'mono-cell', it.risk ? (RISK_TEXT[it.risk] || it.risk) : '—'));
+      tr.appendChild(el('td', 'mono-cell nowrap', it.updated_at));
+      const idCell = el('td', 'mono-cell');
+      idCell.appendChild(el('span', 'ellipsis', it.id));
+      idCell.title = it.id;
+      tr.appendChild(idCell);
+
+      const pick = () => selectEntry(it.id, tr);
+      tr.addEventListener('click', pick);
+      tr.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          pick();
         }
-      }
-      const queryTools = tools.filter((t) => t === 'query.assets' || t === 'query.findings');
-      if (queryTools.length) {
-        ev.appendChild(el('div', 'sub-h', '可用的查询工具'));
-        for (const name of queryTools) {
-          const row = el('div', 'tool');
-          row.appendChild(el('span', 'led ok'));
-          row.appendChild(el('span', 'nm', name));
-          row.appendChild(el('span', 'st ok', '已注册'));
-          ev.appendChild(row);
-        }
-      }
-      setText('kb-evidence-count', found + ' 张表 · ' + queryTools.length + ' 个查询工具');
+      });
+      rows.appendChild(tr);
     }
   }
 
-  const box = $('kb-tables');
-  if (!box) return;
-  clear(box);
-  if (!tables) {
-    setText('kb-schema', '—');
-    box.appendChild(el('div', 'notice is-error', '库表清单读不到：'
-      + (meta && meta.error ? meta.error : '响应形状不对')));
-    return;
+  function selectEntry(id, tr) {
+    selected = id;
+    for (const row of rows.querySelectorAll('tr[data-id]')) {
+      row.classList.toggle('is-selected', row.getAttribute('data-id') === id);
+    }
+    openDrawer();
+    loadDetail(id).catch(() => {});
   }
-  for (const name of Object.keys(tables).sort()) {
-    if (name.indexOf('kb_') === 0) continue;
-    appendMetaRow(box, name, tables[name], true);
+
+  // loadDetail 渲染右栏：名称/类别/状态 → 摘要与适用场景 → 头里的全部字段 → 正文。
+  // 正文用 <pre> 原样显示：它是 Markdown 源文本，本 build 不渲染成 HTML（渲染等于给自己
+  // 的页面加一条注入面，而知识正文是导入来的、不受信）。
+  async function loadDetail(id) {
+    if (detailId) detailId.textContent = id;
+    if (detailBody) {
+      clear(detailBody);
+      detailBody.appendChild(el('div', 'detail-empty', '加载中…'));
+    }
+    let data;
+    try {
+      data = await getJSON('/api/kb/entry?id=' + encodeURIComponent(id));
+    } catch (err) {
+      if (detailBody) {
+        clear(detailBody);
+        detailBody.appendChild(el('div', 'notice is-error', '这条知识读不动：' + err.message));
+      }
+      if (detailHead) clear(detailHead);
+      return;
+    }
+
+    if (detailHead) {
+      clear(detailHead);
+      detailHead.appendChild(el('div', 'detail-title', data.title));
+      const bits = [data.kind_label || data.kind];
+      if (data.status) bits.push(STATUS_TEXT[data.status] || data.status);
+      if (data.risk) bits.push(RISK_TEXT[data.risk] || data.risk);
+      if (data.updated_at) bits.push('更新于 ' + data.updated_at);
+      detailHead.appendChild(el('div', 'detail-sub', bits.join(' · ')));
+    }
+
+    clear(detailBody);
+    if (data.summary) detailBody.appendChild(el('p', 'kb-detail-summary', data.summary));
+
+    const rowsKV = [];
+    for (const f of (data.header_kv || [])) {
+      if (f.key === 'title' || f.key === 'summary') continue;
+      if (f.key === 'id' || f.key === 'kind' || f.key === 'status') continue;
+      if (f.value === '') continue;
+      rowsKV.push([f.label || f.key, f.value]);
+    }
+    if (rowsKV.length) {
+      detailBody.appendChild(el('div', 'sub-h', '字段'));
+      detailBody.appendChild(kvGrid(rowsKV));
+    }
+
+    if (data.body && data.body.trim()) {
+      const pre = el('pre', 'msg kb-body');
+      pre.textContent = data.body;
+      detailBody.appendChild(el('div', 'sub-h', '正文'));
+      detailBody.appendChild(pre);
+    } else {
+      detailBody.appendChild(el('div', 'sub-h', '正文'));
+      detailBody.appendChild(el('div', 'msg-note', '这条知识没有正文。'));
+    }
+
+    if (detailFoot) {
+      detailFoot.textContent = '文件：' + data.path + ' · ' + data.size + ' 字节 · sha256 ' + String(data.sha256).slice(0, 12) + '…';
+    }
   }
-  box.appendChild(el('div', 'sub-h', '四张缺失的表'));
-  for (const name of ['kb_fingerprint', 'kb_rule', 'kb_template', 'kb_wordlist']) {
-    appendMetaRow(box, name, metaCount(meta, name), metaCount(meta, name) !== null);
+
+  async function load() {
+    setStatus(status, '加载中…', false);
+    let sum;
+    try {
+      sum = await getJSON('/api/kb/summary');
+    } catch (err) {
+      setStatus(status, '知识库摘要读取失败：' + err.message, true);
+      if (rows) {
+        clear(rows);
+        emptyRow(rows, 6, '知识库读不到', err.message);
+      }
+      return;
+    }
+    summary = sum;
+
+    const rootNode = $('kb-root');
+    if (rootNode) rootNode.textContent = sum.root ? '知识目录：' + sum.root : '知识目录：未配置';
+
+    let list;
+    try {
+      list = await getJSON('/api/kb/entries?' + listQuery());
+    } catch (err) {
+      setStatus(status, '知识列表读取失败：' + err.message, true);
+      if (rows) {
+        clear(rows);
+        emptyRow(rows, 6, '知识列表读不到', err.message);
+      }
+      return;
+    }
+    items = Array.isArray(list.items) ? list.items : [];
+
+    renderTabs();
+    renderProblems();
+    renderRows();
+
+    const parts = [];
+    parts.push('显示 ' + items.length + ' / 共 ' + sum.total + ' 条');
+    if (sum.scanned_at) parts.push('扫描于 ' + sum.scanned_at);
+    if (sum.truncated) parts.push('已达到扫描上限 ' + sum.max + ' 条，列表被截断');
+    if (Array.isArray(sum.errors) && sum.errors.length) parts.push(sum.errors.length + ' 个文件读不动');
+    setStatus(status, parts.join(' · '), Boolean(sum.truncated) || (Array.isArray(sum.errors) && sum.errors.length > 0));
+
+    // 保持选中：刷新后如果那条还在，把详情重新读一遍；不在了就清掉右栏，而不是显示一条
+    // 已经不存在的知识。
+    if (selected) {
+      if (items.some((it) => it.id === selected)) {
+        await loadDetail(selected).catch(() => {});
+      } else {
+        selected = '';
+        if (detailId) detailId.textContent = '未选择';
+        if (detailHead) clear(detailHead);
+        if (detailBody) {
+          clear(detailBody);
+          const empty = el('div', 'detail-empty');
+          const inner = el('div');
+          inner.appendChild(el('div', 'big', '◫'));
+          inner.appendChild(el('span', '', '选一条知识查看字段与正文。'));
+          empty.appendChild(inner);
+          detailBody.appendChild(empty);
+        }
+        if (detailFoot) detailFoot.textContent = '知识以文件为准；这里显示的是文件里写了什么。';
+      }
+    }
   }
-  const schema = meta.schema_version ? 'v' + meta.schema_version : '—';
-  setText('kb-schema', schema);
-  fillRuntime($('kb-side-meta'), meta);
+
+  if (tabs) {
+    tabs.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-kind]');
+      if (!btn) return;
+      kind = btn.dataset.kind || '';
+      load();
+    });
+    tabs.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'ArrowRight' && ev.key !== 'ArrowLeft') return;
+      const all = [...tabs.querySelectorAll('[data-kind]')];
+      const idx = all.findIndex((b) => (b.dataset.kind || '') === kind);
+      const next = all[(idx + (ev.key === 'ArrowRight' ? 1 : all.length - 1)) % all.length];
+      if (next) {
+        next.focus();
+        kind = next.dataset.kind || '';
+        load();
+      }
+    });
+  }
+
+  let searchTimer = null;
+  if (search) {
+    search.addEventListener('input', () => {
+      query = search.value.trim();
+      if (searchTimer) clearTimeout(searchTimer);
+      searchTimer = setTimeout(load, 180);
+    });
+  }
+  if (statusSel) {
+    statusSel.addEventListener('change', () => {
+      statusMode = statusSel.value;
+      load();
+    });
+  }
+  const reload = $('kb-reload');
+  if (reload) reload.addEventListener('click', load);
+
+  await load();
 }
 
 // ---------------------------------------------------------------- 页面：为什么文本框不是逐字节保真

@@ -879,15 +879,48 @@ async function main(argv) {
         && /MCP/.test(models.footer.tools) && /^[0-9]+$/.test(models.footer.projects)),
       models ? models.footer : {});
 
+      /* 知识中心已从"诚实空态"变成真页面：这里查的是**六类书架与真数据**。
+       * 判据全部来自接口/bootKb 的真实行为：
+       *   - 七个页签（全部 + 六类）都在，且计数来自 summary.counts；
+       *   - 列表行数 = 接口 matched，且每行都有 kind_label 与 id；
+       *   - 状态行是"显示 N / 共 M"，不是把 len(items) 当总数；
+       *   - 坏文件块与知识目录来自接口，不是写死的文案。 */
       await visit('/kb');
       const kb = await cdp.evaluate(`(() => {
         const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
-        return { evidence: t('#kb-evidence'), tables: t('#kb-tables'), schema: t('#kb-schema'), count: t('#kb-evidence-count') };
+        const tabs = [...document.querySelectorAll('#kb-tabs [data-kind]')].map((b) => ({
+          kind: b.dataset.kind, label: b.textContent.replace(/\\s+/g, ' ').trim()
+        }));
+        const rows = [...document.querySelectorAll('#kb-rows tr[data-id]')].map((tr) => ({
+          id: tr.getAttribute('data-id'),
+          kind: tr.children[1] ? tr.children[1].textContent.trim() : ''
+        }));
+        return {
+          tabs, rows,
+          statusline: t('#kb-statusline'),
+          root: t('#kb-root'),
+          count: t('#kb-count'),
+          problems: t('#kb-problems')
+        };
       })()`);
-      add('kb', !!(kb && ['request', 'finding', 'project', 'run'].every((n) => kb.evidence.includes(n))
-        && ['kb_fingerprint', 'kb_rule', 'kb_template', 'kb_wordlist'].every((n) => kb.tables.includes(n))
-        && /未建/.test(kb.tables) && /^v2$/.test(kb.schema) && /查询工具/.test(kb.count)),
-      kb || {});
+      // 与接口对一遍：页面显示的行必须就是服务端这一批条目（不许多、不许少、不许换顺序）。
+      const kbApi = await (await fetch(base + '/api/kb/entries', { headers: { accept: 'application/json' } })).json();
+      const kbSummary = await (await fetch(base + '/api/kb/summary', { headers: { accept: 'application/json' } })).json();
+      const kbKinds = ['dictionary', 'fingerprint', 'vulnerability', 'skill', 'playbook', 'tool'];
+      const kbTabsOk = !!kb && kb.tabs.length === 7 && kb.tabs[0].kind === ''
+        && kbKinds.every((k, i) => kb.tabs[i + 1].kind === k)
+        && kb.tabs.filter((x) => /[0-9]/.test(x.label)).length === 7;
+      const kbRowsOk = !!kb && Array.isArray(kbApi.items)
+        && kb.rows.length === kbApi.items.length
+        && kb.rows.every((r, i) => r.id === kbApi.items[i].id && r.kind === kbApi.items[i].kind_label);
+      const kbStatusOk = !!kb && new RegExp('^显示 ' + kbApi.items.length + ' / 共 ' + kbApi.total + ' 条').test(kb.statusline);
+      const kbRootOk = !!kb && kbSummary.root !== '' && kb.root.indexOf(kbSummary.root) >= 0;
+      const kbProblemsOk = !!kb && (kbSummary.errors.length === 0 ? kb.problems === '' : /读不动/.test(kb.problems));
+      add('kb', !!(kbTabsOk && kbRowsOk && kbStatusOk && kbRootOk && kbProblemsOk),
+        kb ? {
+          tabs: kb.tabs.map((x) => x.kind + ':' + x.label), rows: kb.rows.length,
+          apiRows: kbApi.items.length, statusline: kb.statusline, count: kb.count, problems: kb.problems
+        } : {});
 
       await visit('/plugins');
       const plugins = await cdp.evaluate(`(() => {
@@ -1958,7 +1991,7 @@ async function main(argv) {
         fontSize: 'no text below ' + THRESHOLDS.minFontSize + 'px',
         narrowDrawer: 'requests at 1024/768/960/390: detail opens as a right drawer (width>0, visibility visible), backdrop, Escape and the close button all close it, focus returns to the trigger; at 1440 the side stays a persistent panel with no scrim or close button',
         verticalFill: 'at 2560x1528 and 1920x1080, every page\'s rail, main and side: the lowest bordered/non-page-background panel ends within ' + THRESHOLDS.panelFillGap + 'px of the viewport bottom (hard); the last text-bearing element gap is reported as lastTextGap (not asserted: data pages and empty pages differ)',
-        realData: 'models shows the 5 capability.Tools() names (dotted protocol names) and the real model_config/model_audit state + schema; kb/plugins show their real tables and missing tables; projects has the Yakit header (项目管理 + 共 N 个 + search), four action blocks (only 新建项目 enabled; 临时项目/新建文件夹/导入 disabled + aria-disabled and inert), a 6-column table (project/#id, background >=150px, single-line middle-shortened db_path whose title equals the API value, copy + reveal, formatted size_bytes, last activity, edit/delete/enter), a fixed full-path popover on hover/focus and a POST reveal guarded by request interception, no 汇总 section, and runtime only in the left rail footer; 404 and both rail footers show real counts, schema v2, build version and the data dir',
+        realData: 'models shows the 5 capability.Tools() names (dotted protocol names) and the real model_config/model_audit state + schema; kb shows the six kind tabs with counts from /api/kb/summary, a row list identical to /api/kb/entries, a 显示 N / 共 M status line, the real knowledge root, and a per-file broken-entry notice; plugins shows its real tables and missing tables; projects has the Yakit header (项目管理 + 共 N 个 + search), four action blocks (only 新建项目 enabled; 临时项目/新建文件夹/导入 disabled + aria-disabled and inert), a 6-column table (project/#id, background >=150px, single-line middle-shortened db_path whose title equals the API value, copy + reveal, formatted size_bytes, last activity, edit/delete/enter), a fixed full-path popover on hover/focus and a POST reveal guarded by request interception, no 汇总 section, and runtime only in the left rail footer; 404 and both rail footers show real counts, schema v2, build version and the data dir',
         navLayer: 'the rail of a global page (4 pages) contains none of the six project items; the rail of a project page (6 pages) contains none of the global-only entries (plugin/model/kb, by page name or by feature name) and its top bar carries "← 项目管理"; /projects and /p/{id}/scope never mention 授权 after the authorization concept was removed',
         projectIsolation: 'a second, empty project renders an empty request table (no clickable rows, the honest empty-state line) - the seeded project\'s requests must not appear there'
       },

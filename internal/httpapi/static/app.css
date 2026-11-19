@@ -2664,3 +2664,87 @@ body.modal-open {
   .req-grid th:nth-child(7),
   .req-grid td:nth-child(7) { display: none; }
 }
+
+/* ---------- 知识中心：六类书架 + 列表 + 详情 ---------- */
+/* 类别页签复用 .tabs/.tab 的形状（与请求详情页签同一套），只加计数与横向滚动：
+   七个页签在窄屏放不下时应当「可滚」而不是「折成两行」，折行会改变整个表格的起始高度。 */
+.kb-kinds {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.kb-kinds .tabs {
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  flex-wrap: nowrap;
+}
+
+.kb-kinds .tab {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+/* 计数用等宽字体并压暗：它是"这个书架有几条"，不是页签名字的一部分。 */
+.kb-n {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-4);
+}
+
+.kb-kinds .tab.on .kb-n { color: var(--teal); }
+
+.kb-bar { padding: 0 2px 2px; }
+
+/* 列表的名称列承载标题与摘要两行：标题一眼可读，摘要回答"它讲什么"。 */
+.kb-title {
+  font-family: var(--sans);
+  font-size: 12px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.kb-summary {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--ink-3);
+  overflow-wrap: anywhere;
+}
+
+.kb-name-cell { max-width: 520px; }
+
+/* 坏文件块：默认 notice 是单行省略号，这里需要多行列出路径与原因。 */
+.kb-problem {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  margin: 4px 0 0;
+  line-height: 1.6;
+}
+
+.kb-problem-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+/* 详情正文：Markdown 源文本原样显示。等宽 + 可滚，长行不撑破右栏。 */
+.kb-detail-summary {
+  margin: 0 0 8px;
+  padding: 0 11px;
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+.kb-body {
+  margin: 0 11px;
+  max-height: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

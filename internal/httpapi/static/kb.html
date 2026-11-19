@@ -14,40 +14,75 @@
 <main class="main">
 <h1 class="sr-only">知识中心</h1>
 
-<section class="page-fill">
-  <div class="sec-h"><span class="n">知识中心</span><span class="l"></span><span class="r" id="kb-evidence-count">—</span></div>
-  <div class="panel fill corner">
-    <div class="h">知识库<span class="r" id="kb-schema">—</span></div>
-    <div class="c scroll">
-      <div class="empty-glyph">◫</div>
-      <h2 class="empty-h2">暂无知识库条目</h2>
-      <p class="foot-note" title="四张 kb_* 表未建，知识库在 M2；可检索的只是 schema v2 里已有的证据表。">知识库在 M2：四张 kb_* 表未建。</p>
-      <div class="sub-h">可检索的库表</div>
-      <div id="kb-evidence"><div class="msg-note">加载中…</div></div>
-      <div class="sub-h">库表</div>
-      <div id="kb-tables"><div class="msg-note">加载中…</div></div>
-    </div>
+<section>
+  <div class="sec-h">
+    <span class="n">知识中心</span>
+    <span class="cnt" id="kb-count">共 — 条</span>
+    <span class="l"></span>
+    <input class="input" id="kb-search" type="search" placeholder="搜名称 / 摘要 / 标签 / 编号" autocomplete="off" aria-label="搜索知识">
   </div>
 </section>
+
+<section class="kb-kinds" aria-label="知识分类">
+  <div class="tabs" id="kb-tabs" role="tablist" aria-label="六个书架">
+    <button class="tab on" type="button" role="tab" aria-selected="true" data-kind="">全部<span class="kb-n" id="kb-n-all">—</span></button>
+    <button class="tab" type="button" role="tab" aria-selected="false" data-kind="dictionary">字典库<span class="kb-n" id="kb-n-dictionary">—</span></button>
+    <button class="tab" type="button" role="tab" aria-selected="false" data-kind="fingerprint">指纹库<span class="kb-n" id="kb-n-fingerprint">—</span></button>
+    <button class="tab" type="button" role="tab" aria-selected="false" data-kind="vulnerability">漏洞库<span class="kb-n" id="kb-n-vulnerability">—</span></button>
+    <button class="tab" type="button" role="tab" aria-selected="false" data-kind="skill">技能库<span class="kb-n" id="kb-n-skill">—</span></button>
+    <button class="tab" type="button" role="tab" aria-selected="false" data-kind="playbook">流程库<span class="kb-n" id="kb-n-playbook">—</span></button>
+    <button class="tab" type="button" role="tab" aria-selected="false" data-kind="tool">工具库<span class="kb-n" id="kb-n-tool">—</span></button>
+  </div>
+  <div class="toolbar plain kb-bar">
+    <label for="kb-status">状态</label>
+    <select class="input" id="kb-status">
+      <option value="">默认（不含草稿 / 已过时）</option>
+      <option value="all">全部状态</option>
+      <option value="draft">只看草稿</option>
+      <option value="deprecated">只看已过时</option>
+    </select>
+    <button class="btn" id="kb-reload" type="button">刷新</button>
+    <span class="spacer"></span>
+    <span class="msg-note" id="kb-root">知识目录：—</span>
+  </div>
+  <div id="kb-problems"></div>
+</section>
+
+<section class="page-fill">
+  <div class="tablewrap fill">
+    <table class="grid kb-grid">
+      <thead>
+        <tr>
+          <th>名称</th>
+          <th>类别</th>
+          <th>状态</th>
+          <th>风险</th>
+          <th>更新时间</th>
+          <th>编号</th>
+        </tr>
+      </thead>
+      <tbody id="kb-rows">
+        <tr><td class="empty-cell" colspan="6">加载中…</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="statusline" id="kb-statusline">加载中…</p>
+</section>
 </main>
-<aside class="side" aria-label="上下文面板">
-  <div class="panel corner">
-    <div class="h">四张缺失的表<span class="r">0 / 4</span></div>
-    <div class="c">
-      <div class="tool"><span class="nm">kb_fingerprint</span><span class="st warn">未建</span></div>
-      <div class="tool"><span class="nm">kb_rule</span><span class="st warn">未建</span></div>
-      <div class="tool"><span class="nm">kb_template</span><span class="st warn">未建</span></div>
-      <div class="tool"><span class="nm">kb_wordlist</span><span class="st warn">未建</span></div>
+<aside class="side detail-drawer" id="kb-drawer" aria-label="知识详情">
+  <section class="panel fill corner" aria-label="知识详情">
+    <div class="h">知识详情<span class="r" id="kb-detail-id">未选择</span><button class="drawer-close" id="kb-drawer-close" type="button" aria-label="关闭详情">×</button></div>
+    <div id="kb-detail-head"></div>
+    <div class="c scroll" id="kb-detail-body">
+      <div class="detail-empty"><div><div class="big">◫</div>选一条知识查看字段与正文。</div></div>
     </div>
-  </div>
-  <div class="panel corner">
-    <div class="h">运行时</div>
-    <div class="c" id="kb-side-meta"><div class="msg-note">加载中…</div></div>
-  </div>
+    <div class="detail-foot" id="kb-detail-foot">知识以文件为准；这里显示的是文件里写了什么。</div>
+  </section>
 </aside>
 </div>
 <footer class="status" id="statusbar"></footer>
 </div>
+<div class="scrim" id="kb-drawer-scrim" aria-hidden="true"></div>
 <script src="/static/app.js" defer></script>
 </body>
 </html>

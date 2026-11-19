@@ -100,6 +100,11 @@ func New(registry *store.Registry, reg *analyzer.Registry) *Server {
 	// 运行时事实：数据目录、schema 版本、构建版本、真实表行数、MCP 工具名。
 	// 左栏底部与空态页的"我们实际有什么"都读这一份，不各自编数字。
 	mux.HandleFunc("/api/meta", s.handleMeta)
+	// 知识中心：跨项目共享，所以是全局端点。/api/kb/summary 给六类计数与坏文件清单，
+	// /api/kb/entries 给筛选后的列表，/api/kb/entry 给单条详情。三者都只读文件。
+	mux.HandleFunc("/api/kb/summary", s.handleKbSummary)
+	mux.HandleFunc("/api/kb/entries", s.handleKbEntries)
+	mux.HandleFunc("/api/kb/entry", s.handleKbEntry)
 	// 报告预览：渲染后的 HTML + 下载入口 + MCP 连接信息。/api/report.md 仍然是那份可下载的
 	// Markdown 本身，两者读的是同一个 run 与同一个 renderer。
 	mux.HandleFunc("/api/report", s.handleReportPreview)
