@@ -922,12 +922,15 @@ async function main(argv) {
       plugins || {});
 
       await visit('/projects');
+      let apiItems = [];
       let apiPaths = [];
       try {
         const r = await fetch(base + '/api/projects', { signal: AbortSignal.timeout(3000) });
         const body = await r.json();
-        apiPaths = ((body && body.items) || []).map((p) => p.db_path).filter(Boolean);
+        apiItems = (body && body.items) || [];
+        apiPaths = apiItems.map((p) => p.db_path).filter(Boolean);
       } catch {
+        apiItems = [];
         apiPaths = [];
       }
       const projects = await cdp.evaluate(`(() => {
@@ -1206,17 +1209,172 @@ async function main(argv) {
         && sortedBy(ascDates, 'asc') && sortedBy(descDates, 'desc')
       ), { firstName, beforeRows, searched, restored, ascDates, descDates });
 
-      /* 编辑：点「编辑」出现预填项目名的输入框；取消后表单消失、行恢复。 */
-      await cdp.evaluate(`document.querySelector('#project-rows [data-act="edit"]').click()`);
-      await settle();
-      const editOpen = await cdp.evaluate(`(() => {
-        const input = document.querySelector('#edit-name');
-        return { open: !!input, value: input ? input.value : '', cancel: !!document.querySelector('#edit-cancel') };
+      /* 编辑：模态框预填三个字段；Esc/遮罩关闭回焦；409 留框、200 只更新该行。
+         全程 Fetch 拦截 PATCH，不真改 API。 */
+      const editInfo = await cdp.evaluate(`(() => {
+        const b = document.querySelector('#project-rows [data-act="edit"]');
+        const tr = b ? b.closest('tr') : null;
+        return { id: b ? b.dataset.id : '', name: tr ? tr.querySelector('.pn').textContent.trim() : '' };
       })()`);
-      await cdp.evaluate(`document.querySelector('#edit-cancel').click()`);
-      await settle();
-      const editClosed = await cdp.evaluate(`!document.querySelector('#edit-form')`);
-      add('projects-edit', !!(editOpen && editOpen.open && editOpen.value === firstName && editOpen.cancel && editClosed), { editOpen, editClosed });
+      const editApi = apiItems.find((p) => String(p.id) === editInfo.id) || null;
+      const untilExpected = editApi && editApi.authorized_until ? String(editApi.authorized_until).slice(0, 10) : '';
+      const readEditModal = `(() => {
+        const scrim = document.querySelector('#edit-scrim');
+        const dlg = document.querySelector('#edit-modal');
+        const name = document.querySelector('#edit-name');
+        const notes = document.querySelector('#edit-notes');
+        const until = document.querySelector('#edit-until');
+        const save = document.querySelector('#edit-save');
+        const cancel = document.querySelector('#edit-cancel');
+        if (!scrim || !dlg || !name || !notes || !until || !save || !cancel) return { open: false };
+        const r = dlg.getBoundingClientRect();
+        const cr = cancel.getBoundingClientRect();
+        const sr = save.getBoundingClientRect();
+        return {
+          open: true, scrim: true, dialog: true, role: dlg.getAttribute('role'),
+          ariaModal: dlg.getAttribute('aria-modal'),
+          title: document.querySelector('#edit-title') ? document.querySelector('#edit-title').textContent : '',
+          name: name.value, notes: notes.value, until: until.value, untilType: until.type,
+          maxName: name.maxLength, maxNotes: notes.maxLength,
+          focusName: document.activeElement === name,
+          saveText: save.textContent, saveDisabled: save.disabled,
+          cancelWidth: cr.width, saveWidth: sr.width,
+          bodyOverflow: getComputedStyle(document.body).overflow,
+          bodyLocked: document.body.classList.contains('modal-open'),
+          centerX: (r.left + r.right) / 2, centerY: (r.top + r.bottom) / 2, vw: innerWidth, vh: innerHeight
+        };
+      })()`;
+      await cdp.evaluate(`document.querySelector('#project-rows [data-act="edit"]').click()`);
+      await sleep(120);
+      const editModal = await cdp.evaluate(readEditModal);
+      await cdp.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+      await sleep(120);
+      const editEsc = await cdp.evaluate(`(() => ({
+        open: !!document.querySelector('#edit-modal'),
+        focusText: document.activeElement ? document.activeElement.textContent.trim() : '',
+        bodyLocked: document.body.classList.contains('modal-open')
+      }))()`);
+      await cdp.evaluate(`document.querySelector('#project-rows [data-act="edit"]').click()`);
+      await sleep(120);
+      await cdp.evaluate(`document.querySelector('#edit-scrim').dispatchEvent(new MouseEvent('click', { bubbles: true }))`);
+      await sleep(120);
+      const editScrim = await cdp.evaluate(`(() => ({
+        open: !!document.querySelector('#edit-modal'),
+        focusText: document.activeElement ? document.activeElement.textContent.trim() : ''
+      }))()`);
+
+      let editFail = {};
+      try {
+        await cdp.evaluate(`document.querySelector('#project-rows [data-act="edit"]').click()`);
+        await sleep(100);
+        await cdp.evaluate(`(() => {
+          const n = document.querySelector('#edit-name');
+          n.value = ${JSON.stringify(editInfo.name + '-409')};
+          n.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*api/projects/*', requestStage: 'Request' }] });
+        cdp.events.length = 0;
+        await cdp.evaluate(`document.querySelector('#edit-save').click()`);
+        const paused = await waitFor(() => cdp.events.find((e) => e.method === 'Fetch.requestPaused'
+          && e.params && e.params.request.method === 'PATCH'), { timeoutMs: 4000, label: 'edit PATCH 409' });
+        editFail.busy = await cdp.evaluate(`(() => ({
+          open: !!document.querySelector('#edit-modal'),
+          saveText: document.querySelector('#edit-save') ? document.querySelector('#edit-save').textContent : '',
+          saveDisabled: document.querySelector('#edit-save') ? document.querySelector('#edit-save').disabled : null,
+          nameDisabled: document.querySelector('#edit-name') ? document.querySelector('#edit-name').disabled : null,
+          notesDisabled: document.querySelector('#edit-notes') ? document.querySelector('#edit-notes').disabled : null,
+          cancelDisabled: document.querySelector('#edit-cancel') ? document.querySelector('#edit-cancel').disabled : null
+        }))()`);
+        await cdp.send('Fetch.fulfillRequest', {
+          requestId: paused.params.requestId,
+          responseCode: 409,
+          responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+          body: Buffer.from(JSON.stringify({ error: 'name taken' })).toString('base64')
+        });
+        await sleep(500);
+        editFail.after = await cdp.evaluate(`(() => ({
+          open: !!document.querySelector('#edit-modal'),
+          note: document.querySelector('#edit-note') ? document.querySelector('#edit-note').textContent : '',
+          noteHidden: document.querySelector('#edit-note') ? document.querySelector('#edit-note').hidden : null,
+          saveDisabled: document.querySelector('#edit-save') ? document.querySelector('#edit-save').disabled : null,
+          nameDisabled: document.querySelector('#edit-name') ? document.querySelector('#edit-name').disabled : null
+        }))()`);
+      } catch (e) {
+        editFail.error = e.message;
+      } finally {
+        try { await cdp.send('Fetch.disable'); } catch { /* ignore */ }
+        await cdp.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+        await sleep(120);
+      }
+
+      let editOk = {};
+      try {
+        const newName = editInfo.name + '·已改';
+        await cdp.evaluate(`document.querySelector('#project-rows [data-act="edit"]').click()`);
+        await sleep(100);
+        await cdp.evaluate(`(() => {
+          const n = document.querySelector('#edit-name');
+          n.value = ${JSON.stringify(newName)};
+          n.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*api/projects/*', requestStage: 'Request' }] });
+        cdp.events.length = 0;
+        await cdp.evaluate(`document.querySelector('#edit-save').click()`);
+        const paused = await waitFor(() => cdp.events.find((e) => e.method === 'Fetch.requestPaused'
+          && e.params && e.params.request.method === 'PATCH'), { timeoutMs: 4000, label: 'edit PATCH 200' });
+        const headers = paused.params.request.headers || {};
+        const ctKey = Object.keys(headers).find((k) => k.toLowerCase() === 'content-type');
+        editOk.request = { contentType: ctKey ? headers[ctKey] : '', body: paused.params.request.postData || '' };
+        const updated = Object.assign({}, editApi, { name: newName });
+        await cdp.send('Fetch.fulfillRequest', {
+          requestId: paused.params.requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+          body: Buffer.from(JSON.stringify(updated)).toString('base64')
+        });
+        await sleep(500);
+        editOk.after = await cdp.evaluate(`(() => {
+          const b = document.querySelector('#project-rows [data-act="edit"][data-id="${editInfo.id}"]');
+          const tr = b ? b.closest('tr') : null;
+          return {
+            modalOpen: !!document.querySelector('#edit-modal'),
+            rowName: tr ? tr.querySelector('.pn').textContent.trim() : '',
+            focusText: document.activeElement ? document.activeElement.textContent.trim() : ''
+          };
+        })()`);
+        const list = await fetch(base + '/api/projects', { signal: AbortSignal.timeout(3000) });
+        const body = await list.json();
+        const still = ((body && body.items) || []).find((p) => String(p.id) === editInfo.id);
+        editOk.apiName = still ? still.name : '';
+      } catch (e) {
+        editOk.error = e.message;
+      } finally {
+        try { await cdp.send('Fetch.disable'); } catch { /* ignore */ }
+      }
+
+      add('projects-edit-modal', !!(editInfo.id && editApi && editModal.open && editModal.scrim && editModal.dialog
+        && editModal.role === 'dialog' && editModal.ariaModal === 'true'
+        && editModal.title === '编辑项目「' + editInfo.name + '」'
+        && editModal.name === editInfo.name && editApi.name === editInfo.name
+        && editModal.notes === (editApi.notes || '') && editModal.until === untilExpected
+        && editModal.untilType === 'date' && editModal.maxName === 80 && editModal.maxNotes === 200
+        && editModal.focusName && editModal.bodyLocked && editModal.bodyOverflow === 'hidden'
+        && editModal.saveText === '保存' && editModal.saveDisabled === false
+        && Math.abs(editModal.cancelWidth - editModal.saveWidth) <= 1
+        && Math.abs(editModal.centerX - editModal.vw / 2) <= 24
+        && Math.abs(editModal.centerY - editModal.vh / 2) <= 24
+        && !editEsc.open && /编辑/.test(editEsc.focusText) && !editEsc.bodyLocked
+        && !editScrim.open && /编辑/.test(editScrim.focusText)
+        && editFail.busy && editFail.busy.open && editFail.busy.saveText === '保存中…'
+        && editFail.busy.saveDisabled === true && editFail.busy.nameDisabled === true
+        && editFail.busy.notesDisabled === true && editFail.busy.cancelDisabled === true
+        && editFail.after && editFail.after.open && editFail.after.noteHidden === false
+        && editFail.after.note === '项目名已被占用'
+        && editFail.after.saveDisabled === false && editFail.after.nameDisabled === false
+        && editOk.request && /application\/json/i.test(editOk.request.contentType)
+        && editOk.after && !editOk.after.modalOpen && editOk.after.rowName === editInfo.name + '·已改'
+        && /编辑/.test(editOk.after.focusText) && editOk.apiName === editInfo.name),
+      { editInfo, editApi: editApi ? { id: editApi.id, name: editApi.name, notes: editApi.notes, until: editApi.authorized_until } : null, editModal, editEsc, editScrim, editFail, editOk });
 
       /* 删除：点「删除」必须弹居中模态框（不是行内面板）。输入错误/正确、Esc、
          遮罩、背景滚动锁、焦点回到触发按钮，以及警告里的数量与库文件路径。 */

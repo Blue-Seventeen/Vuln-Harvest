@@ -2045,6 +2045,24 @@ body.modal-open {
   color: var(--ink-3);
 }
 
+.modal-field {
+  display: block;
+  margin: 0 0 10px;
+}
+
+.modal-field-label {
+  display: block;
+  margin: 0 0 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.modal-field .input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
 .modal .input {
   width: 100%;
   box-sizing: border-box;
