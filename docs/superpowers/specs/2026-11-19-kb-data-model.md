@@ -82,7 +82,7 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 | `values_sha256` | string(64hex) | 是 | **归一后**内容哈希；载入重算比对，不一致拒绝 | 去重/统计归因/导入 |
 | `source_sha256` | string(64hex) | 否 | 原始文件字节哈希；追溯/导入报告 | 导入/审计 |
 | `source_encoding` | enum | 否 | utf-8/gbk/gb18030/utf-16le/utf-16be；原始编码；规范文件可缺省 | 导入报告/追溯 |
-| `source_line_terminator` | enum | 否 | lf/crlf/mixed；原始换行；规范文件可缺省 | 导入报告/追溯 |
+| `source_line_terminator` | enum | 否 | lf/crlf/cr/none/mixed；原始换行；规范文件可缺省 | 导入报告/追溯 |
 | `values_version` | int | 是 | 当前 `1` | 解析器 |
 | `metadata_file` | string | 否 | 仅 `.txt` + 同目录 `values.meta.jsonl`；**不得含 `value` 字段** | 值级元数据 |
 | `metadata_sha256` | string(64hex) | 否 | 与 `metadata_file` 成对 | 去重/导入 |
@@ -105,7 +105,7 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 - 识别顺序：BOM（UTF-8/UTF-16）→ 合法 UTF-8 → GB18030 兜底；UTF-16 用标准库 `unicode/utf16` 解；GBK/GB18030 用 `golang.org/x/text/encoding/simplifiedchinese`。
 - **先预览后写盘**：显示检测到的编码、前/后若干值、行数、空行数、重复行数、无法解码的字节位置；用户确认后才写。
 - 解码失败/检测不确定 → **拒绝**，不写 `�`、不静默猜；Big5/Shift-JIS 等 v1 拒绝并提示另存。
-- 归一：UTF-8 无 BOM、LF、一行一个值、末尾一个 LF；空行和重复行**保留并计数**，不静默删。
+- 归一：UTF-8 无 BOM、LF、一行一个值、末尾一个 LF；空行和重复行**保留并计数**，不静默删；至少要有 1 个非空值，只有空行 → 拒绝。
 - **不做值级归一化**：全角/半角、大小写、首尾空格、Unicode NFC、URL 编码都不动；变形是未来的显式操作，不是静默归一化。
 - 记录：`values_sha256` 算归一后内容；`source_sha256`/`source_encoding`/`source_line_terminator` 记来源；导出默认规范格式。
 - 依赖：GBK/GB18030 需要 `golang.org/x/text`（官方、纯 Go）；实测只多约 0.15 MiB，30 MB 预算内。UTF-16 用标准库，不需要额外依赖。
