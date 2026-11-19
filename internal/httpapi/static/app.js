@@ -22,7 +22,7 @@
 //
 // 左栏按当前地址属于哪一层来画：全局页只有四项，项目页只有六项。工具接入（插件）/ 模型配置 /
 // 知识库是**跨项目共享**的能力，只在全局区出现——项目内看不到它们是设计，不是缺陷；反过来，
-// 一个在全局的人也没有"当前项目"可言，所以全局页上没有批次下拉，也没有"授权剩 N 天"。
+// 一个在全局的人也没有"当前项目"可言，所以全局页上没有项目名，也没有批次下拉。
 // ===========================================================================
 
 // ---------------------------------------------------------------- 页面清单
@@ -716,8 +716,8 @@ function renderTop() {
   top.appendChild(el('div', 'sep'));
 
   // 顶栏分两种形状，差别就是"在不在一个项目里"：
-  //   - 在项目里：项目名（占位，由 /api/scope 填真名）+ 批次下拉 + 授权胶囊 + 返回项目管理；
-  //   - 不在项目里：只有品牌。**没有**项目名、**没有**授权天数——一个全局页上没有"当前项目"
+  //   - 在项目里：项目名（占位，由 /api/scope 填真名）+ 批次下拉 + 返回项目管理；
+  //   - 不在项目里：只有品牌。**没有**项目名——一个全局页上没有"当前项目"
   //     这个东西，替用户挑一个来显示就是那个信息架构错误的原始形状。
   if (!inProject()) {
     top.appendChild(el('div', 'grow'));
@@ -748,11 +748,6 @@ function renderTop() {
   const warn = el('div', 'warnbar');
   warn.id = 'scope-warnings';
   top.appendChild(warn);
-
-  // 授权胶囊
-  const authSlot = el('div');
-  authSlot.id = 'auth-slot';
-  top.appendChild(authSlot);
 
   // 返回全局区。它是**唯一**一条从项目内回到项目管理的入口，所以它在顶栏、不在左栏：
   // 左栏的六项必须全是项目内的东西（用户要的是"项目内看不到全局配置"，反过来也一样）。
@@ -909,10 +904,10 @@ function renderStatusBar() {
   bar.appendChild(ver);
 }
 
-// renderScopeBar 把 /api/scope 的答案放进顶栏的批次下拉、项目名、授权胶囊与状态栏。
+// renderScopeBar 把 /api/scope 的答案放进顶栏的批次下拉、项目名与状态栏。
 //
 // 它只在项目内被调用（全局页没有范围条，见 boot）：所以这里出现的每一项都真的是"这个项目
-// 的"，不存在"全局页上显示着默认项目的名字与授权天数"这种形状。
+// 的"，不存在"全局页上显示着默认项目的名字"这种形状。
 function renderScopeBar(data) {
   lastScope = data;
   if (!inProject()) return;
@@ -941,36 +936,6 @@ function renderScopeBar(data) {
     }
   }
 
-  const authSlot = $('auth-slot');
-  if (authSlot) {
-    clear(authSlot);
-    // 没有授权数据时**整块不渲染**：不显示"剩余 0 天"（那是一句断言，而事实是不知道）。
-    if (data.authorization) {
-      const days = data.authorization.days_left;
-      const pill = el('span', 'auth');
-      if (days < 0) {
-        pill.className = 'auth is-expired';
-        pill.appendChild(el('span', 'd'));
-        pill.appendChild(document.createTextNode('授权已于 ' + data.authorization.until + ' 到期'));
-      } else if (days <= 7) {
-        pill.className = 'auth is-soon';
-        pill.appendChild(el('span', 'd'));
-        pill.appendChild(document.createTextNode('授权剩 '));
-        pill.appendChild(el('b', '', days));
-        pill.appendChild(document.createTextNode(' 天'));
-      } else {
-        pill.appendChild(el('span', 'd'));
-        pill.appendChild(document.createTextNode('授权剩 '));
-        pill.appendChild(el('b', '', days));
-        pill.appendChild(document.createTextNode(' 天（至 ' + data.authorization.until + '）'));
-      }
-      pill.title = '来自 project.scope_json 的 authorized_until';
-      authSlot.appendChild(pill);
-    } else {
-      authSlot.appendChild(el('span', 'auth is-quiet', '未登记授权截止日'));
-    }
-  }
-
   // scope_json 读不动时（坏数据），页面照常打开，但要把那句话显示出来。
   const warnings = data.warnings || [];
   const box = $('scope-warnings');
@@ -988,10 +953,10 @@ function renderScopeBar(data) {
   }
 }
 
-// loadScope 是**项目内页**共用的第一步：范围条的数据（项目名、批次、授权）。
+// loadScope 是**项目内页**共用的第一步：范围条的数据（项目名、批次）。
 //
 // 它带 ?project={当前项目}：没有这个参数时服务端会回退到默认项目，于是打开项目 B 的页面会
-// 看到项目 A 的名字与授权——这正是这一轮要修的那类错误。全局页不调用它。
+// 看到项目 A 的名字——这正是这一轮要修的那类错误。全局页不调用它。
 async function loadScope() {
   const params = new URLSearchParams();
   if (inProject()) params.set('project', String(PROJECT_ID));
@@ -1569,45 +1534,7 @@ async function bootScope() {
 }
 
 function renderScopePage(data) {
-  const auth = data.authorization;
-  setText('scope-until', auth ? auth.until : '—');
-  setText('scope-days', auth ? auth.days_left + ' 天' : '—');
-  setText('scope-source', auth ? 'project.scope_json → authorized_until' : 'project.scope_json 里没有 authorized_until');
-  const state = $('scope-state');
-  if (state) {
-    clear(state);
-    if (!auth) {
-      state.appendChild(el('span', 'tag warn', '未登记 authorized_until'));
-    } else if (auth.days_left < 0) {
-      state.appendChild(el('span', 'tag bad', '已过期'));
-    } else if (auth.days_left <= 7) {
-      state.appendChild(el('span', 'tag warn', '7 天内到期'));
-    } else {
-      state.appendChild(el('span', 'tag ok', '有效'));
-    }
-    if (auth) {
-      state.appendChild(document.createTextNode(' 顶部「授权剩 N 天」就是这一格：' + auth.until + ' · ' + auth.days_left + ' 天'));
-    } else {
-      state.appendChild(document.createTextNode(' 未登记时顶部不显示授权天数。'));
-    }
-  }
-
   setText('scope-json', data.scope_json === '' ? '（空字符串）' : data.scope_json);
-
-  const side = $('scope-side-auth');
-  if (side) {
-    clear(side);
-    if (!auth) {
-      side.appendChild(el('div', 'notice is-quiet', '未登记 authorized_until：顶部不显示授权天数。'));
-    } else {
-      side.appendChild(kvGrid([
-        ['until', auth.until],
-        ['days_left', auth.days_left],
-        ['state', auth.days_left < 0 ? '已过期' : (auth.days_left <= 7 ? '7 天内到期' : '有效')],
-        ['来源', 'project.scope_json']
-      ]));
-    }
-  }
 
   const box = $('scope-entries');
   if (!box) return;
@@ -1620,7 +1547,7 @@ function renderScopePage(data) {
     parseError = err.message;
   }
   if (parseError) {
-    box.appendChild(el('div', 'notice is-error', 'scope_json 不是合法 JSON：' + parseError + '。页面照常打开，但范围条上的授权天数不会出现。'));
+    box.appendChild(el('div', 'notice is-error', 'scope_json 不是合法 JSON：' + parseError + '。页面照常打开，scope_json 原文仍按字节显示。'));
     return;
   }
   if (!parsed || Object.keys(parsed).length === 0) {
@@ -1635,7 +1562,7 @@ function renderScopePage(data) {
     row.appendChild(el('span', 'nm', key));
     if (Array.isArray(value)) {
       row.appendChild(el('span', 'vv', value.length + ' 项'));
-      row.appendChild(el('span', 'st ' + (key === 'authorized_until' ? 'ok' : 'warn'), key === 'authorized_until' ? '已解释' : '原样'));
+      row.appendChild(el('span', 'st warn', '原样'));
       box.appendChild(row);
       for (const item of value) {
         const sub = el('div', 'tool');
@@ -1644,7 +1571,7 @@ function renderScopePage(data) {
       }
     } else {
       row.appendChild(el('span', 'vv', String(value)));
-      row.appendChild(el('span', 'st ' + (key === 'authorized_until' ? 'ok' : 'warn'), key === 'authorized_until' ? '已解释' : '原样'));
+      row.appendChild(el('span', 'st warn', '原样'));
       box.appendChild(row);
     }
   }
@@ -2378,7 +2305,7 @@ async function bootReport() {
 }
 
 // ---------------------------------------------------------------- 页面：项目管理
-// 这是应用的首页（/ 302 到这里）。它是**全局页**：左栏四项、顶栏没有项目名与授权天数。
+// 这是应用的首页（/ 302 到这里）。它是**全局页**：左栏四项、顶栏没有项目名。
 // 页面照 Yakit 组织：抬头（标题 + 共 N 个 + 搜索）→ 四个操作块（只有「新建项目」可用，
 // 其余三个明确未实现）→ 可展开的内联新建表单 → 一行一项目的表格（项目 / 项目背景 /
 // 存储路径 / 占用大小 / 最近活动 / 编辑·删除·进入）。
@@ -2652,12 +2579,6 @@ async function bootProjects() {
     input.addEventListener('input', modal.refreshPrimary);
   }
 
-  function dateOnly(value) {
-    const text = String(value || '');
-    return /^\d{4}-\d{2}-\d{2}/.test(text) ? text.slice(0, 10) : '';
-  }
-
-  // 编辑模态：预填名称/备注/授权到期日；PATCH 成功只替换本地这一项，不整页刷新。
   function openEditModal(p, trigger) {
     if (document.getElementById('edit-modal')) return;
 
@@ -2674,10 +2595,6 @@ async function bootProjects() {
     notes.value = p.notes || '';
     notes.maxLength = 200;
     notes.autocomplete = 'off';
-    const until = el('input', 'input');
-    until.id = 'edit-until';
-    until.type = 'date';
-    until.value = dateOnly(p.authorized_until);
 
     const field = (labelText, control) => {
       const wrap = el('label', 'modal-field');
@@ -2695,7 +2612,6 @@ async function bootProjects() {
       renderBody(body) {
         body.appendChild(field('名称', name));
         body.appendChild(field('备注', notes));
-        body.appendChild(field('授权到期日', until));
       },
       onPrimary: async ({ setBusy, setError, finish }) => {
         if (!name.value.trim()) {
@@ -2709,8 +2625,7 @@ async function bootProjects() {
         try {
           updated = await patchJSON('/api/projects/' + p.id, {
             name: name.value,
-            notes: notes.value,
-            authorized_until: until.value || null
+            notes: notes.value
           });
         } catch (e) {
           setBusy(false);
@@ -3113,8 +3028,6 @@ async function bootProjects() {
         return;
       }
       const payload = { name: name };
-      const until = $('new-until').value;
-      if (until) payload.authorized_until = until;
       const notes = $('new-notes').value.trim();
       if (notes) payload.notes = notes;
       setNote(note, '新建中…', false);
@@ -3365,19 +3278,17 @@ const PAGES = {
 
 async function boot() {
   renderChrome();
-  // 范围条（项目名 / 批次 / 授权）只属于项目内页：全局页上根本没有"当前项目"，所以那几格
+  // 范围条（项目名 / 批次）只属于项目内页：全局页上根本没有"当前项目"，所以那几格
   // 不渲染，也就不去问服务端要（问一次会得到一个默认项目的名字，然后它就会出现在一个不属于
   // 任何项目的页面上）。范围条先失败也不算致命：页面内容照样能加载，但要把这句话说出来。
   if (inProject()) {
     try {
       await loadScope();
     } catch (err) {
-      const slot = $('auth-slot');
-      if (slot) {
-        const pill = el('span', 'auth is-expired');
-        pill.appendChild(el('span', 'd'));
-        pill.appendChild(document.createTextNode('范围条加载失败：' + err.message));
-        slot.appendChild(pill);
+      const box = $('scope-warnings');
+      if (box) {
+        clear(box);
+        box.appendChild(el('div', 'notice is-warn', '范围条加载失败：' + err.message));
       }
     }
   }

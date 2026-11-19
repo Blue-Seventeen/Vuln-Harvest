@@ -450,24 +450,7 @@ async function main(argv) {
       log('[ui-audit] FAIL: /api/projects returned no project; the project pages cannot be measured');
       return 2;
     }
-    /* 「授权基准 · ui-audit」种子项目已删：项目管理页表格不再有授权列，没有断言需要
-       一条真实授权；scope_json 的唯一写入入口仍然是新建表单里的「授权到期日」。 */
     const PAGES = buildPages(projectId);
-    /* 项目管理页的授权读数需要一条真实授权：给默认项目登记一个 120 天后的截止日
-       （幂等：scope_json 只在为空时写入）。这样卡片上能看到"剩 N 天"的进度条与三档色，
-       右栏近期活动、汇总带也都有真实数据可读。失败只是少了这一格读数，不算致命。 */
-    let authSeedOk = false;
-    try {
-      const seeded = await fetch(base + '/api/scope', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ project: projectId, authorized_until: new Date(Date.now() + 120 * 86400000)
-          .toISOString().slice(0, 10) }),
-        signal: AbortSignal.timeout(3000)
-      });
-      authSeedOk = seeded.ok;
-    } catch { authSeedOk = false; }
-    if (args.verbose) log('[ui-audit] scope seed: ' + (authSeedOk ? 'ok' : 'skipped'));
     const projectRequests = '/p/' + projectId + '/requests';
     if (args.verbose) log('[ui-audit] project ' + projectId + ' measured at ' + projectRequests);
 
@@ -944,6 +927,7 @@ async function main(argv) {
         return {
           count: t('#project-count'),
           search: !!document.querySelector('#project-search'),
+          formInputs: [...document.querySelectorAll('#project-form input')].map((n) => ({ id: n.id, type: n.type })),
           buttons: { new: btn('act-new'), temp: btn('act-temp'), folder: btn('act-folder'), imported: btn('act-import') },
           headers: [...document.querySelectorAll('.proj-grid thead th')].map((th) => th.textContent.replace(/[▲▼\\s]/g, '')),
           rows: rows.length,
@@ -986,6 +970,9 @@ async function main(argv) {
       add('projects', !!(projects
         && /^共 \d+ 个$/.test(projects.count)
         && projects.search
+        && projects.formInputs && projects.formInputs.length === 2
+        && projects.formInputs[0].id === 'new-name' && projects.formInputs[1].id === 'new-notes'
+        && !projects.formInputs.some((n) => n.type === 'date' || n.id === 'new-until')
         && projects.buttons.new && !projects.buttons.new.disabled
         && ['temp', 'folder', 'imported'].every((k) => projects.buttons[k] && projects.buttons[k].disabled && projects.buttons[k].aria === 'true')
         && projects.headers.length === 6
@@ -1217,16 +1204,14 @@ async function main(argv) {
         return { id: b ? b.dataset.id : '', name: tr ? tr.querySelector('.pn').textContent.trim() : '' };
       })()`);
       const editApi = apiItems.find((p) => String(p.id) === editInfo.id) || null;
-      const untilExpected = editApi && editApi.authorized_until ? String(editApi.authorized_until).slice(0, 10) : '';
       const readEditModal = `(() => {
         const scrim = document.querySelector('#edit-scrim');
         const dlg = document.querySelector('#edit-modal');
         const name = document.querySelector('#edit-name');
         const notes = document.querySelector('#edit-notes');
-        const until = document.querySelector('#edit-until');
         const save = document.querySelector('#edit-save');
         const cancel = document.querySelector('#edit-cancel');
-        if (!scrim || !dlg || !name || !notes || !until || !save || !cancel) return { open: false };
+        if (!scrim || !dlg || !name || !notes || !save || !cancel) return { open: false };
         const r = dlg.getBoundingClientRect();
         const cr = cancel.getBoundingClientRect();
         const sr = save.getBoundingClientRect();
@@ -1234,7 +1219,8 @@ async function main(argv) {
           open: true, scrim: true, dialog: true, role: dlg.getAttribute('role'),
           ariaModal: dlg.getAttribute('aria-modal'),
           title: document.querySelector('#edit-title') ? document.querySelector('#edit-title').textContent : '',
-          name: name.value, notes: notes.value, until: until.value, untilType: until.type,
+          name: name.value, notes: notes.value,
+          inputs: [...dlg.querySelectorAll('input')].map((n) => ({ id: n.id, type: n.type })),
           maxName: name.maxLength, maxNotes: notes.maxLength,
           focusName: document.activeElement === name,
           saveText: save.textContent, saveDisabled: save.disabled,
@@ -1356,8 +1342,12 @@ async function main(argv) {
         && editModal.role === 'dialog' && editModal.ariaModal === 'true'
         && editModal.title === '编辑项目「' + editInfo.name + '」'
         && editModal.name === editInfo.name && editApi.name === editInfo.name
-        && editModal.notes === (editApi.notes || '') && editModal.until === untilExpected
-        && editModal.untilType === 'date' && editModal.maxName === 80 && editModal.maxNotes === 200
+        && editModal.notes === (editApi.notes || '')
+        && editModal.inputs.length === 2
+        && editModal.inputs[0].id === 'edit-name' && editModal.inputs[0].type === 'text'
+        && editModal.inputs[1].id === 'edit-notes' && editModal.inputs[1].type === 'text'
+        && !editModal.inputs.some((n) => n.type === 'date')
+        && editModal.maxName === 80 && editModal.maxNotes === 200
         && editModal.focusName && editModal.bodyLocked && editModal.bodyOverflow === 'hidden'
         && editModal.saveText === '保存' && editModal.saveDisabled === false
         && Math.abs(editModal.cancelWidth - editModal.saveWidth) <= 1
@@ -1372,9 +1362,10 @@ async function main(argv) {
         && editFail.after.note === '项目名已被占用'
         && editFail.after.saveDisabled === false && editFail.after.nameDisabled === false
         && editOk.request && /application\/json/i.test(editOk.request.contentType)
+        && !/authorized_until/.test(editOk.request.body || '')
         && editOk.after && !editOk.after.modalOpen && editOk.after.rowName === editInfo.name + '·已改'
         && /编辑/.test(editOk.after.focusText) && editOk.apiName === editInfo.name),
-      { editInfo, editApi: editApi ? { id: editApi.id, name: editApi.name, notes: editApi.notes, until: editApi.authorized_until } : null, editModal, editEsc, editScrim, editFail, editOk });
+      { editInfo, editApi: editApi ? { id: editApi.id, name: editApi.name, notes: editApi.notes } : null, editModal, editEsc, editScrim, editFail, editOk });
 
       /* 删除：点「删除」必须弹居中模态框（不是行内面板）。输入错误/正确、Esc、
          遮罩、背景滚动锁、焦点回到触发按钮，以及警告里的数量与库文件路径。 */
@@ -1540,15 +1531,16 @@ async function main(argv) {
       return { results, violations };
     };
 
-    /* ---- nav 两层：左栏只画当前所在那一层的项，顶栏只在项目里有项目名与授权 ----
+    /* ---- nav 两层：左栏只画当前所在那一层的项，项目页顶栏必须能回项目管理 ----
      *
      * 这是界面里最容易被"顺手改回去"的一条：一个把十项都画出来的实现，在测量层（对比度/
      * 截断/对齐）里完全正常，只在信息架构上错了。所以它在真实 DOM 上量：
-     *   - 全局页：左栏里不许出现项目内那六个词；顶栏不许出现"授权"与项目名。
+     *   - 全局页：左栏里不许出现项目内那六个词；顶栏不许出现项目名或"← 项目管理"。
      *   - 项目页：左栏里不许出现插件/模型/知识中心（以及它们的功能名）；顶栏必须有
-     *     "← 项目管理" 与授权那一格（有数据时是"授权剩 N 天"，没有数据时是"未登记…"）。
+     *     "← 项目管理" 返回链路。
+     *   - 授权概念已整体移除：/projects 与 /p/{id}/scope 的正文不许再出现「授权」。
      *
-     * 量的是 textContent，所以它证明的是"这些字真的没有画在左栏里"，不是"源码里没有这个词"。 */
+     * 量的是 textContent，所以它证明的是"这些字真的没有画在页面上"，不是"源码里没有这个词"。 */
     const runNavLayers = async () => {
       const violations = [];
       const inspect = `(() => {
@@ -1556,7 +1548,8 @@ async function main(argv) {
         const top = document.querySelector('.top');
         return {
           rail: rail ? rail.textContent.replace(/\\s+/g, ' ').trim() : null,
-          top: top ? top.textContent.replace(/\\s+/g, ' ').trim() : null
+          top: top ? top.textContent.replace(/\\s+/g, ' ').trim() : null,
+          body: document.body ? document.body.textContent.replace(/\\s+/g, ' ').trim() : null
         };
       })()`;
       const pages = [
@@ -1587,10 +1580,10 @@ async function main(argv) {
                 text: 'a global page shows the project item "' + label + '" in the rail' });
             }
           }
-          // 顶栏：全局页没有项目名，也没有授权天数（没有项目就没有授权）。
-          if (dom.top.includes('授权')) {
-            violations.push({ type: 'nav-layer', page: page.key, state: 'default', selector: '.top',
-              text: 'a global page shows an authorization pill; there is no project to authorize' });
+          // 授权概念已整体移除：只有项目管理页做正文级负向断言。
+          if (page.key === 'projects' && dom.body && dom.body.includes('授权')) {
+            violations.push({ type: 'nav-layer', page: page.key, state: 'default', selector: 'body',
+              text: 'the projects page still mentions 授权 after the authorization concept was removed' });
           }
           if (dom.top.includes('← 项目管理')) {
             violations.push({ type: 'nav-layer', page: page.key, state: 'default', selector: '.top',
@@ -1607,9 +1600,10 @@ async function main(argv) {
             violations.push({ type: 'nav-layer', page: page.key, state: 'default', selector: '.top',
               text: 'a project page has no "← 项目管理" way back to the global section' });
           }
-          if (!dom.top.includes('授权')) {
-            violations.push({ type: 'nav-layer', page: page.key, state: 'default', selector: '.top',
-              text: 'a project page shows no authorization reading (neither 授权剩 N 天 nor 未登记授权截止日)' });
+          // 授权概念已整体移除：只有项目管理页与目标范围页做正文级负向断言。
+          if ((page.key === 'projects' || page.key === 'p/scope') && dom.body && dom.body.includes('授权')) {
+            violations.push({ type: 'nav-layer', page: page.key, state: 'default', selector: 'body',
+              text: 'the page still mentions 授权 after the authorization concept was removed' });
           }
         }
       }
@@ -1770,7 +1764,7 @@ async function main(argv) {
         narrowDrawer: 'requests at 1024/768/960/390: detail opens as a right drawer (width>0, visibility visible), backdrop, Escape and the close button all close it, focus returns to the trigger; at 1440 the side stays a persistent panel with no scrim or close button',
         verticalFill: 'at 2560x1528 and 1920x1080, every page\'s rail, main and side: the lowest bordered/non-page-background panel ends within ' + THRESHOLDS.panelFillGap + 'px of the viewport bottom (hard); the last text-bearing element gap is reported as lastTextGap (not asserted: data pages and empty pages differ)',
         realData: 'models shows the 5 capability.Tools() names (dotted protocol names) and the real model_config/model_audit state + schema; kb/plugins show their real tables and missing tables; projects has the Yakit header (项目管理 + 共 N 个 + search), four action blocks (only 新建项目 enabled; 临时项目/新建文件夹/导入 disabled + aria-disabled and inert), a 6-column table (project/#id, background >=150px, single-line middle-shortened db_path whose title equals the API value, copy + reveal, formatted size_bytes, last activity, edit/delete/enter), a fixed full-path popover on hover/focus and a POST reveal guarded by request interception, no 汇总 section, and runtime only in the left rail footer; 404 and both rail footers show real counts, schema v2, build version and the data dir',
-        navLayer: 'the rail of a global page (4 pages) contains none of the six project items and its top bar carries no authorization pill; the rail of a project page (6 pages) contains none of the global-only entries (plugin/model/kb, by page name or by feature name) and its top bar carries "← 项目管理" plus an authorization reading',
+        navLayer: 'the rail of a global page (4 pages) contains none of the six project items; the rail of a project page (6 pages) contains none of the global-only entries (plugin/model/kb, by page name or by feature name) and its top bar carries "← 项目管理"; /projects and /p/{id}/scope never mention 授权 after the authorization concept was removed',
         projectIsolation: 'a second, empty project renders an empty request table (no clickable rows, the honest empty-state line) - the seeded project\'s requests must not appear there'
       },
       pages: results,
