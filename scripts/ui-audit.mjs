@@ -1218,14 +1218,35 @@ async function main(argv) {
       const editClosed = await cdp.evaluate(`!document.querySelector('#edit-form')`);
       add('projects-edit', !!(editOpen && editOpen.open && editOpen.value === firstName && editOpen.cancel && editClosed), { editOpen, editClosed });
 
-      /* 删除：点「删除」出现二次确认；输入错误名字时确认按钮必须是 disabled；取消后关闭。
-         警告里必须写清会连带删掉多少批次/请求/发现。 */
+      /* 删除：点「删除」必须弹居中模态框（不是行内面板）。输入错误/正确、Esc、
+         遮罩、背景滚动锁、焦点回到触发按钮，以及警告里的数量与库文件路径。 */
+      const delName = await cdp.evaluate(`(() => {
+        const b = document.querySelector('#project-rows [data-act="del"]');
+        const tr = b ? b.closest('tr') : null;
+        const n = tr ? tr.querySelector('.pn') : null;
+        return n ? n.textContent.trim() : '';
+      })()`);
       await cdp.evaluate(`document.querySelector('#project-rows [data-act="del"]').click()`);
       await settle();
-      const delOpen = await cdp.evaluate(`(() => {
+      const delModal = await cdp.evaluate(`(() => {
+        const scrim = document.querySelector('#delete-scrim');
+        const dlg = document.querySelector('#delete-modal');
         const input = document.querySelector('#del-confirm');
-        const warn = document.querySelector('.del-warn');
-        return { open: !!input, warn: warn ? warn.textContent : '', disabled: input ? document.querySelector('#del-do').disabled : null };
+        const warn = document.querySelector('#delete-warn');
+        const doBtn = document.querySelector('#del-do');
+        if (!scrim || !dlg || !input) return { open: false };
+        const r = dlg.getBoundingClientRect();
+        return {
+          open: true, scrim: !!scrim, dialog: !!dlg,
+          role: dlg.getAttribute('role'), ariaModal: dlg.getAttribute('aria-modal'),
+          title: document.querySelector('#delete-title') ? document.querySelector('#delete-title').textContent : '',
+          warn: warn ? warn.textContent : '', placeholder: input.placeholder,
+          confirmText: doBtn ? doBtn.textContent : '', disabled: doBtn ? doBtn.disabled : null,
+          activeIsInput: document.activeElement === input,
+          bodyOverflow: getComputedStyle(document.body).overflow,
+          bodyLocked: document.body.classList.contains('modal-open'),
+          centerX: (r.left + r.right) / 2, centerY: (r.top + r.bottom) / 2, vw: innerWidth, vh: innerHeight
+        };
       })()`);
       await cdp.evaluate(`(() => {
         const i = document.querySelector('#del-confirm');
@@ -1233,12 +1254,93 @@ async function main(argv) {
         i.dispatchEvent(new Event('input', { bubbles: true }));
       })()`);
       const delWrong = await cdp.evaluate(`document.querySelector('#del-do').disabled`);
-      await cdp.evaluate(`document.querySelector('#del-cancel').click()`);
+      const correctEnabled = await cdp.evaluate(`(() => {
+        const i = document.querySelector('#del-confirm');
+        i.value = ${JSON.stringify(delName)};
+        i.dispatchEvent(new Event('input', { bubbles: true }));
+        return !document.querySelector('#del-do').disabled;
+      })()`);
+      await cdp.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+      await sleep(120);
+      const delEsc = await cdp.evaluate(`(() => ({
+        open: !!document.querySelector('#delete-modal'),
+        focusText: document.activeElement ? document.activeElement.textContent.trim() : '',
+        bodyLocked: document.body.classList.contains('modal-open')
+      }))()`);
+      await cdp.evaluate(`document.querySelector('#project-rows [data-act="del"]').click()`);
       await settle();
-      const delClosed = await cdp.evaluate(`!document.querySelector('#delete-panel')`);
-      add('projects-delete', !!(delOpen && delOpen.open && delOpen.disabled === true
-        && /批次/.test(delOpen.warn) && /请求/.test(delOpen.warn) && /发现/.test(delOpen.warn)
-        && delWrong === true && delClosed), { delOpen, delWrong, delClosed });
+      await cdp.evaluate(`document.querySelector('#delete-scrim').dispatchEvent(new MouseEvent('click', { bubbles: true }))`);
+      await sleep(120);
+      const delScrim = await cdp.evaluate(`(() => ({
+        open: !!document.querySelector('#delete-modal'),
+        focusText: document.activeElement ? document.activeElement.textContent.trim() : ''
+      }))()`);
+      add('projects-delete', !!(delModal.open && delModal.scrim && delModal.dialog
+        && delModal.role === 'dialog' && delModal.ariaModal === 'true'
+        && delModal.title === '删除项目「' + delName + '」'
+        && /批次/.test(delModal.warn) && /请求/.test(delModal.warn) && /发现/.test(delModal.warn)
+        && delModal.warn.indexOf('G:') >= 0
+        && delModal.placeholder === delName && delModal.confirmText === '确定删除'
+        && delModal.disabled === true && delModal.activeIsInput
+        && delModal.bodyLocked && delModal.bodyOverflow === 'hidden'
+        && Math.abs(delModal.centerX - delModal.vw / 2) <= 24
+        && Math.abs(delModal.centerY - delModal.vh / 2) <= 24
+        && delWrong === true && correctEnabled === true
+        && !delEsc.open && /删除/.test(delEsc.focusText) && !delEsc.bodyLocked
+        && !delScrim.open && /删除/.test(delScrim.focusText)),
+      { delModal, delWrong, correctEnabled, delEsc, delScrim });
+
+      /* 删除失败必须留在模态框内显示后端原文；提交中输入/取消/确定都锁住。
+         同样用 Fetch 拦截，绝不让审计真删掉临时项目。 */
+      let delFail = {};
+      try {
+        await cdp.evaluate(`document.querySelector('#project-rows [data-act="del"]').click()`);
+        await settle();
+        await cdp.evaluate(`(() => {
+          const i = document.querySelector('#del-confirm');
+          i.value = ${JSON.stringify(delName)};
+          i.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*api/projects/*', requestStage: 'Request' }] });
+        cdp.events.length = 0;
+        await cdp.evaluate(`document.querySelector('#del-do').click()`);
+        const paused = await waitFor(() => cdp.events.find((e) => e.method === 'Fetch.requestPaused'
+          && e.params && e.params.request.method === 'DELETE'), { timeoutMs: 4000, label: 'delete request' });
+        delFail.busy = await cdp.evaluate(`(() => ({
+          open: !!document.querySelector('#delete-modal'),
+          button: document.querySelector('#del-do') ? document.querySelector('#del-do').textContent : '',
+          confirmDisabled: document.querySelector('#del-do') ? document.querySelector('#del-do').disabled : null,
+          inputDisabled: document.querySelector('#del-confirm') ? document.querySelector('#del-confirm').disabled : null,
+          cancelDisabled: document.querySelector('#del-cancel') ? document.querySelector('#del-cancel').disabled : null
+        }))()`);
+        await cdp.send('Fetch.fulfillRequest', {
+          requestId: paused.params.requestId,
+          responseCode: 500,
+          responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+          body: Buffer.from(JSON.stringify({ error: '模拟删除失败：文件被占用' })).toString('base64')
+        });
+        await sleep(600);
+        delFail.after = await cdp.evaluate(`(() => ({
+          open: !!document.querySelector('#delete-modal'),
+          note: document.querySelector('#del-note') ? document.querySelector('#del-note').textContent : '',
+          noteHidden: document.querySelector('#del-note') ? document.querySelector('#del-note').hidden : null,
+          confirmDisabled: document.querySelector('#del-do') ? document.querySelector('#del-do').disabled : null,
+          inputDisabled: document.querySelector('#del-confirm') ? document.querySelector('#del-confirm').disabled : null
+        }))()`);
+      } catch (e) {
+        delFail.error = e.message;
+      } finally {
+        try { await cdp.send('Fetch.disable'); } catch { /* ignore */ }
+        await cdp.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+        await sleep(120);
+      }
+      add('projects-delete-error', !!(delFail.busy && delFail.busy.open
+        && delFail.busy.button === '删除中…' && delFail.busy.confirmDisabled === true
+        && delFail.busy.inputDisabled === true && delFail.busy.cancelDisabled === true
+        && delFail.after && delFail.after.open && delFail.after.noteHidden === false
+        && /模拟删除失败：文件被占用/.test(delFail.after.note)
+        && delFail.after.confirmDisabled === false && delFail.after.inputDisabled === false),
+      delFail);
 
       /* 内联新建表单：默认收起；点「新建项目」后在操作行与表格之间展开。 */
       await cdp.evaluate(`document.querySelector('#act-new').click()`);

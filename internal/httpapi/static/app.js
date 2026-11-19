@@ -2398,7 +2398,7 @@ async function bootProjects() {
   let items = [];
   let query = '';
   let sortDir = 'desc';
-  let openRow = null; // { id, kind: 'edit' | 'delete' }
+  let openRow = null; // { id, kind: 'edit' }：删除已改成模态框，不再插行。
 
   // 四个操作块的图标由同一套 04 线稿补上；未实现的块没有事件，disabled 的 click 也不会触发。
   for (const btn of document.querySelectorAll('.act[data-icon]')) {
@@ -2583,67 +2583,138 @@ async function bootProjects() {
     return tr;
   }
 
-  // deletePanel 是行内二次确认：必须手动输入项目名才启用删除按钮；警告里写清会连带删掉
-  // 多少批次/请求/发现，以及磁盘上的哪个库文件。DELETE 的 confirm 与输入逐字一致。
-  function deletePanel(p) {
-    const tr = el('tr', 'row-panel');
-    const td = el('td');
-    td.colSpan = 6;
+  // openDeleteModal 是危险操作的模态确认：警告写清会连带删掉多少批次/请求/发现与磁盘上的
+  // 库文件；输入必须与项目名逐字一致；提交中锁住 Esc/遮罩/取消，失败留在框内。
+  function openDeleteModal(p, trigger) {
+    if (document.getElementById('delete-modal')) return;
 
-    const box = el('div', 'row-form del-box');
-    box.id = 'delete-panel';
-    const head = el('div', 'del-head');
-    head.appendChild(el('strong', '', '删除项目「' + p.name + '」'));
-    box.appendChild(head);
+    const scrim = el('div', 'modal-scrim');
+    scrim.id = 'delete-scrim';
 
-    const warn = el('p', 'del-warn',
+    const dialog = el('div', 'modal');
+    dialog.id = 'delete-modal';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-labelledby', 'delete-title');
+    dialog.setAttribute('aria-describedby', 'delete-warn');
+
+    const title = el('h2', 'modal-title', '删除项目「' + p.name + '」');
+    title.id = 'delete-title';
+    dialog.appendChild(title);
+
+    const warn = el('p', 'modal-warn',
       p.error
         ? '该项目库当前不可用：' + p.error + '。库文件：' + (p.db_path || '路径读不到')
         : '会连同该项目的 ' + p.run_count + ' 个批次 / ' + p.request_count + ' 条请求 / '
           + p.finding_count + ' 条发现一起删除，不可撤销。该项目的库文件也会从磁盘删除：'
           + (p.db_path || '路径读不到'));
+    warn.id = 'delete-warn';
     warn.title = warn.textContent;
-    box.appendChild(warn);
+    dialog.appendChild(warn);
 
-    const label = el('label', 'del-label', '输入项目名确认');
+    const label = el('label', 'modal-label', '输入项目名确认');
     label.htmlFor = 'del-confirm';
+    dialog.appendChild(label);
+
     const input = el('input', 'input');
     input.id = 'del-confirm';
     input.type = 'text';
     input.autocomplete = 'off';
     input.placeholder = p.name;
-    const confirm = el('button', 'btn btn-danger', '删除');
+    input.setAttribute('aria-label', '输入项目名确认');
+    dialog.appendChild(input);
+
+    const confirm = el('button', 'btn btn-danger', '确定删除');
     confirm.id = 'del-do';
     confirm.type = 'button';
     confirm.disabled = true;
     const cancel = el('button', 'btn-link', '取消');
     cancel.id = 'del-cancel';
     cancel.type = 'button';
+    const row = el('div', 'modal-actions');
+    row.appendChild(cancel);
+    row.appendChild(confirm);
+    dialog.appendChild(row);
 
-    const err = el('p', 'msg-note');
+    const err = el('p', 'modal-err');
     err.id = 'del-note';
+    err.hidden = true;
+    err.setAttribute('role', 'alert');
+    dialog.appendChild(err);
+
+    let submitting = false;
+    let closed = false;
+    const teardown = () => {
+      if (closed) return;
+      closed = true;
+      document.removeEventListener('keydown', onKey, true);
+      scrim.remove();
+      document.body.classList.remove('modal-open');
+      if (trigger && trigger.isConnected) {
+        trigger.focus();
+      } else {
+        const fresh = document.getElementById('act-new');
+        if (fresh) fresh.focus();
+      }
+    };
+    const close = () => {
+      if (!submitting) teardown();
+    };
+
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        close();
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      const list = [input, cancel, confirm].filter((n) => !n.disabled);
+      if (!list.length) return;
+      const first = list[0];
+      const last = list[list.length - 1];
+      if (e.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
 
     input.addEventListener('input', () => {
       confirm.disabled = input.value !== p.name;
     });
-
-    cancel.addEventListener('click', () => {
-      openRow = null;
-      renderRows();
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !confirm.disabled && !submitting) {
+        e.preventDefault();
+        confirm.click();
+      }
+    });
+    cancel.addEventListener('click', close);
+    scrim.addEventListener('click', (e) => {
+      if (e.target === scrim) close();
     });
 
     confirm.addEventListener('click', async () => {
-      if (input.value !== p.name) return;
+      if (submitting || input.value !== p.name) return;
+      submitting = true;
       confirm.disabled = true;
       confirm.textContent = '删除中…';
       input.disabled = true;
+      cancel.disabled = true;
+      err.hidden = true;
+      err.textContent = '';
       try {
         await deleteJSON('/api/projects/' + p.id, { confirm: input.value });
       } catch (e) {
+        submitting = false;
         confirm.disabled = false;
-        confirm.textContent = '删除';
+        confirm.textContent = '确定删除';
         input.disabled = false;
-        setNote(err, '删除失败：' + e.message, true);
+        cancel.disabled = false;
+        err.textContent = '删除失败：' + (e.serverError || e.message);
+        err.hidden = false;
+        input.focus();
         return;
       }
       items = items.filter((it) => it.id !== p.id);
@@ -2651,19 +2722,14 @@ async function bootProjects() {
       renderRows();
       renderActivity(items);
       setStatus(status, '已删除项目「' + p.name + '」。', false);
+      teardown();
     });
 
-    const row = el('div', 'del-controls');
-    row.appendChild(label);
-    row.appendChild(input);
-    row.appendChild(confirm);
-    row.appendChild(cancel);
-    box.appendChild(row);
-    box.appendChild(err);
-
-    td.appendChild(box);
-    tr.appendChild(td);
-    return tr;
+    scrim.appendChild(dialog);
+    document.body.appendChild(scrim);
+    document.body.classList.add('modal-open');
+    document.addEventListener('keydown', onKey, true);
+    input.focus();
   }
 
   // middlePath 只负责"可见文本"：保留盘符 + 从末尾往前尽量多的目录/文件名，中间用 … 代替。
@@ -2908,7 +2974,7 @@ async function bootProjects() {
         const edit = actionButton('编辑', 'edit');
         edit.addEventListener('click', () => openPanel(p.id, 'edit'));
         const del = actionButton('删除', 'del', true);
-        del.addEventListener('click', () => openPanel(p.id, 'delete'));
+        del.addEventListener('click', () => openDeleteModal(p, del));
         const enter = el('a', 'btn-link is-enter', '进入');
         enter.href = '/p/' + p.id + '/overview';
         enter.title = '进入「' + p.name + '」的项目概览（地址是 /p/' + p.id + '/overview）';
@@ -2920,7 +2986,7 @@ async function bootProjects() {
         rowsBox.appendChild(tr);
 
         if (openRow && openRow.id === p.id) {
-          rowsBox.appendChild(openRow.kind === 'edit' ? editPanel(p) : deletePanel(p));
+          rowsBox.appendChild(editPanel(p));
         }
       }
     }

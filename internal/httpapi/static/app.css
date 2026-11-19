@@ -1992,6 +1992,86 @@ textarea.input {
   background: rgba(227, 163, 63, .18);
 }
 
+/* 删除项目的模态框：覆盖层 + 居中对话框；09 皮肤无圆角/无光。 */
+body.modal-open {
+  overflow: hidden;
+}
+
+.modal-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(3, 7, 12, .74);
+}
+
+.modal {
+  width: min(520px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  padding: 18px 20px 16px;
+  border: 1px solid var(--line-2);
+  border-top-color: var(--amber-dim);
+  background: var(--panel);
+}
+
+.modal-title {
+  margin: 0 0 9px;
+  font-family: var(--sans);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: .02em;
+  color: var(--amber-2);
+}
+
+.modal-warn {
+  margin: 0 0 12px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--ink-2);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.modal-label {
+  display: block;
+  margin: 0 0 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.modal .input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.modal-err {
+  margin: 10px 0 0;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--red);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.modal-err[hidden] {
+  display: none;
+}
+
 /* 行内编辑/删除面板：吃掉整行宽度，不另起抽屉。 */
 .row-panel td {
   padding: 0 !important;
