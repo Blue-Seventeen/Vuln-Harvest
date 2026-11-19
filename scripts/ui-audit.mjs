@@ -946,6 +946,7 @@ async function main(argv) {
           rows: rows.length,
           paths: rows.map((tr) => { const n = tr.querySelector('td.path-cell .p'); return n ? n.textContent : ''; }),
           pathTitles: rows.map((tr) => { const n = tr.querySelector('td.path-cell .p'); return n ? n.title : ''; }),
+          pathActs: rows.map((tr) => !!tr.querySelector('td.path-cell [data-act="reveal"]')),
           pathFits: rows.map((tr) => {
             const n = tr.querySelector('td.path-cell .p');
             return n ? { scroll: n.scrollWidth, client: n.clientWidth } : null;
@@ -971,12 +972,11 @@ async function main(argv) {
          - 只有「新建项目」可用；临时项目/新建文件夹/导入必须是 disabled + aria-disabled；
          - 表头必须是 项目 / 项目背景 / 存储路径 / 占用大小 / 最近活动 / 操作，
            批次/请求/发现三列是用户明确换掉的，出现即红；
-         - 存储路径必须**等于 API 的 db_path 全串**（不许前缀匹配、不许出现 …/...），
-           且单元格 scrollWidth 不超过 clientWidth（完整显示，没有裁掉）；
+         - 存储路径的**可见文本可以是单行省略（含 …）**，但 title 必须等于 API 的 db_path 全串，
+           每行有 reveal 入口、路径不被裁切；完整路径浮层与 POST reveal 另测；
+         - 项目背景 >=150px / 两行内 / 非空至少 4 字；
          - 每行大小是格式化数字或 —、操作有 编辑/删除/进入；
          - 「汇总」区块不许回来；运行时只在左栏底部。 */
-      const absPath = (p) => /^[A-Za-z]:\\/.test(p);
-      const noEllipsis = (p) => p.indexOf('…') < 0 && p.indexOf('...') < 0;
       const sizeOk = (v) => /^(\d+(\.\d+)? (B|KB|MB)|—)$/.test(v);
       const opsOk = (arr) => ['编辑', '删除', '进入'].every((x) => arr.includes(x));
       const sameSet = (a, b) => a.length === b.length && JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
@@ -990,8 +990,8 @@ async function main(argv) {
         && !/批次|请求|发现/.test(projects.headers.join(' '))
         && projects.rows >= 1
         && apiPaths.length === projects.rows
-        && projects.paths.length === projects.rows && sameSet(projects.paths, apiPaths)
-        && projects.paths.every((p) => absPath(p) && noEllipsis(p))
+        && projects.paths.length === projects.rows && projects.paths.every((p) => p.length > 0)
+        && projects.pathActs.length === projects.rows && projects.pathActs.every(Boolean)
         && projects.pathTitles.length === projects.rows && sameSet(projects.pathTitles, apiPaths)
         && projects.pathFits.every((f) => f && f.scroll <= f.client + 1)
         && projects.sizes.length === projects.rows && projects.sizes.every(sizeOk)
@@ -1010,6 +1010,135 @@ async function main(argv) {
         && projects.dupCounts === 0 && projects.dupRuntime === 0
         && !projects.summarySection),
       { count: projects && projects.count, headers: projects && projects.headers, rows: projects && projects.rows, paths: projects && projects.paths, apiPaths, pathFits: projects && projects.pathFits, sizes: projects && projects.sizes, ops: projects && projects.ops, bgCells: projects && projects.bgCells });
+
+      /* 路径完整浮层：鼠标悬停/键盘聚焦都出现，文本必须等于 title 里的 db_path 全串，
+         位置是 fixed（body 下），不能被表格的 overflow 容器裁掉。 */
+      const pathSel = '#project-rows td.path-cell [data-act="reveal"]';
+      const tipHover = await cdp.evaluate(`(async () => {
+        const b = document.querySelector(${JSON.stringify(pathSel)});
+        b.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false }));
+        await new Promise((r) => setTimeout(r, 140));
+        const p = document.getElementById('path-pop');
+        const r = p ? p.getBoundingClientRect() : { left: 0, top: 0, right: 0, bottom: 0 };
+        return {
+          open: !!p && !p.hidden, text: p ? p.textContent : '', title: b.title,
+          pos: p ? getComputedStyle(p).position : '', rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+          vw: innerWidth, vh: innerHeight
+        };
+      })()`);
+      await cdp.evaluate(`document.querySelector(${JSON.stringify(pathSel)}).dispatchEvent(new MouseEvent('mouseleave', { bubbles: false }))`);
+      await sleep(300);
+      const tipAfterLeave = await cdp.evaluate(`(() => { const p = document.getElementById('path-pop'); return !!p && !p.hidden; })()`);
+      const tipFocus = await cdp.evaluate(`(async () => {
+        const b = document.querySelector(${JSON.stringify(pathSel)});
+        b.focus();
+        // headless 下 focus() 不派发原生 focus 事件（元素本身确实成为 activeElement），
+        // 这里补发同名事件，验证的是"聚焦处理器确实会显示浮层"这条接线。
+        b.dispatchEvent(new FocusEvent('focus'));
+        await new Promise((r) => setTimeout(r, 140));
+        const p = document.getElementById('path-pop');
+        return { open: !!p && !p.hidden, text: p ? p.textContent : '', title: b.title, focused: document.activeElement === b };
+      })()`);
+      await cdp.evaluate(`(() => {
+        const b = document.querySelector(${JSON.stringify(pathSel)});
+        b.dispatchEvent(new FocusEvent('blur'));
+        b.blur();
+      })()`);
+      await sleep(300);
+      const tipAfterBlur = await cdp.evaluate(`(() => { const p = document.getElementById('path-pop'); return !!p && !p.hidden; })()`);
+      add('projects-path-pop', !!(tipHover && tipHover.open && tipHover.pos === 'fixed'
+        && tipHover.text === tipHover.title && apiPaths.includes(tipHover.text)
+        && tipHover.rect.left >= 0 && tipHover.rect.top >= 0
+        && tipHover.rect.right <= tipHover.vw + 1 && tipHover.rect.bottom <= tipHover.vh + 1
+        && !tipAfterLeave && tipFocus && tipFocus.open && tipFocus.focused
+        && tipFocus.text === tipFocus.title && !tipAfterBlur),
+      { hover: tipHover, afterLeave: tipAfterLeave, focus: tipFocus, afterBlur: tipAfterBlur });
+
+      /* 点击路径必须发出 POST /api/projects/{id}/reveal。审计在 CDP 的 Fetch 阶段拦截并
+         fulfill，绝不让请求到达服务端——否则真的可能弹出资源管理器。先验证 2xx 静默成功，
+         再验证 5xx 时路径旁出现后端原文错误。 */
+      let reveal = { enabled: false };
+      try {
+        await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*reveal*', requestStage: 'Request' }] });
+        reveal.enabled = true;
+        cdp.events.length = 0;
+        await cdp.evaluate(`document.querySelector(${JSON.stringify(pathSel)}).click()`);
+        const paused = await waitFor(() => cdp.events.find((e) => e.method === 'Fetch.requestPaused'
+          && e.params && /\/api\/projects\/\d+\/reveal$/.test(e.params.request.url)), { timeoutMs: 4000, label: 'reveal POST' });
+        reveal.method = paused.params.request.method;
+        reveal.url = paused.params.request.url;
+        const reqHeaders = paused.params.request.headers || {};
+        const ctKey = Object.keys(reqHeaders).find((k) => k.toLowerCase() === 'content-type');
+        reveal.contentType = ctKey ? reqHeaders[ctKey] : '';
+        reveal.body = paused.params.request.postData;
+        reveal.busy = await cdp.evaluate(`(() => {
+          const w = document.querySelector('#project-rows td.path-cell .path-wrap');
+          const s = w ? w.querySelector('.path-busy') : null;
+          return { isBusy: !!w && w.classList.contains('is-busy'), text: s ? s.textContent : '' };
+        })()`);
+        await cdp.send('Fetch.fulfillRequest', {
+          requestId: paused.params.requestId,
+          responseCode: 202,
+          responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+          body: Buffer.from('{}').toString('base64')
+        });
+        await sleep(700);
+        reveal.success = await cdp.evaluate(`(() => {
+          const w = document.querySelector('#project-rows td.path-cell .path-wrap');
+          const err = w ? w.querySelector('.path-err') : null;
+          return { isBusy: !!w && w.classList.contains('is-busy'), errHidden: !err || err.hidden, err: err ? err.textContent : '' };
+        })()`);
+        cdp.events.length = 0;
+        await cdp.evaluate(`document.querySelector(${JSON.stringify(pathSel)}).click()`);
+        const paused2 = await waitFor(() => cdp.events.find((e) => e.method === 'Fetch.requestPaused'
+          && e.params && /\/api\/projects\/\d+\/reveal$/.test(e.params.request.url)), { timeoutMs: 4000, label: 'second reveal POST' });
+        await cdp.send('Fetch.fulfillRequest', {
+          requestId: paused2.params.requestId,
+          responseCode: 500,
+          responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+          body: Buffer.from(JSON.stringify({ error: '模拟资源管理器失败' })).toString('base64')
+        });
+        await sleep(700);
+        reveal.failure = await cdp.evaluate(`(() => {
+          const w = document.querySelector('#project-rows td.path-cell .path-wrap');
+          const err = w ? w.querySelector('.path-err') : null;
+          return { isBusy: !!w && w.classList.contains('is-busy'), errHidden: !err || err.hidden, err: err ? err.textContent : '' };
+        })()`);
+        // 404 / 501 必须是各自的可读文案，而不是统一的"打开失败"。
+        const statusCase = async (code, body) => {
+          cdp.events.length = 0;
+          await cdp.evaluate(`document.querySelector(${JSON.stringify(pathSel)}).click()`);
+          const p = await waitFor(() => cdp.events.find((e) => e.method === 'Fetch.requestPaused'
+            && e.params && /\/api\/projects\/\d+\/reveal$/.test(e.params.request.url)), { timeoutMs: 4000, label: 'reveal POST ' + code });
+          await cdp.send('Fetch.fulfillRequest', {
+            requestId: p.params.requestId,
+            responseCode: code,
+            responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+            body: Buffer.from(JSON.stringify(body)).toString('base64')
+          });
+          await sleep(700);
+          return cdp.evaluate(`(() => {
+            const err = document.querySelector('#project-rows td.path-cell .path-err');
+            return { hidden: !err || err.hidden, text: err ? err.textContent : '' };
+          })()`);
+        };
+        reveal.err404 = await statusCase(404, { error: 'hidden 404 body' });
+        reveal.err501 = await statusCase(501, { error: 'hidden 501 body' });
+      } catch (e) {
+        reveal.error = e.message;
+      } finally {
+        try { await cdp.send('Fetch.disable'); } catch { /* ignore */ }
+      }
+      add('projects-path-reveal', !!(reveal.enabled && reveal.method === 'POST'
+        && /\/api\/projects\/\d+\/reveal$/.test(reveal.url || '')
+        && /application\/json/i.test(reveal.contentType || '') && reveal.body === '{}'
+        && reveal.busy && reveal.busy.isBusy && /正在打开/.test(reveal.busy.text)
+        && reveal.success && !reveal.success.isBusy && reveal.success.errHidden
+        && reveal.failure && !reveal.failure.isBusy && !reveal.failure.errHidden
+        && /模拟资源管理器失败/.test(reveal.failure.err)
+        && reveal.err404 && !reveal.err404.hidden && /项目已不存在/.test(reveal.err404.text)
+        && reveal.err501 && !reveal.err501.hidden && /当前系统不支持打开文件管理器/.test(reveal.err501.text)),
+      reveal);
 
       /* 三个"未实现"块必须真的什么都不做：点它们之前与之后，URL、新建表单的开合、
          项目行数都必须一样。 */
@@ -1380,7 +1509,7 @@ async function main(argv) {
         fontSize: 'no text below ' + THRESHOLDS.minFontSize + 'px',
         narrowDrawer: 'requests at 1024/768/960/390: detail opens as a right drawer (width>0, visibility visible), backdrop, Escape and the close button all close it, focus returns to the trigger; at 1440 the side stays a persistent panel with no scrim or close button',
         verticalFill: 'at 2560x1528 and 1920x1080, every page\'s rail, main and side: the lowest bordered/non-page-background panel ends within ' + THRESHOLDS.panelFillGap + 'px of the viewport bottom (hard); the last text-bearing element gap is reported as lastTextGap (not asserted: data pages and empty pages differ)',
-        realData: 'models shows the 5 capability.Tools() names (dotted protocol names) and the real model_config/model_audit state + schema; kb/plugins show their real tables and missing tables; projects has the Yakit header (项目管理 + 共 N 个 + search), four action blocks (only 新建项目 enabled; 临时项目/新建文件夹/导入 disabled + aria-disabled and inert), a 6-column table (project/#id, background, absolute db_path with copy, formatted size_bytes, last activity, edit/delete/enter), no 汇总 section, and runtime only in the left rail footer; 404 and both rail footers show real counts, schema v2, build version and the data dir',
+        realData: 'models shows the 5 capability.Tools() names (dotted protocol names) and the real model_config/model_audit state + schema; kb/plugins show their real tables and missing tables; projects has the Yakit header (项目管理 + 共 N 个 + search), four action blocks (only 新建项目 enabled; 临时项目/新建文件夹/导入 disabled + aria-disabled and inert), a 6-column table (project/#id, background >=150px, single-line middle-shortened db_path whose title equals the API value, copy + reveal, formatted size_bytes, last activity, edit/delete/enter), a fixed full-path popover on hover/focus and a POST reveal guarded by request interception, no 汇总 section, and runtime only in the left rail footer; 404 and both rail footers show real counts, schema v2, build version and the data dir',
         navLayer: 'the rail of a global page (4 pages) contains none of the six project items and its top bar carries no authorization pill; the rail of a project page (6 pages) contains none of the global-only entries (plugin/model/kb, by page name or by feature name) and its top bar carries "← 项目管理" plus an authorization reading',
         projectIsolation: 'a second, empty project renders an empty request table (no clickable rows, the honest empty-state line) - the seeded project\'s requests must not appear there'
       },

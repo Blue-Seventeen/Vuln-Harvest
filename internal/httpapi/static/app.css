@@ -1854,45 +1854,99 @@ textarea.input {
   white-space: nowrap;
 }
 
-/* 存储路径是用户点名要"完整绝对路径"的列：不省略、不换 …，放不下就在单元格内折行。
-   11px 等宽（全站字号下限），行高随内容增长。复制是悬停/聚焦才出现的小按钮，绝对定位在
-   单元格右下角，不单独占一行；Tab 仍能聚焦它。 */
-.path-cell {
-  vertical-align: top;
-}
-
-.path-wrap {
+/* 存储路径：可见文本单行中间省略，完整路径在 title + 自定义浮层；点击调用后端 reveal。
+   行内保留独立的「复制」，两者不抢点击目标。 */
+.path-cell .path-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
   position: relative;
 }
 
-.path-cell .p {
+.path-cell .path-open {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.path-cell .path-open:focus-visible {
+  outline: 1px solid var(--teal);
+  outline-offset: 2px;
+}
+
+.path-cell .path-open .p {
   display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--mono);
   font-size: 11px;
   line-height: 1.5;
   color: var(--ink-2);
-  white-space: normal;
-  overflow-wrap: anywhere;
-  word-break: normal;
+}
+
+.path-cell .path-open:hover .p,
+.path-cell .path-open:focus-visible .p {
+  color: var(--teal);
 }
 
 .path-cell .copy-btn {
+  flex: 0 0 auto;
+  padding: 0 2px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.path-cell .path-busy {
   position: absolute;
   right: 0;
   bottom: 0;
-  padding: 0 2px;
+  padding-left: 4px;
   background: var(--panel);
   font-size: 11px;
   line-height: 1.2;
-  opacity: 0;
-  pointer-events: none;
+  color: var(--ink-3);
+  white-space: nowrap;
 }
 
-.path-wrap:hover .copy-btn,
-.path-cell .copy-btn:focus-visible {
-  opacity: 1;
-  pointer-events: auto;
+.path-cell .path-err {
+  flex-basis: 100%;
+  order: 9;
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--red);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
+
+/* 路径完整浮层：body 下的 fixed 元素，表格的 overflow 裁不到；内容可选中复制。 */
+.path-pop {
+  position: fixed;
+  z-index: 90;
+  max-width: min(560px, calc(100vw - 16px));
+  padding: 8px 10px;
+  border: 1px solid var(--line-2);
+  background: #0b1119;
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  user-select: text;
+}
+
+.path-pop[hidden] { display: none; }
 
 .row-acts {
   display: flex;

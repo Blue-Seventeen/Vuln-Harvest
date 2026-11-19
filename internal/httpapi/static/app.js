@@ -392,7 +392,11 @@ async function writeJSON(method, url, payload) {
     data = null;
   }
   if (!res.ok) {
-    throw new Error(res.status + ' ' + ((data && data.error) ? data.error : '服务端返回的不是 JSON，没有给出原因'));
+    const raw = (data && data.error) ? data.error : '';
+    const err = new Error(res.status + ' ' + (raw || '服务端返回的不是 JSON，没有给出原因'));
+    err.status = res.status;
+    err.serverError = raw;
+    throw err;
   }
   return data;
 }
@@ -2662,43 +2666,173 @@ async function bootProjects() {
     return tr;
   }
 
-  // pathText 把完整路径写成"分隔符后带 <wbr>"的文本节点：浏览器优先在目录边界换行，
-// 而不是把 "VulnHarvest" 从中间劈开。<wbr> 不产生字符，textContent 仍与 db_path 逐字相同。
-  function pathText(full) {
-    const span = el('span', 'p');
-    const segs = String(full).split('\\');
-    for (let i = 0; i < segs.length; i++) {
-      if (i > 0) {
-        span.appendChild(el('wbr'));
-        span.appendChild(document.createTextNode('\\'));
-      }
-      span.appendChild(document.createTextNode(segs[i]));
+  // middlePath 只负责"可见文本"：保留盘符 + 从末尾往前尽量多的目录/文件名，中间用 … 代替。
+// 完整路径不在这里丢：title、悬停浮层、复制、reveal 全都用 p.db_path 原串。
+  function middlePath(full, maxChars) {
+    if (!full) return '—';
+    const max = maxChars || 38;
+    if (full.length <= max) return full;
+    const m = /^([A-Za-z]:)[\\/]/.exec(full);
+    if (!m) return '…' + full.slice(-(max - 1));
+    const drive = m[1];
+    const parts = full.split(/[\\/]/);
+    let tail = parts[parts.length - 1];
+    for (let i = parts.length - 2; i >= 1; i--) {
+      const next = parts[i] + '\\' + tail;
+      if (drive.length + 3 + next.length > max) break;
+      tail = next;
     }
-    return span;
+    if (tail.length > max - 5) tail = tail.slice(-(max - 5));
+    const out = drive + '\\…\\' + tail;
+    return out.length < full.length ? out : full;
+  }
+
+  // 实际能放多少字符取决于当前列宽（2560 下可能整串放得下，1440 下才需要中间省略）。
+  // 首帧先按保守值渲染，布局完成后再按 path-open 的真实宽度调一次。
+  function fitPaths() {
+    if (!rowsBox) return;
+    const opens = rowsBox.querySelectorAll('td.path-cell .path-open');
+    for (const open of opens) {
+      const full = open.title;
+      const code = open.querySelector('.p');
+      if (!full || !code) continue;
+      const max = Math.max(12, Math.floor((open.clientWidth - 2) / 6.6));
+      code.textContent = full.length <= max ? full : middlePath(full, max);
+    }
+  }
+
+  // 自定义路径浮层：挂在 body 下、position:fixed，避免被表格的 overflow 容器裁掉。
+  // 鼠标从路径移到浮层上时留 180ms 宽限，保证浮层里的完整路径可以被选中复制。
+  let pathPop = null;
+  let pathPopHideTimer = 0;
+
+  function ensurePathPop() {
+    if (pathPop) return pathPop;
+    pathPop = el('div', 'path-pop');
+    pathPop.id = 'path-pop';
+    pathPop.setAttribute('role', 'tooltip');
+    pathPop.hidden = true;
+    pathPop.addEventListener('mouseenter', () => {
+      if (pathPopHideTimer) {
+        clearTimeout(pathPopHideTimer);
+        pathPopHideTimer = 0;
+      }
+    });
+    pathPop.addEventListener('mouseleave', schedulePathPopHide);
+    document.body.appendChild(pathPop);
+    window.addEventListener('scroll', hidePathPop, true);
+    window.addEventListener('resize', hidePathPop);
+    return pathPop;
+  }
+
+  function hidePathPop() {
+    if (pathPopHideTimer) {
+      clearTimeout(pathPopHideTimer);
+      pathPopHideTimer = 0;
+    }
+    if (pathPop) {
+      pathPop.hidden = true;
+      pathPop.textContent = '';
+    }
+  }
+
+  function schedulePathPopHide() {
+    if (pathPopHideTimer) clearTimeout(pathPopHideTimer);
+    pathPopHideTimer = setTimeout(hidePathPop, 180);
+  }
+
+  function showPathPop(anchor, full) {
+    if (!full) return;
+    // 取消上一次鼠标离开的延迟隐藏：否则快速从 hover 切到 focus 时，旧计时器会把刚显示的
+    // 浮层又藏起来（键盘用户尤其容易撞上）。
+    if (pathPopHideTimer) {
+      clearTimeout(pathPopHideTimer);
+      pathPopHideTimer = 0;
+    }
+    const pop = ensurePathPop();
+    pop.textContent = full;
+    pop.hidden = false;
+    const r = anchor.getBoundingClientRect();
+    const margin = 8;
+    const pw = pop.offsetWidth;
+    const ph = pop.offsetHeight;
+    const left = Math.min(Math.max(margin, r.left), Math.max(margin, window.innerWidth - pw - margin));
+    let top = r.bottom + 7;
+    if (top + ph > window.innerHeight - margin) top = Math.max(margin, r.top - ph - 7);
+    pop.style.left = left + 'px';
+    pop.style.top = top + 'px';
   }
 
   function pathCell(p) {
     const td = el('td', 'path-cell');
     const wrap = el('div', 'path-wrap');
-    const code = pathText(p.db_path || '—');
-    code.title = p.db_path || 'db_path 读不到';
-    wrap.appendChild(code);
-    if (p.db_path) {
+    const full = p.db_path || '';
+    const open = el('button', 'path-open');
+    open.type = 'button';
+    open.dataset.act = 'reveal';
+    open.title = full || 'db_path 读不到';
+    open.setAttribute('aria-label', '打开' + p.name + '的存储目录');
+    const code = el('span', 'p', middlePath(full));
+    code.title = full || 'db_path 读不到';
+    open.appendChild(code);
+    open.disabled = !full;
+    open.addEventListener('mouseenter', () => { if (full) showPathPop(open, full); });
+    open.addEventListener('mouseleave', schedulePathPopHide);
+    open.addEventListener('focus', () => { if (full) showPathPop(open, full); });
+    open.addEventListener('blur', schedulePathPopHide);
+
+    const busy = el('span', 'path-busy', '正在打开…');
+    busy.hidden = true;
+    const err = el('div', 'path-err');
+    err.hidden = true;
+    err.setAttribute('role', 'alert');
+
+    open.addEventListener('click', async () => {
+      if (!full || open.disabled) return;
+      open.disabled = true;
+      wrap.classList.add('is-busy');
+      busy.hidden = false;
+      err.hidden = true;
+      err.textContent = '';
+      try {
+        // 打开资源管理器是本机进程操作，必须等后端真的回 2xx；成功后安静，不弹 toast。
+        const work = writeJSON('POST', '/api/projects/' + p.id + '/reveal', {});
+        await Promise.all([work, new Promise((r) => setTimeout(r, 300))]);
+      } catch (e) {
+        let msg;
+        if (e.status === 404) {
+          msg = '项目已不存在，刷新后重试';
+        } else if (e.status === 501) {
+          msg = '当前系统不支持打开文件管理器';
+        } else {
+          msg = e.serverError || e.message;
+        }
+        err.textContent = '打开目录失败：' + msg;
+        err.hidden = false;
+      } finally {
+        open.disabled = false;
+        wrap.classList.remove('is-busy');
+        busy.hidden = true;
+      }
+    });
+
+    wrap.appendChild(open);
+    if (full) {
       const copy = el('button', 'btn-link copy-btn', '复制');
       copy.type = 'button';
       copy.dataset.act = 'copy';
-      copy.title = '复制完整路径：' + p.db_path;
+      copy.title = '复制完整路径：' + full;
       copy.setAttribute('aria-label', '复制' + p.name + '的存储路径');
       copy.addEventListener('click', async () => {
         copy.disabled = true;
-        const ok = await copyText(p.db_path);
+        const ok = await copyText(full);
         copy.textContent = ok ? '✓' : '×';
         copy.title = ok ? '已复制完整路径' : '复制失败';
         copy.setAttribute('aria-label', ok ? '已复制完整路径' : '复制失败');
         setTimeout(() => {
           if (copy.isConnected) {
             copy.textContent = '复制';
-            copy.title = '复制完整路径：' + p.db_path;
+            copy.title = '复制完整路径：' + full;
             copy.setAttribute('aria-label', '复制' + p.name + '的存储路径');
             copy.disabled = false;
           }
@@ -2706,6 +2840,8 @@ async function bootProjects() {
       });
       wrap.appendChild(copy);
     }
+    wrap.appendChild(busy);
+    wrap.appendChild(err);
     td.appendChild(wrap);
     return td;
   }
@@ -2729,6 +2865,7 @@ async function bootProjects() {
   // 打开编辑或删除时，在该项目行下面插一行面板；其余行不动。
   function renderRows() {
     if (!rowsBox) return;
+    hidePathPop();
     setCount('projects', items.length);
     setText('project-count', '共 ' + items.length + ' 个');
     const visible = sortedItems();
@@ -2794,6 +2931,8 @@ async function bootProjects() {
     } else {
       setStatus(status, '点「编辑」「删除」就地操作；最近活动表头可排序。', false);
     }
+    // 布局完成后再按真实列宽决定：2560 能整串显示就不加省略号。
+    requestAnimationFrame(fitPaths);
   }
 
   function projectCell(p) {
