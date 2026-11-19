@@ -442,28 +442,34 @@
     <div class="fields">
       <div class="field">
         <div class="fname">字典文件 <span class="key">values_file</span> <span class="pill req">必填</span></div>
-        <p class="what">字典的内容就放在这个文件里，一行一个值。一个字典只对应一个值文件，避免“同一份值存了两份、改了一份忘了另一份”。</p>
+        <p class="what">字典的内容就放在这个文件里，一行一个值。一个字典只对应一个值文件，避免“同一份值存了两份、改了一份忘了另一份”。存进来的文件统一是 <b>UTF-8 + LF</b>；原文件可以是 GBK/CRLF，导入时转一次。</p>
         <p class="eg"><b>例：</b><code>values.txt</code>，里面是 <code>admin</code>、<code>123456</code>、<code>/backup</code>……</p>
         <p class="warn">不填：这个字典没有内容，导入会被拒绝。</p>
       </div>
 
       <div class="field">
         <div class="fname">文件指纹 <span class="key">values_sha256</span> <span class="pill req">必填</span></div>
-        <p class="what">给字典文件算的指纹。每次读取都重新算一遍，对不上就说明文件被改过或拿错了，会直接报错。</p>
+        <p class="what">给<b>归一后的文件</b>算的指纹。每次读取都重新算一遍，对不上就说明文件被改过或拿错了，会直接报错。同一份字典即使来自 GBK/CRLF 和 UTF-8/LF，归一后指纹相同，能认出是同一份。</p>
         <p class="eg"><b>例：</b>3 万行的字典换成 5 万行，指纹就变了，系统不会把两批值混在一起统计。</p>
       </div>
 
       <div class="field">
-        <div class="fname">编码 <span class="key">encoding</span> <span class="pill req">必填</span></div>
-        <p class="what">文件是 UTF-8 还是 GBK（老的中文 Windows 常用）。不能猜：猜错的话中文会变成乱码，字典就废了。</p>
-        <p class="eg"><b>例：</b>从旧工具导出的字典多半是 GBK；自己新建的一般是 UTF-8。</p>
-        <p class="warn">处理方式：检测到和声明的不一样就报错，不偷偷转换。</p>
+        <div class="fname">原始文件指纹 <span class="key">source_sha256</span> <span class="pill opt">可选</span></div>
+        <p class="what">导入前那个原文件的指纹，单独记一份。它管“追溯原件”，上面的指纹管“归一后去重和校验”；两个不混。</p>
+        <p class="eg"><b>例：</b>同一个字典在 Windows 上是 GBK/CRLF、在 Linux 上是 UTF-8/LF，原始指纹不同，归一后指纹相同。</p>
       </div>
 
       <div class="field">
-        <div class="fname">换行方式 <span class="key">line_terminator</span> <span class="pill req">必填</span></div>
-        <p class="what">文件里每行结尾是 Windows 的 CRLF 还是 Linux 的 LF。它影响“一共多少行”和文件指纹。</p>
-        <p class="eg"><b>例：</b>同一个文件在 Windows 记事本存一次、在 Linux 存一次，行数可能一样，指纹却不同。</p>
+        <div class="fname">原始编码 <span class="key">source_encoding</span> <span class="pill opt">可选</span></div>
+        <p class="what">导入前原文件是什么编码：UTF-8、GBK、GB18030、UTF-16。导入向导会识别它，统一转成 UTF-8 再存；这里记的是“它原来是什么”，不是让读取方去解。</p>
+        <p class="eg"><b>例：</b>从旧工具导出的字典多半是 GBK；自己新建的一般是 UTF-8；带 BOM 的 UTF-8 也会被认出来。</p>
+        <p class="warn">认不出或解不开：直接拒绝，不会写乱码（不会拿 <code>�</code> 凑数），也不会偷偷猜。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">原始换行 <span class="key">source_line_terminator</span> <span class="pill opt">可选</span></div>
+        <p class="what">原文件每行结尾是 Windows 的 CRLF 还是 Linux 的 LF（或者混着）。导入后统一成 LF；这里记来源，方便追溯。换行是文件结构，不是值的一部分。</p>
+        <p class="eg"><b>例：</b>Windows 记事本存的是 CRLF；Linux 工具导出的是 LF；混合的也能导入，会统一。</p>
       </div>
 
       <div class="field">
@@ -486,11 +492,16 @@
       </div>
     </div>
 
+    <div class="note">
+      <b>导入时会做什么：</b>先认编码（UTF-8 / GBK / GB18030 / UTF-16），给你看前后几个值、行数、空行数、重复行数、有没有解不开的字节；你确认后才转成 UTF-8 + LF 存进来。解不开就拒绝，不会写乱码。
+      <p style="margin:9px 0 0"><b>只动文件容器，不动值：</b>全角/半角、大小写、首尾空格、Unicode 写法、URL 编码都不改。payload 的每个字符都可能是攻击的一部分；归一化只负责“把文件读成同一格式”。</p>
+    </div>
+
     <h3 class="group">字典里每个“值”可以带的说明</h3>
     <div class="fields">
       <div class="field">
         <div class="fname">值 <span class="key">value</span> <span class="pill sub">值级</span></div>
-        <p class="what">真正要试的那个字符串。一行一个，最长 4KB（足够放很长的 payload）。</p>
+        <p class="what">真正要试的那个字符串。一行一个，最长 4KB（足够放很长的 payload）。导入时只做文件编码/换行归一，值本身一个字符都不改（首尾空格也算 payload 的一部分）。</p>
         <p class="eg"><b>例：</b><code>admin</code>、<code>123456</code>、<code>/admin/login</code></p>
       </div>
       <div class="field">
@@ -511,8 +522,8 @@
       </div>
     </div>
 
-    <div class="note"><b>规模限制：</b>一个字典文件最大 32 MB、最多 20 万行、单个值最长 4KB。超了会明确报错，不会悄悄截断。重复的行只统计数量，不自动删——重复对“权重”是有意义的。</div>
-    <div class="honest"><b>还没做的：</b>字典的“变形、生成、主动收集”是后面的能力；第一阶段只做“存进来、看得见、筛得出、导得出”。</div>
+    <div class="note"><b>规模限制：</b>一个字典文件最大 32 MB、最多 20 万行、单个值最长 4KB。超了会明确报错，不会悄悄截断。空行和重复行保留并计数，不自动删——重复对“权重”是有意义的。归一化不增加或减少值，只把编码和换行统一。</div>
+    <div class="honest"><b>还没做的：</b>字典的“变形、生成、主动收集”是后面的能力；第一阶段只做“存进来、看得见、筛得出、导得出”。GBK/CRLF 的字典会在导入这一步直接转成 UTF-8/LF。</div>
   </section>
 
   <!-- ================= 指纹库 ================= -->
@@ -962,7 +973,7 @@
   </section>
 
   <footer class="foot">
-    <span>知识中心 · 字段说明书 · 对应字段模型 v1（提交 a207d9c）</span>
+    <span>知识中心 · 字段说明书 · 对应字段模型 v1</span>
     <span class="backtop"><a href="#top">回到顶部 ↑</a></span>
   </footer>
 

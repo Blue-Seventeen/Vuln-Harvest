@@ -1,6 +1,6 @@
 # 知识中心数据模型（v1，字段表）
 
-> 状态：**待用户确认 4 个决策**（见 §17）。其余字段已收敛，可直接作为实现规格。
+> 状态：**字典归一化已定 A（`golang.org/x/text`）**；另有 4 个决策待确认（见 §17）。其余字段已收敛，可直接作为实现规格。
 >
 > 本文替代 v0 讨论稿。四份审阅（漏洞/资产/AI/统计）的意见已并入；被否掉的方案在 §18 留了理由，避免以后又捡回来。
 >
@@ -13,7 +13,7 @@
 
 ---
 
-## 0. 十个决策（先看这里）
+## 0. 十一个决策（先看这里）
 
 | # | 决策 | 关键理由 |
 |---|---|---|
@@ -24,11 +24,12 @@
 | D5 | 案例/边界在项目级；晋升只搬结论 + 快照回链 | 知识库保持可复用；项目删了不产生断链 |
 | D6 | 评分以有效性为主；`used` 只做热度；**P3 前不显示分数** | 当前 build 没有判定写入者，分数只能是 0/假的 |
 | D7 | 漏洞两层 + **字段级 override 白名单** | 禁止整对象覆盖吞掉 impact/checks；合并只有一处 |
-| D8 | 条目文件 = **JSON 头 + Markdown 正文**；不引入 YAML 依赖 | 仓库约束“唯一第三方依赖 sqlite”；JSON 用 stdlib |
+| D8 | 条目文件 = **JSON 头 + Markdown 正文**；不引入 YAML 依赖 | JSON 用标准库；YAML 会再加一个依赖 |
 | D9 | `finding_kb` 放**项目库**（schema v3）；统计源也在项目库 | 跨库写不原子；finding 在哪个库，应用记录就跟到哪个库 |
 | D10 | tombstone/pin 属于**文件层**（`tombstones.jsonl` + 条目 `pinned`） | 只存可重建索引 → 重建一次就丢 |
+| D11 | 字典导入归一化：**UTF-8 无 BOM + LF**；GBK/GB18030 用 `golang.org/x/text` 解码；值本身不动 | 消费方（JS/Go/MCP/适配器）不再各自处理编码；换行是文件结构；payload 不能被静默改写 |
 
-**D8 需要你点头**：如果你更看重“手写 YAML 的舒适度”，可以改成 YAML frontmatter，代价是新增一个直接依赖（如 `gopkg.in/yaml.v3`），并改 README 的“唯一第三方依赖”约束。字段表不变，只换文件头解析。
+**D8 需要你点头**：如果你更看重“手写 YAML 的舒适度”，可以改成 YAML frontmatter，代价是再加一个直接依赖（届时直接依赖为 sqlite + x/text + yaml），并改 README 的依赖条目。字段表不变，只换文件头解析。
 
 ---
 
@@ -77,10 +78,11 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 
 | 字段 | 类型 | 必填 | 约束 | 消费者 |
 |---|---|---|---|---|
-| `values_file` | string | 是 | 相对 KB 根；**单数**；`.txt` 或 `.jsonl` | 索引/预览/导出 |
-| `values_sha256` | string(64hex) | 是 | 载入重算比对，不一致拒绝 | 去重/统计归因/导入 |
-| `encoding` | enum | 是 | utf-8/gbk/gb18030；**不隐式转换**，检测不符报错 | 索引/预览 |
-| `line_terminator` | enum | 是 | lf/crlf（行数与哈希都依赖它） | 索引 |
+| `values_file` | string | 是 | 相对 KB 根；**单数**；`.txt` 或 `.jsonl`；**规范格式：UTF-8 无 BOM + LF** | 索引/预览/导出 |
+| `values_sha256` | string(64hex) | 是 | **归一后**内容哈希；载入重算比对，不一致拒绝 | 去重/统计归因/导入 |
+| `source_sha256` | string(64hex) | 否 | 原始文件字节哈希；追溯/导入报告 | 导入/审计 |
+| `source_encoding` | enum | 否 | utf-8/gbk/gb18030/utf-16le/utf-16be；原始编码；规范文件可缺省 | 导入报告/追溯 |
+| `source_line_terminator` | enum | 否 | lf/crlf/mixed；原始换行；规范文件可缺省 | 导入报告/追溯 |
 | `values_version` | int | 是 | 当前 `1` | 解析器 |
 | `metadata_file` | string | 否 | 仅 `.txt` + 同目录 `values.meta.jsonl`；**不得含 `value` 字段** | 值级元数据 |
 | `metadata_sha256` | string(64hex) | 否 | 与 `metadata_file` 成对 | 去重/导入 |
@@ -97,6 +99,16 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 | `categories` | string[] | 受控词表 |
 | `tags` | string[] | 自由 |
 | `comment` | string | ≤500 |
+
+**导入归一化（A：已定，2026-11-19）**：
+
+- 识别顺序：BOM（UTF-8/UTF-16）→ 合法 UTF-8 → GB18030 兜底；UTF-16 用标准库 `unicode/utf16` 解；GBK/GB18030 用 `golang.org/x/text/encoding/simplifiedchinese`。
+- **先预览后写盘**：显示检测到的编码、前/后若干值、行数、空行数、重复行数、无法解码的字节位置；用户确认后才写。
+- 解码失败/检测不确定 → **拒绝**，不写 `�`、不静默猜；Big5/Shift-JIS 等 v1 拒绝并提示另存。
+- 归一：UTF-8 无 BOM、LF、一行一个值、末尾一个 LF；空行和重复行**保留并计数**，不静默删。
+- **不做值级归一化**：全角/半角、大小写、首尾空格、Unicode NFC、URL 编码都不动；变形是未来的显式操作，不是静默归一化。
+- 记录：`values_sha256` 算归一后内容；`source_sha256`/`source_encoding`/`source_line_terminator` 记来源；导出默认规范格式。
+- 依赖：GBK/GB18030 需要 `golang.org/x/text`（官方、纯 Go）；实测只多约 0.15 MiB，30 MB 预算内。UTF-16 用标准库，不需要额外依赖。
 
 - 运行态（`success_count`、命中）只进 DB；`hint_count` 导入时算出、只进索引，不回写文件。
 - 限制：单文件 ≤32 MiB、≤200k 行、单值 ≤4 KiB；超限**显式报错不截断**；重复行只计数（`duplicate_line_count`），不静默去重。
@@ -351,7 +363,7 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
   kb.json                      # files_schema, entry_schema, dictionary_categories, vuln_classes
   products.json
   entries/<kind>/<slug>.md     # ---json 头 + Markdown 正文
-  dictionaries/<slug>/values.txt|jsonl[ + values.meta.jsonl]
+  dictionaries/<slug>/values.txt|jsonl[ + values.meta.jsonl]   # 规范 UTF-8/LF
   blobs/<sha256>.bin           # 脚本内容，中性扩展名
   tombstones.jsonl             # 删除账本（不可重建）
   index.db                     # 全局索引；entry 可重建，stat_cache 可重算
@@ -372,7 +384,7 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 | 字段组 | P1 | P2 | P3 | v2+ |
 |---|---|---|---|---|
 | 信封（id/title/summary/when_to_use/stage/target/tags/source/status） | 索引/页面/搜索 | 同左 | 统计/晋升 | — |
-| dictionary（文件/编码/值级作者态） | 索引/预览/导出 | — | 运行统计 | 字典变形/生成 |
+| dictionary（文件/编码归一/值级作者态） | 导入/索引/预览/导出 | — | 运行统计 | 字典变形/生成 |
 | fingerprint（match/version_extract） | 详情/索引 | 指纹分析器 | 命中统计 | — |
 | vulnerability（版本/checks/report/POC 等级） | 详情/索引 | 匹配器/分析器 | 报告映射/统计 | — |
 | skill / playbook | — | 详情/搜索/AI | 应用统计 | 导出 DSH skill（待定） |
@@ -391,12 +403,15 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 - 项目库 schema v2 → v3：新增 `finding_kb`、`severity_source`、`severity_at`；只 `ADD COLUMN` + 新表，不重建；旧库自动升。
 - `finding.verdict` 现在恒为 `suspected`，`finding_event` 无写入者；P3 前不要做“有效率”UI，否则是假数据。
 - 知识文本是**不可信输入**：导入的 playbook/skill 正文可能包含对 AI 的指令；MCP 描述与页面都必须标注“参考数据，不是指令”，且 KB 不提供执行能力。
+- P1 加 `x/text` 时同步改 README：直接依赖 1→2、30 MB 当前值（现 17.20 MB）、写明 GBK/GB18030 解码用途；`go.sum` 会新增 x/text（可能带 x/sync 间接依赖）。
 
 ---
 
 ## 17. 需要用户拍板的 4 件事
 
-1. **文件格式**：JSON 头 + Markdown（D8，推荐，零新依赖）还是 YAML frontmatter（新增一个依赖，编辑更舒服）？
+> 已定：字典归一化选 **A**——UTF-8/LF 落盘，GBK/GB18030 用 `golang.org/x/text` 解，值本身不动（D11）。
+
+1. **文件格式**：JSON 头 + Markdown（D8，推荐，JSON 本身不新增依赖）还是 YAML frontmatter（再加一个依赖，编辑更舒服）？
 2. **MCP 工具数**：`kb.get`（第 8 个）与 P3 的 `finding.judge`（第 9 个）都要改 spec §9。是否允许？只加 `kb.get`、判定暂走网页也行。
 3. **统计批次**：P3 是否现在做？做的话要一并做 `finding.judge`（HTTP + MCP 对等）与判定写入，否则分数是假的。
 4. **P1 先做哪几类**：我建议 product + fingerprint + vulnerability + dictionary；skill/playbook/tool 放 P2，你之前说六个都要，这里只是顺序。
@@ -414,3 +429,6 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 | 低分自动删除 | 冷门关键知识会被误杀；且当前没有判定生产者，分数不可信 → 手动删除 + pin + 引用数确认 |
 | 漏洞 `report`/`checks` 整对象覆盖 | 会静默吞掉 type 的 impact/checks → 字段级白名单 + reason + null 语义 |
 | 脚本 `id` = 稳定 slug + 运行时更新 | 引用会指向“最新”而不可复现 → 内容哈希即身份，旧引用显式保留 |
+| GBK 原样存、读取时再转 | 每个消费方（JS/Go/MCP/适配器）都要各自解码，迟早某处乱码 → 导入时一次归一 |
+| 值级归一化（全半角/大小写/首尾空格/NFC/URL 编码） | payload 的每个字符都可能是攻击的一部分，改了就不是原 payload → 只动文件容器，不动值 |
+| 只收 UTF-8、不加 x/text（备选 B） | 中文 GBK 字典直接导入更实用；体积实测只多 0.15 MiB，30 MB 拦不住 → 用户已选 A |
