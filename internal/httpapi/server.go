@@ -61,6 +61,10 @@ type Server struct {
 	dataDir  string
 	version  string
 	Handler  http.Handler
+
+	// opener 是"在文件管理器里定位项目库"的能力（见 reveal.go）。默认 systemOpener；
+	// 测试用 SetOpener 注入记录调用的假实现，保证测试不会真的弹窗。
+	opener Opener
 }
 
 // SetRuntime 记下本进程的运行时事实（数据目录与构建版本），供 GET /api/meta 报告。
@@ -76,10 +80,12 @@ func (s *Server) SetRuntime(dataDir, version string) {
 // New 装配路由。registry 是 `<data>/projects.db` 的句柄（见 store.Registry）；项目内的
 // 每一个数据端点都从它解析项目、再打开该项目的数据库。
 func New(registry *store.Registry, reg *analyzer.Registry) *Server {
-	s := &Server{registry: registry, reg: reg}
+	s := &Server{registry: registry, reg: reg, opener: systemOpener{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/projects", s.handleProjectsEndpoint)
-	// 单个项目的编辑与删除：{id} 由 net/http 的模式匹配解析（Go 1.22+）。
+	// 单个项目的编辑、删除与"在文件管理器里打开"：{id} 由 net/http 的模式匹配解析
+	// （Go 1.22+）。reveal 单独一条更长的模式，不会与 /api/projects/{id} 混。
+	mux.HandleFunc("/api/projects/{id}/reveal", s.handleRevealProject)
 	mux.HandleFunc("/api/projects/{id}", s.handleProjectItem)
 	mux.HandleFunc("/api/import", s.handleImport)
 	mux.HandleFunc("/api/analyze", s.handleAnalyze)
