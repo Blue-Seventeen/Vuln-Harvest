@@ -62,12 +62,12 @@ go run ./cmd/vhk serve
 两层导航，全部四个汉字。**项目在 URL 里**：全局页在根下，项目内页在 `/p/{项目 ID}/` 下。
 
 ```
-全局（不属于任何项目）：  /projects  /plugins  /models  /kb
+全局（不属于任何项目）：  /projects  /plugins  /models  /kb  /kb/{dictionary|fingerprint|vulnerability|skill|playbook|tool}
 项目内（项目在 URL 里）：  /p/{id}/overview  /scope  /recon  /requests  /findings  /report
 
 顶部（全局）： 品牌 —— 没有项目名
 顶部（项目内）：项目名  批次 ▾  ← 项目管理
-左栏（全局）： 项目管理  插件管理  模型管理  知识中心
+左栏（全局）： 项目管理  插件管理  模型管理  知识中心 ─┬ 字典库 / 指纹库 / 漏洞库 / 技能库 / 流程库 / 工具库（进到知识中心这一层才展开）
 左栏（项目内）：项目概览  目标范围  资产侦察  请求记录  漏洞发现  报告导出
 ```
 
@@ -79,7 +79,8 @@ go run ./cmd/vhk serve
 | `/` | — | 302 到 `/projects` |
 | `/projects` | 项目管理（应用首页） | Yakit 式抬头（共 N 个 + 搜索）+ 四个操作块（只有「新建项目」可用，其余三个未实现且灰掉）+ 一行一项目的表格（项目 / 项目背景 / 存储路径 / 占用大小 / 最近活动 / 编辑·删除·进入）；新建 / 编辑 / 删除都走同一套居中模态框（名称必填，重名 409） |
 | `/plugins` `/models` | 插件管理 / 模型管理 | 诚实页：将来放什么、现在为什么是空的、缺什么才能有；插件页列出真实注册的分析器 |
-| `/kb` | 知识中心 | 六个书架（字典 / 指纹 / 漏洞 / 技能 / 流程 / 工具）+ 关键词与状态筛选 + 详情栏；数据来自 `<data>/kb/entries/<kind>/<slug>.md`（`---json` 头 + Markdown 正文），每次请求重扫目录，读不动的文件逐个列路径与原因 |
+| `/kb` | 知识中心（总览） | 六张书架卡片（各多少条、放什么、最近三条）+ 最近更新六条；卡片与「最近更新」都深链接到具体条目 |
+| `/kb/{kind}` | 六个书架 | `dictionary` `fingerprint` `vulnerability` `skill` `playbook` `tool` 各有自己的地址；列表 + 关键词/状态筛选 + 详情栏；数据来自 `<data>/kb/entries/<kind>/<slug>.md`（`---json` 头 + Markdown 正文），每次请求重扫目录，读不动的文件逐个列路径与原因 |
 | `/p/{id}/overview` | 项目概览 | 四个真实数字（请求 / 主机 / 发现 / 高危），来自与报告同一批 loader 的 `total` |
 | `/p/{id}/scope` | 目标范围 | 原样显示 `project.scope_json` 原文与各键的来源（授权到期概念已整体移除：这里没有到期日/天数） |
 | `/p/{id}/recon` | 资产侦察 | 主机清单（`store.LoadHosts`），每行跳到 `/p/{id}/requests?host=…` |

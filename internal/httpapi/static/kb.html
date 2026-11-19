@@ -12,27 +12,37 @@
 <div class="body">
 <aside class="rail" id="rail" aria-label="主导航"></aside>
 <main class="main">
-<h1 class="sr-only">知识中心</h1>
+<h1 class="sr-only" id="kb-h1">知识中心</h1>
 
 <section>
   <div class="sec-h">
-    <span class="n">知识中心</span>
+    <span class="n" id="kb-title">知识中心</span>
     <span class="cnt" id="kb-count">共 — 条</span>
     <span class="l"></span>
     <input class="input" id="kb-search" type="search" placeholder="搜名称 / 摘要 / 标签 / 编号" autocomplete="off" aria-label="搜索知识">
   </div>
 </section>
 
-<section class="kb-kinds" aria-label="知识分类">
-  <div class="tabs" id="kb-tabs" role="tablist" aria-label="六个书架">
-    <button class="tab on" type="button" role="tab" aria-selected="true" data-kind="">全部<span class="kb-n" id="kb-n-all">—</span></button>
-    <button class="tab" type="button" role="tab" aria-selected="false" data-kind="dictionary">字典库<span class="kb-n" id="kb-n-dictionary">—</span></button>
-    <button class="tab" type="button" role="tab" aria-selected="false" data-kind="fingerprint">指纹库<span class="kb-n" id="kb-n-fingerprint">—</span></button>
-    <button class="tab" type="button" role="tab" aria-selected="false" data-kind="vulnerability">漏洞库<span class="kb-n" id="kb-n-vulnerability">—</span></button>
-    <button class="tab" type="button" role="tab" aria-selected="false" data-kind="skill">技能库<span class="kb-n" id="kb-n-skill">—</span></button>
-    <button class="tab" type="button" role="tab" aria-selected="false" data-kind="playbook">流程库<span class="kb-n" id="kb-n-playbook">—</span></button>
-    <button class="tab" type="button" role="tab" aria-selected="false" data-kind="tool">工具库<span class="kb-n" id="kb-n-tool">—</span></button>
+<!-- 总览（/kb）：六个书架各一张卡。这一层回答"库里有哪几类东西、各有多少、进去看哪一类"，
+     具体条目在书架页里。 -->
+<section id="kb-overview" hidden>
+  <div class="kb-cards" id="kb-cards"></div>
+  <p class="msg-note kb-overview-note" id="kb-overview-note">知识以文件为准。</p>
+  <div id="kb-problems-overview"></div>
+  <div class="kb-recent">
+    <div class="sec-h">
+      <span class="n">最近更新</span>
+      <span class="l"></span>
+      <span class="cnt">按文件的更新时间排</span>
+    </div>
+    <!-- 表格由 JS 在总览模式下建：书架页上这一块是空的，不该留下一个隐藏的 <table>
+         让"表格是否对齐 / 是否撑满"这类度量去量一个看不见的东西。 -->
+    <div id="kb-recent-table"></div>
   </div>
+</section>
+
+<!-- 书架（/kb/<kind>）：列表 + 筛选 + 详情。 -->
+<section id="kb-shelf-tools" hidden>
   <div class="toolbar plain kb-bar">
     <label for="kb-status">状态</label>
     <select class="input" id="kb-status">
@@ -48,13 +58,12 @@
   <div id="kb-problems"></div>
 </section>
 
-<section class="page-fill">
+<section class="page-fill" id="kb-list" hidden>
   <div class="tablewrap fill">
     <table class="grid kb-grid">
       <thead>
         <tr>
           <th>名称</th>
-          <th>类别</th>
           <th>状态</th>
           <th>风险</th>
           <th>更新时间</th>
@@ -62,7 +71,7 @@
         </tr>
       </thead>
       <tbody id="kb-rows">
-        <tr><td class="empty-cell" colspan="6">加载中…</td></tr>
+        <tr><td class="empty-cell" colspan="5">加载中…</td></tr>
       </tbody>
     </table>
   </div>
@@ -71,7 +80,7 @@
 </main>
 <aside class="side detail-drawer" id="kb-drawer" aria-label="知识详情">
   <section class="panel fill corner" aria-label="知识详情">
-    <div class="h">知识详情<span class="r" id="kb-detail-id">未选择</span><button class="drawer-close" id="kb-drawer-close" type="button" aria-label="关闭详情">×</button></div>
+    <div class="h"><span id="kb-side-title">知识详情</span><span class="r" id="kb-detail-id">未选择</span><button class="drawer-close" id="kb-drawer-close" type="button" aria-label="关闭详情">×</button></div>
     <div id="kb-detail-head"></div>
     <div class="c scroll" id="kb-detail-body">
       <div class="detail-empty"><div><div class="big">◫</div>选一条知识查看字段与正文。</div></div>

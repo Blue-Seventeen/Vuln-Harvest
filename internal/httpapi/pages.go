@@ -48,6 +48,25 @@ var globalPages = map[string]string{
 	"/kb":       "kb.html",
 }
 
+// kbPages 是**知识中心的六个书架**：每一个库都有自己的地址（/kb/dictionary 而不是
+// /kb?kind=dictionary）。
+//
+// 为什么把库写进路径：书架不是页面上一个筛选器的状态，它是"我在哪"这件事。查询串表达的是
+// "同一页的另一种看法"（?run= 批次），而"我在指纹库"与"我在字典库"是两个不同的地方——把
+// 它塞进查询串，贴给别人的链接就退回成"知识中心（可能带着某个筛选）"，而这正是这一版开头
+// 在项目层修掉的那个信息架构错误的同一种形状。
+//
+// 六个地址共用同一个页面文件：这一层的内容形状完全一致（列表 + 筛选 + 详情），差别只有
+// "看哪一类"。分成六个 HTML 会让同一份布局有六个副本可漂。
+var kbPages = map[string]string{
+	"/kb/dictionary":    "kb.html",
+	"/kb/fingerprint":   "kb.html",
+	"/kb/vulnerability": "kb.html",
+	"/kb/skill":         "kb.html",
+	"/kb/playbook":      "kb.html",
+	"/kb/tool":          "kb.html",
+}
+
 // projectPages 是**项目内页**：键是 URL 的最后一段，实际地址是 /p/{projectID}/{键}。
 //
 // 内嵌的文件名与键一致（overview → overview.html），但**不能**用"键 + .html"来拼文件名：
@@ -92,8 +111,11 @@ const projectLandingPage = "overview"
 var pageFiles = buildPageFiles()
 
 func buildPageFiles() map[string]string {
-	out := make(map[string]string, len(globalPages)+len(projectPages)+len(extraPages))
+	out := make(map[string]string, len(globalPages)+len(projectPages)+len(extraPages)+len(kbPages))
 	for path, name := range globalPages {
+		out[path] = name
+	}
+	for path, name := range kbPages {
 		out[path] = name
 	}
 	for leaf, name := range projectPages {
@@ -138,6 +160,12 @@ func (s *Server) handlePage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if name, ok := globalPages[path]; ok {
+		writeEmbeddedPage(w, name)
+		return
+	}
+	// 六个书架在 /kb/ 之下：/kb/dictionary 之类。走错的 /kb/<不认识的> 落到 HUD 404，
+	// 而不是悄悄退回总览——一个打错的地址不该看起来像"这个库是空的"。
+	if name, ok := kbPages[path]; ok {
 		writeEmbeddedPage(w, name)
 		return
 	}

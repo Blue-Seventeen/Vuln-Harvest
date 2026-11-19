@@ -79,6 +79,12 @@ const ACT_DETAIL_TAB = (label) => `(async () => {
  *
  * 多状态页面（请求记录：右栏的六个页签是懒渲染的）各占一条。 */
 const GLOBAL_LABELS = ['项目管理', '插件管理', '模型管理', '知识中心'];
+/* 知识中心六个书架的名字与 id（与 app.js 的 KB_SHELVES、pages.go 的 kbPages 一致）。 */
+const KB_SHELVES = [
+  ['dictionary', '字典库'], ['fingerprint', '指纹库'], ['vulnerability', '漏洞库'],
+  ['skill', '技能库'], ['playbook', '流程库'], ['tool', '工具库']
+];
+const kbShelfLabel = (id) => (KB_SHELVES.find((e) => e[0] === id) || ['', id])[1];
 const PROJECT_LABELS = ['项目概览', '目标范围', '资产侦察', '请求记录', '漏洞发现', '报告导出'];
 /* 协议里的五个工具名，来自 internal/capability（spec §9 的顺序）。空态页的"我们实际有什么"
  * 必须显示这五个真名字；写错一个（例如把点写成下划线）就是一条 real-data 违规。 */
@@ -108,7 +114,10 @@ function buildPages(projectId) {
     { key: 'projects', path: '/projects' },
     { key: 'plugins', path: '/plugins' },
     { key: 'models', path: '/models' },
+    // 知识中心有两层：/kb 是总览（六张书架卡片 + 最近更新），/kb/<kind> 是某一个书架的列表。
+    // 两种形状（网格 vs 表格 + 抽屉）都要量，所以书架单独占一条。
     { key: 'kb', path: '/kb' },
+    { key: 'kb-shelf', path: '/kb/vulnerability' },
     // ---- 两层之外的说明页与两种 404
     { key: 'why-utf8', path: '/why/utf8' },
     { key: 'not-found', path: '/no-such-page' },
@@ -885,42 +894,82 @@ async function main(argv) {
        *   - 列表行数 = 接口 matched，且每行都有 kind_label 与 id；
        *   - 状态行是"显示 N / 共 M"，不是把 len(items) 当总数；
        *   - 坏文件块与知识目录来自接口，不是写死的文案。 */
+      /* 知识中心 /kb 是总览：六个书架各一张卡 + 最近更新一条。判据全部来自接口：
+       *   - 左栏二级目录有六项，计数与 /api/kb/summary 的 counts 一致；
+       *   - 六张卡按 KB_SHELVES 的顺序、每张既有名字也有条数，href 指向各自的库；
+       *   - 最近更新 6 行（或全库不足 6 条时等于条数），按更新时间倒序；
+       *   - 总览页上没有列表、没有搜索框、没有详情抽屉（那是书架页的东西）。 */
       await visit('/kb');
       const kb = await cdp.evaluate(`(() => {
         const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
-        const tabs = [...document.querySelectorAll('#kb-tabs [data-kind]')].map((b) => ({
-          kind: b.dataset.kind, label: b.textContent.replace(/\\s+/g, ' ').trim()
+        const subs = [...document.querySelectorAll('.rail .sub-list a')].map((a) => ({
+          href: a.getAttribute('href'), text: a.textContent.replace(/\\s+/g, ' ').trim()
         }));
-        const rows = [...document.querySelectorAll('#kb-rows tr[data-id]')].map((tr) => ({
-          id: tr.getAttribute('data-id'),
-          kind: tr.children[1] ? tr.children[1].textContent.trim() : ''
+        const cards = [...document.querySelectorAll('#kb-cards .kb-card')].map((a) => ({
+          href: a.getAttribute('href'),
+          name: (a.querySelector('.kb-card-name') || {}).textContent || '',
+          n: (a.querySelector('.kb-card-n') || {}).textContent || ''
         }));
+        // 只数**数据行**（有链接的那些）：库里一条都没有时，表格里是一行空态说明，
+        // 它不是"第 1 条最近更新"。
+        const recent = [...document.querySelectorAll('#kb-recent-rows a')].map((a) => {
+          const tr = a.closest('tr');
+          return { when: tr && tr.children[2] ? tr.children[2].textContent.trim() : '', href: a.getAttribute('href') };
+        });
         return {
-          tabs, rows,
-          statusline: t('#kb-statusline'),
-          root: t('#kb-root'),
+          subs, cards, recent,
           count: t('#kb-count'),
-          problems: t('#kb-problems')
+          note: t('#kb-overview-note'),
+          problems: t('#kb-problems-overview'),
+          sideTitle: t('#kb-side-title'),
+          sideKV: document.querySelectorAll('#kb-detail-body dt').length,
+          listHidden: document.querySelector('#kb-list') ? document.querySelector('#kb-list').hidden : null,
+          searchHidden: document.querySelector('#kb-search') ? document.querySelector('#kb-search').hidden : null
         };
       })()`);
-      // 与接口对一遍：页面显示的行必须就是服务端这一批条目（不许多、不许少、不许换顺序）。
-      const kbApi = await (await fetch(base + '/api/kb/entries', { headers: { accept: 'application/json' } })).json();
+      const kbApi = await (await fetch(base + '/api/kb/entries?include_draft=1&include_old=1', { headers: { accept: 'application/json' } })).json();
       const kbSummary = await (await fetch(base + '/api/kb/summary', { headers: { accept: 'application/json' } })).json();
       const kbKinds = ['dictionary', 'fingerprint', 'vulnerability', 'skill', 'playbook', 'tool'];
-      const kbTabsOk = !!kb && kb.tabs.length === 7 && kb.tabs[0].kind === ''
-        && kbKinds.every((k, i) => kb.tabs[i + 1].kind === k)
-        && kb.tabs.filter((x) => /[0-9]/.test(x.label)).length === 7;
-      const kbRowsOk = !!kb && Array.isArray(kbApi.items)
-        && kb.rows.length === kbApi.items.length
-        && kb.rows.every((r, i) => r.id === kbApi.items[i].id && r.kind === kbApi.items[i].kind_label);
-      const kbStatusOk = !!kb && new RegExp('^显示 ' + kbApi.items.length + ' / 共 ' + kbApi.total + ' 条').test(kb.statusline);
-      const kbRootOk = !!kb && kbSummary.root !== '' && kb.root.indexOf(kbSummary.root) >= 0;
-      const kbProblemsOk = !!kb && (kbSummary.errors.length === 0 ? kb.problems === '' : /读不动/.test(kb.problems));
-      add('kb', !!(kbTabsOk && kbRowsOk && kbStatusOk && kbRootOk && kbProblemsOk),
-        kb ? {
-          tabs: kb.tabs.map((x) => x.kind + ':' + x.label), rows: kb.rows.length,
-          apiRows: kbApi.items.length, statusline: kb.statusline, count: kb.count, problems: kb.problems
-        } : {});
+      const kbSubsOk = !!kb && kb.subs.length === 6
+        && kbKinds.every((k, i) => kb.subs[i].href === '/kb/' + k
+          && kb.subs[i].text === kbShelfLabel(k) + String((kbSummary.counts && kbSummary.counts[k]) || 0));
+      const kbCardsOk = !!kb && kb.cards.length === 6
+        && kbKinds.every((k, i) => kb.cards[i].href === '/kb/' + k
+          && kb.cards[i].name === kbShelfLabel(k) && kb.cards[i].n !== '');
+      const kbRecentOk = !!kb && kb.recent.length === Math.min(kbApi.items.length, 6)
+        && kb.recent.every((r, i) => i === 0 || r.when <= kb.recent[i - 1].when)
+        && kb.recent.every((r) => /^\/kb\//.test(r.href));
+      // 总览页没有列表与搜索框（那是书架页的东西），但右栏**要在**：它显示"知识库状态"
+      // （根目录、扫描时刻、六类计数、坏文件数）。把它藏掉会让三栏塌成两栏。
+      const kbOverviewOk = !!kb && kb.listHidden === true && kb.searchHidden === true
+        && kb.sideTitle === '知识库状态' && kb.sideKV >= 9;
+      const kbCountOk = !!kb && kb.count === ('共 ' + kbSummary.total + ' 条');
+      add('kb', !!(kbSubsOk && kbCardsOk && kbRecentOk && kbOverviewOk && kbCountOk),
+        kb ? { subs: kb.subs.map((x) => x.text), cards: kb.cards.length, recent: kb.recent.length, count: kb.count } : {});
+
+      /* 书架页 /kb/vulnerability：表格行必须与接口逐行一致，状态行写"本库"的条数，
+       * 左栏那一项是当前项。 */
+      await visit('/kb/vulnerability');
+      const kbShelf = await cdp.evaluate(`(() => {
+        const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
+        return {
+          title: t('#kb-title'),
+          rows: [...document.querySelectorAll('#kb-rows tr[data-id]')].map((tr) => tr.getAttribute('data-id')),
+          statusline: t('#kb-statusline'),
+          current: [...document.querySelectorAll('.rail .sub-list a[aria-current="page"]')].map((a) => a.getAttribute('href')),
+          listHidden: document.querySelector('#kb-list').hidden,
+          drawer: document.querySelectorAll('#kb-drawer .detail-empty').length
+        };
+      })()`);
+      const kbShelfApi = await (await fetch(base + '/api/kb/entries?kind=vulnerability', { headers: { accept: 'application/json' } })).json();
+      const kbShelfRowsOk = !!kbShelf && kbShelf.rows.length === kbShelfApi.items.length
+        && kbShelf.rows.every((id, i) => id === kbShelfApi.items[i].id);
+      const kbShelfTotal = (kbSummary.counts && kbSummary.counts.vulnerability) || 0;
+      const kbShelfStatusOk = !!kbShelf && kbShelf.statusline.indexOf('显示 ' + kbShelfApi.items.length + ' / 共 ' + kbShelfTotal + ' 条') === 0;
+      const kbShelfNavOk = !!kbShelf && kbShelf.current.length === 1 && kbShelf.current[0] === '/kb/vulnerability';
+      const kbShelfModeOk = !!kbShelf && kbShelf.listHidden === false && kbShelf.title === '漏洞库';
+      add('kb-shelf', !!(kbShelfRowsOk && kbShelfStatusOk && kbShelfNavOk && kbShelfModeOk),
+        kbShelf ? { rows: kbShelf.rows.length, api: kbShelfApi.items.length, statusline: kbShelf.statusline, current: kbShelf.current } : {});
 
       await visit('/plugins');
       const plugins = await cdp.evaluate(`(() => {

@@ -47,6 +47,31 @@ const PROJECT_PAGES = [
   { path: '/findings', label: '漏洞发现', icon: 'findings', count: 'findings', scope: 'project' },
   { path: '/report', label: '报告导出', icon: 'report', scope: 'project' }
 ];
+// KB_SHELVES 是知识中心的六个书架：id（地址最后一段，也是条目头的 kind）、名字、这个库放什么。
+//
+// 用数组而不是 { path: ... } 对象：static_pages_test.go 从 app.js 源码里解导航清单
+// （四个全局页 + 六个项目页），书架是全局页内部的一层，不该被算成第七个全局页面。
+const KB_SHELVES = [
+  ['dictionary', '字典库', '路径、账号、目录名这类"要多、要全"的清单。一条知识 = 一份值列表 + 它的来源与编码。'],
+  ['fingerprint', '指纹库', '怎么认出一个产品：响应头、标题、favicon、以及从哪个字段里抽版本号。'],
+  ['vulnerability', '漏洞库', '某类漏洞怎么验、某个产品哪个版本有洞；PoC / EXP / 脚本只是被引用的资源。'],
+  ['skill', '技能库', '一套可复用的手法：前提、输入、成功标准、失败时怎么办。'],
+  ['playbook', '流程库', '从授权到报告的路子图：有哪些节点、按什么顺序、在哪一步回头。'],
+  ['tool', '工具库', '本机工具怎么调：命令、参数、输出怎么读。这里只存不跑。']
+];
+
+// kbShelf / kbShelfLabel 解析"当前在哪个书架"。只从地址读——书架是"我在哪"，不是筛选器状态。
+function kbShelf() {
+  const seg = here().split('/').filter((x) => x !== '');
+  if (seg.length !== 2 || seg[0] !== 'kb') return '';
+  const id = seg[1];
+  return KB_SHELVES.some((entry) => entry[0] === id) ? id : '';
+}
+
+function kbShelfLabel(id) {
+  const entry = KB_SHELVES.find((e) => e[0] === id);
+  return entry ? entry[1] : '';
+}
 
 // ICONS 是左栏十个图标的 path 数据：16×16 视口、fill:none、1.5px 描边、方头方角。
 // 图形语义照 04（四宫格 / 滑杆 / 层叠 / 书页 / 圆弧 / 准星 / 靶环 / 列表 / 盾牌 / 下载），
@@ -472,6 +497,7 @@ async function loadNavData() {
     navData = {
       projects: await safeJSON('/api/projects'),
       analyzers: await safeJSON('/api/analyzers'),
+      kb: await safeJSON('/api/kb/summary'),
       meta: await loadMeta()
     };
     applyNavCounts(navData);
@@ -529,9 +555,20 @@ function applyNavCounts(nav) {
     } else {
       setCount('projects', '—', '项目清单加载失败：' + (nav.projects.error || '响应形状不对'));
     }
-    // 模型与知识库在本版本没有数据表：计数写 "—"（不是 0，0 会读成"有表但是空的"）。
+    // 模型页仍是诚实空态（没有模型配置表）：计数写 "—"（不是 0，0 会读成"有表但是空的"）。
     setCount('models', '—', '没有模型配置表');
-    setCount('kb', '—', '没有知识库表');
+    // 知识库不是表，是文件：计数来自 /api/kb/summary，左栏的六行也在这里一起填。
+    // 扫描失败时写 "—" 并把原因放进 title，而不是偷偷显示 0 条。
+    const kbSum = nav.kb;
+    if (!kbSum || kbSum.error) {
+      setCount('kb', '—', '知识库扫描失败：' + ((kbSum && kbSum.error) || '响应形状不对'));
+    } else {
+      setCount('kb', kbSum.total, kbSum.total ? '知识库共 ' + kbSum.total + ' 条（文件为源）' : '知识库还是空的');
+      for (const entry of KB_SHELVES) {
+        const n = (kbSum.counts && kbSum.counts[entry[0]]) || 0;
+        setCount('kb-' + entry[0], n, entry[1] + '：' + n + ' 条');
+      }
+    }
     fillRailFoot(nav);
     return;
   }
@@ -773,7 +810,14 @@ function renderRail() {
 
   if (!inProject()) {
     rail.appendChild(el('div', 'grp', '工作区'));
-    for (const page of GLOBAL_PAGES) rail.appendChild(railLink(page));
+    for (const page of GLOBAL_PAGES) {
+      rail.appendChild(railLink(page));
+      // 二级目录只在"这一层里"出现：在项目管理页上看不到六个书架，正如项目内页看不到全局项。
+      // 展开状态不靠 JS 记忆，靠地址——/kb 与 /kb/<kind> 都在知识中心这一层里。
+      if (page.path === '/kb' && kbSectionActive()) {
+        rail.appendChild(railSubList());
+      }
+    }
     appendRailFoot(rail);
     return;
   }
@@ -839,7 +883,9 @@ function appendRailFoot(rail) {
 }
 
 function railLink(page) {
-  const current = here() === pageHref(page, false);
+  const base = pageHref(page, false);
+  const current = here() === base;
+  const sectionOn = !current && here().startsWith(base + '/');
   const a = el('a');
   a.href = pageHref(page, true);
   a.appendChild(railIcon(page.icon));
@@ -852,8 +898,37 @@ function railLink(page) {
   if (current) {
     a.className = 'on';
     a.setAttribute('aria-current', 'page');
+  } else if (sectionOn) {
+    // 在这一层里但不在这一页：父项不抢 on（子项才是当前页），但要显得"展开着"。
+    a.className = 'is-open';
   }
   return a;
+}
+
+// kbSectionActive 是"当前地址属于知识中心这一层"。
+function kbSectionActive() {
+  const p = here();
+  return p === '/kb' || p.startsWith('/kb/');
+}
+
+// railSubList 画知识中心下面的六个书架。计数先写 "—"，由 bootKb 从 /api/kb/summary 填真值：
+// 左栏写着"字典库 1"而书架上空着，是这一版别处已经修过一次的那种谎。
+function railSubList() {
+  const box = el('div', 'sub-list');
+  box.setAttribute('aria-label', '知识中心的书架');
+  const current = kbShelf();
+  for (const entry of KB_SHELVES) {
+    const [id, label] = entry;
+    const a = el('a', 'sub' + (id === current ? ' on' : ''));
+    a.href = '/kb/' + id;
+    a.appendChild(el('span', 't', label));
+    const k = el('span', 'k none', '—');
+    k.id = 'count-kb-' + id;
+    a.appendChild(k);
+    if (id === current) a.setAttribute('aria-current', 'page');
+    box.appendChild(a);
+  }
+  return box;
 }
 
 function renderStatusBar() {
@@ -1938,6 +2013,7 @@ async function bootRequests() {
     setStatus(status, '分析完成：请求 #' + id + ' 产出 ' + count + ' 条结论；' + status.textContent, false);
     if (selectedId === id) await loadRequestDetail(id);
   }
+
 
   function renderRows() {
     clear(rows);
@@ -3188,19 +3264,27 @@ async function bootModels() {
 }
 
 // ---------------------------------------------------------------- 页面：知识中心
-// 数据来自三条只读端点：/api/kb/summary（六类计数、根目录、坏文件）、/api/kb/entries
-// （筛选后的列表）、/api/kb/entry（单条详情）。知识以文件为准——服务端每次请求都重新扫目录，
-// 所以这里不做"上次的索引"这种缓存：页面显示的就是磁盘上现在有什么。
+//
+// 这一层有**两种形态**，由地址决定：/kb 是总览（六个书架各一张卡），/kb/<kind> 是某一个书架
+// 的列表。地址而不是一个 JS 变量决定形态——刷新、后退、把链接贴给别人，得到的都是同一页。
+//
+// 数据来自三条只读端点：/api/kb/summary（计数、根目录、坏文件）、/api/kb/entries（列表）、
+// /api/kb/entry（详情）。知识以文件为准：服务端每次请求都重新扫目录，所以这里不做索引缓存，
+// 页面显示的就是磁盘上现在有什么。
 //
 // 两件不同的事分开显示：**没有知识**（说明怎么放第一条）与**有文件但读不动**（列出路径与原因）。
 // 把后者做成"加载失败"会让一条写坏的知识看起来像整个功能坏了。
 async function bootKb() {
+  const shelf = kbShelf();
+  const isShelf = shelf !== '';
+
   const status = $('kb-statusline');
   const rows = $('kb-rows');
   const search = $('kb-search');
   const statusSel = $('kb-status');
-  const tabs = $('kb-tabs');
   const problems = $('kb-problems');
+  const problemsOverview = $('kb-problems-overview');
+  const cards = $('kb-cards');
   const drawer = $('kb-drawer');
   const scrim = $('kb-drawer-scrim');
   const closeBtn = $('kb-drawer-close');
@@ -3208,8 +3292,9 @@ async function bootKb() {
   const detailHead = $('kb-detail-head');
   const detailId = $('kb-detail-id');
   const detailFoot = $('kb-detail-foot');
+  const titleNode = $('kb-title');
+  const countNode = $('kb-count');
 
-  let kind = '';
   let query = '';
   let statusMode = '';
   let items = [];
@@ -3218,6 +3303,24 @@ async function bootKb() {
 
   const STATUS_TEXT = { active: '在用', draft: '草稿', deprecated: '已过时' };
   const RISK_TEXT = { safe: '安全', caution: '小心', destructive: '破坏性' };
+
+  // 两个形态的区块显示/隐藏写在一处：漏掉一处就会在总览页上留下一个空表格或一条空抽屉。
+  if (titleNode) titleNode.textContent = isShelf ? kbShelfLabel(shelf) : '知识中心';
+  document.title = (isShelf ? kbShelfLabel(shelf) : '知识中心') + ' · Vuln-Harvest';
+  // 右栏两种形态都留着：书架页是条目详情，总览页是"知识库状态"。把它在总览页藏掉会让这一页
+  // 从三栏塌成两栏，与其它页对不齐，也丢掉了"库在哪、什么时候扫的"这两条最该看见的信息。
+  for (const [node, show] of [
+    [$('kb-overview'), !isShelf],
+    [$('kb-shelf-tools'), isShelf],
+    [$('kb-list'), isShelf]
+  ]) {
+    if (node) node.hidden = !show;
+  }
+  if (search) search.hidden = !isShelf;
+  // 总览页没有列表状态行（它属于书架页）。HTML 里那句「加载中…」是给书架页首屏用的，
+  // 在总览页上它永远不会被改写成结果——留着就是一句永久挂着的谎（也会让"页面加载完了吗"
+  // 这类等待条件永远等不到）。所以进总览时把它清空。
+  if (!isShelf && status) status.textContent = '';
 
   const narrow = () => (typeof window !== 'undefined' && window.matchMedia
     ? window.matchMedia('(max-width: 1180px)').matches
@@ -3235,11 +3338,13 @@ async function bootKb() {
     if (scrim) scrim.classList.remove('on');
   }
 
-  if (closeBtn) closeBtn.addEventListener('click', () => {
-    closeDrawer();
-    const tr = rows.querySelector('tr.is-selected');
-    if (tr) tr.focus();
-  });
+  if (closeBtn) {
+    closeBtn.addEventListener('click', () => {
+      closeDrawer();
+      const tr = rows.querySelector('tr.is-selected');
+      if (tr) tr.focus();
+    });
+  }
   if (scrim) scrim.addEventListener('click', closeDrawer);
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape' && drawer && drawer.classList.contains('open')) {
@@ -3253,76 +3358,164 @@ async function bootKb() {
   // 筛选条件拼成查询串。三个状态模式各自要说清"排不排除"：
   //   ''（默认）      → 不含草稿、不含已过时
   //   all            → 全含
-  //   draft / deprecated → 含草稿与已过时，再用 status 收窄到那一种
-  // 这不是"复用"能省掉的：服务端两个开关（include_draft / include_old）本来就独立。
-  function listQuery() {
+  //   draft / deprecated → 全含，再用 status 收窄到那一种
+  // 服务端两个开关（include_draft / include_old）本来就独立，这里不合并它们。
+  function listQuery(kind) {
     const p = new URLSearchParams();
     if (kind) p.set('kind', kind);
     if (query) p.set('query', query);
-    if (statusMode === 'all') {
+    if (statusMode === 'all' || statusMode === 'draft' || statusMode === 'deprecated') {
       p.set('include_draft', '1');
       p.set('include_old', '1');
-    } else if (statusMode === 'draft' || statusMode === 'deprecated') {
-      p.set('include_draft', '1');
-      p.set('include_old', '1');
-      p.set('status', statusMode);
+      if (statusMode !== 'all') p.set('status', statusMode);
     }
     return p.toString();
   }
 
-  function renderTabs() {
-    if (!tabs) return;
-    for (const btn of tabs.querySelectorAll('[data-kind]')) {
-      const on = (btn.dataset.kind || '') === kind;
-      btn.classList.toggle('on', on);
-      btn.setAttribute('aria-selected', on ? 'true' : 'false');
-      btn.tabIndex = on ? 0 : -1;
-    }
-    const counts = (summary && summary.counts) || {};
-    let all = 0;
-    for (const k of ['dictionary', 'fingerprint', 'vulnerability', 'skill', 'playbook', 'tool']) {
-      all += Number(counts[k] || 0);
-      setText('kb-n-' + k, String(counts[k] || 0));
-    }
-    setText('kb-n-all', String(all));
-    setText('kb-count', all ? '共 ' + all + ' 条' : '共 0 条');
-  }
-
   // renderProblems 只在有坏文件时出现：路径 + 原因，一个文件一行。不折叠、不汇总成一句
   // "有 N 个文件读不动"——作者需要知道是哪一个。
-  function renderProblems() {
-    if (!problems) return;
-    clear(problems);
+  function renderProblems(target) {
+    if (!target) return;
+    clear(target);
     const errs = (summary && Array.isArray(summary.errors)) ? summary.errors : [];
     if (!errs.length) return;
     const box = el('div', 'notice is-error kb-problem');
     box.appendChild(el('div', '', '有 ' + errs.length + ' 个条目文件读不动（不会显示在列表里）：'));
     const ul = el('ul', 'kb-problem-list');
     for (const e of errs.slice(0, 8)) {
-      const li = el('li', '', String(e.path || '?') + ' —— ' + String(e.error || '没有给出原因'));
-      ul.appendChild(li);
+      ul.appendChild(el('li', '', String(e.path || '?') + ' —— ' + String(e.error || '没有给出原因')));
     }
     if (errs.length > 8) ul.appendChild(el('li', '', '另有 ' + (errs.length - 8) + ' 个未显示'));
     box.appendChild(ul);
-    problems.appendChild(box);
+    target.appendChild(box);
+  }
+
+  // renderCards 是总览：六个书架各一张卡（名字、条数、这个库放什么、最近三条、进库）。
+  // 卡片是 <a>：整张可点，键盘也能进——总览页上"进某个库"是主要动作，不该只有一个 12px 的链接。
+  function renderCards(all) {
+    if (!cards) return;
+    clear(cards);
+    const byKind = {};
+    for (const it of all) (byKind[it.kind] || (byKind[it.kind] = [])).push(it);
+
+    for (const entry of KB_SHELVES) {
+      const id = entry[0];
+      const label = entry[1];
+      const blurb = entry[2];
+      const list = byKind[id] || [];
+
+      const card = el('a', 'kb-card');
+      card.href = '/kb/' + id;
+      card.setAttribute('data-shelf', id);
+
+      const head = el('div', 'kb-card-h');
+      head.appendChild(el('span', 'kb-card-name', label));
+      head.appendChild(el('span', 'kb-card-n', list.length ? list.length + ' 条' : '空'));
+      card.appendChild(head);
+      card.appendChild(el('p', 'kb-card-blurb', blurb));
+
+      const ul = el('ul', 'kb-card-list');
+      if (list.length) {
+        for (const it of list.slice(0, 3)) {
+          const li = el('li');
+          li.appendChild(el('div', 'kb-card-item', it.title));
+          if (it.summary) li.appendChild(el('div', 'kb-card-item-sum', it.summary));
+          ul.appendChild(li);
+        }
+        if (list.length > 3) ul.appendChild(el('li', 'kb-card-more', '还有 ' + (list.length - 3) + ' 条'));
+      } else {
+        ul.appendChild(el('li', 'kb-card-empty', '还没有条目：放入 entries/' + id + '/<编号>.md 就会出现在这里'));
+      }
+      card.appendChild(ul);
+      cards.appendChild(card);
+    }
+  }
+
+  // renderRecent 画总览底部的"最近更新"。它按**更新时间**重排，而不是沿用列表顺序：
+  // 服务端把置顶项排在最前（那是书架页的顺序），"最近"要的是时间，两者不是一回事。
+  function renderRecent(all) {
+    const host = $('kb-recent-table');
+    if (!host) return;
+    clear(host);
+    const wrap = el('div', 'tablewrap');
+    const table = el('table', 'grid kb-recent-grid');
+    const thead = el('thead');
+    const htr = el('tr');
+    for (const label of ['名称', '类别', '更新时间']) htr.appendChild(el('th', '', label));
+    thead.appendChild(htr);
+    table.appendChild(thead);
+    const box = el('tbody');
+    box.id = 'kb-recent-rows';
+    table.appendChild(box);
+    wrap.appendChild(table);
+    host.appendChild(wrap);
+    const sorted = all.slice().sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+    if (!sorted.length) {
+      emptyRow(box, 3, '还没有条目', '任何一个书架里有条目之后，这里会列出最近更新的六条。');
+      return;
+    }
+    for (const it of sorted.slice(0, 6)) {
+      const tr = el('tr');
+      const nameCell = el('td');
+      const link = el('a', 'kb-recent-link', it.title);
+      // 深链接到那一条：地址里带 #<编号>，打开书架页时自动展开它的详情。
+      link.href = '/kb/' + it.kind + '#' + it.id;
+      nameCell.appendChild(link);
+      tr.appendChild(nameCell);
+      tr.appendChild(el('td', '', it.kind_label));
+      tr.appendChild(el('td', 'mono-cell nowrap', it.updated_at));
+      box.appendChild(tr);
+    }
+  }
+
+  // renderSideSummary 画总览页的右栏：知识库在哪、什么时候扫的、六类各多少、有没有坏文件。
+  // 这几条在书架页上分散在工具条与状态行里，总览页把它们收在一处。
+  function renderSideSummary(sum) {
+    const sideTitle = $('kb-side-title');
+    if (sideTitle) sideTitle.textContent = '知识库状态';
+    if (detailId) detailId.textContent = '';
+    if (detailHead) clear(detailHead);
+    if (!detailBody) return;
+    clear(detailBody);
+
+    const pairs = [];
+    pairs.push(['知识根目录', sum.root || '未配置']);
+    pairs.push(['扫描时刻', sum.scanned_at || '—']);
+    pairs.push(['条目总数', String(sum.total)]);
+    const counts = sum.counts || {};
+    for (const entry of KB_SHELVES) {
+      pairs.push([entry[1], String(counts[entry[0]] || 0)]);
+    }
+    const errs = Array.isArray(sum.errors) ? sum.errors.length : 0;
+    pairs.push(['读不动的文件', errs ? String(errs) : '0']);
+    if (sum.truncated) pairs.push(['扫描上限', String(sum.max) + '（已截断）']);
+    detailBody.appendChild(kvGrid(pairs));
+
+    if (detailFoot) {
+      detailFoot.textContent = sum.exists
+        ? '知识以文件为准：每次打开页面都重新扫一遍目录，没有需要维护的索引。'
+        : '还没有知识库目录：建好 ' + (sum.root || '数据目录/kb') + ' 之后它会被自动识别。';
+    }
   }
 
   function renderRows() {
     if (!rows) return;
     clear(rows);
     const errs = (summary && Array.isArray(summary.errors)) ? summary.errors : [];
-    const total = (summary && typeof summary.total === 'number') ? summary.total : null;
+    const total = (summary && summary.counts && typeof summary.counts[shelf] === 'number')
+      ? summary.counts[shelf]
+      : null;
 
     if (summary && !summary.exists) {
-      emptyRow(rows, 6, '还没有知识库目录',
-        '知识以文件为准：在 ' + (summary.root || '数据目录/kb') + '/entries/<类别>/<编号>.md 放一个条目，刷新就能看到。');
+      emptyRow(rows, 5, '还没有知识库目录',
+        '知识以文件为准：在 ' + (summary.root || '数据目录/kb') + '/entries/' + shelf + '/<编号>.md 放一个条目，刷新就能看到。');
     } else if (total === 0 && !errs.length) {
-      emptyRow(rows, 6, '知识库里还没有条目',
-        '目录已经有了，但里面没有合法的 .md 条目。第一条放进去后它会出现在这里。');
-    } else if (total === 0 && errs.length) {
-      emptyRow(rows, 6, '没有可显示的条目（有文件读不动）', '见上方提示：那些文件需要先修好。');
+      emptyRow(rows, 5, '这个书架还是空的',
+        '目录已经有了，但 entries/' + shelf + '/ 下没有合法的 .md 条目。第一条放进去后它会出现在这里。');
+    } else if (!items.length && errs.length) {
+      emptyRow(rows, 5, '没有可显示的条目（有文件读不动）', '见上方提示：那些文件需要先修好。');
     } else if (!items.length) {
-      emptyRow(rows, 6, '当前筛选没有匹配的知识', '放宽类别 / 关键词，或把状态切到「全部状态」。');
+      emptyRow(rows, 5, '当前筛选没有匹配的知识', '放宽关键词，或把状态切到「全部状态」。');
     }
 
     for (const it of items) {
@@ -3337,7 +3530,6 @@ async function bootKb() {
       if (it.summary) nameCell.appendChild(el('div', 'kb-summary', it.summary));
       tr.appendChild(nameCell);
 
-      tr.appendChild(el('td', '', it.kind_label));
       tr.appendChild(el('td', '', STATUS_TEXT[it.status] || it.status));
       tr.appendChild(el('td', 'mono-cell', it.risk ? (RISK_TEXT[it.risk] || it.risk) : '—'));
       tr.appendChild(el('td', 'mono-cell nowrap', it.updated_at));
@@ -3346,7 +3538,7 @@ async function bootKb() {
       idCell.title = it.id;
       tr.appendChild(idCell);
 
-      const pick = () => selectEntry(it.id, tr);
+      const pick = () => selectEntry(it.id);
       tr.addEventListener('click', pick);
       tr.addEventListener('keydown', (ev) => {
         if (ev.key === 'Enter' || ev.key === ' ') {
@@ -3358,7 +3550,7 @@ async function bootKb() {
     }
   }
 
-  function selectEntry(id, tr) {
+  function selectEntry(id) {
     selected = id;
     for (const row of rows.querySelectorAll('tr[data-id]')) {
       row.classList.toggle('is-selected', row.getAttribute('data-id') === id);
@@ -3367,9 +3559,9 @@ async function bootKb() {
     loadDetail(id).catch(() => {});
   }
 
-  // loadDetail 渲染右栏：名称/类别/状态 → 摘要与适用场景 → 头里的全部字段 → 正文。
-  // 正文用 <pre> 原样显示：它是 Markdown 源文本，本 build 不渲染成 HTML（渲染等于给自己
-  // 的页面加一条注入面，而知识正文是导入来的、不受信）。
+  // loadDetail 渲染右栏：名称/类别/状态 → 摘要 → 头里的全部字段 → 正文。
+  // 正文用 <pre> 原样显示：它是 Markdown 源文本，本 build 不渲染成 HTML（渲染等于给自己的
+  // 页面加一条注入面，而知识正文是导入来的、不受信）。
   async function loadDetail(id) {
     if (detailId) detailId.textContent = id;
     if (detailBody) {
@@ -3424,20 +3616,20 @@ async function bootKb() {
     }
 
     if (detailFoot) {
-      detailFoot.textContent = '文件：' + data.path + ' · ' + data.size + ' 字节 · sha256 ' + String(data.sha256).slice(0, 12) + '…';
+      detailFoot.textContent = '文件：' + data.path + ' · ' + data.size + ' 字节 · sha256 ' +
+        String(data.sha256).slice(0, 12) + '…';
     }
   }
 
   async function load() {
-    setStatus(status, '加载中…', false);
     let sum;
     try {
       sum = await getJSON('/api/kb/summary');
     } catch (err) {
-      setStatus(status, '知识库摘要读取失败：' + err.message, true);
-      if (rows) {
+      if (status) setStatus(status, '知识库摘要读取失败：' + err.message, true);
+      if (rows && isShelf) {
         clear(rows);
-        emptyRow(rows, 6, '知识库读不到', err.message);
+        emptyRow(rows, 5, '知识库读不到', err.message);
       }
       return;
     }
@@ -3446,32 +3638,68 @@ async function bootKb() {
     const rootNode = $('kb-root');
     if (rootNode) rootNode.textContent = sum.root ? '知识目录：' + sum.root : '知识目录：未配置';
 
+    // 总览要一次拿到全部条目（分组在页面上做：六个库的请求不该变成六个 HTTP 请求）；
+    // 书架只要自己那一类，并且把状态筛选交给服务端。
+    const url = isShelf ? '/api/kb/entries?' + listQuery(shelf) : '/api/kb/entries?include_draft=1&include_old=1';
     let list;
     try {
-      list = await getJSON('/api/kb/entries?' + listQuery());
+      list = await getJSON(url);
     } catch (err) {
-      setStatus(status, '知识列表读取失败：' + err.message, true);
-      if (rows) {
+      if (status) setStatus(status, '知识列表读取失败：' + err.message, true);
+      if (rows && isShelf) {
         clear(rows);
-        emptyRow(rows, 6, '知识列表读不到', err.message);
+        emptyRow(rows, 5, '知识列表读不到', err.message);
       }
       return;
     }
     items = Array.isArray(list.items) ? list.items : [];
 
-    renderTabs();
-    renderProblems();
+    if (countNode) {
+      countNode.textContent = sum.total ? '共 ' + sum.total + ' 条' : '共 0 条';
+    }
+
+    if (!isShelf) {
+      renderCards(items);
+      renderRecent(items);
+      renderProblems(problemsOverview);
+      renderSideSummary(sum);
+      const note = $('kb-overview-note');
+      if (note) {
+        const parts = [];
+        parts.push(sum.exists ? '知识以文件为准，放在 ' + sum.root + '/entries/<类别>/<编号>.md' : '还没有知识库目录：' + (sum.root || '数据目录/kb'));
+        if (sum.scanned_at) parts.push('扫描于 ' + sum.scanned_at);
+        if (sum.truncated) parts.push('已达到扫描上限 ' + sum.max + ' 条');
+        note.textContent = parts.join(' · ');
+      }
+      return;
+    }
+
+    const sideTitleBack = $('kb-side-title');
+    if (sideTitleBack) sideTitleBack.textContent = '知识详情';
+    renderProblems(problems);
     renderRows();
 
-    const parts = [];
-    parts.push('显示 ' + items.length + ' / 共 ' + sum.total + ' 条');
-    if (sum.scanned_at) parts.push('扫描于 ' + sum.scanned_at);
-    if (sum.truncated) parts.push('已达到扫描上限 ' + sum.max + ' 条，列表被截断');
-    if (Array.isArray(sum.errors) && sum.errors.length) parts.push(sum.errors.length + ' 个文件读不动');
-    setStatus(status, parts.join(' · '), Boolean(sum.truncated) || (Array.isArray(sum.errors) && sum.errors.length > 0));
+    if (status) {
+      const shelfTotal = (sum.counts && typeof sum.counts[shelf] === 'number') ? sum.counts[shelf] : 0;
+      const parts = [];
+      parts.push('显示 ' + items.length + ' / 共 ' + shelfTotal + ' 条（本库）');
+      if (sum.total !== shelfTotal) parts.push('全库 ' + sum.total + ' 条');
+      if (sum.scanned_at) parts.push('扫描于 ' + sum.scanned_at);
+      if (sum.truncated) parts.push('已达到扫描上限 ' + sum.max + ' 条，列表被截断');
+      if (Array.isArray(sum.errors) && sum.errors.length) parts.push(sum.errors.length + ' 个文件读不动');
+      setStatus(status, parts.join(' · '),
+        Boolean(sum.truncated) || (Array.isArray(sum.errors) && sum.errors.length > 0));
+    }
 
-    // 保持选中：刷新后如果那条还在，把详情重新读一遍；不在了就清掉右栏，而不是显示一条
-    // 已经不存在的知识。
+    // 深链接：#<编号> 指到某一条知识。总览的"最近更新"用它直接落到那一条的详情，
+    // 而不是把人丢在一个书架列表里自己找。编号不在本库（或已不存在）就静默不选——
+    // 地址是别人给的，选不中不是这一页的错误。
+    if (!selected && location.hash.length > 1) {
+      const wanted = decodeURIComponent(location.hash.slice(1));
+      if (items.some((it) => it.id === wanted)) selectEntry(wanted);
+    }
+
+    // 刷新后保持选中：还在就把详情重读一遍；不在了就清掉右栏，而不是显示一条已经不存在的知识。
     if (selected) {
       if (items.some((it) => it.id === selected)) {
         await loadDetail(selected).catch(() => {});
@@ -3493,26 +3721,6 @@ async function bootKb() {
     }
   }
 
-  if (tabs) {
-    tabs.addEventListener('click', (ev) => {
-      const btn = ev.target.closest('[data-kind]');
-      if (!btn) return;
-      kind = btn.dataset.kind || '';
-      load();
-    });
-    tabs.addEventListener('keydown', (ev) => {
-      if (ev.key !== 'ArrowRight' && ev.key !== 'ArrowLeft') return;
-      const all = [...tabs.querySelectorAll('[data-kind]')];
-      const idx = all.findIndex((b) => (b.dataset.kind || '') === kind);
-      const next = all[(idx + (ev.key === 'ArrowRight' ? 1 : all.length - 1)) % all.length];
-      if (next) {
-        next.focus();
-        kind = next.dataset.kind || '';
-        load();
-      }
-    });
-  }
-
   let searchTimer = null;
   if (search) {
     search.addEventListener('input', () => {
@@ -3532,7 +3740,6 @@ async function bootKb() {
 
   await load();
 }
-
 // ---------------------------------------------------------------- 页面：为什么文本框不是逐字节保真
 function bootWhy() {
   // 说明页，无数据。
@@ -3618,7 +3825,19 @@ async function boot() {
   try {
     await run();
   } catch (err) {
-    setStatus($('list-status'), '页面初始化失败：' + err.message, true);
+    // 这一页的初始化炸了必须看得见。原来这里只认 #list-status，于是像知识中心这种把状态行
+    // 叫 #kb-statusline 的页面，出错时会得到"页面全空但一句话没有"——那正是最难排查的形状。
+    const line = $('list-status') || $('kb-statusline');
+    // 状态行存在还不够：它可能在被 hidden 包住的区块里（知识中心总览页的 #kb-list 就是），
+    // 写进去等于写进黑洞。offsetParent 为 null 说明它现在不可见，那就退到主区顶部。
+    const visible = line && line.offsetParent !== null;
+    if (visible) {
+      setStatus(line, '页面初始化失败：' + err.message, true);
+    } else {
+      // 连状态行都没有的页面：把错误条插到主区顶部，宁可丑，也不静默。
+      const main = document.querySelector('main');
+      if (main) main.insertBefore(el('div', 'notice is-error', '页面初始化失败：' + err.message), main.firstChild);
+    }
   }
 }
 

@@ -2748,3 +2748,199 @@ body.modal-open {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+/* ---------- 知识中心：左栏二级目录 + 书架卡片 ---------- */
+/* 二级目录（/kb 下的六个书架）。它挂在「知识中心」这一项下面，缩进 + 一条竖线表达层级：
+   竖线是"这些项属于上面那一项"的唯一视觉线索，没有它六行就是六个平级入口。 */
+.rail .sub-list {
+  display: flex;
+  flex-direction: column;
+  margin: 1px 0 3px 23px;
+  border-left: 1px solid var(--line);
+}
+
+.rail a.sub {
+  height: 26px;
+  padding: 0 12px 0 10px;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-3);
+  border-left: 2px solid transparent;
+  margin-left: -1px;
+}
+
+.rail a.sub:hover { color: var(--ink); }
+
+.rail a.sub.on {
+  color: #e0f6fa;
+  border-left-color: var(--teal);
+  background: linear-gradient(to right, rgba(78, 200, 220, .13), rgba(78, 200, 220, .02) 80%, transparent);
+}
+
+/* 父项在"这一层里但不在这一页"时不画竖条（竖条留给当前页），只把字提亮一点。 */
+.rail a.is-open { color: var(--ink); }
+
+/* 总览页的六张卡：等宽网格，窄屏自动折行。整张卡是链接，所以卡片本身就是可点区域。 */
+.kb-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 10px;
+}
+
+.kb-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 11px 12px 12px;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--teal-dim, rgba(78, 200, 220, .35));
+  background: var(--panel);
+  text-decoration: none;
+  color: inherit;
+  min-height: 132px;
+}
+
+.kb-card:hover {
+  border-left-color: var(--teal);
+  background: rgba(78, 200, 220, .04);
+}
+
+.kb-card:focus-visible { outline: 2px solid var(--teal); outline-offset: 1px; }
+
+.kb-card-h {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.kb-card-name {
+  font-family: var(--sans);
+  font-size: 13px;
+  color: var(--ink);
+  letter-spacing: .04em;
+}
+
+.kb-card-n {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.kb-card-blurb {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--ink-3);
+}
+
+.kb-card-list {
+  margin: 3px 0 0;
+  padding-left: 0;
+  list-style: none;
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+.kb-card-list li {
+  padding: 1px 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kb-card-list li::before {
+  content: "· ";
+  color: var(--ink-4);
+}
+
+.kb-card-more,
+.kb-card-empty { color: var(--ink-4); }
+
+.kb-card-empty { white-space: normal; }
+
+/* 两种形态共用一套 DOM，靠 hidden 切换。hidden 必须真的藏住：.side.detail-drawer 与
+   .page-fill 各自声明了 display，会压过 hidden 的 UA 规则（那条规则输给了类选择器）。 */
+#kb-overview[hidden],
+#kb-shelf-tools[hidden],
+#kb-list[hidden],
+#kb-drawer[hidden] { display: none !important; }
+
+/* 卡片里的每一条：标题一行、简介一行。两行都截断（总览是目录，不是内容页）。 */
+.kb-card-list li { white-space: normal; }
+
+.kb-card-item {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kb-card-item-sum {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink-4);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kb-card-list li::before { content: none; }
+
+.kb-overview-note {
+  margin: 8px 0 0;
+  padding: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-4);
+  overflow-wrap: anywhere;
+}
+
+/* 总览底部"最近更新"：一行一条，表格比卡片更适合"按时间扫一眼"。 */
+/* 总览两段：卡片区按内容高，最近更新吃掉剩下的竖向空间。
+   不这样做，2560×1528 的屏幕上这一页会留下半屏空白（界面门禁的"竖向填充"会红），
+   而且"最近更新"看起来像一块悬在中间的补丁。 */
+#kb-overview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.kb-recent {
+  margin-top: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+#kb-recent-table {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.kb-recent .tablewrap { flex: 1 1 auto; }
+
+/* 不要给 .kb-recent 加边框：.tablewrap 用 outline + outline-offset:-1px 保证表格左边缘
+   与正文栏对齐，一加真正的 border，表格就整体右移 1px（这条曾被界面门禁抓到过）。 */
+
+.kb-recent-grid thead th { position: static; }
+
+.kb-recent-link {
+  color: var(--ink-2);
+  text-decoration: none;
+  border-bottom: 1px solid transparent;
+}
+
+.kb-recent-link:hover {
+  color: var(--teal);
+  border-bottom-color: var(--teal-dim, rgba(78, 200, 220, .4));
+}
