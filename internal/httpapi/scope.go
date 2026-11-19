@@ -80,19 +80,19 @@ func (s *Server) scopedProject(r *http.Request) (int64, error) {
 //
 // registry 为空（0）时返回 (0, nil, nil)：这不是错误，而是一个真实状态——每个 handler 对
 // "没有项目"的回答不一样（空列表 / 空报告 / 404 HTML），由调用方决定，不由这里替它选。
-func (s *Server) scopedProjectDB(r *http.Request) (int64, *sql.DB, error) {
+func (s *Server) scopedProjectDB(r *http.Request) (int64, *sql.DB, func(), error) {
 	projectID, err := s.scopedProject(r)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	if projectID == 0 {
-		return 0, nil, nil
+		return 0, nil, nil, nil
 	}
-	db, err := s.registry.OpenProjectDB(projectID)
+	db, release, err := s.registry.AcquireProjectDB(projectID)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
-	return projectID, db, nil
+	return projectID, db, release, nil
 }
 
 // writeProjectErr 把作用域解析的两类失败折成 400 / 404，其余按 500。
@@ -216,10 +216,13 @@ func (s *Server) handleScope(w http.ResponseWriter, r *http.Request) {
 
 	// 项目：?project=N 必须存在（404），没给则默认项目。这一步与列表端点共用同一个函数，
 	// 所以"范围条上写着 A"与"列表读的是 A"不可能是两个答案。
-	projectID, db, err := s.scopedProjectDB(r)
+	projectID, db, release, err := s.scopedProjectDB(r)
 	if err != nil {
 		writeProjectErr(w, err)
 		return
+	}
+	if release != nil {
+		defer release()
 	}
 	if projectID == 0 || db == nil {
 		writeJSON(w, resp)
@@ -281,10 +284,13 @@ func (s *Server) handleRequestDetail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "GET only")
 		return
 	}
-	projectID, db, err := s.scopedProjectDB(r)
+	projectID, db, release, err := s.scopedProjectDB(r)
 	if err != nil {
 		writeProjectErr(w, err)
 		return
+	}
+	if release != nil {
+		defer release()
 	}
 	raw := strings.TrimSpace(r.PathValue("id"))
 	id, err := strconv.ParseInt(raw, 10, 64)
@@ -328,10 +334,13 @@ func (s *Server) handleHosts(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
 	}
-	projectID, db, err := s.scopedProjectDB(r)
+	projectID, db, release, err := s.scopedProjectDB(r)
 	if err != nil {
 		writeProjectErr(w, err)
 		return
+	}
+	if release != nil {
+		defer release()
 	}
 	if projectID == 0 || db == nil {
 		writeJSON(w, store.NewListPage(int64(0), []store.HostRow{}, store.ListLimit))
@@ -392,10 +401,13 @@ func (s *Server) handleReportPreview(w http.ResponseWriter, r *http.Request) {
 	// 报告的范围与 /api/report.md 完全一致：项目由 scopedProject 解析（缺省 = 默认项目），
 	// ?run= 指定批次（必须是这个项目的批次）。一个"预览的是这批、下载的是另一批"的界面比
 	// 没有预览更糟。
-	projectID, db, err := s.scopedProjectDB(r)
+	projectID, db, release, err := s.scopedProjectDB(r)
 	if err != nil {
 		writeProjectErr(w, err)
 		return
+	}
+	if release != nil {
+		defer release()
 	}
 	var runID int64
 	if projectID != 0 && db != nil {

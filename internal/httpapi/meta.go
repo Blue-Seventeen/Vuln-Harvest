@@ -53,11 +53,12 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	// 多库布局之后，这个端点报告的是**默认项目库**的事实（schema_version 与表行数都是项目库
 	// 的属性；注册表只有 project 一张表，把它当成"这个库"会让人以为 request/finding 不存在）。
 	// 一个项目都没有时退回注册表本身，于是端点仍然回答"这个进程与它打开的那个库"。
-	db, err := s.metaDB()
+	db, release, err := s.metaDB()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	defer release()
 	_ = db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&schemaVersion)
 
 	tables, err := readTableCounts(db)
@@ -79,15 +80,19 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 
 // metaDB 选择这个端点要报告哪一个数据库：默认项目的那一个（项目库 schema 与表行数才是
 // "这个库有什么"的答案）；一个项目都没有时退回注册表（那时唯一存在的库就是它）。
-func (s *Server) metaDB() (*sql.DB, error) {
+func (s *Server) metaDB() (*sql.DB, func(), error) {
 	id, err := s.registry.DefaultProjectID()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if id == 0 {
-		return s.registry.RegistryDB(), nil
+		return s.registry.RegistryDB(), func() {}, nil
 	}
-	return s.registry.OpenProjectDB(id)
+	db, release, err := s.registry.AcquireProjectDB(id)
+	if err != nil {
+		return nil, nil, err
+	}
+	return db, release, nil
 }
 
 // readTableCounts 从 sqlite_master 取真实表名，再逐张 COUNT(*)。

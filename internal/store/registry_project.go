@@ -281,14 +281,16 @@ func (r *Registry) UpdateProject(projectID int64, patch ProjectPatch) (ProjectSu
 
 	updated := ProjectRecord{ID: rec.ID, Name: name, Notes: notes, Status: rec.Status,
 		AuthorizedUntil: until, DBPath: rec.DBPath, CreatedAt: rec.CreatedAt}
-	db, err := r.OpenProjectDB(projectID)
+	db, release, err := r.AcquireProjectDB(projectID)
 	if err != nil {
 		return ProjectSummary{}, err
 	}
 	if err := ensureLocalProjectRow(db, updated); err != nil {
+		release()
 		return ProjectSummary{}, fmt.Errorf("project %d was updated in the registry, but its own database "+
 			"still carries the old project row (fix %s): %w", projectID, rec.DBPath, err)
 	}
+	release()
 	return r.LoadProjectSummary(projectID, time.Now())
 }
 
@@ -314,21 +316,33 @@ func (r *Registry) DeleteProject(projectID int64, confirm string) error {
 		return err
 	}
 
+	// DELETE 持项目锁的写端：所有经 AcquireProjectDB 的读/写请求先结束，之后才关闭句柄
+	// 并删文件。按项目分开，删 A 不会等 B，更不会把 B 的句柄一起关掉。
+	lock := r.projectLock(projectID)
+	lock.Lock()
+	defer lock.Unlock()
+
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.closed {
+		r.mu.Unlock()
 		return errors.New("the project registry is closed")
 	}
-	// 句柄必须先关：Windows 上一个打开着的文件删不掉，而"文件还在"会让删除报告成一次
-	// 不完整的删除。
-	if db, ok := r.projectDBs[projectID]; ok {
+	db := r.projectDBs[projectID]
+	delete(r.projectDBs, projectID)
+	r.mu.Unlock()
+	if db != nil {
+		// WAL 的 -wal/-shm 在关闭连接前也各占句柄；先 checkpoint 一次能减少 Close 之后
+		// 残留的文件。失败不是致命的（可能有外部读者），真正的判据是后面的删除重试。
+		_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 		if err := db.Close(); err != nil {
-			return fmt.Errorf("close the database of project %d before deleting it: %w", projectID, err)
+			return fmt.Errorf("%w: close the database of project %d before deleting it: %v",
+				ErrProjectDBBusy, projectID, err)
 		}
-		delete(r.projectDBs, projectID)
 	}
-	if err := removeProjectFiles(path); err != nil {
-		return fmt.Errorf("delete the database of project %d: %w", projectID, err)
+	// Windows 上文件句柄的释放可能滞后于 Close；最多重试 5 次（每次 100ms），仍失败就返回
+	// ErrProjectDBBusy，由 HTTP 层换成可读中文并保留原始错误链到服务端日志。
+	if err := removeProjectFilesWithRetry(path); err != nil {
+		return fmt.Errorf("%w: delete the database of project %d: %v", ErrProjectDBBusy, projectID, err)
 	}
 	res, err := r.db.Exec(`DELETE FROM project WHERE id=?`, projectID)
 	if err != nil {
@@ -484,10 +498,11 @@ func (r *Registry) summaryOf(rec ProjectRecord, now time.Time) (ProjectSummary, 
 	if err != nil {
 		return ProjectSummary{}, err
 	}
-	db, err := r.OpenProjectDB(rec.ID)
+	db, release, err := r.AcquireProjectDB(rec.ID)
 	if err != nil {
 		return ProjectSummary{}, err
 	}
+	defer release()
 	counts, err := loadProjectCounts(db, rec.ID)
 	if err != nil {
 		return ProjectSummary{}, err
@@ -544,11 +559,12 @@ func (r *Registry) LoadProjects() ([]ProjectRow, error) {
 	}
 	out := make([]ProjectRow, 0, len(records))
 	for _, rec := range records {
-		db, err := r.OpenProjectDB(rec.ID)
+		db, release, err := r.AcquireProjectDB(rec.ID)
 		if err != nil {
 			return nil, err
 		}
 		counts, err := loadProjectCounts(db, rec.ID)
+		release()
 		if err != nil {
 			return nil, err
 		}
@@ -774,6 +790,26 @@ func removeProjectFiles(dbPath string) error {
 		}
 	}
 	return nil
+}
+
+// removeProjectFilesWithRetry 在 Windows 上等文件句柄真正释放。
+//
+// SQLite 关闭连接后，-wal/-shm 的句柄由驱动/系统在稍后释放，DELETE 立刻 Remove 可能拿到
+// ERROR_SHARING_VIOLATION。这里最多等 5×100ms；仍失败就返回原始错误，由 DeleteProject 包成
+// ErrProjectDBBusy（内存/网络文件系统上的锁可能永远不会释放，不能无限等）。
+func removeProjectFilesWithRetry(dbPath string) error {
+	const attempts = 5
+	const interval = 100 * time.Millisecond
+	var err error
+	for i := 0; i < attempts; i++ {
+		if err = removeProjectFiles(dbPath); err == nil {
+			return nil
+		}
+		if i+1 < attempts {
+			time.Sleep(interval)
+		}
+	}
+	return err
 }
 
 // sameFilePath 比较两个路径是不是同一个文件路径。

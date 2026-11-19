@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -779,6 +780,120 @@ func copyDataDir(t *testing.T, src, dst string) {
 	t.Helper()
 	if err := os.CopyFS(dst, os.DirFS(src)); err != nil {
 		t.Fatalf("copy the data directory %s -> %s: %v", src, dst, err)
+	}
+}
+
+// TestDeleteProjectWaitsForAnActiveDatabaseUse 复现 Windows 上"用户刚看过这个项目 →
+// 点删除"的时序：DELETE 必须等持有 RLock 的读操作结束，然后关闭句柄、删掉文件。
+// 这不是"重试碰运气"：删除在拿到项目写锁之前不会去碰文件。
+func TestDeleteProjectWaitsForAnActiveDatabaseUse(t *testing.T) {
+	f := newRegistryFixture(t)
+	p, err := f.reg.CreateProject("删除时仍被打开", "", "")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	db, release, err := f.reg.AcquireProjectDB(p.ID)
+	if err != nil {
+		t.Fatalf("AcquireProjectDB: %v", err)
+	}
+	// 保持在途查询：rows 不 Close，连接就还开着（maxOpenConns=1）。
+	rows, err := db.Query(`SELECT id FROM run`)
+	if err != nil {
+		release()
+		t.Fatalf("open a query on the project database: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- f.reg.DeleteProject(p.ID, p.Name) }()
+	select {
+	case err := <-done:
+		rows.Close()
+		release()
+		t.Fatalf("DELETE finished while a project database query was still open (err=%v); "+
+			"it must wait for active use before closing the handle", err)
+	case <-time.After(250 * time.Millisecond):
+		// 正确：删除在项目锁的写端等待。
+	}
+
+	rows.Close()
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("DELETE after the active use finished: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("DELETE did not finish after the active use released the project lock")
+	}
+	if _, err := os.Stat(p.DBPath); !os.IsNotExist(err) {
+		t.Fatalf("database file %q still exists after DELETE (stat err %v)", p.DBPath, err)
+	}
+	if _, err := f.reg.ProjectDBPath(p.ID); !errors.Is(err, ErrProjectNotFound) {
+		t.Fatalf("ProjectDBPath after DELETE = %v, want ErrProjectNotFound (no stale cache)", err)
+	}
+}
+
+// TestDeletingOneProjectDoesNotCloseAnother 是"只关目标项目"的边界：B 的句柄还在用时，
+// 删除 A 不该等 B、也不该让 B 失联。
+func TestDeletingOneProjectDoesNotCloseAnother(t *testing.T) {
+	f := newRegistryFixture(t)
+	a, err := f.reg.CreateProject("要删的", "", "")
+	if err != nil {
+		t.Fatalf("CreateProject(A): %v", err)
+	}
+	b, err := f.reg.CreateProject("要留的", "", "")
+	if err != nil {
+		t.Fatalf("CreateProject(B): %v", err)
+	}
+	dbB, releaseB, err := f.reg.AcquireProjectDB(b.ID)
+	if err != nil {
+		t.Fatalf("AcquireProjectDB(B): %v", err)
+	}
+	defer releaseB()
+
+	done := make(chan error, 1)
+	go func() { done <- f.reg.DeleteProject(a.ID, a.Name) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("DELETE(A) while B is in use: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("DELETE(A) waited for B's lock: project locks must be per project")
+	}
+	var one int
+	if err := dbB.QueryRow(`SELECT COUNT(*) FROM project`).Scan(&one); err != nil || one != 1 {
+		t.Fatalf("B's database became unusable after deleting A: %v (project rows=%d)", err, one)
+	}
+	if _, err := f.reg.ProjectDBPath(b.ID); err != nil {
+		t.Fatalf("ProjectDBPath(B) after deleting A: %v", err)
+	}
+}
+
+// TestDeleteProjectReportsABusyFileAsATypedError 只在 Windows 有意义：用一个**不带**
+// FILE_SHARE_DELETE 的句柄占住文件，DELETE 的有限重试必然失败，store 必须返回
+// ErrProjectDBBusy（而不是让原始 Go 错误链直接冒到 HTTP 层），且文件仍在。
+func TestDeleteProjectReportsABusyFileAsATypedError(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-only: an open file cannot be removed while another handle lacks FILE_SHARE_DELETE")
+	}
+	f := newRegistryFixture(t)
+	p, err := f.reg.CreateProject("被独占的项目", "", "")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	held, err := os.OpenFile(p.DBPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open the database file with a non-sharing handle: %v", err)
+	}
+	defer held.Close()
+
+	err = f.reg.DeleteProject(p.ID, p.Name)
+	if !errors.Is(err, ErrProjectDBBusy) {
+		t.Fatalf("DELETE with a busy file = %v, want ErrProjectDBBusy", err)
+	}
+	if _, statErr := os.Stat(p.DBPath); statErr != nil {
+		t.Fatalf("the busy database file disappeared despite the failure: %v", statErr)
 	}
 }
 

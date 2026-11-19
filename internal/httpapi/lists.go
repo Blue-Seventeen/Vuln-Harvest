@@ -51,10 +51,13 @@ func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
 	}
-	projectID, db, err := s.scopedProjectDB(r)
+	projectID, db, release, err := s.scopedProjectDB(r)
 	if err != nil {
 		writeProjectErr(w, err)
 		return
+	}
+	if release != nil {
+		defer release()
 	}
 	if projectID == 0 || db == nil {
 		writeJSON(w, store.NewListPage(int64(0), []store.RequestRow{}, store.ListLimit))
@@ -90,10 +93,13 @@ func (s *Server) handleFindings(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
 	}
-	projectID, db, err := s.scopedProjectDB(r)
+	projectID, db, release, err := s.scopedProjectDB(r)
 	if err != nil {
 		writeProjectErr(w, err)
 		return
+	}
+	if release != nil {
+		defer release()
 	}
 	if projectID == 0 || db == nil {
 		writeJSON(w, store.NewListPage(int64(0), []store.FindingRow{}, store.ListLimit))
@@ -151,10 +157,13 @@ func (s *Server) handleReportMarkdown(w http.ResponseWriter, r *http.Request) {
 	//
 	// 这里以前是"整库最近一批"：那让一份报告在项目 A 的页面上（url 里写着 A）可能带着项目 B
 	// 的发现。报告是交付物，但交付物的范围仍然是它所属项目的某一批。
-	projectID, db, err := s.scopedProjectDB(r)
+	projectID, db, release, err := s.scopedProjectDB(r)
 	if err != nil {
 		writeProjectErr(w, err)
 		return
+	}
+	if release != nil {
+		defer release()
 	}
 	var runID int64
 	if projectID != 0 && db != nil {

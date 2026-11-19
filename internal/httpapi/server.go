@@ -181,11 +181,12 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 			"no project exists to write into: create one first (POST /api/projects)")
 		return
 	}
-	db, err := s.registry.OpenProjectDB(projectID)
+	db, release, err := s.registry.AcquireProjectDB(projectID)
 	if err != nil {
 		writeProjectErr(w, err)
 		return
 	}
+	defer release()
 	// 交给 pipeline 的 ProjectID 是**已经解析过**的那个 id：它在这个项目库里必然存在，
 	// 所以 pipeline 的本地核对不会把一个合法的导入拒掉，也不会把请求写进另一个项目。
 	in.ProjectID = projectID
@@ -230,10 +231,13 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 	// **MCP 的 analyze.run 是同一个结构**，往里加一个 project_id 会让 MCP 那个工具也声明一个
 	// 它并不解释的参数（"声明了但不生效"比"没声明"更糟）。查询串上的项目在这里做两件事：
 	// 选项目库，并断言这条请求属于它（不是就是 404）。
-	projectID, db, err := s.scopedProjectDB(r)
+	projectID, db, release, err := s.scopedProjectDB(r)
 	if err != nil {
 		writeProjectErr(w, err)
 		return
+	}
+	if release != nil {
+		defer release()
 	}
 	if projectID == 0 || db == nil {
 		writeErr(w, http.StatusNotFound, "no project exists yet, so there is no request to analyze")

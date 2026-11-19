@@ -20,7 +20,9 @@ package httpapi
 
 import (
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"net/http"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/pipeline"
@@ -78,6 +80,13 @@ func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 		case errors.Is(err, store.ErrProjectNotFound):
 			writeErr(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, store.ErrProjectDBBusy):
+			// 原始错误链（Windows 的 "The process cannot access the file..."、具体路径、
+			// 重试次数）只进服务端日志；JSON 里给用户一句能行动的中文。
+			log.Printf("delete project %d (%q): %v", projectID, *in.Confirm, err)
+			writeErr(w, http.StatusInternalServerError, fmt.Sprintf(
+				"无法删除项目「%s」的库文件：文件仍被占用。请重试；若持续失败，请关闭正在使用该库的操作后重试。",
+				*in.Confirm))
 		default:
 			// 包括 ErrProjectPathRefused（越界）：500 且原样给出拒绝原因，让操作者看见
 			// "哪个路径被拒、为什么"。这一层不改写它。

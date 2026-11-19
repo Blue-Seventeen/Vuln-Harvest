@@ -113,6 +113,13 @@ var (
 	// 绝不能把这种路径悄悄改指到新目录里的同名文件（那可能打开另一个项目的库），也不能编一个
 	// 0 字节/0 条目的假读数；它必须作为一项显式错误交给上层（项目管理页逐项显示，DELETE 拒绝）。
 	ErrProjectDBOutsideDataDir = errors.New("the project database is outside the current data directory")
+
+	// ErrProjectDBBusy 是"文件在有限次删除重试后仍被占用"。
+	//
+	// Windows 上 SQLite 的连接关闭与文件句柄释放不是同一瞬间（WAL 的 -wal/-shm 也各占句柄），
+	// 所以删除会重试。重试仍失败时，store 返回这个哨兵；HTTP 层据此给出可读中文（并保留原始
+	// 错误链到服务端日志），而不是把 Go 的 "The process cannot access the file..." 塞进 JSON。
+	ErrProjectDBBusy = errors.New("the project database file is still in use")
 )
 
 // ProjectRecord 是注册表里的一行（项目元数据的权威副本）。
@@ -158,7 +165,11 @@ type Registry struct {
 
 	mu         sync.Mutex
 	projectDBs map[int64]*sql.DB
-	closed     bool
+	// projectLocks 是每个项目库的一把读写锁：HTTP 的一次读/写操作在拿到 *sql.DB 后持 RLock，
+	// DELETE 持 Lock 关闭句柄并删文件。没有这层，Windows 上 d.Close() 可能在一个仍在执行的
+	// 查询返回之前就返回，文件句柄还在，删除就报"被另一个进程占用"。
+	projectLocks map[int64]*sync.RWMutex
+	closed       bool
 
 	// warnings 是启动时发现、但不足以阻止服务运行的布局问题（目前只有"旧注册表里的
 	// db_path 落在当前数据目录之外"）。serve 打印到 stderr；GET /api/projects 对受影响的
@@ -217,7 +228,8 @@ func OpenRegistry(dataDir string) (*Registry, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate the project registry %s: %w", regPath, err)
 	}
-	r := &Registry{dataDir: root, registryPath: regPath, db: db, projectDBs: map[int64]*sql.DB{}}
+	r := &Registry{dataDir: root, registryPath: regPath, db: db,
+		projectDBs: map[int64]*sql.DB{}, projectLocks: map[int64]*sync.RWMutex{}}
 
 	legacyPath := filepath.Join(root, LegacyDBFileName)
 	legacyExists, err := fileExists(legacyPath)
@@ -349,7 +361,8 @@ func OpenRegistryExisting(dataDir string) (*Registry, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate the project registry %s: %w", regPath, err)
 	}
-	r := &Registry{dataDir: root, registryPath: regPath, db: db, projectDBs: map[int64]*sql.DB{}}
+	r := &Registry{dataDir: root, registryPath: regPath, db: db,
+		projectDBs: map[int64]*sql.DB{}, projectLocks: map[int64]*sync.RWMutex{}}
 	// mcp/purge 也读同一个布局：旧版绝对路径在这里升级成相对路径，否则它们在数据目录被
 	// 复制之后会打开旧位置。这一步与 serve 共用同一个幂等函数。
 	if err := r.normalizeProjectDBPaths(); err != nil {
@@ -641,6 +654,49 @@ func (r *Registry) OpenProjectDB(projectID int64) (*sql.DB, error) {
 	}
 	r.projectDBs[projectID] = db
 	return db, nil
+}
+
+// projectLock 返回一个项目的并发闸门（不存在就建）。所有持有项目库句柄的**请求级**操作
+// 应经 AcquireProjectDB 拿 RLock；DELETE 拿 Lock，等到所有在途操作结束再关句柄/删文件。
+//
+// 它是按项目分开的：删项目 1 不必等读项目 2 的请求，也不会把别的项目的句柄一起关掉。
+func (r *Registry) projectLock(projectID int64) *sync.RWMutex {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	lock := r.projectLocks[projectID]
+	if lock == nil {
+		lock = &sync.RWMutex{}
+		r.projectLocks[projectID] = lock
+	}
+	return lock
+}
+
+// AcquireProjectDB 是 HTTP 层拿项目库句柄的唯一入口：返回 *sql.DB 与一个 release 函数，
+// 调用方在整段数据库操作结束后必须 release（通常是 defer）。
+//
+// 为什么不能继续直接用 OpenProjectDB：Windows 上一个仍在执行的查询会让 db.Close() 之后
+// 文件句柄仍然开着，"关句柄 → 删文件"于是变成碰运气。RLock 让 DELETE 真正等到这段操作结束；
+// 删除开始之后新的 Acquire 会在 Lock 上等待，等删除完成再查注册表，得到 404——不会拿着一个
+// 已被删掉的文件句柄返回 500。
+func (r *Registry) AcquireProjectDB(projectID int64) (*sql.DB, func(), error) {
+	lock := r.projectLock(projectID)
+	lock.RLock()
+	db, err := r.OpenProjectDB(projectID)
+	if err != nil {
+		lock.RUnlock()
+		return nil, nil, err
+	}
+	return db, lock.RUnlock, nil
+}
+
+// ProjectName 只读注册表元数据的名字，用于把删除错误写成"项目「xxx」…"。它不打开项目库，
+// 因此即使库文件正被占用，也能拿到名字。
+func (r *Registry) ProjectName(projectID int64) (string, error) {
+	rec, err := r.lookupProject(projectID)
+	if err != nil {
+		return "", err
+	}
+	return rec.Name, nil
 }
 
 // syncProjectDatabases 把注册表里的每个项目库打开，并按需把它修到本 build 的形状。
