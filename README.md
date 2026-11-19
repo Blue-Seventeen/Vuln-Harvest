@@ -171,8 +171,8 @@ go run ./cmd/vhk serve
 
 ## 设计约束（实现时严格遵守）
 
-- 单二进制，≤ 30 MB（当前 17.20 MB）
-- **直接依赖**：`modernc.org/sqlite`（纯 Go，无 cgo）+ `golang.org/x/text`（GBK/GB18030 字典解码；纯 Go）
+- 单二进制，≤ 30 MB（当前 15.64 MB）
+- **唯一第三方直接依赖**：`modernc.org/sqlite`（纯 Go，无 cgo）
 - SQLite 单文件；`auto_vacuum=FULL` 必须在 `journal_mode=WAL` **之前**；每个连接都带 `secure_delete=ON` 与 `foreign_keys=ON`
 - 多页 HTML，无框架、无构建链
 - MCP 仅 stdio，不开端口；不扫描 PATH

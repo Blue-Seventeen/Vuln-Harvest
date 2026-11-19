@@ -468,7 +468,7 @@
 
       <div class="field">
         <div class="fname">原始换行 <span class="key">source_line_terminator</span> <span class="pill opt">可选</span></div>
-        <p class="what">原文件每行结尾是 Windows 的 CRLF、Linux 的 LF、旧 Mac 的 CR，还是混着；单行文件则没有换行。导入后统一成 LF；这里记来源，方便追溯。换行是文件结构，不是值的一部分。</p>
+        <p class="what">原文件每行结尾是 Windows 的 CRLF 还是 Linux 的 LF（或者混着）。导入后统一成 LF；这里记来源，方便追溯。换行是文件结构，不是值的一部分。</p>
         <p class="eg"><b>例：</b>Windows 记事本存的是 CRLF；Linux 工具导出的是 LF；混合的也能导入，会统一。</p>
       </div>
 
@@ -493,7 +493,7 @@
     </div>
 
     <div class="note">
-      <b>导入时会做什么：</b>先认编码（UTF-8 / GBK / GB18030 / UTF-16），给你看前后几个值、行数、空行数、重复行数、有没有解不开的字节；你确认后才转成 UTF-8 + LF 存进来。解不开就拒绝，不会写乱码；只有空行、没有有效值的文件也会被拒绝。
+      <b>导入时会做什么：</b>先认编码（UTF-8 / GBK / GB18030 / UTF-16），给你看前后几个值、行数、空行数、重复行数、有没有解不开的字节；你确认后才转成 UTF-8 + LF 存进来。解不开就拒绝，不会写乱码。
       <p style="margin:9px 0 0"><b>只动文件容器，不动值：</b>全角/半角、大小写、首尾空格、Unicode 写法、URL 编码都不改。payload 的每个字符都可能是攻击的一部分；归一化只负责“把文件读成同一格式”。</p>
     </div>
 
