@@ -1,0 +1,971 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>知识中心 · 字段说明书</title>
+<style>
+  :root {
+    --paper: #f8f5ef;
+    --card: #fffdfa;
+    --ink: #20262e;
+    --ink-2: #44505c;
+    --muted: #6c7681;
+    --line: #e2dccf;
+    --line-2: #cfc7b7;
+    --accent: #2f6f5e;
+    --accent-soft: #e8f1ed;
+    --warn: #9a4a2f;
+    --warn-soft: #fbeee8;
+    --example: #2e5f8a;
+    --example-soft: #eaf2f9;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font: 17px/1.78 "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 36px 24px 90px; }
+  a { color: var(--accent); text-decoration: none; border-bottom: 1px solid rgba(47,111,94,.25); }
+  a:hover { border-bottom-color: var(--accent); }
+  a:focus-visible, button:focus-visible { outline: 3px solid #e3a63f; outline-offset: 3px; }
+
+  /* ---------- 封面 ---------- */
+  .hero {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    padding: 38px 38px 30px;
+    box-shadow: 0 12px 30px rgba(60, 48, 26, .06);
+  }
+  .kicker {
+    display: inline-block;
+    font-size: 13px;
+    letter-spacing: .12em;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-radius: 999px;
+    padding: 4px 12px;
+    margin-bottom: 14px;
+  }
+  h1 { margin: 0 0 10px; font-size: 34px; line-height: 1.25; letter-spacing: .01em; }
+  .hero p.lead { margin: 0; font-size: 18px; color: var(--ink-2); max-width: 780px; }
+  .howto {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 24px;
+  }
+  .howto div {
+    background: #f3f0e8;
+    border-radius: 10px;
+    padding: 12px 14px;
+    font-size: 15px;
+    color: var(--ink-2);
+  }
+  .howto b { display: block; color: var(--ink); font-size: 15px; margin-bottom: 2px; }
+
+  /* ---------- 目录 ---------- */
+  .toc {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 10px;
+    margin: 22px 0 10px;
+  }
+  .toc a {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 10px 13px;
+    color: var(--ink);
+    border-bottom-width: 1px;
+  }
+  .toc a:hover { border-color: var(--accent); background: #fff; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--c, var(--accent)); flex: 0 0 auto; }
+  .toc small { color: var(--muted); font-size: 13px; margin-left: auto; white-space: nowrap; }
+  .toc .t { white-space: nowrap; }
+
+  /* ---------- 章节 ---------- */
+  section.chapter { margin-top: 52px; }
+  .chapter > header {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    border-bottom: 3px solid var(--accent);
+    padding-bottom: 10px;
+    margin-bottom: 8px;
+  }
+  .chapter > header .num {
+    font: 700 15px/1 ui-monospace, Consolas, monospace;
+    color: #fff;
+    background: var(--accent);
+    border-radius: 6px;
+    padding: 5px 8px;
+  }
+  .chapter h2 { margin: 0; font-size: 26px; line-height: 1.3; }
+  .chapter h2 .en { font: 400 13px/1 ui-monospace, Consolas, monospace; color: var(--muted); margin-left: 8px; }
+  .chapter .tagline { margin: 14px 0 0; color: var(--ink-2); font-size: 17px; }
+  .chapter .analogy {
+    margin: 16px 0 0;
+    background: var(--accent-soft);
+    border-left: 5px solid var(--accent);
+    border-radius: 0 10px 10px 0;
+    padding: 12px 16px;
+    color: var(--ink-2);
+    font-size: 16px;
+  }
+  .chapter .analogy b { color: var(--ink); }
+
+  h3.group {
+    margin: 30px 0 12px;
+    font-size: 18px;
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  h3.group::before {
+    content: "";
+    width: 6px; height: 18px;
+    background: var(--accent);
+    border-radius: 3px;
+    display: inline-block;
+  }
+
+  /* ---------- 字段卡片 ---------- */
+  .fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(430px, 1fr));
+    gap: 12px;
+  }
+  .field {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 16px 18px 14px;
+  }
+  .field .fname {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 18px;
+    font-weight: 700;
+    margin-bottom: 6px;
+  }
+  .field .key {
+    font: 400 12px/1.4 ui-monospace, Consolas, monospace;
+    color: var(--muted);
+    background: #f1ede4;
+    border-radius: 5px;
+    padding: 2px 6px;
+  }
+  .pill {
+    font-size: 12px;
+    font-weight: 400;
+    border-radius: 999px;
+    padding: 1px 9px;
+    border: 1px solid var(--line-2);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .pill.req { color: #245c4d; background: #e6f2ec; border-color: #bcdccf; }
+  .pill.opt { color: #5d6670; background: #f2efe8; border-color: #ddd6c8; }
+  .pill.sub { color: #2e5f8a; background: var(--example-soft); border-color: #c9dced; }
+  .field p { margin: 6px 0; font-size: 16px; color: var(--ink-2); }
+  .field p.what { color: var(--ink); }
+  .field p.eg {
+    background: var(--example-soft);
+    border-left: 4px solid #b7d0e6;
+    border-radius: 0 8px 8px 0;
+    padding: 7px 11px;
+    font-size: 15.5px;
+    color: #294a64;
+  }
+  .field p.eg b { color: #1f3c52; }
+  .field p.warn {
+    background: var(--warn-soft);
+    border-left: 4px solid #e0b39f;
+    border-radius: 0 8px 8px 0;
+    padding: 7px 11px;
+    font-size: 15.5px;
+    color: var(--warn);
+  }
+  code {
+    font: 15px/1.4 ui-monospace, Consolas, monospace;
+    background: #f1ede4;
+    border-radius: 5px;
+    padding: 1px 5px;
+    color: #4a4030;
+  }
+  .note {
+    margin: 16px 0 0;
+    border: 1px dashed var(--line-2);
+    border-radius: 10px;
+    padding: 12px 16px;
+    background: #fbf9f4;
+    color: var(--muted);
+    font-size: 15.5px;
+  }
+  .note b { color: var(--ink-2); }
+  .honest {
+    margin-top: 14px;
+    background: #f4f1e9;
+    border-left: 5px solid #b9a06a;
+    border-radius: 0 10px 10px 0;
+    padding: 11px 15px;
+    color: #5d4a2a;
+    font-size: 15.5px;
+  }
+  .honest b { color: #3f3018; }
+
+  /* ---------- 尾页 ---------- */
+  .stages {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 14px;
+  }
+  .stage {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px 16px;
+  }
+  .stage b { display: block; font-size: 16px; margin-bottom: 4px; }
+  .stage span { font-size: 15px; color: var(--ink-2); }
+  footer.foot {
+    margin-top: 55px;
+    border-top: 1px solid var(--line);
+    padding-top: 16px;
+    color: var(--muted);
+    font-size: 14.5px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 18px;
+    justify-content: space-between;
+  }
+  .backtop { font-size: 14px; }
+
+  @media (max-width: 720px) {
+    .wrap { padding: 22px 14px 60px; }
+    .hero { padding: 24px 20px; border-radius: 14px; }
+    h1 { font-size: 27px; }
+    .hero p.lead { font-size: 16.5px; }
+    .howto { grid-template-columns: 1fr; }
+    .fields { grid-template-columns: 1fr; }
+    .chapter h2 { font-size: 22px; }
+    .stages { grid-template-columns: 1fr; }
+  }
+  @media print {
+    body { background: #fff; font-size: 12pt; }
+    .wrap { max-width: none; padding: 0; }
+    .toc, .backtop, .no-print { display: none; }
+    .hero { box-shadow: none; }
+    .field, .stage, .hero { break-inside: avoid; }
+    section.chapter { margin-top: 28px; }
+  }
+</style>
+</head>
+<body id="top">
+<div class="wrap">
+
+  <header class="hero">
+    <span class="kicker">知识中心 · 字段说明书</span>
+    <h1>每个库、每个字段，到底是干什么的</h1>
+    <p class="lead">这份说明书用大白话解释知识中心的六类知识，以及每条知识要填哪些东西、为什么要填。不要求懂技术，照着“打个比方”和“例子”看就行。</p>
+    <div class="howto">
+      <div><b>先看一句话</b>每个字段下面第一句话就是它的作用，后面才是例子和“不填会怎样”。</div>
+      <div><b>灰色小字是代号</b>给程序看的英文名，看懂了作用就可以不管它。</div>
+      <div><b>带颜色的是重点</b>蓝色是例子，红色是“填错/不填的后果”，绿色是必填。</div>
+    </div>
+  </header>
+
+  <nav class="toc" aria-label="目录">
+    <a href="#common"><span class="dot" style="--c:#6b7b86"></span><span class="t">通用字段</span> <small>每条知识都有</small></a>
+    <a href="#dictionary"><span class="dot" style="--c:#2f6f5e"></span><span class="t">字典库</span> <small>先试哪些值</small></a>
+    <a href="#fingerprint"><span class="dot" style="--c:#2e5f8a"></span><span class="t">指纹库</span> <small>认产品</small></a>
+    <a href="#vulnerability"><span class="dot" style="--c:#9a4a2f"></span><span class="t">漏洞库</span> <small>病例库</small></a>
+    <a href="#skill"><span class="dot" style="--c:#6b4f8a"></span><span class="t">技能库</span> <small>手法卡</small></a>
+    <a href="#playbook"><span class="dot" style="--c:#8a6a2e"></span><span class="t">流程库</span> <small>作战地图</small></a>
+    <a href="#tool"><span class="dot" style="--c:#3f6b5a"></span><span class="t">工具库</span> <small>工具说明书</small></a>
+    <a href="#product"><span class="dot" style="--c:#5d6670"></span><span class="t">产品户口本</span> <small>对上号</small></a>
+    <a href="#script"><span class="dot" style="--c:#5d6670"></span><span class="t">脚本零件箱</span> <small>只存不跑</small></a>
+    <a href="#stats"><span class="dot" style="--c:#5d6670"></span><span class="t">使用记录</span> <small>评分与删除</small></a>
+  </nav>
+
+  <div class="note">
+    <b>先说明白一件事：</b>这份说明书讲的是“知识长什么样”。其中有些能力要分三步做：先做“能存、能看、能搜”，再做“技能/流程/工具”，最后才做“确认有效、评分”。没做完的部分，页面不会假装有。
+    <p style="margin:10px 0 0"><b>不放进这个知识库的东西：</b>项目里的案例、复盘，以及这次授权的范围和禁区，都跟着项目走；只有从案例里提炼出来的、下次还能用的结论，才会“晋升”成一条知识，并记下它来自哪个项目（来源快照）。</p>
+    <p style="margin:10px 0 0"><b>看到“P3”别懵：</b>它是“第三步才做”的标记。字段现在先定义清楚，功能到时候再上；没做的部分不会装样子。</p>
+  </div>
+
+  <!-- ================= 通用字段 ================= -->
+  <section class="chapter" id="common" style="--accent:#6b7b86">
+    <header>
+      <span class="num">00</span>
+      <h2>通用字段<span class="en">common</span></h2>
+    </header>
+    <p class="tagline">不管哪一类知识，都先有这张“名片”。名片填好，别的地方才能找到它、引用它、统计它。</p>
+    <div class="analogy"><b>打个比方：</b>就像图书馆的每一本书都有一张借书卡——书名、编号、放在哪个架、什么时候来的。下面这些字段就是那张卡。</div>
+
+    <h3 class="group">名片上一定要有的</h3>
+    <div class="fields">
+
+      <div class="field">
+        <div class="fname">格式版本 <span class="key">schema</span> <span class="pill req">必填</span></div>
+        <p class="what">这条知识是按第几版“格式”写的。现在是第 1 版，平时不用改；以后格式升级时，靠它知道该用哪套规则来读。</p>
+        <p class="eg"><b>例：</b><code>1</code></p>
+      </div>
+
+      <div class="field">
+        <div class="fname">编号 <span class="key">id</span> <span class="pill req">必填</span></div>
+        <p class="what">这是这条知识永久的“身份证号”。创建以后就不再改，因为以后所有的引用、统计都认它。</p>
+        <p class="eg"><b>例：</b><code>vulnerability/weblogic-file-upload</code>（漏洞库 / WebLogic 任意文件上传）</p>
+        <p class="warn">改了会怎样：以前引用它的发现、报告、统计会全部找不到它。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">类型 <span class="key">kind</span> <span class="pill req">必填</span></div>
+        <p class="what">说明这条知识属于六个书架里的哪一个：字典、指纹、漏洞、技能、流程、工具。系统靠它决定去哪个页面显示、按哪套规则检查。</p>
+        <p class="eg"><b>例：</b>这条是“漏洞”，就放进漏洞库，不放进字典库。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">名称 <span class="key">title</span> <span class="pill req">必填</span></div>
+        <p class="what">给人看的名字，尽量短、能一眼认出是什么。</p>
+        <p class="eg"><b>例：</b>“WebLogic 任意文件上传（CVE-2018-2894）”</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">一句话简介 <span class="key">summary</span> <span class="pill req">必填</span></div>
+        <p class="what">列表和搜索结果里显示的那一句话。它决定别人要不要点进来看，所以不要把正文整段抄进来。</p>
+        <p class="eg"><b>例：</b>“WebLogic 12.2.1.3 的 wls-wsat 组件未授权上传，可直接拿 shell。”</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">什么时候用 <span class="key">when_to_use</span> <span class="pill opt">可选</span></div>
+        <p class="what">什么场景下该拿它出来用。人和 AI 都看这一句，所以尽量写成能判断的条件，别写“看情况”。</p>
+        <p class="eg"><b>例：</b>“目标是 WebLogic 10.3.6 以上、且对外开放 7001 端口时先用这条。”</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">什么时候别用 <span class="key">not_for</span> <span class="pill opt">可选</span></div>
+        <p class="what">反向的边界：什么情况下它不适用。写清楚能少走很多弯路。</p>
+        <p class="eg"><b>例：</b>“目标已经打了补丁，或版本无法确认时，别把它当结论。”</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">适用阶段 <span class="key">stage</span> <span class="pill opt">可选</span></div>
+        <p class="what">这条知识用在渗透测试的哪一步。可以多选。</p>
+        <p class="eg"><b>例：</b>授权、被动收集、主动侦察、资产建模、漏洞假设、验证、利用、后渗透、报告、复盘。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">适用对象 <span class="key">target</span> <span class="pill opt">可选</span></div>
+        <p class="what">它针对的是哪类目标。可以多选。</p>
+        <p class="eg"><b>例：</b>Web 网站、API 接口、主机、内网、云、手机应用、社工、其他。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">标签 <span class="key">tags</span> <span class="pill opt">可选</span></div>
+        <p class="what">自己起的分类词，方便以后筛选。不需要提前建表，随手写就行。</p>
+        <p class="eg"><b>例：</b>“Java”“中间件”“未授权”“getshell”</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">来源 <span class="key">source</span> <span class="pill opt">可选</span></div>
+        <p class="what">这条知识从哪来的：自己写的、从某个项目里总结的、外部资料、还是手册。它存的是“快照”（项目名字和时间），不是一条活链接。</p>
+        <p class="eg"><b>例：</b>“来自项目：客户 A 2026 渗透，2026-11-17，结论：布尔盲注成立。”</p>
+        <p class="warn">为什么存快照：项目哪天被删了，这条知识的“出身”还在，不会变成一条断掉的链接。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">状态 <span class="key">status</span> <span class="pill opt">可选</span></div>
+        <p class="what">草稿、在用、还是已过时。已过时的默认不出现在搜索结果里，但历史记录还查得到。</p>
+        <p class="eg"><b>例：</b>“草稿”给还没写完的；“已过时”给补丁已经修掉的。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">风险 <span class="key">risk</span> <span class="pill opt">技能/工具/脚本必填</span></div>
+        <p class="what">用它的危险程度：安全、小心、破坏性。破坏性的动作默认要人点头才能做，搜索列表里也能直接看到。</p>
+        <p class="eg"><b>例：</b>“只读探测”=安全；“上传文件/改配置”=小心；“删数据/关服务”=破坏性。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">内容指纹 <span class="key">hash</span> <span class="pill opt">自动算</span></div>
+        <p class="what">给文件内容算的一串“指纹”。别人改过文件，指纹就对不上，系统会重新读一遍，不会悄悄用旧内容。</p>
+        <p class="eg"><b>例：</b>不用手填；保存和重建目录时自动算。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">创建时间 / 更新时间 <span class="key">created_at / updated_at</span> <span class="pill req">创建必填</span></div>
+        <p class="what">什么时候建的、最后一次改是什么时候。更新时间不用手写：系统取“名片里写的时间”和“文件实际修改时间”里较晚的那个。</p>
+        <p class="eg"><b>例：</b>你在记事本里改了正文，没报名片时间，系统也会把更新时间改对。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">置顶 <span class="key">pinned</span> <span class="pill opt">可选</span></div>
+        <p class="what">你标它为“很重要”。置顶的知识不会被自动清掉，删除时也会被拦住。冷门但关键的知识靠它保命。</p>
+        <p class="eg"><b>例：</b>“某客户内网专用的 0day 手法，一年只用一次，但绝不能丢。”</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">正文 <span class="key">body</span> <span class="pill opt">可选</span></div>
+        <p class="what">这条知识的详细内容，用 Markdown 写（就是普通文字加标题、列表）。技能类的正文就是“步骤”。</p>
+        <p class="eg"><b>例：</b>漏洞的介绍、前置条件、历史；技能的 1/2/3 步操作。</p>
+      </div>
+
+    </div>
+
+    <div class="note"><b>小知识：</b>每条知识 = 一张名片（上面这些字段）+ 一段正文。名片放进“文件”里，系统的数据库只是给这些文件建的一份“查找目录”，目录丢了可以重建，文件才是根本。</div>
+  </section>
+
+  <!-- ================= 字典库 ================= -->
+  <section class="chapter" id="dictionary" style="--accent:#2f6f5e">
+    <header>
+      <span class="num">01</span>
+      <h2>字典库<span class="en">dictionary</span></h2>
+    </header>
+    <p class="tagline">字典就是“先试哪些值”的清单。爆破后台路径、猜弱口令、试参数名的时候，从这份清单里挑。</p>
+    <div class="analogy"><b>打个比方：</b>像一本“常用答案册”。考试时不会从 A 到 Z 全写一遍，而是先翻这本册子，把最可能的答案挨个试。</div>
+
+    <h3 class="group">这个字典是什么</h3>
+    <div class="fields">
+      <div class="field">
+        <div class="fname">字典文件 <span class="key">values_file</span> <span class="pill req">必填</span></div>
+        <p class="what">字典的内容就放在这个文件里，一行一个值。一个字典只对应一个值文件，避免“同一份值存了两份、改了一份忘了另一份”。</p>
+        <p class="eg"><b>例：</b><code>values.txt</code>，里面是 <code>admin</code>、<code>123456</code>、<code>/backup</code>……</p>
+        <p class="warn">不填：这个字典没有内容，导入会被拒绝。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">文件指纹 <span class="key">values_sha256</span> <span class="pill req">必填</span></div>
+        <p class="what">给字典文件算的指纹。每次读取都重新算一遍，对不上就说明文件被改过或拿错了，会直接报错。</p>
+        <p class="eg"><b>例：</b>3 万行的字典换成 5 万行，指纹就变了，系统不会把两批值混在一起统计。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">编码 <span class="key">encoding</span> <span class="pill req">必填</span></div>
+        <p class="what">文件是 UTF-8 还是 GBK（老的中文 Windows 常用）。不能猜：猜错的话中文会变成乱码，字典就废了。</p>
+        <p class="eg"><b>例：</b>从旧工具导出的字典多半是 GBK；自己新建的一般是 UTF-8。</p>
+        <p class="warn">处理方式：检测到和声明的不一样就报错，不偷偷转换。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">换行方式 <span class="key">line_terminator</span> <span class="pill req">必填</span></div>
+        <p class="what">文件里每行结尾是 Windows 的 CRLF 还是 Linux 的 LF。它影响“一共多少行”和文件指纹。</p>
+        <p class="eg"><b>例：</b>同一个文件在 Windows 记事本存一次、在 Linux 存一次，行数可能一样，指纹却不同。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">格式版本 <span class="key">values_version</span> <span class="pill req">必填</span></div>
+        <p class="what">字典文件的格式版本，现在是第 1 版。以后格式升级时，靠它知道该用哪套规则来读。</p>
+        <p class="eg"><b>例：</b>现在是 <code>1</code>，不用改。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">附加说明文件 <span class="key">metadata_file / metadata_sha256</span> <span class="pill opt">可选</span></div>
+        <p class="what">如果字典是纯文本（.txt），每个值的权重、关联、备注放在同目录的一个“旁注文件”里。旁注文件不重复存“值”本身，只按值的指纹挂说明。</p>
+        <p class="eg"><b>例：</b><code>values.txt</code> 旁边放一个 <code>values.meta.jsonl</code>，写“admin 权重 10，关联 123456”。</p>
+        <p class="warn">旁注里写了、字典里却没有这个值：导入报错，不会假装没看见。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">分类 <span class="key">categories</span> <span class="pill opt">可选</span></div>
+        <p class="what">这个字典属于哪一类：弱口令、路径、参数、子域、用户名……只能从固定表里选，保证筛选时不会出现“弱口令”和“弱口令字典”两个选项。</p>
+        <p class="eg"><b>例：</b>“弱口令”“后台路径”“常见参数名”</p>
+      </div>
+    </div>
+
+    <h3 class="group">字典里每个“值”可以带的说明</h3>
+    <div class="fields">
+      <div class="field">
+        <div class="fname">值 <span class="key">value</span> <span class="pill sub">值级</span></div>
+        <p class="what">真正要试的那个字符串。一行一个，最长 4KB（足够放很长的 payload）。</p>
+        <p class="eg"><b>例：</b><code>admin</code>、<code>123456</code>、<code>/admin/login</code></p>
+      </div>
+      <div class="field">
+        <div class="fname">权重 <span class="key">weight</span> <span class="pill sub">值级</span></div>
+        <p class="what">这个值有多值得先试，0 到 100。分高的排前面。它是“作者的经验”，不是系统跑出来的。</p>
+        <p class="eg"><b>例：</b><code>admin</code> 权重 100，<code>qwerty</code> 权重 30。</p>
+      </div>
+      <div class="field">
+        <div class="fname">关联值 <span class="key">associations</span> <span class="pill sub">值级</span></div>
+        <p class="what">和这个值“成对出现”的另一个值。比如用户名 admin 常配口令 123456，试的时候可以一起试。</p>
+        <p class="eg"><b>例：</b>admin 的关联值 = <code>123456</code>；关联的值必须在同一个字典文件里。</p>
+        <p class="warn">跨文件的关联 v1 不支持：否则会指向一个“这个字典里根本没有”的值，试了也白试。</p>
+      </div>
+      <div class="field">
+        <div class="fname">分类 / 标签 / 备注 <span class="key">categories / tags / comment</span> <span class="pill sub">值级</span></div>
+        <p class="what">给单个值加的更细的说明：它属于什么类、有什么标签、为什么收录它。</p>
+        <p class="eg"><b>例：</b>备注“来自 2025 年某客户现场，命中过 3 次”。</p>
+      </div>
+    </div>
+
+    <div class="note"><b>规模限制：</b>一个字典文件最大 32 MB、最多 20 万行、单个值最长 4KB。超了会明确报错，不会悄悄截断。重复的行只统计数量，不自动删——重复对“权重”是有意义的。</div>
+    <div class="honest"><b>还没做的：</b>字典的“变形、生成、主动收集”是后面的能力；第一阶段只做“存进来、看得见、筛得出、导得出”。</div>
+  </section>
+
+  <!-- ================= 指纹库 ================= -->
+  <section class="chapter" id="fingerprint" style="--accent:#2e5f8a">
+    <header>
+      <span class="num">02</span>
+      <h2>指纹库<span class="en">fingerprint</span></h2>
+    </header>
+    <p class="tagline">指纹就是“认人”的特征：看到某个响应头、页面标题、图标，就能判断“这是 WebLogic 12.2”，而不是靠猜。</p>
+    <div class="analogy"><b>打个比方：</b>像认出老同学——不用问名字，看到他脸上的痣、说话的口音，就知道是谁。指纹就是这些“特征”。</div>
+
+    <div class="fields">
+      <div class="field">
+        <div class="fname">产品 <span class="key">product_id</span> <span class="pill req">必填</span></div>
+        <p class="what">这条指纹认的是哪个产品。必须从“产品户口本”里选，不能随手写“WebLogic”或“Oracle WebLogic”——写法不一样，漏洞库就对不上号。</p>
+        <p class="eg"><b>例：</b>选 <code>oracle-weblogic</code>，而不是手打产品名。</p>
+        <p class="warn">产品不存在：导入直接失败，并提示“先建这个产品”。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">识别特征 <span class="key">match</span> <span class="pill req">必填</span></div>
+        <p class="what">一条或多条“去哪里找、找什么”的规则。多条同时写时，必须全部命中才算认出（AND），避免“看到个 Java 就当 WebLogic”。</p>
+        <p class="eg"><b>例：</b>“响应头 Server 里包含 <code>WebLogic Server</code>” + “页面标题包含 <code>Console</code>”。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">版本抽取 <span class="key">version_extract</span> <span class="pill opt">可选</span></div>
+        <p class="what">从响应里把版本号“抠”出来。要说清楚：从哪抠（头/正文/标题）、用什么规则、抠到后怎么清洗。</p>
+        <p class="eg"><b>例：</b>从 <code>Server: WebLogic Server 12.2.1.3.0</code> 里抠出 <code>12.2.1.3</code>，去掉末尾的构建号。</p>
+        <p class="warn">不清洗的后果：<code>12.2.1.3.0</code> 和漏洞库里的 <code>12.2.1.3</code> 比不相等，明明该命中却匹配不上。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">权重 <span class="key">weight</span> <span class="pill opt">可选</span></div>
+        <p class="what">同一个产品可能有好几条指纹（看头、看标题、看图标）。都能认出来时，权重高的更可信，排在前面。</p>
+        <p class="eg"><b>例：</b>“Server 头 + 图标”权重 90；“只看到标题”权重 40。</p>
+      </div>
+
+      <div class="field">
+        <div class="fname">备注 <span class="key">notes</span> <span class="pill opt">可选</span></div>
+        <p class="what">误识别的情况、怎么人工确认、有什么坑。写给以后的人看。</p>
+        <p class="eg"><b>例：</b>“有些代理会改写 Server 头，这种时候要看登录页的图标再确认。”</p>
+      </div>
+    </div>
+
+    <div class="honest"><b>还没做的：</b>现在只是“把指纹存下来、看得见、按产品筛”。真正自动识别（拿到响应后自动匹配产品/版本）是下一步；页面不会假装已经会识别。</div>
+  </section>
+
+  <!-- ================= 漏洞库 ================= -->
+  <section class="chapter" id="vulnerability" style="--accent:#9a4a2f">
+    <header>
+      <span class="num">03</span>
+      <h2>漏洞库<span class="en">vulnerability</span></h2>
+    </header>
+    <p class="tagline">漏洞库像一本“病例库”：这个产品、这个版本，得过什么病；怎么确诊；确诊要什么证据；怎么治。</p>
+    <div class="analogy"><b>打个比方：</b>医院分两层——先有“病种”（比如“肺炎”），再有“某位病人的病例”（比如“张三，65 岁，肺炎”）。漏洞库也分两层：<b>类型</b>（这类问题怎么查）和<b>实例</b>（这个产品这个版本的具体情况）。</div>
+
+    <h3 class="group">这条漏洞属于哪一层</h3>
+    <div class="fields">
+      <div class="field">
+        <div class="fname">层级 <span class="key">layer</span> <span class="pill req">必填</span></div>
+        <p class="what">“类型”还是“实例”。类型讲手法（比如“任意文件上传”通常怎么查）；实例讲具体产品/版本（比如 WebLogic 12.2.1.3 的这个 CVE）。</p>
+        <p class="eg"><b>例：</b>类型 = 任意文件上传；实例 = WebLogic 12.2.1.3 的 CVE-2018-2894。</p>
+      </div>
+      <div class="field">
+        <div class="fname">所属类型 <span class="key">parent_id</span> <span class="pill req">实例必填</span></div>
+        <p class="what">实例必须挂在某个类型下面。这样“这类问题怎么查”只写一遍，所有实例共用；实例只补充“这个产品/版本的特殊情况”。</p>
+        <p class="eg"><b>例：</b>CVE-2018-2894 挂在“任意文件上传”这个类型下。</p>
+      </div>
+      <div class="field">
+        <div class="fname">漏洞类别 <span class="key">class_key</span> <span class="pill req">类型必填</span></div>
+        <p class="what">一个简短的类别名，方便筛选和统计。建议用大家熟悉的说法。</p>
+        <p class="eg"><b>例：</b><code>file-upload</code>、<code>sqli</code>、<code>idor</code>、<code>ssrf</code></p>
+      </div>
+    </div>
+
+    <h3 class="group">实例：这个产品、这个版本</h3>
+    <div class="fields">
+      <div class="field">
+        <div class="fname">产品 <span class="key">product_id</span> <span class="pill req">实例必填</span></div>
+        <p class="what">漏洞发生在哪个产品上。从产品户口本里选，和指纹共用同一个“身份”，这样“认出了产品”才能“查到它的漏洞”。</p>
+        <p class="eg"><b>例：</b><code>oracle-weblogic</code></p>
+      </div>
+      <div class="field">
+        <div class="fname">影响版本 <span class="key">version_constraints</span> <span class="pill req">实例必填</span></div>
+        <p class="what">哪些版本会中招。可以写“等于某个版本”“在某个范围”“小于等于某个版本”；可以写多条，表示要同时满足。什么都不写 = 这个产品的所有版本都适用。</p>
+        <p class="eg"><b>例：</b><code>=12.2.1.3</code>；<code>10.1~12.2</code>；<code>&lt;=10.1</code>；空 = 任意版本。</p>
+        <p class="warn">为什么不能只写“12.2”：因为“12.10”和“12.2”按字面比会出错，系统要按同一套版本规则比较。</p>
+      </div>
+      <div class="field">
+        <div class="fname">补丁状态 <span class="key">patch_status + 判定日期</span> <span class="pill req">实例必填</span></div>
+        <p class="what">这是 0day（还没补丁）、nday（已经有补丁），还是不知道。后面必须带一个“截止到哪天”的日期。</p>
+        <p class="eg"><b>例：</b>“nday，截止 2026-11-19”。</p>
+        <p class="warn">为什么带日期：今天写“0day”，三个月后补丁出了，它自己不会变；带上日期，过期了能被发现。</p>
+      </div>
+      <div class="field">
+        <div class="fname">来源编号 <span class="key">source_vuln_id</span> <span class="pill opt">可选</span></div>
+        <p class="what">原资料里的编号（比如手册里的 <code>Hack3rX-2025-1</code>）。同一个编号再次导入时，系统知道“这条已经有了”，不会变成两条。</p>
+        <p class="eg"><b>例：</b>从旧库导出的编号，原样填进来。</p>
+      </div>
+      <div class="field">
+        <div class="fname">外部编号 <span class="key">cve / cwe / owasp</span> <span class="pill opt">可选</span></div>
+        <p class="what">国际通用的漏洞/弱点编号，写报告时要用。</p>
+        <p class="eg"><b>例：</b><code>CVE-2018-2894</code>、<code>CWE-434</code>、<code>OWASP A05</code></p>
+      </div>
+      <div class="field">
+        <div class="fname">公告链接 <span class="key">advisory_urls</span> <span class="pill opt">可选</span></div>
+        <p class="what">厂商公告、参考文章。以后写报告可以自动带出来，不用再翻。</p>
+        <p class="eg"><b>例：</b>Oracle 的安全公告链接。</p>
+      </div>
+    </div>
+
+    <h3 class="group">怎么确诊、怎么定级、怎么修</h3>
+    <div class="fields">
+      <div class="field">
+        <div class="fname">默认等级 <span class="key">severity_default</span> <span class="pill req">必填</span></div>
+        <p class="what">这条漏洞默认算多严重：严重、高危、中危、低危、信息、未知。大小写要和系统一致，否则报告里会分成两桶。</p>
+        <p class="eg"><b>例：</b>可直接拿 shell 的，填“高危”或“严重”。</p>
+      </div>
+      <div class="field">
+        <div class="fname">定级规则 <span class="key">severity_rule</span> <span class="pill opt">可选</span></div>
+        <p class="what">什么情况该升一级、什么情况该降一级。它是“给人看的建议”，不会自动改已经发现的等级。</p>
+        <p class="eg"><b>例：</b>“能直接上传 webshell → 升为严重；只能读文件 → 降为中危。”</p>
+      </div>
+      <div class="field">
+        <div class="fname">POC / EXP 等级 <span class="key">poc_level / exp_level</span> <span class="pill req">实例必填</span></div>
+        <p class="what">这条漏洞“能验证到什么程度”：没有、能自动验证、有复现报告、报告且能自动验证。这是资料来源的说法，不是本机能力。</p>
+        <p class="eg"><b>例：</b>“有复现报告（Report）”；“报告 + 可自动（A&amp;R）”。</p>
+        <p class="warn">本机 v1 不执行脚本：页面上会明写“仅存档”，不会把“自动”说成“已经能自动打”。</p>
+      </div>
+      <div class="field">
+        <div class="fname">检查方法 <span class="key">checks</span> <span class="pill req">类型建议有</span></div>
+        <p class="what">这类漏洞具体怎么查：发什么请求、期望看到什么、要留下什么证据、什么情况算误报。一条漏洞可以有多条检查。</p>
+        <p class="eg"><b>例：</b>“上传一个只读测试文件 → 访问它 → 能读到内容才算成立；403 不算。”</p>
+      </div>
+      <div class="field">
+        <div class="fname">证据判据 <span class="key">evidence</span> <span class="pill req">类型建议有</span></div>
+        <p class="what">什么才算“真的证实”。比如 SQL 注入要有布尔差异、时间差异或 UNION 回显；越权要有两个账号的对比。还要标“是否必须能重放”。</p>
+        <p class="eg"><b>例：</b>“类型：响应差异；是否必须可重放：是。”</p>
+      </div>
+      <div class="field">
+        <div class="fname">报告影响 / 修复 <span class="key">report</span> <span class="pill opt">可选</span></div>
+        <p class="what">写报告时直接用的两段话：这个漏洞会造成什么影响；怎么修（升级、改配置、临时缓解）。</p>
+        <p class="eg"><b>例：</b>影响“攻击者可在未授权情况下上传任意文件，导致服务器被控制”；修复“升级到 12.2.1.4 或关闭 wls-wsat”。</p>
+      </div>
+      <div class="field">
+        <div class="fname">覆盖 <span class="key">overrides</span> <span class="pill opt">可选</span></div>
+        <p class="what">实例可以改类型的少数几个字段（默认等级、POC/EXP、修复建议）。每改一条都要写原因；写“空”表示明确清空，不写表示沿用类型。</p>
+        <p class="eg"><b>例：</b>“改默认等级为‘严重’，原因：这个版本可直接 getshell。”</p>
+        <p class="warn">不允许整段覆盖报告或检查：那会把类型里写好的影响描述悄悄吞掉。</p>
+      </div>
+      <div class="field">
+        <div class="fname">介绍 / 备注 <span class="key">notes</span> <span class="pill opt">可选</span></div>
+        <p class="what">这个漏洞是什么、影响谁、利用前提、历史。写给第一次看的人。</p>
+        <p class="eg"><b>例：</b>“wls-wsat 组件未授权访问，攻击者可构造 SOAP 请求上传文件……”</p>
+      </div>
+    </div>
+
+    <div class="note"><b>合并规则（一句话）：</b>实例没写的，自动用类型里写的；实例写了的，覆盖类型；只允许改上面那几个“覆盖”白名单里的字段。这样“这类问题怎么查”只维护一份，实例只补差异。</div>
+    <div class="honest"><b>还没做的：</b>报告的“影响/修复”两段，第一阶段只在详情页看得到；自动填进导出报告是后面的事。定级也不会被知识自动改写——知识的等级只是建议，谁定的等级会记下来。</div>
+  </section>
+
+  <!-- ================= 技能库 ================= -->
+  <section class="chapter" id="skill" style="--accent:#6b4f8a">
+    <header>
+      <span class="num">04</span>
+      <h2>技能库<span class="en">skill</span></h2>
+    </header>
+    <p class="tagline">技能是“一张手法卡”：什么时候用、按什么顺序做、做到什么算成功、失败怎么办。它不是工具说明书。</p>
+    <div class="analogy"><b>打个比方：</b>像菜谱——先备料、再下锅、几分钟后出锅。工具是“锅和铲”，菜谱是“这道菜怎么做”。</div>
+
+    <div class="fields">
+      <div class="field">
+        <div class="fname">什么时候用 <span class="key">when_to_use</span> <span class="pill req">必填</span></div>
+        <p class="what">什么条件下该用这招。必须写得能判断，不能写“视情况而定”。</p>
+        <p class="eg"><b>例：</b>“登录接口有用户名参数、且返回内容随用户名变化时，用这招验证 SQL 注入。”</p>
+      </div>
+      <div class="field">
+        <div class="fname">什么时候别用 <span class="key">not_for</span> <span class="pill opt">可选</span></div>
+        <p class="what">明确不适用的情况，防止拿错招。</p>
+        <p class="eg"><b>例：</b>“目标有 WAF 且会封 IP 时，别直接用时间盲注。”</p>
+      </div>
+      <div class="field">
+        <div class="fname">前提 <span class="key">prerequisites</span> <span class="pill opt">可选</span></div>
+        <p class="what">做这招之前必须有什么：权限、网络位置、账号、已知信息。工具写在“用到的工具”里，数据写在“输入”里，不要混。</p>
+        <p class="eg"><b>例：</b>“需要一个可登录的低权限账号”“需要能直连目标 443 端口”。</p>
+      </div>
+      <div class="field">
+        <div class="fname">输入 / 输出 <span class="key">inputs / outputs</span> <span class="pill opt">可选</span></div>
+        <p class="what">做这招需要什么材料（目标、请求、账号、字典……），做完会得到什么（证据、发现、文件……）。写清楚，AI 才知道自己有没有这些材料。</p>
+        <p class="eg"><b>例：</b>输入“一条登录请求”；输出“一条可重放的证据请求”。</p>
+      </div>
+      <div class="field">
+        <div class="fname">用到的工具 <span class="key">tool_refs</span> <span class="pill opt">可选</span></div>
+        <p class="what">这招用到哪些工具卡。只写“用哪个工具”，不复制命令——命令在工具卡里维护，改一处就够。</p>
+        <p class="eg"><b>例：</b>指向工具 <code>sqlmap</code>、<code>curl</code>。</p>
+      </div>
+      <div class="field">
+        <div class="fname">相关漏洞类型 <span class="key">vuln_refs</span> <span class="pill opt">可选</span></div>
+        <p class="what">这招通常用来打哪类漏洞。指向漏洞库的“类型”，不是具体 CVE。</p>
+        <p class="eg"><b>例：</b>指向“布尔盲注”“时间盲注”两个类型。</p>
+      </div>
+      <div class="field">
+        <div class="fname">步骤（正文） <span class="key">body</span> <span class="pill req">必填</span></div>
+        <p class="what">正文就是步骤，按 1、2、3 写。需要工具时写“用工具 X”，需要脚本时写“用脚本 Y”，不要把整条命令抄一遍。</p>
+        <p class="eg"><b>例：</b>“1. 抓登录请求；2. 用 sqlmap 跑布尔盲注；3. 把命中的请求存成证据。”</p>
+      </div>
+      <div class="field">
+        <div class="fname">成功标准 <span class="key">success_criteria</span> <span class="pill req">必填</span></div>
+        <p class="what">做到什么程度算这招成功。要和证据判据对得上，不能写“感觉像”。</p>
+        <p class="eg"><b>例：</b>“同一请求在真假条件下返回不同，且差异能重复 3 次。”</p>
+      </div>
+      <div class="field">
+        <div class="fname">失败模式 <span class="key">failure_modes</span> <span class="pill req">必填</span></div>
+        <p class="what">常见会怎么失败、怎么误判、失败了怎么退。写下来，下次不重复踩坑。</p>
+        <p class="eg"><b>例：</b>“被 WAF 拦成 403 → 换编码；页面本来就有随机内容 → 先取基线再比较。”</p>
+      </div>
+      <div class="field">
+        <div class="fname">风险 <span class="key">risk</span> <span class="pill req">必填</span></div>
+        <p class="what">安全、小心、还是破坏性。破坏性的技能默认要人点头才能做，搜索列表里也能看到。</p>
+        <p class="eg"><b>例：</b>“读一个文件”=小心；“删表/关服务”=破坏性。</p>
+      </div>
+    </div>
+
+    <div class="note"><b>和工具库的分工：</b>工具库回答“这个工具怎么调、参数是什么、输出怎么看”；技能库回答“什么时候用、按什么顺序、做到什么算成功”。同一句话不在两边各写一遍。</div>
+  </section>
+
+  <!-- ================= 流程库 ================= -->
+  <section class="chapter" id="playbook" style="--accent:#8a6a2e">
+    <header>
+      <span class="num">05</span>
+      <h2>流程库<span class="en">playbook</span></h2>
+    </header>
+    <p class="tagline">流程是“作战地图”：从授权到报告，先做什么、后做什么，哪里必须停下来让人确认，失败了退回到哪一步。</p>
+    <div class="analogy"><b>打个比方：</b>像装修流程图——量房 → 设计 → 拆改 → 水电 → 验收。每个阶段有它的“做完标准”，有的阶段必须业主签字才能往下走。</div>
+
+    <div class="fields">
+      <div class="field">
+        <div class="fname">入口节点 <span class="key">entry_node</span> <span class="pill req">必填</span></div>
+        <p class="what">从哪个节点开始。一张流程只能有一个入口。</p>
+        <p class="eg"><b>例：</b>“授权与范围确认”</p>
+      </div>
+      <div class="field">
+        <div class="fname">节点 <span class="key">nodes</span> <span class="pill req">必填</span></div>
+        <p class="what">流程里的每一步。每个节点要写：属于哪个阶段、这一步做什么、用哪些技能/工具、做完的标准、能不能跳过、要不要人确认、失败退回到哪。</p>
+        <p class="eg"><b>例：</b>节点“主动侦察”：用 httpx 探活；做完标准=拿到存活主机清单；可跳过=否。</p>
+      </div>
+      <div class="field">
+        <div class="fname">连线 <span class="key">edges</span> <span class="pill req">必填</span></div>
+        <p class="what">先做 A 再做 B。条件用一句大白话写（比如“如果发现登录口”），第一阶段不自动执行条件。</p>
+        <p class="eg"><b>例：</b>“授权完成 → 被动收集”；“发现登录口 → 口令风险检查”。</p>
+      </div>
+      <div class="field">
+        <div class="fname">整张流程的成功标准 <span class="key">success_criteria</span> <span class="pill req">必填</span></div>
+        <p class="what">怎么算这张流程走完了。不是“跑过一遍”，而是“该拿到的结果都拿到了”。</p>
+        <p class="eg"><b>例：</b>“每个授权目标都有资产清单、验证记录和报告草稿。”</p>
+      </div>
+      <div class="field">
+        <div class="fname">阶段 <span class="key">stage</span> <span class="pill opt">自动汇总</span></div>
+        <p class="what">不用手写：系统把节点里的阶段合起来，作为整张流程的阶段。</p>
+        <p class="eg"><b>例：</b>节点里出现“侦察、验证、报告”，整张流程就算跨这三段。</p>
+      </div>
+      <div class="field">
+        <div class="fname">失败回退 <span class="key">on_failure</span> <span class="pill opt">节点可选</span></div>
+        <p class="what">某一步失败时可以退回到之前的某个节点重来。主干流程不允许绕圈，只有“失败回退”这一条虚线允许往回指。</p>
+        <p class="eg"><b>例：</b>“验证失败 → 回到‘补充信息收集’”。</p>
+      </div>
+    </div>
+
+    <div class="note"><b>为什么不允许绕圈：</b>主干绕圈会让“现在走到哪、做完没有”永远说不清。失败重试单独画成虚线，既看得见，又不破坏主流程。</div>
+  </section>
+
+  <!-- ================= 工具库 ================= -->
+  <section class="chapter" id="tool" style="--accent:#3f6b5a">
+    <header>
+      <span class="num">06</span>
+      <h2>工具库<span class="en">tool</span></h2>
+    </header>
+    <p class="tagline">工具库是“工具说明书”：这个工具能做什么、命令怎么拼、输出怎么看、有什么坑。它和“插件管理”分工不同。</p>
+    <div class="analogy"><b>打个比方：</b>插件管理像“工具箱里有没有这把锤子、还能不能用”；工具库像“这把锤子怎么用、钉什么钉子、别敲到水管”。</div>
+
+    <div class="fields">
+      <div class="field">
+        <div class="fname">工具代号 <span class="key">tool_key</span> <span class="pill req">必填</span></div>
+        <p class="what">和插件/适配器用同一个代号。两边对得上，才不会出现“插件页说装了、工具库说没有”的两份清单。</p>
+        <p class="eg"><b>例：</b><code>sqlmap</code>、<code>httpx</code>、<code>nuclei</code></p>
+      </div>
+      <div class="field">
+        <div class="fname">命令数组 <span class="key">command_argv</span> <span class="pill req">必填</span></div>
+        <p class="what">命令按“一个参数一格”写，不要整条写成一行。第一个是工具所在的绝对路径。这样引号、空格、特殊字符不会把命令拆坏。</p>
+        <p class="eg"><b>例：</b><code>["C:\tools\sqlmap\sqlmap.exe", "-u", "{{url}}", "--batch"]</code></p>
+        <p class="warn">为什么不用一整行：一整行很容易被空格/引号/分号拆开，轻则跑错，重则执行到别的命令。</p>
+      </div>
+      <div class="field">
+        <div class="fname">参数 <span class="key">args</span> <span class="pill req">必填</span></div>
+        <p class="what">每个占位符对应一个参数：叫什么、必不必填、是文字还是数字/开关/选项、什么意思。命令里出现的占位符，必须在这里找得到。</p>
+        <p class="eg"><b>例：</b><code>url</code>（必填，文字，目标地址）、<code>level</code>（可选，数字，1–5）。</p>
+      </div>
+      <div class="field">
+        <div class="fname">输出类型 <span class="key">stdout_kind</span> <span class="pill req">必填</span></div>
+        <p class="what">这个工具吐出来的是什么：JSON、纯文本、一行一条、还是没有输出。以后接自动解析时，靠它决定怎么读。</p>
+        <p class="eg"><b>例：</b>httpx 是 JSON；ffuf 是 JSON 或纯文本。</p>
+      </div>
+      <div class="field">
+        <div class="fname">什么时候用 / 风险 / 备注 <span class="key">when_to_use / risk / notes</span></div>
+        <p class="what">什么时候该拿它出来、危险程度、有什么坑（版本要求、安装方法、常见报错）。</p>
+        <p class="eg"><b>例：</b>“需要并发探活时用；风险=小心；坑=某些版本会把 403 也当存活。”</p>
+      </div>
+    </div>
+
+    <div class="honest"><b>还没做的：</b>工具卡第一阶段只负责“说明和参数”，不会替你执行命令；真正调用工具是适配器的事。运行状态（装没装、版本、READY）看插件管理，不在工具卡里。</div>
+  </section>
+
+  <!-- ================= 产品户口本 ================= -->
+  <section class="chapter" id="product" style="--accent:#5d6670">
+    <header>
+      <span class="num">07</span>
+      <h2>产品户口本<span class="en">product</span></h2>
+    </header>
+    <p class="tagline">它不是六类知识之一，但六类里的“指纹”和“漏洞”都要靠它才能对上号。</p>
+    <div class="analogy"><b>打个比方：</b>像户口本上的“姓名 + 身份证号”。不管别人叫你“WebLogic”“Weblogic”还是“Oracle WebLogic”，户口本里只有一个人，漏洞和指纹都按这个身份证号来找人。</div>
+
+    <div class="fields">
+      <div class="field">
+        <div class="fname">产品代号 <span class="key">product_id</span> <span class="pill req">必填</span></div>
+        <p class="what">产品的永久代号，只用小写字母和短横线。指纹和漏洞都填这个，不填产品名。</p>
+        <p class="eg"><b>例：</b><code>oracle-weblogic</code></p>
+      </div>
+      <div class="field">
+        <div class="fname">名称 / 别名 <span class="key">name / aliases</span> <span class="pill req">名称必填</span></div>
+        <p class="what">给人看的正式名称，以及大家常用的其他写法。别名是为了“看到 WebLogic 也知道是它”。</p>
+        <p class="eg"><b>例：</b>名称“Oracle WebLogic Server”；别名“Weblogic”“WebLogic”“Oracle WebLogic”。</p>
+      </div>
+      <div class="field">
+        <div class="fname">版本比较方式 <span class="key">version_scheme</span> <span class="pill req">必填</span></div>
+        <p class="what">这个产品的版本号按什么规则比较：点分数字、语义化版本、日期、还是只能精确相等。</p>
+        <p class="eg"><b>例：</b>WebLogic 用“点分数字”；有的产品版本是日期，就选“日期”。</p>
+        <p class="warn">不指定：<code>10.10</code> 和 <code>10.1</code> 谁大就说不清，影响版本判断会出错。</p>
+      </div>
+      <div class="field">
+        <div class="fname">分类 / 厂商 / 备注 <span class="key">category / vendor / notes</span></div>
+        <p class="what">它属于中间件、操作系统、数据库、框架、应用、设备还是云；谁做的；有什么要说明的。</p>
+        <p class="eg"><b>例：</b>分类“中间件”；厂商“Oracle”。</p>
+      </div>
+    </div>
+
+    <div class="note"><b>为什么要它：</b>指纹写“WebLogic”、漏洞写“Oracle WebLogic”，字面不一样，系统就关联不上。有了统一的产品代号，才能做到“认出了这个产品 → 查它可能有哪些漏洞”。</div>
+  </section>
+
+  <!-- ================= 脚本零件箱 ================= -->
+  <section class="chapter" id="script" style="--accent:#5d6670">
+    <header>
+      <span class="num">08</span>
+      <h2>脚本零件箱<span class="en">script</span></h2>
+    </header>
+    <p class="tagline">可复用的脚本放在这里。第一阶段只负责“存好、看得见、能引用”，不执行。</p>
+    <div class="analogy"><b>打个比方：</b>像仓库里的零件盒：每个零件有一个编号、一张说明卡；用的时候按编号领，不会拿错。但仓库不会自己把零件装到机器上。</div>
+
+    <div class="fields">
+      <div class="field">
+        <div class="fname">内容指纹 <span class="key">content_sha256 / id</span> <span class="pill req">必填</span></div>
+        <p class="what">脚本内容算出来的指纹，也是它的身份。改一个字节就是另一个脚本，旧引用还指得回旧版本，能复现。</p>
+        <p class="eg"><b>例：</b>同一个脚本改了一行，指纹变了，旧知识里引用的还是旧版本，不会被悄悄换掉。</p>
+      </div>
+      <div class="field">
+        <div class="fname">存放位置 <span class="key">blob</span> <span class="pill req">必填</span></div>
+        <p class="what">脚本文件实际放在仓库的哪个位置。文件用中性的扩展名（不是 .ps1/.bat），避免有人在资源管理器里双击就执行。</p>
+        <p class="eg"><b>例：</b><code>blobs/3f2a…c9.bin</code></p>
+      </div>
+      <div class="field">
+        <div class="fname">语言 / 原扩展名 / 大小 <span class="key">language / ext / bytes</span> <span class="pill req">必填</span></div>
+        <p class="what">脚本是什么语言写的、原来叫什么后缀、多大。展示和检查用，不代表能执行。</p>
+        <p class="eg"><b>例：</b>Python，原后缀 <code>.py</code>，2.3 KB。</p>
+      </div>
+      <div class="field">
+        <div class="fname">名称 / 来源 / 风险 / 参数 / 备注 <span class="key">title / source_ref / risk / args / notes</span></div>
+        <p class="what">人读的名字、从哪来的、危险程度、需要什么参数、依赖和坑。</p>
+        <p class="eg"><b>例：</b>“批量解码脚本；来源：某次复盘；风险：安全；参数：输入文件、输出文件。”</p>
+      </div>
+    </div>
+
+    <div class="honest"><b>安全边界：</b>第一阶段不执行任何知识库里的脚本；导入时会限制大小、扩展名、路径和压缩包，防止“导入一个字典，结果执行了一段代码”。以后要执行，必须走单独的白名单和审计，不能由“导入”触发。</div>
+  </section>
+
+  <!-- ================= 使用记录 ================= -->
+  <section class="chapter" id="stats" style="--accent:#5d6670">
+    <header>
+      <span class="num">09</span>
+      <h2>使用记录<span class="en">stats</span></h2>
+    </header>
+    <p class="tagline">知识越用越新：记下它被用了几次、几次真的有效、最近一次是什么时候。用这些来决定“留、改、还是复核”，而不是凭感觉。</p>
+    <div class="analogy"><b>打个比方：</b>像老师傅的工具箱——有的工具天天用、次次好使；有的工具一年用一次，但关键时候能救命。不能只看“用得多不多”就扔掉。</div>
+
+    <div class="fields">
+      <div class="field">
+        <div class="fname">这条知识被哪条发现引用 <span class="key">finding_kb</span> <span class="pill opt">P3</span></div>
+        <p class="what">一条发现可以写“我依据的是哪条漏洞/技能”。引用时把知识的标题存一份快照；以后知识改名或删除，历史报告里仍是当时那句话。</p>
+        <p class="eg"><b>例：</b>发现“登录口 SQL 注入”引用“布尔盲注类型”和“WebLogic 实例”。</p>
+      </div>
+      <div class="field">
+        <div class="fname">等级是谁定的 <span class="key">severity_source / severity_at</span> <span class="pill opt">P3</span></div>
+        <p class="what">这条发现的等级是分析器给的、人改的、还是知识建议的，以及是什么时候定的。有了它，才能查“同一个漏洞为什么在两个项目里等级不一样”。</p>
+        <p class="eg"><b>例：</b>分析器给“中危”，人改成“高危”，来源就写“人”。</p>
+      </div>
+      <div class="field">
+        <div class="fname">用了几次 <span class="key">used</span> <span class="pill opt">P3</span></div>
+        <p class="what">被真正用到请求/发现上的次数。同一个请求同一个分析器重复跑，只算一次；两个分析器各用一次，算两次。</p>
+        <p class="eg"><b>例：</b>“这条技能在 12 条请求上用过。”</p>
+      </div>
+      <div class="field">
+        <div class="fname">几次有效 / 几次误报 <span class="key">confirmed / false_positive</span> <span class="pill opt">P3</span></div>
+        <p class="what">用完之后，有多少次被确认“真的成立”，有多少次被标成“误报”。这两个数加起来叫“已判定”，是“这条知识可不可信”的依据；没判定的次数不算进去。</p>
+        <p class="eg"><b>例：</b>用了 10 次，确认 6 次，误报 1 次，还有 3 次没判定。</p>
+      </div>
+      <div class="field">
+        <div class="fname">有效率 <span class="key">score</span> <span class="pill opt">P3</span></div>
+        <p class="what">“确认有效 ÷ 已判定”的保守估计。样本太少时不给分数，显示“样本不足”，不拿 0 或 100% 糊弄人。</p>
+        <p class="eg"><b>例：</b>确认 6、误报 1 → 不是简单写 85%，而是按样本量给一个偏保守的下限。</p>
+      </div>
+      <div class="field">
+        <div class="fname">最近使用 / 置顶 <span class="key">last_used / pinned</span> <span class="pill opt">P3</span></div>
+        <p class="what">最近一次被用是什么时候；以及“这条很重要，别动它”的标记。</p>
+        <p class="eg"><b>例：</b>“一年没用，但客户专用，置顶保留。”</p>
+      </div>
+      <div class="field">
+        <div class="fname">删除与墓碑 <span class="key">tombstones</span> <span class="pill opt">P3</span></div>
+        <p class="what">删除必须是手动、写原因（重复/过期/错误/低价值），被引用的要二次确认，置顶的不能删。删掉后留一条“墓碑”，导出时也带着，防止误删后无法追溯。</p>
+        <p class="eg"><b>例：</b>“删除：与另一条重复；删除时间：2026-12-01。”</p>
+      </div>
+    </div>
+
+    <div class="honest"><b>为什么现在不显示分数：</b>当前系统里“确认 / 误报”的按钮还没做，发现全都停在“疑似”。没有判定数据，分数只能是假的。所以第一阶段不显示分数；等“确认/误报”这条链做完，再上使用记录和评分。没做完就不装样子。</div>
+  </section>
+
+  <!-- ================= 尾页 ================= -->
+  <section class="chapter" id="phases" style="--accent:#6b7b86">
+    <header>
+      <span class="num">10</span>
+      <h2>分三步做，不一口气画大饼</h2>
+    </header>
+    <div class="stages">
+      <div class="stage"><b>第一步：能存、能看、能搜</b><span>产品户口本、指纹、漏洞（类型+实例）、字典。页面只读 + 筛选 + 详情 + 检索。不自动识别、不自动匹配、不评分。</span></div>
+      <div class="stage"><b>第二步：把“怎么做”补齐</b><span>技能、流程、工具、脚本。脚本只存不跑；工具卡只写“怎么调”，不执行。</span></div>
+      <div class="stage"><b>第三步：让它越用越准</b><span>发现能引用知识；能标“确认/误报”；统计使用次数和有效率；低分进复核，手动删除，不自动删。</span></div>
+    </div>
+    <div class="note" style="margin-top:16px"><b>一句话总结：</b>知识库不是“把资料堆进去”，而是让每条知识都有身份、有适用场景、有证据判据、有来源、有使用记录——这样人和 AI 都能放心地用。</div>
+  </section>
+
+  <footer class="foot">
+    <span>知识中心 · 字段说明书 · 对应字段模型 v1（提交 a207d9c）</span>
+    <span class="backtop"><a href="#top">回到顶部 ↑</a></span>
+  </footer>
+
+</div>
+</body>
+</html>
