@@ -87,6 +87,8 @@ func (s *Server) ensureDictionarySchema() {
 	if root == "" {
 		return
 	}
+	// 拆库之前叫 kb.db；先认出来并改名，否则用户升级后会看到"字典库是空的"。
+	kb.AdoptLegacyDictDB(root)
 	path := kb.DictDBPath(root)
 	if _, err := os.Stat(path); err != nil {
 		return // 还没有字典库：第一次导入时再建。

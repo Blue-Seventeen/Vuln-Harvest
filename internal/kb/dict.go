@@ -1,4 +1,4 @@
-// 本文件是字典值的**存储层**：`<data>/kb/kb.db`（spec §3，D12 + D13）。
+// 本文件是字典值的**存储层**：`<data>/kb/dictionary.db`（spec §3，D12 + D13 + §17.5 H）。
 //
 // # 值池是全局的（单池，D13）
 //
@@ -19,7 +19,7 @@
 // # 两个权威，不重叠
 //
 //   - 条目文件（`entries/dictionary/<slug>.md`）：身份与元数据（title/summary/分类/状态）；
-//   - `kb.db`：值与值级事实。
+//   - `dictionary.db`：值与值级事实。
 //
 // 文件里没有 `value`，库里没有 title/summary。两边对不上时**显式报出来**（见 OrphanEntryIDs、
 // OrphanValueCount），绝不静默。
@@ -27,7 +27,7 @@
 // # 计数语义（照原始文档，别改）
 //
 //	occurrences  这个值在**某一份**字典文件里出现几次（导入时重算）
-//	hint_count   所有来源的 occurrences 之和 —— 派生量，不是列（视图 dict_value_view）
+//	hint_count   所有来源的 occurrences 之和 —— **物化列**，由导入单点维护（见 DictSchemaVersion）
 //	success_count 实战命中次数（运行态，导入不动它）
 //
 // 权重是算出来的，不是人写的（spec §3.3）。`author_weight` 是作者态优先级，与两个计数分开存。
@@ -46,14 +46,55 @@ import (
 	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
 )
 
-// DictSchemaVersion 是 kb.db 的 schema 版本，存进 kb_meta。
+// DictSchemaVersion 是 dictionary.db 的 schema 版本，存进 kb_meta。
 //
 // v1：值按 entry_id 隔离（每份字典一批值），hint_count 是列。
 // v2：单池（value 全局唯一）+ dict_value_source 来源表 + hint_count 派生（视图）。
-const DictSchemaVersion = "2"
+// v3：hint_count **物化成列**（由导入单点维护），视图取消。
+//
+// 为什么从"派生"退回"物化"：v2 用视图每次查询重算，实测 20 万值时打开一页值要 1900 ms
+// （视图对全部来源行做 GROUP BY，连"按值排序"都被拖慢，因为 GROUP BY 挡掉了 value 唯一索引）。
+// 换成真列后：按值排 0 ms（走索引）、按权重排 ~100 ms。
+//
+// 代价是"多一个同步点"，但这个同步点只有**一个写入方**——导入（以及删来源）。
+// success_count 才有两个写入方（导入不动它、以后的 AI/工具写它），所以 calculated_weight
+// 仍然派生：把两个写入方都要记得重算的东西存进库，才是真的容易错。
+const DictSchemaVersion = "3"
+
+// DictDBName 是字典库的文件名。
+//
+// **一个库一个 .db 文件**（spec §17.5 H）：`dictionary.db` / `fingerprint.db` / …，全部放在
+// `<data>/kb/` 下统一管理。不把六类塞进一个文件，是因为一个库损坏会搬倒全部，且大库会把
+// 小库的查询与备份一起拖慢。
+const DictDBName = "dictionary.db"
+
+// legacyDictDBName 是拆库之前的名字。整库只有一个 kb.db 的时代留下来的文件要能认出来，
+// 否则用户升级之后会看到"字典库是空的"——值还在盘上，只是名字变了。
+const legacyDictDBName = "kb.db"
 
 // DictDBPath 是字典库在 KB 根下的位置。
-func DictDBPath(kbRoot string) string { return filepath.Join(kbRoot, "kb.db") }
+func DictDBPath(kbRoot string) string { return filepath.Join(kbRoot, DictDBName) }
+
+// AdoptLegacyDictDB 把旧的 kb.db 改名成 dictionary.db（一次性）。
+//
+// 只在"新名字不存在、旧名字存在"时动，且改名失败**不算错**：最坏结果是这次按"没有字典库"
+// 处理，而不是把一个能用的库弄坏。SQLite 的 -wal/-shm 兄弟文件跟着一起改，否则会读到过期的
+// 日志（这是最容易忘的一步）。
+func AdoptLegacyDictDB(kbRoot string) {
+	newPath := filepath.Join(kbRoot, DictDBName)
+	oldPath := filepath.Join(kbRoot, legacyDictDBName)
+	if _, err := os.Stat(newPath); err == nil {
+		return // 已经是新名字了
+	}
+	if _, err := os.Stat(oldPath); err != nil {
+		return // 两个都没有：确实还没有字典库
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.Rename(oldPath+suffix, newPath+suffix); err != nil && suffix == "" {
+			return // 主文件都改不了，就放弃，按"没有库"处理
+		}
+	}
+}
 
 // dictSchema 是 v2 的建表语句。全部 IF NOT EXISTS：重复打开是幂等的。
 //
@@ -73,11 +114,12 @@ CREATE TABLE IF NOT EXISTS dict_value (
     author_weight INTEGER NOT NULL DEFAULT 0  CHECK (author_weight BETWEEN 0 AND 100),
     success_count INTEGER NOT NULL DEFAULT 0  CHECK (success_count >= 0),
     comment       TEXT    NOT NULL DEFAULT '',
+    -- 这个值在**所有**字典里的总出现次数（= 所有来源行的 occurrences 之和）。
+    -- 物化的派生量：只有导入与删来源会改它，改完立刻按来源重算（见 refreshHintCounts）。
+    hint_count    INTEGER NOT NULL DEFAULT 0  CHECK (hint_count >= 0),
     UNIQUE (value)
 );
 
--- 来源：这个值被哪份字典收录、在那份字典的第几行、出现了几次。
--- 单池的合并点在这里：同一个值被三份字典收录 = 一行值 + 三条来源。
 CREATE TABLE IF NOT EXISTS dict_value_source (
     value_id    INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
     entry_id    TEXT    NOT NULL,
@@ -86,18 +128,8 @@ CREATE TABLE IF NOT EXISTS dict_value_source (
     PRIMARY KEY (value_id, entry_id)
 );
 CREATE INDEX IF NOT EXISTS dict_source_entry ON dict_value_source(entry_id, sort_index);
-
--- hint_count = 这个值在所有字典里的总出现次数。**派生，不是列**。
---
--- 原文把 calculated_weight 存成列（"直接计算后的结果，所以省略"），理由是它的池只在导入时
--- 变大、不回头改。单池 + 可重导之后，任何"存下来的汇总"都会在第二次导入时变成错的；派生
--- 就没有这个窗口。视图把它固定成一个可查询的名字，查询层与页面都用它。
-CREATE VIEW IF NOT EXISTS dict_value_view AS
-SELECT v.id, v.value, v.author_weight, v.success_count, v.comment,
-       COALESCE(SUM(s.occurrences), 0) AS hint_count
-FROM dict_value v
-LEFT JOIN dict_value_source s ON s.value_id = v.id
-GROUP BY v.id;
+-- hint_count 两用：排序键（"重复次数"），以及孤儿值判定（hint_count = 0 ⟺ 没有来源）。
+CREATE INDEX IF NOT EXISTS dict_value_hint ON dict_value(hint_count);
 
 CREATE TABLE IF NOT EXISTS dict_category (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS dict_tag      (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
@@ -174,7 +206,7 @@ func (r WeightRule) CalculatedWeight(author, hint, success int) float64 {
 	return float64(int64(w*10+0.5)) / 10
 }
 
-// DictDB 是 kb.db 的句柄。零值不可用；用 OpenDictDB 打开。
+// DictDB 是 dictionary.db 的句柄。零值不可用；用 OpenDictDB 打开。
 type DictDB struct {
 	db   *sql.DB
 	path string
@@ -208,7 +240,7 @@ func OpenDictDB(path string) (*DictDB, error) {
 // OpenDictDBExistingReadOnly 打开**已存在**的字典库，只读，不建表、不迁移。
 //
 // 用途是"列表页顺便读一下每份字典收录了多少值"。它必须满足两个条件：
-//   - 文件不在就返回 nil, nil（不是错误：一个还没有字典的 KB 本来就该没有 kb.db）；
+//   - 文件不在就返回 nil, nil（不是错误：一个还没有字典的 KB 本来就该没有 dictionary.db）；
 //   - **不发任何写语句**：internal/httpapi/reads_test.go 逐行扫读侧文件，建表语句会让
 //     "读侧不写库"这条守卫变红，而且"打开一个列表页就把库建出来"本身就是副作用。
 //
@@ -284,6 +316,11 @@ func (d *DictDB) migrate() error {
 		return d.setVersion(DictSchemaVersion)
 	case "1":
 		if err := d.upgradeV1ToV2(); err != nil {
+			return err
+		}
+		return d.setVersion(DictSchemaVersion)
+	case "2":
+		if err := d.upgradeV2ToV3(); err != nil {
 			return err
 		}
 		return d.setVersion(DictSchemaVersion)
@@ -379,8 +416,8 @@ func (d *DictDB) upgradeV1ToV2() error {
 		}
 	}
 
-	// 新表（视图会在最后单独建，因为它依赖 dict_value 的最终形状）。
-	if _, err := tx.Exec(strings.Replace(dictSchema, "CREATE VIEW IF NOT EXISTS dict_value_view AS", "-- view 稍后建\n--", 1)); err != nil {
+	// 新表（v3 没有视图，所以直接建）。
+	if _, err := tx.Exec(dictSchema); err != nil {
 		return fmt.Errorf("kb: v1→v2 create tables: %w", err)
 	}
 
@@ -447,19 +484,65 @@ func (d *DictDB) upgradeV1ToV2() error {
 		}
 	}
 
-	// 视图最后建：它引用 dict_value 与 dict_value_source，两者此时都是最终形状。
+	// hint_count 物化一次：它现在是列，不是视图。
 	if _, err := tx.Exec(`
-		CREATE VIEW IF NOT EXISTS dict_value_view AS
-		SELECT v.id, v.value, v.author_weight, v.success_count, v.comment,
-		       COALESCE(SUM(s.occurrences), 0) AS hint_count
-		FROM dict_value v
-		LEFT JOIN dict_value_source s ON s.value_id = v.id
-		GROUP BY v.id`); err != nil {
-		return fmt.Errorf("kb: v1→v2 create view: %w", err)
+		UPDATE dict_value SET hint_count = (
+			SELECT COALESCE(SUM(occurrences), 0) FROM dict_value_source s WHERE s.value_id = dict_value.id)`); err != nil {
+		return fmt.Errorf("kb: v1→v2 materialize hint_count: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("kb: commit v1→v2 migration: %w", err)
+	}
+	return nil
+}
+
+// upgradeV2ToV3 把 v2 的"hint_count 派生（视图）"改成"hint_count 物化列"。
+//
+// 只做两件事：给 dict_value 加列、按来源填一次、把视图删掉。数据一行不动——这是这条迁移
+// 最该保持的样子：它改的是**性能布局**，不是语义。
+//
+// 视图必须真的 DROP：留着它会有两个"hint_count"同时存在（列与视图），而 SQLite 在
+// `SELECT ... FROM dict_value_view` 与 `FROM dict_value` 上给出不同的数，排查起来极其难受。
+func (d *DictDB) upgradeV2ToV3() error {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return fmt.Errorf("kb: begin v2→v3 migration: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 已经有这一列就不用再加（迁移可能被中断后重跑）。
+	var hasColumn bool
+	rows, err := tx.Query(`SELECT name FROM pragma_table_info('dict_value')`)
+	if err != nil {
+		return fmt.Errorf("kb: read v2 columns: %w", err)
+	}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return fmt.Errorf("kb: scan v2 column: %w", err)
+		}
+		if name == "hint_count" {
+			hasColumn = true
+		}
+	}
+	rows.Close()
+	if !hasColumn {
+		if _, err := tx.Exec(`ALTER TABLE dict_value ADD COLUMN hint_count INTEGER NOT NULL DEFAULT 0 CHECK (hint_count >= 0)`); err != nil {
+			return fmt.Errorf("kb: v2→v3 add hint_count: %w", err)
+		}
+	}
+	if _, err := tx.Exec(`
+		UPDATE dict_value SET hint_count = (
+			SELECT COALESCE(SUM(occurrences), 0) FROM dict_value_source s WHERE s.value_id = dict_value.id)`); err != nil {
+		return fmt.Errorf("kb: v2→v3 backfill hint_count: %w", err)
+	}
+	if _, err := tx.Exec(`DROP VIEW IF EXISTS dict_value_view`); err != nil {
+		return fmt.Errorf("kb: v2→v3 drop view: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("kb: commit v2→v3 migration: %w", err)
 	}
 	return nil
 }
@@ -584,16 +667,26 @@ func (d *DictDB) ImportValues(ctx context.Context, entryID string, values []stri
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var touched []int64 // 这次导入碰到过的值 id，用来重算 hint_count
+
 	// 3. 先删：这份字典里已经不在新集合里的来源行。
 	for v := range existing {
 		if _, keep := wanted[v]; keep {
 			continue
 		}
+		var staleID int64
+		if err := tx.QueryRowContext(ctx,
+			`SELECT id FROM dict_value WHERE value = ?`, v).Scan(&staleID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue // 值已经不在池里了，来源行也随之没了（级联）
+			}
+			return out, fmt.Errorf("kb: look up value %q: %w", v, err)
+		}
 		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM dict_value_source WHERE entry_id = ? AND value_id =
-			   (SELECT id FROM dict_value WHERE value = ?)`, entryID, v); err != nil {
+			`DELETE FROM dict_value_source WHERE entry_id = ? AND value_id = ?`, entryID, staleID); err != nil {
 			return out, fmt.Errorf("kb: delete stale source %q: %w", v, err)
 		}
+		touched = append(touched, staleID)
 		out.Removed++
 	}
 
@@ -619,6 +712,7 @@ func (d *DictDB) ImportValues(ctx context.Context, entryID string, values []stri
 			return out, fmt.Errorf("kb: look up value %q: %w", v, err)
 		}
 
+		touched = append(touched, valueID)
 		if cur, ok := existing[v]; ok && cur.sortIndex == w.index && cur.occurrences == w.occ {
 			out.Kept++
 			continue
@@ -638,11 +732,41 @@ func (d *DictDB) ImportValues(ctx context.Context, entryID string, values []stri
 		}
 	}
 
+	// hint_count 的唯一维护点：把这次碰到的值就地重算（范围只有这份字典的值，不会扫全池）。
+	if err := refreshHintCounts(ctx, tx, touched); err != nil {
+		return out, err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return out, fmt.Errorf("kb: commit import: %w", err)
 	}
 	out.TotalAfter = len(wanted)
 	return out, nil
+}
+
+// refreshHintCounts 按来源重算这些值的 hint_count。
+//
+// 这是 hint_count 作为"物化列"的**唯一**更新入口：任何改 dict_value_source 的地方都必须
+// 在同一个事务里调它，否则列与来源就会不一致。目前只有两处：ImportValues（写/删来源）
+// 与 DeleteEntrySources（删一份字典的全部来源）。
+//
+// touched 为空时什么都不做（空 IN () 在 SQLite 里是语法错误）。
+func refreshHintCounts(ctx context.Context, tx *sql.Tx, touched []int64) error {
+	if len(touched) == 0 {
+		return nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(touched)), ",")
+	args := make([]any, len(touched))
+	for i, id := range touched {
+		args[i] = id
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE dict_value SET hint_count = (
+			SELECT COALESCE(SUM(occurrences), 0) FROM dict_value_source s WHERE s.value_id = dict_value.id)
+		WHERE id IN (`+placeholders+`)`, args...); err != nil {
+		return fmt.Errorf("kb: refresh hint_count: %w", err)
+	}
+	return nil
 }
 
 // existingSources 读一份字典已有的来源行（值 → 序号与出现次数），供差量计算用。
@@ -745,10 +869,19 @@ func (d *DictDB) OrphanEntryIDs(ctx context.Context, known map[string]bool) ([]s
 // 单池之下这是正常的中间状态（删掉一份字典后，只被它收录的值就变成孤儿），也**不自动删**：
 // 它可能是作者手写的、或另一份字典只是还没导回来。页面报数字 + 给清理入口。
 func (d *DictDB) OrphanValueCount(ctx context.Context) (int, error) {
+	// 判据是 **hint_count = 0**，不是 `NOT EXISTS (SELECT 1 FROM dict_value_source ...)`。
+	//
+	// 两者等价，因为 dict_value_source.occurrences 有 `CHECK (occurrences >= 1)`：
+	// 一个值没有任何来源 ⟺ 它的 occurrences 之和为 0 ⟺ hint_count = 0。
+	//
+	// 为什么非换不可：`NOT EXISTS` 的版本实测在 20 万值时 **1340 ms**，占了整页耗时的 95%
+	// （它要对池里每一行去探测一次来源表）。换成读物化列之后是 0 ms（走 hint_count 索引）。
+	// 这也是"把 hint_count 物化成列"顺带赚到的一件事。
+	//
+	// 保持这个等价关系的前提：**任何改 dict_value_source 的地方都要在同一事务里调
+	// refreshHintCounts**。目前只有 ImportValues 与 DeleteEntrySources 两处。
 	var n int
-	err := d.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM dict_value v
-		 WHERE NOT EXISTS (SELECT 1 FROM dict_value_source s WHERE s.value_id = v.id)`).Scan(&n)
+	err := d.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dict_value WHERE hint_count = 0`).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("kb: count orphan values: %w", err)
 	}
@@ -758,7 +891,32 @@ func (d *DictDB) OrphanValueCount(ctx context.Context) (int, error) {
 // DeleteEntrySources 删掉一份字典的**全部来源行**。值留在池里（它可能被别的字典收录，
 // 也可能作为独立知识留着）。返回删了几条来源。
 func (d *DictDB) DeleteEntrySources(ctx context.Context, entryID string) (int, error) {
-	res, err := d.db.ExecContext(ctx, `DELETE FROM dict_value_source WHERE entry_id = ?`, entryID)
+	tx, err := d.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("kb: begin delete sources of %s: %w", entryID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 先记下受影响的 value id：删掉来源之后这些值的 hint_count 都变了。
+	rows, err := tx.QueryContext(ctx, `SELECT value_id FROM dict_value_source WHERE entry_id = ?`, entryID)
+	if err != nil {
+		return 0, fmt.Errorf("kb: read sources of %s: %w", entryID, err)
+	}
+	var touched []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("kb: scan source of %s: %w", entryID, err)
+		}
+		touched = append(touched, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("kb: read sources of %s: %w", entryID, err)
+	}
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM dict_value_source WHERE entry_id = ?`, entryID)
 	if err != nil {
 		return 0, fmt.Errorf("kb: delete sources of %s: %w", entryID, err)
 	}
@@ -766,16 +924,21 @@ func (d *DictDB) DeleteEntrySources(ctx context.Context, entryID string) (int, e
 	if err != nil {
 		return 0, fmt.Errorf("kb: delete sources of %s: %w", entryID, err)
 	}
+	if err := refreshHintCounts(ctx, tx, touched); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("kb: commit delete sources of %s: %w", entryID, err)
+	}
 	return int(n), nil
 }
 
 // PurgeOrphanValues 删掉没有任何来源的值（连分类/标签/关联）。**只在用户明确要求时调用**，
 // 因为它是不可逆的。
 func (d *DictDB) PurgeOrphanValues(ctx context.Context) (int, error) {
-	res, err := d.db.ExecContext(ctx, `
-		DELETE FROM dict_value WHERE id IN (
-			SELECT v.id FROM dict_value v
-			WHERE NOT EXISTS (SELECT 1 FROM dict_value_source s WHERE s.value_id = v.id))`)
+	// 与 OrphanValueCount 用**同一条**判据（hint_count = 0）。两处写成不同的判据，
+	// 会出现"页面说有 3 条孤儿、点了清理删掉 5 条"这种没人能解释的差异。
+	res, err := d.db.ExecContext(ctx, `DELETE FROM dict_value WHERE hint_count = 0`)
 	if err != nil {
 		return 0, fmt.Errorf("kb: purge orphan values: %w", err)
 	}

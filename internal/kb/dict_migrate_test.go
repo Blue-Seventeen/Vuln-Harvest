@@ -7,6 +7,8 @@ package kb
 
 import (
 	"context"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -224,5 +226,201 @@ func TestMigrateRefusesNewerSchema(t *testing.T) {
 
 	if _, err := OpenDictDB(path); err == nil {
 		t.Fatal("版本 99 的库被接受了：一个更老的构建会静默丢掉它不认识的列")
+	}
+}
+
+// v2Schema 是**冻结的** v2 建表语句（hint_count 走视图那一版）。
+const v2Schema = `
+CREATE TABLE IF NOT EXISTS kb_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS dict_value (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    value         TEXT    NOT NULL,
+    author_weight INTEGER NOT NULL DEFAULT 0  CHECK (author_weight BETWEEN 0 AND 100),
+    success_count INTEGER NOT NULL DEFAULT 0  CHECK (success_count >= 0),
+    comment       TEXT    NOT NULL DEFAULT '',
+    UNIQUE (value)
+);
+CREATE TABLE IF NOT EXISTS dict_value_source (
+    value_id    INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
+    entry_id    TEXT    NOT NULL,
+    sort_index  INTEGER NOT NULL,
+    occurrences INTEGER NOT NULL DEFAULT 1 CHECK (occurrences >= 1),
+    PRIMARY KEY (value_id, entry_id)
+);
+CREATE VIEW IF NOT EXISTS dict_value_view AS
+SELECT v.id, v.value, v.author_weight, v.success_count, v.comment,
+       COALESCE(SUM(s.occurrences), 0) AS hint_count
+FROM dict_value v LEFT JOIN dict_value_source s ON s.value_id = v.id
+GROUP BY v.id;
+CREATE TABLE IF NOT EXISTS dict_category (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS dict_tag      (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS dict_value_category (
+    value_id INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
+    category_id INTEGER NOT NULL REFERENCES dict_category(id) ON DELETE CASCADE,
+    PRIMARY KEY (value_id, category_id)
+);
+CREATE TABLE IF NOT EXISTS dict_value_tag (
+    value_id INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
+    tag_id   INTEGER NOT NULL REFERENCES dict_tag(id) ON DELETE CASCADE,
+    PRIMARY KEY (value_id, tag_id)
+);
+CREATE TABLE IF NOT EXISTS dict_association (
+    value_id      INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
+    associated_id INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
+    hint_count    INTEGER NOT NULL DEFAULT 0 CHECK (hint_count >= 0),
+    success_count INTEGER NOT NULL DEFAULT 0 CHECK (success_count >= 0),
+    comment       TEXT    NOT NULL DEFAULT '',
+    PRIMARY KEY (value_id, associated_id),
+    CHECK (value_id <> associated_id)
+);
+`
+
+// TestMigrateV2ToV3MaterializesHintCount 钉住 v2 → v3：hint_count 从视图变成真列，值一个不丢。
+//
+// 这条迁移改的是**性能布局**，不是语义：迁移前后"每个值被收录几次"必须完全一致。
+// 视图也必须真的被删掉——留着它会有两个 hint_count 同时存在，且它们能在不同查询里给出不同的数。
+func TestMigrateV2ToV3MaterializesHintCount(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kb.db")
+	seed, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		v2Schema,
+		`INSERT INTO kb_meta (key, value) VALUES ('schema_version', '2')`,
+		`INSERT INTO dict_value (value) VALUES ('admin'), ('123456')`,
+		`INSERT INTO dict_value_source (value_id, entry_id, sort_index, occurrences) VALUES
+			(1, 'dictionary/a', 0, 1), (1, 'dictionary/b', 3, 2), (2, 'dictionary/a', 1, 1)`,
+		`INSERT INTO dict_category (name) VALUES ('弱口令')`,
+		`INSERT INTO dict_value_category (value_id, category_id) VALUES (1, 1)`,
+	} {
+		if _, err := seed.Exec(q); err != nil {
+			t.Fatalf("seed v2 (%s): %v", q, err)
+		}
+	}
+	// 迁移前：视图算出来的就是"权威"。
+	var before int
+	if err := seed.QueryRow(`SELECT hint_count FROM dict_value_view WHERE value = 'admin'`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	seed.Close()
+
+	db, err := OpenDictDB(path)
+	if err != nil {
+		t.Fatalf("OpenDictDB (migrate v2→v3): %v", err)
+	}
+	defer db.Close()
+
+	if v, _ := db.SchemaVersion(); v != DictSchemaVersion {
+		t.Fatalf("schema_version = %q, want %q", v, DictSchemaVersion)
+	}
+	// 迁移后的真列必须与迁移前视图给的数一模一样。
+	var after int
+	if err := db.db.QueryRow(`SELECT hint_count FROM dict_value WHERE value = 'admin'`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("hint_count 迁移前后不一致：迁移前视图 %d，迁移后列 %d", before, after)
+	}
+	// 视图必须没了。
+	var views int
+	if err := db.db.QueryRow(
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='view' AND name='dict_value_view'`).Scan(&views); err != nil {
+		t.Fatal(err)
+	}
+	if views != 0 {
+		t.Fatal("迁移后 dict_value_view 还在：现在有两个 hint_count 同时存在")
+	}
+	// 分类没丢，孤儿计数也对（两个值都有来源）。
+	var cats int
+	if err := db.db.QueryRow(`SELECT COUNT(*) FROM dict_value_category`).Scan(&cats); err != nil {
+		t.Fatal(err)
+	}
+	if cats != 1 {
+		t.Fatalf("分类行 = %d, want 1", cats)
+	}
+	if n, err := db.OrphanValueCount(context.Background()); err != nil || n != 0 {
+		t.Fatalf("孤儿值 = %d (err %v), want 0", n, err)
+	}
+}
+
+// TestAdoptLegacyDictDB 钉住"拆库之前叫 kb.db"这条升级路径。
+//
+// 不改名的后果很具体：用户升级之后打开字典库，页面显示"还没有值"——值明明还在盘上，
+// 只是文件叫 kb.db。这类"数据在、界面说没有"的错最伤人，因为它会让人以为数据丢了。
+func TestAdoptLegacyDictDB(t *testing.T) {
+	root := t.TempDir()
+	legacy := filepath.Join(root, legacyDictDBName)
+	// 造一个**能真的打开**的旧库（不是空文件），这样后面才能验证改名之后还能读。
+	db, err := store.Open(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE marker (x TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO marker (x) VALUES ('survived')`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	// -wal / -shm 兄弟文件也必须跟着改：只改主文件会让新路径读到过期的日志。
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.WriteFile(legacy+suffix, []byte("stale"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	AdoptLegacyDictDB(root)
+
+	if _, err := os.Stat(filepath.Join(root, DictDBName)); err != nil {
+		t.Fatalf("改名后 %s 不存在：%v", DictDBName, err)
+	}
+	if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("旧的 kb.db 还在：两个文件并存会让「到底读哪个」变成一场猜谜")
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(filepath.Join(root, DictDBName) + suffix); err != nil {
+			t.Errorf("%s%s 没有跟着改名：会读到过期的 WAL", DictDBName, suffix)
+		}
+	}
+	// 内容必须还在（不是"改了个名、库空了"）。
+	after, err := store.Open(filepath.Join(root, DictDBName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer after.Close()
+	var got string
+	if err := after.QueryRow(`SELECT x FROM marker`).Scan(&got); err != nil {
+		t.Fatalf("改名后读不到数据：%v", err)
+	}
+	if got != "survived" {
+		t.Fatalf("改名后数据 = %q, want survived", got)
+	}
+
+	// 幂等：再调一次不该把新文件改回去、也不该报错。
+	AdoptLegacyDictDB(root)
+	if _, err := os.Stat(filepath.Join(root, DictDBName)); err != nil {
+		t.Fatalf("第二次调用之后 %s 不见了：%v", DictDBName, err)
+	}
+}
+
+// TestAdoptLegacyDictDBDoesNotClobber 钉住"新文件已经存在时绝不动它"。
+//
+// 这是这条改名逻辑唯一的危险分支：如果两个都存在还去改名，就会把用户当前在用的库覆盖掉。
+func TestAdoptLegacyDictDBDoesNotClobber(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, DictDBName), []byte("current"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, legacyDictDBName), []byte("ancient"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	AdoptLegacyDictDB(root)
+	got, err := os.ReadFile(filepath.Join(root, DictDBName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "current" {
+		t.Fatalf("%s 被改成了 %q：两个文件并存时不许动在用的那个", DictDBName, got)
 	}
 }

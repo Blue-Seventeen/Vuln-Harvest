@@ -458,6 +458,7 @@ func TestQueryValuesBySourceOrder(t *testing.T) {
 	if pool != 3 {
 		t.Fatalf("池里有 %d 个值，want 3（两份字典的值完全相同，应当只有 3 行）", pool)
 	}
+	assertHintCountsConsistent(t, db)
 
 	order := func(entry string) []string {
 		page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: entry, Sort: "index"})
@@ -518,6 +519,7 @@ func TestSinglePoolHintCountSpansDictionaries(t *testing.T) {
 	if v.SourceCount != 3 {
 		t.Fatalf("source_count = %d, want 3（被三份字典收录）", v.SourceCount)
 	}
+	assertHintCountsConsistent(t, db)
 	// 删掉一份字典的来源，hint_count 应当跟着降下来（派生量，不是存下来的数）。
 	if _, err := db.DeleteEntrySources(ctx, "dictionary/c"); err != nil {
 		t.Fatal(err)
@@ -527,8 +529,9 @@ func TestSinglePoolHintCountSpansDictionaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := page.Items[0].HintCount; got != 2 {
-		t.Fatalf("删掉 c 之后 hint_count = %d, want 2（派生量必须跟着来源走）", got)
+		t.Fatalf("删掉 c 之后 hint_count = %d, want 2（物化列必须跟着来源走）", got)
 	}
+	assertHintCountsConsistent(t, db)
 }
 
 func TestImportPipelinePreviewThenApply(t *testing.T) {
@@ -772,5 +775,37 @@ func TestQueryValuesDefaultDirection(t *testing.T) {
 	}
 	if page.Desc || page.Items[0].Value != "high" {
 		t.Fatalf("按值排序缺省方向 = desc:%v 首行 %q，want desc:false 首行 high", page.Desc, page.Items[0].Value)
+	}
+}
+
+// assertHintCountsConsistent 检查"物化列与来源永远一致"这条不变量。
+//
+// hint_count 从 v2 的视图改成 v3 的物化列，代价就是这条不变量不再由数据库保证，而要靠
+// 每个改 dict_value_source 的地方都调 refreshHintCounts。这是最容易悄悄坏掉的东西：
+// 列错了不会报错，只会让排序微微不对，没人看得出来。所以每个改来源的用例末尾都调它一次。
+func assertHintCountsConsistent(t *testing.T, db *DictDB) {
+	t.Helper()
+	rows, err := db.db.Query(`
+		SELECT v.id, v.value, v.hint_count,
+		       (SELECT COALESCE(SUM(occurrences), 0) FROM dict_value_source s WHERE s.value_id = v.id) AS want
+		FROM dict_value v`)
+	if err != nil {
+		t.Fatalf("check hint_count: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var value string
+		var got, want int
+		if err := rows.Scan(&id, &value, &got, &want); err != nil {
+			t.Fatalf("scan hint_count: %v", err)
+		}
+		if got != want {
+			t.Fatalf("值 %q（id %d）的 hint_count = %d，但它是所有来源之和 %d —— 物化列与来源不一致",
+				value, id, got, want)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("check hint_count: %v", err)
 	}
 }

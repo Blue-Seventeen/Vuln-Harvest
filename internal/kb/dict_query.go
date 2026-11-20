@@ -150,7 +150,8 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 	// 权重表达式：两次标量 min（不是聚合）、一次 clamp。参数顺序必须与问号一致。
 	const weightExpr = `MIN(100.0, MAX(0.0, (author_weight * 1.0) + MIN(hint_count * ?1, ?2) + MIN(success_count * ?3, ?4)))`
 
-	// v 是 dict_value_view（值 + 跨字典的 hint_count）。单池之下所有筛选都从它出发。
+	// v 直接是 dict_value：hint_count 已经是物化列（spec §3.2，schema v3），
+	// 所以这里不再有视图，也不再每次查询做一次全来源的 GROUP BY。
 	//
 	// **两套参数分开**：权重表达式的 ?1..?4 只出现在主查询的 SELECT 列表里，COUNT 查询没有
 	// 那四个占位符。曾经把一套参数同时喂给两条 SQL，于是 COUNT 的第一个 `?`（entry_id）
@@ -186,10 +187,27 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 	}
 	whereSQL := " WHERE " + strings.Join(where, " AND ")
 
+	// COUNT 也要挑便宜的路。
+	//
+	// 没有任何筛选条件时，"有多少个值"用不着走视图（那会在 20 万值 × 40 万来源上做一次
+	// GROUP BY）：直接数池子就行。给了字典（entry）时，值 ↔ 字典是唯一的一对一来源行，
+	// 所以"这份字典收录多少值"= 数来源行。
 	var total int
-	if err := d.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM dict_value_view v`+whereSQL, whereArgs...).Scan(&total); err != nil {
-		return nil, fmt.Errorf("kb: count dictionary values: %w", err)
+	switch {
+	case len(whereArgs) == 0:
+		if err := d.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dict_value`).Scan(&total); err != nil {
+			return nil, fmt.Errorf("kb: count pool values: %w", err)
+		}
+	case f.EntryID != "" && strings.TrimSpace(f.Query) == "" && f.Category == "" && f.Tag == "" && !f.OrphansOnly:
+		if err := d.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM dict_value_source WHERE entry_id = ?`, f.EntryID).Scan(&total); err != nil {
+			return nil, fmt.Errorf("kb: count values of %s: %w", f.EntryID, err)
+		}
+	default:
+		if err := d.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM dict_value v`+whereSQL, whereArgs...).Scan(&total); err != nil {
+			return nil, fmt.Errorf("kb: count dictionary values: %w", err)
+		}
 	}
 
 	// AllValues 是"筛选范围有多大"：给了 EntryID 就是这份字典收录多少值，
@@ -213,10 +231,12 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 	// 排序键决定"并列时按什么再来一次"：没有稳定的第二排序键，同样权重的一页在两次刷新之间
 	// 顺序会变，翻页时就会看到重复或漏掉的行。
 	const tiebreak = "v.value ASC, v.id ASC"
+	// 注意这里**没有** `(SELECT COUNT(*) FROM dict_value_source WHERE value_id = v.id)`。
+	// 那个写法会对池里**每一行**求值一次（20 万行 = 20 万个相关子查询），而结果只用到一页 50 行。
+	// 实测它是"打开一页要 3 秒"的主要来源之一。改成翻页之后按 id 批量查一次。
 	q := `SELECT v.id, v.value, v.author_weight, v.hint_count, v.success_count,
-	             v.comment, ` + weightExpr + ` AS weight,
-	             (SELECT COUNT(*) FROM dict_value_source s WHERE s.value_id = v.id) AS source_count
-	      FROM dict_value_view v` + whereSQL + `
+	             v.comment, ` + weightExpr + ` AS weight
+	      FROM dict_value v` + whereSQL + `
 	      ORDER BY ` + orderExpr + ` ` + direction + `, ` + tiebreak + `
 	      LIMIT ? OFFSET ?`
 	all := append(append(weightArgs, whereArgs...), orderArgs...)
@@ -232,7 +252,7 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 	for rows.Next() {
 		var v DictValue
 		if err := rows.Scan(&v.ID, &v.Value, &v.AuthorWeight, &v.HintCount,
-			&v.SuccessCount, &v.Comment, &v.Weight, &v.SourceCount); err != nil {
+			&v.SuccessCount, &v.Comment, &v.Weight); err != nil {
 			return nil, fmt.Errorf("kb: scan dictionary value: %w", err)
 		}
 		v.Categories = []string{}
@@ -242,6 +262,15 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("kb: query dictionary values: %w", err)
+	}
+
+	// 来源数：只对这一页的 id 算（与分类/标签同一批思路）。
+	sourceCounts, err := d.sourceCountsForValues(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range items {
+		items[i].SourceCount = sourceCounts[items[i].ID]
 	}
 
 	// 分类与标签批量取：按需查一次，而不是每行一次（50 行就是 100 次查询）。
@@ -275,6 +304,41 @@ func descByDefault(sortKey string) bool {
 		return true
 	}
 	return false
+}
+
+// sourceCountsForValues 批量读一批值"被几份字典收录"。
+//
+// 单独一条 IN 查询，而不是塞进主查询的相关子查询：主查询会对池里每一行求值，而这里只对
+// 当前页的几十个 id 求值。同一条 SQL 写在不同的位置，代价差三四个数量级。
+func (d *DictDB) sourceCountsForValues(ctx context.Context, ids []int64) (map[int64]int, error) {
+	out := map[int64]int{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	rows, err := d.db.QueryContext(ctx,
+		`SELECT value_id, COUNT(*) FROM dict_value_source
+		 WHERE value_id IN (`+placeholders+`) GROUP BY value_id`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("kb: count sources per value: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var n int
+		if err := rows.Scan(&id, &n); err != nil {
+			return nil, fmt.Errorf("kb: scan source count: %w", err)
+		}
+		out[id] = n
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("kb: count sources per value: %w", err)
+	}
+	return out, nil
 }
 
 // vocabForValues 批量读一批值的分类与标签。
@@ -330,7 +394,7 @@ func (d *DictDB) GetValue(ctx context.Context, rule WeightRule, id int64) (*Dict
 	var v DictValue
 	err := d.db.QueryRowContext(ctx, `SELECT id, value, author_weight, hint_count, success_count, comment,
 		MIN(100.0, MAX(0.0, (author_weight * 1.0) + MIN(hint_count * ?1, ?2) + MIN(success_count * ?3, ?4))) AS weight
-		FROM dict_value_view WHERE id = ?5`,
+		FROM dict_value WHERE id = ?5`,
 		rule.HitPer, rule.HitCap, rule.SuccessPer, rule.SuccessCap, id).
 		Scan(&v.ID, &v.Value, &v.AuthorWeight, &v.HintCount, &v.SuccessCount, &v.Comment, &v.Weight)
 	if err != nil {

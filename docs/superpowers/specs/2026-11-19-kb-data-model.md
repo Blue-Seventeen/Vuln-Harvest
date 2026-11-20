@@ -98,7 +98,7 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 - 文件在、DB 里没有该 `entry_id` 的值 → 页面写"值还没入库"，并给导入入口（不是"这个字典是空的"）。
 - DB 里有 `entry_id` 但文件没了 → 摘要里报"孤儿值 N 条"，页面提供清理入口。
 
-### 3.2 表（SQLite，`kb.db`，schema 2）
+### 3.2 表（SQLite，`<data>/kb/dictionary.db`，schema 3）
 
 ```sql
 -- 值：**全局唯一**的一池（原文 dictionary 表）。一份 KB 只有一个池。
@@ -109,34 +109,25 @@ CREATE TABLE IF NOT EXISTS dict_value (
     author_weight INTEGER NOT NULL DEFAULT 0 CHECK (author_weight BETWEEN 0 AND 100),
     success_count INTEGER NOT NULL DEFAULT 0 CHECK (success_count >= 0),
     comment       TEXT    NOT NULL DEFAULT '',
+    -- 所有来源行的 occurrences 之和。**物化列**（v3），只有导入与删来源会改它。
+    hint_count    INTEGER NOT NULL DEFAULT 0  CHECK (hint_count >= 0),
     UNIQUE (value)
 );
 
 -- 来源：这个值**被哪份字典收录**、在那份字典的第几行、出现了几次。
 --
--- 原文没有这张表（它的模型里值只在导入时进池，不记来源）。没有它做不到两件必须做到的事：
---   1. 导出某一份字典（"我这份 dirsearch 字典"要能原样导出）；
---   2. 删除一份字典而**不删值**（值还属于别的字典，或作为独立知识留着）。
--- 有了它，hint_count 就变成派生量，不再是一列（见下）。
+-- 原文没有这张表（它的模型里值只在导入时进池，不记来源）。保留它的理由现在是三条：
+--   1. 导入幂等：同一份文件重导不翻倍（比"文件里有多少值"与"池里有多少值"）；
+--   2. 溯源：这个值是从哪来的；
+--   3. `hint_count` 的归因：重复次数 = 各份字典对它的出现次数之和。
+-- **不再**用来"原样导出某一份字典"——导出按分类/标签筛（见 §17.5 J）。
 CREATE TABLE IF NOT EXISTS dict_value_source (
     value_id    INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
     entry_id    TEXT    NOT NULL,
-    sort_index  INTEGER NOT NULL,                   -- 在该字典文件里的行号，导出保序
-    occurrences INTEGER NOT NULL DEFAULT 1 CHECK (occurrences >= 1),  -- 在该文件里出现几次
+    sort_index  INTEGER NOT NULL,          -- 在这份字典文件里的行号（0 起）
+    occurrences INTEGER NOT NULL DEFAULT 1 CHECK (occurrences >= 1),
     PRIMARY KEY (value_id, entry_id)
 );
-CREATE INDEX IF NOT EXISTS dict_source_entry ON dict_value_source(entry_id, sort_index);
-
--- hint_count = 这个值在所有字典里的总出现次数。**派生，不是列**。
--- 原文把 calculated_weight 存成列（"直接计算后的结果，所以省略"），理由是它的池只在导入时
--- 变大、不回头改。单池 + 可重导之后，任何"存下来的汇总"都会在第二次导入时变成错的；
--- 派生就没有这个窗口。用视图把它固定成一个可查询的名字。
-CREATE VIEW IF NOT EXISTS dict_value_view AS
-SELECT v.id, v.value, v.author_weight, v.success_count, v.comment,
-       COALESCE(SUM(s.occurrences), 0) AS hint_count
-FROM dict_value v
-LEFT JOIN dict_value_source s ON s.value_id = v.id
-GROUP BY v.id;
 
 CREATE TABLE IF NOT EXISTS dict_category (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS dict_tag      (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
@@ -173,27 +164,40 @@ CREATE TABLE IF NOT EXISTS dict_association (
 
 **② 删字典不删值。** 删掉一份字典只删它的来源记录；值是知识，可能还被别的字典收录，也可能作为独立条目留着。一个值**没有任何来源**时是"孤儿"（见 §3.1 的孤儿处理），不自动删——它可能是作者手写的。
 
-### 3.3 权重：算出来，不是人写的
+### 3.3 权重：`hint_count` 存下来，`calculated_weight` 算出来
 
-原始文档定的规则是 `值权重 = hint_count * 系数 + success_count * 系数`，但**没给系数**。
-把它写成常量就是编一个数；写进 `kb.json` 则是可调的数据，改系数不用迁移：
+原始文档定的规则是 `值权重 = hint_count * 系数 + success_count * 系数`，但**没给系数**，也没说
+这一列是存还是算。我们定：**系数进 `kb.json`（可改、不迁移），权重每次查的时候算，不存列。**
 
-```json
-"dictionary_weight": {
-  "rule_version": 1,
-  "author": {"min": 0, "max": 100},
-  "hit_per": 0.05, "hit_cap": 20,
-  "success_per": 2.0, "success_cap": 50
-}
+**为什么不存 `calculated_weight`**（实测支撑，见 `internal/kb/dict_bench_test.go`）：
+
+| 做法 | 20 万值时打开一页 | 需要维护的写入方 |
+|---|---|---|
+| 权重派生（现在） | **66 ms**（按权重排）/ 6 ms（按值排） | **0 个** |
+| 权重存列 + 索引 | 30 ms | 2 个（导入 + 以后的 AI/工具写命中） |
+| 每次导入重算全池权重 | +952 ms | — |
+
+差的 36 ms 不值得买第二个同步点。而"导入"和"以后写 `success_count` 的 AI/工具"是**两条时间线**，
+只要有一条漏了重算，库里就有一个静默错误的数——页面上只表现为"这个值权重有点低"，没人会去手算。
+
+顺带一条原文的硬伤：它的 `calculated_weight` 是 `INTEGER`。权重本来就会出现 `.5`（重复 1 次 = 0.5 分），
+存成整数会把"重复 1 次"和"从没重复"显示成同一个数。
+
+**为什么 `hint_count` 反而存成列**（v3，v2 里它是视图）：
+
+它不是"算出来给人看的"，而是**排序与筛选的键**。实测 v2 的视图做法在 20 万值时：
+整页 1900 ms，其中 1340 ms 来自孤儿值统计的 `NOT EXISTS`（对池里每一行探测一次来源表）。
+换成物化列后整页 66 ms。它的写入方**只有一个**（导入 / 删来源，都在 `internal/kb/dict.go` 里，
+且都在同一事务内调 `refreshHintCounts`），这与"两个写入方的 `calculated_weight`"性质不同。
+
+不变量（有测试守着，见 `assertHintCountsConsistent`）：
+
+```
+dict_value.hint_count == SUM(dict_value_source.occurrences for that value)
 ```
 
-```
-calculated_weight = clamp(0, 100, author_weight + min(hit_count*0.05, 20) + min(success_count*2, 50))
-```
-
-- 排序默认按 `calculated_weight` 降序；`author_weight` 单独可排（"我认为重要的"）。
-- **页面显示规则版本**：分数由哪套系数算出来必须写在详情里，否则半年后没人知道 73 分是什么。
-- 系数改动不改历史计数，只影响之后算出来的分数；这本身要显示（`rule_version`）。
+这条不变量还顺带支撑一个便宜的等价式：**孤儿值 ⟺ `hint_count = 0`**（因为
+`occurrences >= 1` 是 CHECK 约束）。所有"有没有来源"的判断都用它，不要再写 `NOT EXISTS`。
 
 ### 3.4 与原文档的偏离（留理由）
 
@@ -284,6 +288,22 @@ v1 的 `dict_value` 每一行属于一份字典（`entry_id` + `UNIQUE(entry_id,
 `hint_count` 求和、分类/标签/关联都还在。
 
 ---
+
+### 3.9.1 迁移 v2 → v3（hint_count 物化）
+
+**改的是性能布局，不是语义**，所以数据一行不动：
+
+1. 给 `dict_value` 加 `hint_count` 列（`CHECK (>= 0)`）；若已存在则跳过（迁移可中断重跑）。
+2. 从 `dict_value_source` 回填一次。
+3. `DROP VIEW dict_value_view` —— **必须真的删**：留着它就有两个 `hint_count` 同时存在，
+   `FROM dict_value_view` 与 `FROM dict_value` 会给出不同的数，排查极其难受。
+
+验收（`TestMigrateV2ToV3MaterializesHintCount`）：迁移前视图算出的数 == 迁移后列里的数；
+视图确实不存在了；分类/标签/关联仍在；孤儿计数为 0。
+
+数据库 schema 升级在**启动时**做（`Server.SetRuntime` → `ensureDictionarySchema`），不在第一次
+`GET` 里做：读接口不许有写副作用，而升级 schema 是写。曾经只在写路径迁移，结果一个 v1 库用
+GET 打开会直接报 `no such table`，用户没有任何动作能修好它。
 
 ## 4. kind: fingerprint
 
@@ -530,17 +550,33 @@ v1 的 `dict_value` 每一行属于一份字典（`entry_id` + `UNIQUE(entry_id,
 <data>/kb/
   kb.json                      # files_schema, entry_schema, dictionary_weight, dictionary_categories, vuln_classes
   products.json
-  entries/<kind>/<slug>.md     # ---json 头 + Markdown 正文
-  kb.db                        # **字典的值为源**（§3.2 六张表）；权威，不可重建
+  entries/<kind>/<slug>.md     # ---json 头 + Markdown 正文（六类里的五类；字典库没有这一层，见 §17.5 J）
+  dictionary.db                # **字典的值为源**（§3.2 七张表）；权威，不可重建
+  fingerprint.db               # 指纹库的值（用到才建）
+  vulnerability.db             # 漏洞库的值（用到才建）
+  skill.db / process.db / tool.db        # 同上
   dictionaries/<slug>/values.txt|jsonl   # 导入来源 / 导出产物（不是真源）
   blobs/<sha256>.bin           # 脚本内容，中性扩展名
   tombstones.jsonl             # 删除账本（不可重建）
   index.db                     # 全局索引；entry 可重建，stat_cache 可重算
 ```
 
+**一个库一个 `.db` 文件**（§17.5 H），全部放在 `<data>/kb/` 下统一管理：
+
+- **为什么拆**：塞进一个文件的话，一个库损坏会搬倒全部；且大库（字典库，几十万行）会把小库
+  （技能库，几十条）的查询、备份、修复一起拖慢。拆开之后"这个库有多大、多久能备份完"一眼可见。
+- **用到才建**：目前只有字典库需要用库（值池）；其余五类仍以条目文件为源，不预先建空壳文件。
+  一个空的 `skill.db` 只会让人以为"技能库存在但没内容"。
+- **跨库写不原子**：这在拆之前就成立（项目库与知识库本来是两个文件，D9）。拆之后"一次跨两库"
+  变成"可能跨三库"，所以任何跨库写都必须**显式排序并接受"可能一半成功"**，或者干脆避免
+  （`finding_kb` 放在项目库里就是为了避免这种写）。
+- **备份 = 复制整个 `<data>/kb/`**；只复制其中某几个 `.db` 会得到"部分知识库"，界面上要说清。
+- **损坏范围**：一个库损坏只影响它自己——其余五个照常打开，页面上该库显示"打不开 + 原因"，
+  不是整个知识中心白屏。
+
 - `kb.json` 的 `files_schema`（目录布局）与 `entry_schema`（条目字段）**分开版本**；布局变更不重写每个文件。
 - 索引：启动时增量扫描 + 手动“重建索引”；`hash` 不符 = 文件被外部改（文件胜），重建索引，不拒绝；文件缺失标 `missing`，不自动 tombstone。
-- `kb.db` 与索引的关系：索引只覆盖**条目文件**；字典的值直接查 `kb.db`，不经索引。于是"重建索引"永远不会动值，
+- 各库的 `.db` 与索引的关系：索引只覆盖**条目文件**；字典的值直接查 `dictionary.db`，不经索引。于是"重建索引"永远不会动值，
   "清空索引"也不会让字典变空——这两件事必须分开，否则重建一次就把用户的字典删了。
 - 导入/导出：zip + `manifest.json{files_schema, entry_schema, entries[{id,kind,path,sha256,size}], deleted[], supersedes[]}`。
   - 同 id + 同 hash → 静默 no-op；同 id + 不同 hash → 默认拒绝，需 `supersedes` 链；`skip/overwrite/new id` 不做（会让引用断/统计错挂）。
@@ -589,6 +625,46 @@ v1 的 `dict_value` 每一行属于一份字典（`entry_id` + `UNIQUE(entry_id,
 2. **MCP 工具数**：`kb.get`（第 8 个）与 P3 的 `finding.judge`（第 9 个）都要改 spec §9。是否允许？只加 `kb.get`、判定暂走网页也行。
 3. **统计批次**：P3 是否现在做？做的话要一并做 `finding.judge`（HTTP + MCP 对等）与判定写入，否则分数是假的。
 4. **P1 先做哪几类**：我建议 product + fingerprint + vulnerability + dictionary；skill/playbook/tool 放 P2，你之前说六个都要，这里只是顺序。
+
+---
+
+## 17.5 决策记录（按时间，追加式）
+
+> 只追加，不改写历史。每条写"谁定的 + 为什么"，六个月后能回答"当初为什么这么干"。
+
+### 2026-11-20 · 字典库与 Fuzz Armory 的对齐（用户拍板）
+
+| # | 决定 | 理由 / 后果 |
+|---|---|---|
+| A | **不指望"导回一份字典"**。目标是：所有字典汇成一个仓库，能量化每个值的作用；要导出时按**分类 / 标签**筛 | 于是 `dict_value_source` 的存在理由从"原样导出某份字典"变成**溯源 + 导入幂等 + hint_count 归因**。是否需要"条目"这一层另议（见 §17.5 待定 Q1） |
+| B | `calculated_weight` **不存列**，查询时算 | 存列要求"导入"与"以后的 AI/工具写 success_count"两个写入方都记得重算；任意一处漏掉就静默错，且页面只看得出"有点低"。派生只有一个定义（详见 §3.3） |
+| C | `success_count` = 这个值**被成功命中几次**；**写入方是以后的 AI 或工具** | 在有写入者之前，页面不许显示"有效率/命中率"，也不许用 0 填充（D6 保持不变） |
+| D | 字典**变型**里的 Python 脚本**放工具库**，本模块后面再做 | 与 D3（脚本只存不跑）不冲突：脚本是工具库的资产，变型只是它的消费者 |
+| E | 左侧工作区**新增「系统配置」模块**，内含**环境管理** | 新导航项；具体字段与页面另立规格 |
+| F | **收集：暂不做主动收集**；被动收集的来源是 Burp / Yakit 与接手的请求包；以后写插件 | 授权与边界在**项目级**，字典库自己不发网络请求 |
+| G | 原文手册与实现不一致处，**以对齐后的方案为准改文档** | 手册里已被淘汰的草稿与错语法（`CREATE TABLE x IF NOT EXISTS x` 实测 `near "IF": syntax error`）一并修 |
+
+### 2026-11-20（续）· 库的物理拆分与导出方式（用户拍板）
+
+| # | 决定 | 理由 / 后果 |
+|---|---|---|
+| H | **一个库一个 `.db` 文件**，全部放在 `<data>/kb/` 下统一管理 | 不能把六类塞进一个文件：一个库损坏会搬倒全部，且大库会把小库拖慢。当前只有字典库需要库（值池），其余五类仍以文件为源，**用到再建**，不预先建空壳 |
+| I | 字典库的文件名 **`dictionary.db`**；导入批次的记录也放这个库里（不另起一个文件、也不塞进别的库） | 与 kind 同名（`fingerprint.db` / `vulnerability.db` …），一眼知道哪个库是哪个 |
+| J | **导出不按"某一份字典"**，按**分类 / 标签**筛完导出 | 于是 `entries/dictionary/*.md` 这一层取消（字典库塌成一层值池），"这组值什么时候用"由分类 + 标签回答，不需要标题/摘要 |
+
+**跨库不是新问题**：项目库与知识库本来就在两个文件里（D9 已记"跨库写不原子"）。拆成每库一个文件之后这条不变，只是把"一次跨两库"变成"可能跨三库"——所以**任何跨库写都必须显式排序并接受"可能一半成功"**，或者干脆避免（见 §11：`finding_kb` 放在项目库里，就是为了避免这种写）。
+
+**备份与损坏范围**：一个库损坏只影响它自己；备份 = 复制整个 `<data>/kb/` 目录。反过来，**只复制其中某几个 `.db` 会得到"部分知识库"**，这一点要在界面上说清（清空单个库 = 删它那一个文件 + 它的条目文件）。
+
+### 待定（下一个要拍的）
+
+- ~~**Q1**：`entries/dictionary/<slug>.md` 这一层还要不要？~~ **已回答：去掉**（见 J）。
+  字典库 = 一个值池 + 分类/标签/权重筛选；导入 = 选文件 → 打分类/标签 → 倒进池，
+  "这是哪份字典"由分类/标签承载。导入批次另存 `dict_import` 表（见 I），只承担幂等与溯源。
+- ~~**Q2（性能）**：`hint_count` 物化、`calculated_weight` 派生~~ **已实现（schema v3）**。
+  修掉查询层两处浪费（对全池重算 COUNT、每行一个来源数相关子查询）后，20 万值一页从
+  3089 ms 降到 66 ms；其中最大的一块是孤儿值统计（1340 ms），用 `hint_count = 0` 等价替代。
+  详见 §3.3。
 
 ---
 
