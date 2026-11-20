@@ -357,14 +357,14 @@ async function main(argv) {
   /* auditDictEntryId 是 seedDictionary 写进去的那份字典的 id，后面 real-data 检查要用。
      它必须**在调用之前**声明：let 在声明前引用是 ReferenceError（与 app.js 里 isDict
      那次同一个坑），整段 setup 会当场中断。 */
-  let auditDictEntryId = '';
+  let auditDictEntryIds = [];
 
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'vhk-ui-audit-'));
   const dataDir = path.join(tmpDir, 'data');
   const profileDir = path.join(tmpDir, 'edge-profile');
   await fsp.mkdir(dataDir, { recursive: true });
   await fsp.mkdir(profileDir, { recursive: true });
-  auditDictEntryId = await seedDictionary(dataDir);
+  auditDictEntryIds = await seedDictionary(dataDir);
 
   /* seedDictionary 往临时数据目录里铺一份字典（条目文件 + 值文件），返回条目的 id。
    *
@@ -374,24 +374,41 @@ async function main(argv) {
    * 值文件里第 3 行重复一次（/admin），于是它的 hint_count=2、权重最高——排序检查因此有
    * 一个确定的期望值可看，而不是"随便什么顺序都算对"。 */
   async function seedDictionary(dir) {
-    const entryId = 'dictionary/ui-audit-paths';
-    const slug = 'ui-audit-paths';
-    const valuesFile = 'dictionaries/' + slug + '/values.txt';
-    const header = {
-      schema: 1, id: entryId, kind: 'dictionary',
-      title: '界面自检用字典', summary: 'ui-audit 铺的假数据：值表必须与 /api/kb/values 逐行一致。',
-      values_file: valuesFile, values_version: 1,
-      created_at: '2026-11-20T10:00:00+08:00', updated_at: '2026-11-20T10:00:00+08:00'
-    };
+    /* 铺**两份**字典，而且让它们有共同的值。
+     *
+     * 为什么必须两份：单池（spec D13）唯一看得见的证据就是"同一个值被两份字典收录 → 收录=2、
+     * 重复=2"。曾经只铺一份，于是"值表渲染对了"这条检查对单池/多池完全不敏感——
+     * 数据模型改了、界面看不出任何区别，用户看到的就是"你说改了，我没看出变"。 */
+    const specs = [
+      {
+        id: 'dictionary/ui-audit-paths', slug: 'ui-audit-paths', title: '界面自检用字典',
+        summary: 'ui-audit 铺的假数据：值表必须与 /api/kb/values 逐行一致。',
+        values: ['/admin', '/login', '/admin', '/backup', '/manage']
+      },
+      {
+        id: 'dictionary/ui-audit-shared', slug: 'ui-audit-shared', title: '界面自检·共享值',
+        summary: '与上一份共享 /admin：单池之下收录=2、重复=3。',
+        values: ['/admin', '/admin', '/other']
+      }
+    ];
     const entryDir = path.join(dir, 'kb', 'entries', 'dictionary');
-    const valuesDir = path.join(dir, 'kb', 'dictionaries', slug);
     await fsp.mkdir(entryDir, { recursive: true });
-    await fsp.mkdir(valuesDir, { recursive: true });
-    await fsp.writeFile(path.join(entryDir, slug + '.md'),
-      '---json\n' + JSON.stringify(header, null, 2) + '\n---\n# 界面自检用字典\n', 'utf8');
-    await fsp.writeFile(path.join(valuesDir, 'values.txt'),
-      ['/admin', '/login', '/admin', '/backup', '/manage'].join('\n') + '\n', 'utf8');
-    return entryId;
+    for (const spec of specs) {
+      const valuesFile = 'dictionaries/' + spec.slug + '/values.txt';
+      const header = {
+        schema: 1, id: spec.id, kind: 'dictionary',
+        title: spec.title, summary: spec.summary,
+        values_file: valuesFile, values_version: 1,
+        created_at: '2026-11-20T10:00:00+08:00', updated_at: '2026-11-20T10:00:00+08:00'
+      };
+      const valuesDir = path.join(dir, 'kb', 'dictionaries', spec.slug);
+      await fsp.mkdir(valuesDir, { recursive: true });
+      await fsp.writeFile(path.join(entryDir, spec.slug + '.md'),
+        '---json\n' + JSON.stringify(header, null, 2) + '\n---\n# ' + spec.title + '\n', 'utf8');
+      await fsp.writeFile(path.join(valuesDir, 'values.txt'),
+        spec.values.join('\n') + '\n', 'utf8');
+    }
+    return specs.map((x) => x.id);
   }
 
   let server = null;
@@ -481,20 +498,19 @@ async function main(argv) {
        kb.db 里有值。不导入的话 /kb/dictionary 的值表只能是空的，而"值显示了没有"正是
        这一页唯一值得验的事。导入失败是前置条件失败（不是可以跳过的警告）：那说明
        /api/kb/dict/* 这条链坏了，而这一页的检查会因此静默退化成"验空状态"。 */
-    if (auditDictEntryId) {
-      const preview = await post('/api/kb/dict/preview', { entry_id: auditDictEntryId });
+    for (const id of auditDictEntryIds) {
+      const preview = await post('/api/kb/dict/preview', { entry_id: id });
       if (!preview || preview.problem) {
-        log('[ui-audit] FAIL: 字典预览失败：' + ((preview && preview.problem) || '无响应'));
+        log('[ui-audit] FAIL: 字典预览失败（' + id + '）：' + ((preview && preview.problem) || '无响应'));
         return 2;
       }
       const res = await post('/api/kb/dict/import',
-        { entry_id: auditDictEntryId, expected_values_sha256: preview.values_sha256 });
+        { entry_id: id, expected_values_sha256: preview.values_sha256 });
       if (!res || !res.outcome || res.outcome.inserted !== preview.values) {
-        log('[ui-audit] FAIL: 字典导入失败：' + JSON.stringify(res && res.outcome));
+        log('[ui-audit] FAIL: 字典导入失败（' + id + '）：' + JSON.stringify(res && res.outcome));
         return 2;
       }
-      if (args.verbose) log('[ui-audit] seeded dictionary ' + auditDictEntryId +
-        ' (' + res.outcome.inserted + ' values)');
+      if (args.verbose) log('[ui-audit] seeded dictionary ' + id + ' (' + res.outcome.inserted + ' values)');
     }
 
     /* 项目：种子数据落在默认项目里（不传 project 就是那条回退），项目内六页要按它的 id
@@ -1044,7 +1060,9 @@ async function main(argv) {
           valueRows: [...document.querySelectorAll('#kb-value-rows tr[data-value-id]')].map((tr) => ({
             id: Number(tr.getAttribute('data-value-id')),
             value: tr.children[0].textContent,
-            weight: tr.children[1].textContent
+            weight: tr.children[1].textContent,
+            // 第三列是"收录"（被几份字典收录）。单池唯一看得见的证据就在这一列上。
+            sources: tr.children[2].textContent
           })),
           valueStatus: t('#kb-value-statusline'),
           state: t('#kb-value-state'),
@@ -1070,10 +1088,19 @@ async function main(argv) {
       // 两层都要在：值条显示、值面板显示；字典默认选中第一份（否则值面板永远空着）。
       const kbDictModeOk = !!kbDict && kbDict.dictBarHidden === false && kbDict.valuesPanelHidden === false;
       const kbDictDefaultOk = !!kbDict && kbDict.entryRows.length > 0 && kbDict.selected === kbDict.entryRows[0];
-      add('kb-dict', !!(kbDictRowsOk && kbDictCountOk && kbDictHeadOk && kbDictModeOk && kbDictDefaultOk),
+      /* 单池必须**看得出来**：两份字典共享 /admin，所以那份字典里 /admin 的"收录"必须是 2。
+       *
+       * 这条守的是"数据模型改对了、界面看不出变化"——一个真实发生过的事故：模型换成单池、
+       * 页面也加了收录列，但浏览器缓存着旧 JS，用户看到的就是"你说改了，我没看出变"。
+       * 只比对"行数与接口一致"抓不到它：那一条在多池模型下同样成立。 */
+      const kbDictShared = kbDict && kbDict.valueRows.find((r) => r.value === '/admin');
+      const kbDictPoolOk = !!kbDictShared && kbDictShared.sources === '2'
+      add('kb-dict', !!(kbDictRowsOk && kbDictCountOk && kbDictHeadOk && kbDictModeOk
+          && kbDictDefaultOk && kbDictPoolOk),
         kbDict ? { selected: kbDict.selected, rows: kbDict.valueRows.length,
           api: kbDictApi ? kbDictApi.items.length : null, status: kbDict.valueStatus,
-          head: kbDict.riskHead, state: kbDict.state.slice(0, 40) } : {});
+          head: kbDict.riskHead, state: kbDict.state.slice(0, 40),
+          sharedSources: kbDictShared ? kbDictShared.sources : null } : {});
 
       await visit('/plugins');
       const plugins = await cdp.evaluate(`(() => {

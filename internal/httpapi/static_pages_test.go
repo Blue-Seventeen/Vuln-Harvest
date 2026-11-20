@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"regexp"
 	"sort"
@@ -505,4 +507,59 @@ func TestFindingsTableShowsWhereEachConclusionCameFrom(t *testing.T) {
 	if !strings.Contains(string(js), "it.analyzer") || !strings.Contains(string(js), "it.confidence") {
 		t.Error("app.js no longer builds the 来源 cell from analyzer + confidence")
 	}
+}
+
+// TestStaticAssetsCarryValidators 钉住"共用资源不会被浏览器悄悄缓存"。
+//
+// 起因是一次真实事故：数据模型改成单池、页面 HTML 也已经是 8 列的值表，但浏览器还在跑
+// 上礼拜的 app.js（7 列），于是"收录"这一列根本不存在——**改对了却看不出来**。
+// 根因是 /static/ 走 http.FileServer，而 embed.FS 的文件 ModTime 是零值：FileServer 于是
+// 既不发 Last-Modified 也不发 ETag，更没有 Cache-Control，浏览器就按启发式缓存留着了。
+func TestStaticAssetsCarryValidators(t *testing.T) {
+	srv, _ := newTestServer(t)
+	for _, path := range []string{"/static/app.css", "/static/app.js"} {
+		rec := getPath(t, srv, path)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s = %d", path, rec.Code)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+			t.Errorf("%s Cache-Control = %q, want no-cache（可以是缓存，但每次必须回来验证）", path, got)
+		}
+		etag := rec.Header().Get("ETag")
+		if etag == "" {
+			t.Fatalf("%s 没有 ETag：没有校验器的资源只能靠启发式缓存，改了就看不到", path)
+		}
+		if len(rec.Body.Bytes()) == 0 {
+			t.Fatalf("%s 响应体是空的", path)
+		}
+		// 同一个 ETag 回请求 → 304，不重发字节。
+		rec2 := getStaticWithHeader(t, srv, path, "If-None-Match", etag)
+		if rec2.Code != http.StatusNotModified {
+			t.Errorf("%s 带 If-None-Match 的请求 = %d, want 304", path, rec2.Code)
+		}
+		if rec2.Body.Len() != 0 {
+			t.Errorf("%s 304 却回了 %d 字节", path, rec2.Body.Len())
+		}
+		// 不同的 ETag → 200 + 完整内容（"改了就必须看得到"）。
+		rec3 := getStaticWithHeader(t, srv, path, "If-None-Match", `"stale"`)
+		if rec3.Code != http.StatusOK || rec3.Body.Len() == 0 {
+			t.Errorf("%s 带过期 ETag 的请求 = %d / %d 字节, want 200 + 完整内容", path, rec3.Code, rec3.Body.Len())
+		}
+	}
+	// 不存在的静态资源是 404，不许回落到某个默认文件。
+	if rec := getPath(t, srv, "/static/nope.js"); rec.Code != http.StatusNotFound {
+		t.Errorf("/static/nope.js = %d, want 404", rec.Code)
+	}
+}
+
+// getStaticWithHeader 发一个带指定请求头的 GET。只在本文件用：静态资源的缓存行为需要
+// 控制 If-None-Match，而公共的 getPath 刻意保持"最朴素的一次 GET"。
+func getStaticWithHeader(t *testing.T, srv *Server, path, header, value string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Host = testHost
+	req.Header.Set(header, value)
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	return rec
 }

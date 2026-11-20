@@ -159,7 +159,11 @@ func New(registry *store.Registry, reg *analyzer.Registry) *Server {
 	// 已经覆盖），而 guard 里那条 Sec-Fetch-Site: cross-site → 403 是读端点的第二层。
 	mux.HandleFunc("/api/report.md", s.handleReportMarkdown)
 	// /static/ 现在只服务 app.css 与 app.js：页面本身有干净的 URL（见 pages.go）。
-	mux.Handle("/static/", http.FileServer(http.FS(staticFS)))
+	// 共用资源走自己的 handler，不用 http.FileServer：embed.FS 的文件 ModTime 是零值，
+	// FileServer 于是不发 Last-Modified / ETag / Cache-Control，浏览器会启发式缓存 app.js——
+	// 一次真实事故就是这么来的：HTML 已经是 8 列的值表，浏览器跑的还是 7 列的旧 JS，
+	// 于是"数据模型改对了，界面上看不出任何变化"。详见 static_assets.go。
+	mux.Handle("/static/", newStaticAssets(staticFS))
 	mux.HandleFunc("/", s.handlePage)
 	// 边界在**外层**：mux 自己合成的重定向/错误响应（301、307、400、404）也要过 guard，
 	// 只靠 handler 里的 allow(...) 拦不到它们（见 guard.go）。
