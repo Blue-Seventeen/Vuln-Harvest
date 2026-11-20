@@ -8,6 +8,7 @@
 package httpapi
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -225,6 +226,40 @@ func TestKbShelfRouting(t *testing.T) {
 		rec := getPath(t, srv, bad)
 		if rec.Code != 404 {
 			t.Errorf("GET %s = %d, want 404（走错的书架不该悄悄退回总览）", bad, rec.Code)
+		}
+	}
+}
+
+// TestKbHiddenSectionsAreReallyHidden 钉住"hidden 属性真的藏得住"。
+//
+// 起因是一次真实事故：值表在总览页上也画了出来。原因是 .page-fill 声明了 display:flex，
+// 而 `hidden` 只是 UA 样式表里一条低优先级的 display:none —— 类选择器赢，元素照画。
+// 修法是在 CSS 里对每个这样的区块写 `#id[hidden] { display:none !important }`。
+//
+// 这条测试守的是"名单别漏"：app.js 里那个显示/隐藏数组每加一项，CSS 里就必须有一项。
+// 漏了不会报错，只会在某个页面上多出一个空表格 —— 而空表格看起来像"加载失败"，不像"不该显示"。
+func TestKbHiddenSectionsAreReallyHidden(t *testing.T) {
+	// 用现成的 pageSources（它读的是真的 embed FS，不是磁盘上的文件），
+	// 这样"测试读的东西"和"服务发出去的东西"是同一份。
+	sources := pageSources(t)
+	script, style := sources["app.js"], sources["app.css"]
+
+	// 从 app.js 的 `for (const [node, show] of [[$(...), ...], ...])` 里抠出所有 $('kb-...')。
+	block := regexp.MustCompile(`(?s)for \(const \[node, show\] of \[(.*?)\]\)`).FindStringSubmatch(script)
+	if block == nil {
+		t.Fatal("没找到 app.js 里那个显示/隐藏数组：这条测试的锚点变了，先修测试锚点再信它的结果")
+	}
+	ids := regexp.MustCompile(`\$\('(kb-[a-z-]+)'\)`).FindAllStringSubmatch(block[1], -1)
+	if len(ids) < 5 {
+		t.Fatalf("只抠出 %d 个 id，明显不对（那个数组现在应该有 5 项以上）", len(ids))
+	}
+
+	for _, m := range ids {
+		id := m[1]
+		rule := "#" + id + "[hidden]"
+		if !strings.Contains(style, rule) {
+			t.Errorf("app.js 会切换 #%s 的 hidden，但 app.css 里没有 `%s { display:none !important }`：\n"+
+				"\t这个区块自己可能声明了 display，于是 hidden 压不过它，元素照画。", id, rule)
 		}
 	}
 }

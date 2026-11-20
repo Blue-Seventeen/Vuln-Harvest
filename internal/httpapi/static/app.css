@@ -2862,10 +2862,16 @@ body.modal-open {
 
 /* 两种形态共用一套 DOM，靠 hidden 切换。hidden 必须真的藏住：.side.detail-drawer 与
    .page-fill 各自声明了 display，会压过 hidden 的 UA 规则（那条规则输给了类选择器）。 */
+/* 这张名单必须与 app.js 里那个"显示/隐藏"数组**逐项对齐**（kb_page_test.go 有测试盯着）。
+   曾经漏掉 kb-dict-bar 与 kb-values-panel，结果值表在总览页上也画了出来：一个空表格占掉
+   半屏，下面还挂着"选中一份字典后这里显示它的值"。hidden 属性在这里是**失效的**——
+   它只是 UA 里一条低优先级的 display:none，输给 .page-fill 的 display:flex。 */
 #kb-overview[hidden],
 #kb-shelf-tools[hidden],
 #kb-list[hidden],
-#kb-drawer[hidden] { display: none !important; }
+#kb-drawer[hidden],
+#kb-dict-bar[hidden],
+#kb-values-panel[hidden] { display: none !important; }
 
 /* 卡片里的每一条：标题一行、简介一行。两行都截断（总览是目录，不是内容页）。 */
 .kb-card-list li { white-space: normal; }
