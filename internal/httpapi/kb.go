@@ -273,7 +273,7 @@ func kbHeaderOrder(kind string) []string {
 	base := []string{"schema", "id", "kind", "title", "summary", "when_to_use", "not_for",
 		"status", "risk", "stage", "target", "tags", "source", "pinned", "created_at", "updated_at"}
 	specific := map[string][]string{
-		"dictionary":    {"values_file", "values_sha256", "source_sha256", "source_encoding", "source_line_terminator", "values_version", "metadata_file", "categories"},
+		"dictionary":    {"values_file", "values_version", "categories"},
 		"fingerprint":   {"product_id", "match", "weight", "version_extract", "notes"},
 		"vulnerability": {"layer", "parent_id", "class_key", "product_id", "version_constraints", "patch_status", "patch_status_as_of", "source_vuln_id", "cve", "cwe", "owasp", "advisory_urls", "severity_default", "severity_rule", "poc_level", "exp_level", "checks", "report", "overrides", "notes"},
 		"skill":         {"prerequisites", "inputs", "outputs", "tool_refs", "vuln_refs", "success_criteria", "failure_modes"},
@@ -291,10 +291,15 @@ func kbFieldLabel(key string) string {
 		"when_to_use": "什么时候用", "not_for": "什么时候别用", "status": "状态", "risk": "风险",
 		"stage": "适用阶段", "target": "适用对象", "tags": "标签", "source": "来源", "pinned": "置顶",
 		"created_at": "创建时间", "updated_at": "更新时间",
-		"values_file": "字典文件", "values_sha256": "文件指纹", "source_sha256": "原始文件指纹",
-		"source_encoding": "原始编码", "source_line_terminator": "原始换行", "values_version": "格式版本（值列表）",
-		"metadata_file": "附加说明文件", "categories": "分类",
-		"product_id": "产品", "match": "识别特征", "weight": "权重", "version_extract": "版本抽取", "notes": "备注",
+		"values_file": "字典文件", "values_version": "格式版本（值列表）", "categories": "分类",
+		// source_* 三个来源事实与 values_sha256 / metadata_file 都是**历史字段**：
+		// 前者只出现在导入预览的响应里（本批次不回写条目文件，落不了盘），后者已经从
+		// spec 里删掉（values.meta.jsonl 那套方案没了）。标签留着是为了"有人手写过它们
+		// 时显示中文而不是英文 key"，但它们不该再出现在字典专属字段的显示顺序里。
+		"source_sha256": "原始文件指纹", "source_encoding": "原始编码",
+		"source_line_terminator": "原始换行", "values_sha256": "文件指纹（历史）",
+		"metadata_file": "附加说明文件（历史）",
+		"product_id":    "产品", "match": "识别特征", "weight": "权重", "version_extract": "版本抽取", "notes": "备注",
 		"layer": "层级", "parent_id": "所属类型", "class_key": "漏洞类别", "version_constraints": "影响版本",
 		"patch_status": "补丁状态", "patch_status_as_of": "判定日期", "source_vuln_id": "来源编号",
 		"cve": "CVE", "cwe": "CWE", "owasp": "OWASP", "advisory_urls": "公告链接",

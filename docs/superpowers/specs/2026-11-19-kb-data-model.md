@@ -203,9 +203,15 @@ values.txt / values.jsonl  --(归一化 §3.6)-->  kb.db: dict_value
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `values_file` | string | 是 | 相对 KB 根；导入来源，也是导出产物 |
-| `source_sha256` / `source_encoding` / `source_line_terminator` | | 否 | 来源追溯（最近一次导入时的事实） |
+| `source_sha256` / `source_encoding` / `source_line_terminator` | | 否 | **只出现在导入预览的响应里，本版本不落盘**（见下） |
 | `values_version` | int | 是 | 当前 `1` |
 | `categories` | string[] | 否 | 条目级分类（受控词表）；值级分类在 DB 里，两者不混 |
+
+**`source_*` 三个来源事实为什么不落盘**：本版本不回写条目文件（P1a 没有写文件的路径）。
+写一半比不写更糟——条目头里出现一个"看起来是上次导入的事实、实际上停在更早某次"的编码值，
+下一次排查乱码时会直接把人带偏。它们现在只在预览里出现，回答的是"这一次要导入的这份文件是
+什么编码、多少行、有没有重复"。**要落盘就得先把"回写条目头"这件事做成一个完整的写路径**
+（改字段 + 更新 updated_at + 失败回滚），那是单独一批。
 
 **`values_sha256` / `values_count` / `values_imported_at` 不进条目头**（这一版把它们删了）：
 对账比的是**文件当前内容**与库里的内容（`kb.InspectImport`），库自己就是记录，头里再存一份哈希
