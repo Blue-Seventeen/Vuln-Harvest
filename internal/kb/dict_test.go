@@ -299,7 +299,15 @@ func TestImportValuesKeepsCountersAndRemovesStale(t *testing.T) {
 	}
 }
 
-func TestImportValuesRemovesAssociationsViaCascade(t *testing.T) {
+// TestSinglePoolKeepsValuesWhenADictionaryDropsThem 钉住单池的两个语义（spec §3.2.1）。
+//
+// ① 重导一份字典、文件里少了某个值 → **只删这份字典的来源行**，值留在池里（它可能还被别的
+//
+//	字典收录，也可能是作者手写的）。上一版按 entry 隔离，删文件里的值等于删值本身；单池之后
+//	那样做会误删别人字典里的知识。
+//
+// ② 一个值没有任何来源了 → 是"孤儿"，`PurgeOrphanValues` 才真的删它，级联把关联带走。
+func TestSinglePoolKeepsValuesWhenADictionaryDropsThem(t *testing.T) {
 	db := newTestDict(t)
 	ctx := context.Background()
 	if _, err := db.ImportValues(ctx, "dictionary/pair", []string{"admin", "123456"}, nil); err != nil {
@@ -315,16 +323,40 @@ func TestImportValuesRemovesAssociationsViaCascade(t *testing.T) {
 	if _, err := db.db.Exec(`INSERT INTO dict_association (value_id, associated_id, hint_count) VALUES (?, ?, 5)`, a, b); err != nil {
 		t.Fatal(err)
 	}
-	// 把 123456 从文件里删掉 → 关联必须跟着消失（ON DELETE CASCADE 真的开着吗）。
+
+	// 文件里删掉 123456：这份字典的来源没了，值还在池里。
 	if _, err := db.ImportValues(ctx, "dictionary/pair", []string{"admin"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	var n int
-	if err := db.db.QueryRow(`SELECT COUNT(*) FROM dict_association`).Scan(&n); err != nil {
+	var values int
+	if err := db.db.QueryRow(`SELECT COUNT(*) FROM dict_value`).Scan(&values); err != nil {
 		t.Fatal(err)
 	}
-	if n != 0 {
-		t.Fatalf("关联还剩 %d 条：foreign_keys 没开，CASCADE 是装饰", n)
+	if values != 2 {
+		t.Fatalf("池里还剩 %d 个值，want 2（重导字典不许删值）", values)
+	}
+	if n, err := db.ValueCount(ctx, "dictionary/pair"); err != nil || n != 1 {
+		t.Fatalf("这份字典的来源 = %d, want 1", n)
+	}
+	if n, err := db.OrphanValueCount(ctx); err != nil || n != 1 {
+		t.Fatalf("孤儿值 = %d, want 1（123456 没有任何来源了）", n)
+	}
+
+	// 清理孤儿 → 值被删，关联靠 ON DELETE CASCADE 一起消失。
+	// 这一步同时是"foreign_keys 真的开着吗"的检查：关着的时候 CASCADE 只是句注释。
+	removed, err := db.PurgeOrphanValues(ctx)
+	if err != nil {
+		t.Fatalf("PurgeOrphanValues: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("清理了 %d 个孤儿值，want 1", removed)
+	}
+	var assoc int
+	if err := db.db.QueryRow(`SELECT COUNT(*) FROM dict_association`).Scan(&assoc); err != nil {
+		t.Fatal(err)
+	}
+	if assoc != 0 {
+		t.Fatalf("关联还剩 %d 条：foreign_keys 没开，CASCADE 是装饰", assoc)
 	}
 }
 
@@ -401,6 +433,101 @@ func TestQueryValuesSearchEscapesLikeWildcards(t *testing.T) {
 	}
 	if page.Total != 1 || page.Items[0].Value != "a%min" {
 		t.Fatalf("搜索 %% 命中 %d 条 = %+v，want 只命中字面包含 %% 的那一条", page.Total, page.Items)
+	}
+}
+
+// TestQueryValuesBySourceOrder 钉住"原始顺序"是来源的属性（单池 D13）。
+//
+// 单池之下池里没有"全局第几行"这种东西：同一个值在 A 字典是第 1 行、在 B 字典是第 40 行。
+// 所以按行号排只在"给定一份字典"时成立；没给字典时退化成按值排，而不是排成随机顺序。
+func TestQueryValuesBySourceOrder(t *testing.T) {
+	db := newTestDict(t)
+	ctx := context.Background()
+	// 同一批值，两份字典里的顺序相反。
+	if _, err := db.ImportValues(ctx, "dictionary/a", []string{"zzz", "mmm", "aaa"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ImportValues(ctx, "dictionary/b", []string{"aaa", "mmm", "zzz"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// 池里只有 3 个值：单池把它们合并了。
+	var pool int
+	if err := db.db.QueryRow(`SELECT COUNT(*) FROM dict_value`).Scan(&pool); err != nil {
+		t.Fatal(err)
+	}
+	if pool != 3 {
+		t.Fatalf("池里有 %d 个值，want 3（两份字典的值完全相同，应当只有 3 行）", pool)
+	}
+
+	order := func(entry string) []string {
+		page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: entry, Sort: "index"})
+		if err != nil {
+			t.Fatalf("QueryValues(%s): %v", entry, err)
+		}
+		var out []string
+		for _, it := range page.Items {
+			out = append(out, it.Value)
+		}
+		return out
+	}
+	if got := order("dictionary/a"); len(got) != 3 || got[0] != "zzz" || got[2] != "aaa" {
+		t.Fatalf("A 字典的原始顺序 = %v, want [zzz mmm aaa]", got)
+	}
+	if got := order("dictionary/b"); len(got) != 3 || got[0] != "aaa" || got[2] != "zzz" {
+		t.Fatalf("B 字典的原始顺序 = %v, want [aaa mmm zzz]", got)
+	}
+	// 不给字典：没有"原始顺序"，退化成按值排。
+	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{Sort: "index"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Sort != "value" {
+		t.Fatalf("无字典时 sort = %q, want 退化成 value", page.Sort)
+	}
+}
+
+// TestSinglePoolHintCountSpansDictionaries 钉住 hint_count 在单池下的语义（原文 §43）。
+//
+// 「该值在字典中的重复命中次数」在单池里= 它被**所有**字典收录的总次数。这正是原文想要的：
+// admin 被 dirsearch、top100、弱口令三份字典都收进去 → 权重上升、先试。
+// 上一版按 entry 隔离，hint_count 只能表示"同一文件内重复"，这个语义就没了。
+func TestSinglePoolHintCountSpansDictionaries(t *testing.T) {
+	db := newTestDict(t)
+	ctx := context.Background()
+	// a 字典：admin 出现 1 次；b 字典：admin 出现 1 次；c 字典：admin 出现 2 次（文件内重复）。
+	if _, err := db.ImportValues(ctx, "dictionary/a", []string{"admin"}, map[string]int{"admin": 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ImportValues(ctx, "dictionary/b", []string{"admin"}, map[string]int{"admin": 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ImportValues(ctx, "dictionary/c", []string{"admin"}, map[string]int{"admin": 2}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{Sort: "value"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 {
+		t.Fatalf("池里有 %d 个值，want 1（三份字典都收 admin，池里只有一行）", len(page.Items))
+	}
+	v := page.Items[0]
+	if v.HintCount != 4 {
+		t.Fatalf("hint_count = %d, want 4（1 + 1 + 2，跨字典累加）", v.HintCount)
+	}
+	if v.SourceCount != 3 {
+		t.Fatalf("source_count = %d, want 3（被三份字典收录）", v.SourceCount)
+	}
+	// 删掉一份字典的来源，hint_count 应当跟着降下来（派生量，不是存下来的数）。
+	if _, err := db.DeleteEntrySources(ctx, "dictionary/c"); err != nil {
+		t.Fatal(err)
+	}
+	page, err = db.QueryValues(ctx, WeightRule{}, DictFilter{Sort: "value"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := page.Items[0].HintCount; got != 2 {
+		t.Fatalf("删掉 c 之后 hint_count = %d, want 2（派生量必须跟着来源走）", got)
 	}
 }
 

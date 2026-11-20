@@ -55,7 +55,6 @@ func (s *Server) weightRule() (kb.WeightRule, string) {
 type dictValueRow struct {
 	ID           int64    `json:"id"`
 	Value        string   `json:"value"`
-	SortIndex    int      `json:"sort_index"`
 	AuthorWeight int      `json:"author_weight"`
 	HintCount    int      `json:"hint_count"`
 	SuccessCount int      `json:"success_count"`
@@ -63,6 +62,9 @@ type dictValueRow struct {
 	Weight       float64  `json:"weight"`
 	Categories   []string `json:"categories"`
 	Tags         []string `json:"tags"`
+	// SourceCount 是这个值被**几份字典**收录（单池 D13 之后 hint_count 与它不再是一回事：
+	// hint_count 是所有来源的 occurrences 之和，同一份字典里重复三遍也算三次）。
+	SourceCount int `json:"source_count"`
 }
 
 // dictListResponse 是 GET /api/kb/values 的响应。
@@ -81,7 +83,10 @@ type dictListResponse struct {
 	WeightRule     kb.WeightRule   `json:"weight_rule"`
 	WeightRuleFrom string          `json:"weight_rule_source"`
 	State          *kb.ImportState `json:"state,omitempty"`
-	Problem        string          `json:"problem,omitempty"`
+	// Orphans 是池里没有任何来源的值的总条数（与筛选无关）。>0 时页面提示"有 N 条值不属于
+	// 任何字典"，并给清理入口——它们可能是删掉字典留下的，也可能是作者手写的，不能自动删。
+	Orphans int    `json:"orphans"`
+	Problem string `json:"problem,omitempty"`
 }
 
 // handleKbValues 返回 GET /api/kb/values?entry=&query=&category=&tag=&sort=&desc=&limit=&offset=
@@ -150,14 +155,15 @@ func (s *Server) handleKbValues(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, it := range page.Items {
 		out.Items = append(out.Items, dictValueRow{
-			ID: it.ID, Value: it.Value, SortIndex: it.SortIndex,
+			ID: it.ID, Value: it.Value,
 			AuthorWeight: it.AuthorWeight, HintCount: it.HintCount, SuccessCount: it.SuccessCount,
-			Comment: it.Comment, Weight: it.Weight,
+			Comment: it.Comment, Weight: it.Weight, SourceCount: it.SourceCount,
 			Categories: nonNil(it.Categories), Tags: nonNil(it.Tags),
 		})
 	}
 	out.Total = page.Total
 	out.AllValues = page.AllValues
+	out.Orphans = page.Orphans
 	out.Limit = page.Limit
 	out.Offset = page.Offset
 	out.Sort = page.Sort
@@ -193,13 +199,23 @@ func optionalBool(q map[string][]string) *bool {
 	return &v
 }
 
-// dictValueDetail 是 GET /api/kb/value?id= 的响应：一行值 + 双向关联 + 对账状态。
+// dictValueDetail 是 GET /api/kb/value?id= 的响应：一行值 + 来源 + 双向关联。
 type dictValueDetail struct {
 	dictValueRow
-	EntryID      string           `json:"entry_id"`
 	Associations []kb.Association `json:"associations"`
-	WeightRule   kb.WeightRule    `json:"weight_rule"`
-	Problem      string           `json:"problem,omitempty"`
+	// Sources 是这个值被哪些字典收录（含在那份字典里的行号与出现次数）。单池之下读者必须
+	// 能回答"这个 admin 是从哪几份字典进来的"，否则看不懂 hint_count 是哪来的。
+	Sources    []kb.Source   `json:"sources"`
+	WeightRule kb.WeightRule `json:"weight_rule"`
+	Problem    string        `json:"problem,omitempty"`
+}
+
+// nonNilSources 保证页面拿到的是数组而不是 null（JS 里 for...of null 会炸）。
+func nonNilSources(in []kb.Source) []kb.Source {
+	if in == nil {
+		return []kb.Source{}
+	}
+	return in
 }
 
 // handleKbValue 返回一条值的详情（含"admin : 123456"这种配套关系）。
@@ -258,20 +274,14 @@ func (s *Server) handleKbValue(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	var entryID string
-	if err := db.DB().QueryRowContext(r.Context(),
-		`SELECT entry_id FROM dict_value WHERE id = ?`, id).Scan(&entryID); err == nil {
-		// entry_id 只用于显示"这个值属于哪份字典"，读失败不影响详情。
-	}
-
 	noStore(w)
 	writeJSON(w, dictValueDetail{
 		dictValueRow: dictValueRow{
-			ID: v.ID, Value: v.Value, SortIndex: v.SortIndex,
+			ID: v.ID, Value: v.Value,
 			AuthorWeight: v.AuthorWeight, HintCount: v.HintCount, SuccessCount: v.SuccessCount,
-			Comment: v.Comment, Weight: v.Weight,
+			Comment: v.Comment, Weight: v.Weight, SourceCount: v.SourceCount,
 			Categories: nonNil(v.Categories), Tags: nonNil(v.Tags),
 		},
-		EntryID: entryID, Associations: assoc, WeightRule: rule,
+		Associations: assoc, WeightRule: rule, Sources: nonNilSources(v.Sources),
 	})
 }

@@ -3,6 +3,9 @@
 // 读侧不写任何东西（与 internal/httpapi/lists.go 同一条纪律）。它自己不算权重——权重由
 // WeightRule 在 SQL 里一次算出来，于是"排序"与"显示"用的必然是同一个数；在 Go 里再算一遍
 // 迟早会与 SQL 的顺序对不上（浮点、clamp 边界），表现为"第 2 页里有个数比第 1 页的大"。
+//
+// 单池（D13）之后多了一个维度：**按字典筛**。值属于池，`entry_id` 只在来源表上，所以
+// "这份字典里有哪些值"是一次 EXISTS 子查询，而不是值表里的一列。
 package kb
 
 import (
@@ -16,10 +19,11 @@ import (
 //
 // Weight 是算出来的（WeightRule），AuthorWeight 是作者填的；两个都返回，因为页面上
 // "为什么它排第一"必须能回答——只看 Weight 看不出是作者标的还是打出来的。
+//
+// HintCount 在单池下是**跨字典**的：这个值被所有字典收录的总次数（含同一文件内重复）。
 type DictValue struct {
 	ID           int64    `json:"id"`
 	Value        string   `json:"value"`
-	SortIndex    int      `json:"sort_index"`
 	AuthorWeight int      `json:"author_weight"`
 	HintCount    int      `json:"hint_count"`
 	SuccessCount int      `json:"success_count"`
@@ -27,6 +31,17 @@ type DictValue struct {
 	Weight       float64  `json:"weight"`
 	Categories   []string `json:"categories"`
 	Tags         []string `json:"tags"`
+	// Sources 是这个值被哪些字典收录（entry_id → 在该字典里的行号）。列表页只填
+	// SourceCount，详情页才填全量——一页 50 行各带一串来源是没必要的负担。
+	SourceCount int      `json:"source_count"`
+	Sources     []Source `json:"sources,omitempty"`
+}
+
+// Source 是"这个值被某份字典收录"这一事实。
+type Source struct {
+	EntryID     string `json:"entry_id"`
+	SortIndex   int    `json:"sort_index"`
+	Occurrences int    `json:"occurrences"`
 }
 
 // DictSortKeys 是允许的排序键。**白名单而不是拼字符串**：ORDER BY 后面拼用户输入是注入面，
@@ -37,17 +52,20 @@ var DictSortKeys = map[string]string{
 	"hint":    "hint_count",
 	"success": "success_count",
 	"value":   "value",
-	"index":   "sort_index",
+	// index = 这份字典里的原始行号。它是**来源**的属性，不是值的属性（单池 D13），
+	// 所以只在给了 entry_id 时有意义；没给字典时退化成按值排（见 QueryValues）。
+	"index": "index",
 }
 
-// DictFilter 是列表查询条件。零值有意义：EntryID 为空时返回全部字典的值。
+// DictFilter 是列表查询条件。零值有意义：EntryID 为空时返回池里的全部值。
 type DictFilter struct {
+	// EntryID 非空时只返回**这份字典收录的**值（来源表 EXISTS）。
 	EntryID  string
 	Query    string // 在 value 与 comment 上做子串匹配
 	Category string // 受控分类名；空 = 不筛
 	Tag      string // 受控标签名；空 = 不筛
 	Sort     string // DictSortKeys 的键；缺省 weight
-	// Desc 是三态：nil = 按这个排序键的默认方向（权重/命中类倒序，值/原始顺序正序），
+	// Desc 是三态：nil = 按这个排序键的默认方向（权重/命中类倒序，值正序），
 	// true/false = 调用方明确要求的方向。
 	//
 	// 用指针而不是 bool，是因为"没给方向"与"要正序"是两件事：权重缺省要看最高的先试，
@@ -56,6 +74,8 @@ type DictFilter struct {
 	Desc   *bool
 	Limit  int // 0 → DefaultDictPageSize
 	Offset int
+	// OrphansOnly 只返回**没有任何来源**的值（单池下删掉一份字典之后会出现这种值）。
+	OrphansOnly bool
 }
 
 // DefaultDictPageSize / MaxDictPageSize 是分页边界。上限存在的理由不是性能，是"一次返回
@@ -65,8 +85,10 @@ const (
 	MaxDictPageSize     = 500
 )
 
-// DictPage 是一页值与分页事实。Total 是**筛选后**的总数（不是全库），
-// AllValues 是这个条目在库里的全部值数——两个数分开，页面上"显示 50 / 共 2000"才说得清。
+// DictPage 是一页值与分页事实。
+//
+// Total 是**筛选后**的条数；AllValues 是"筛选范围"的总数（给了 EntryID 就是这份字典收录
+// 多少值，否则是整个池有多少值）。两个数分开，页面才写得出"显示 50 / 共 2000（筛选后 137）"。
 type DictPage struct {
 	Items     []DictValue `json:"items"`
 	Total     int         `json:"total"`
@@ -75,6 +97,8 @@ type DictPage struct {
 	Offset    int         `json:"offset"`
 	Sort      string      `json:"sort"`
 	Desc      bool        `json:"desc"`
+	// Orphans 是池里没有任何来源的值的总条数（与筛选无关，永远报全量）。
+	Orphans int `json:"orphans"`
 }
 
 // QueryValues 按条件读一页值。
@@ -107,58 +131,97 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 		direction = "DESC"
 	}
 
+	// index（原始行号）是来源的属性：order 表达式要用到 entry_id，而 entry_id 同时也出现在
+	// WHERE 里。用**命名参数**单独喂它，避免与"权重占位符在 SELECT、筛选占位符在 WHERE"那套
+	// 位置编号纠缠（那里已经踩过一次：COUNT 查询没有 ?1..?4，却被绑了权重参数）。
+	orderExpr := sortKey
+	orderArgs := []any{}
+	if sortKey == "index" {
+		if f.EntryID == "" {
+			// 没有字典就没有"原始顺序"：退化成按值排，而不是排成随机顺序。
+			orderExpr, f.Sort = "value", "value"
+		} else {
+			orderExpr = `(SELECT s.sort_index FROM dict_value_source s
+				WHERE s.value_id = v.id AND s.entry_id = :sort_entry)`
+			orderArgs = append(orderArgs, sqlNamed("sort_entry", f.EntryID))
+		}
+	}
+
 	// 权重表达式：两次标量 min（不是聚合）、一次 clamp。参数顺序必须与问号一致。
 	const weightExpr = `MIN(100.0, MAX(0.0, (author_weight * 1.0) + MIN(hint_count * ?1, ?2) + MIN(success_count * ?3, ?4)))`
 
-	where := []string{"v.entry_id = ?5"}
-	args := []any{rule.HitPer, rule.HitCap, rule.SuccessPer, rule.SuccessCap, f.EntryID}
-	if f.EntryID == "" {
-		// 不限定条目时，entry_id 条件退化成恒真——用同一份 SQL 形状，避免两条几乎一样的
-		// 查询在筛选条件上漂开。
-		where[0] = "?5 = '' OR v.entry_id = ?5"
+	// v 是 dict_value_view（值 + 跨字典的 hint_count）。单池之下所有筛选都从它出发。
+	//
+	// **两套参数分开**：权重表达式的 ?1..?4 只出现在主查询的 SELECT 列表里，COUNT 查询没有
+	// 那四个占位符。曾经把一套参数同时喂给两条 SQL，于是 COUNT 的第一个 `?`（entry_id）
+	// 被绑成了 hit_per（0.5）——筛选永远匹配不到，页面上"共 0 条"而列表里明明有行。
+	// 这个 bug 只在"计数与明细不是同一条 SQL"时才出现，测出来的方式是 total 与 len(items) 不一致。
+	weightArgs := []any{rule.HitPer, rule.HitCap, rule.SuccessPer, rule.SuccessCap}
+	var whereArgs []any
+	where := []string{"1 = 1"}
+	if f.EntryID != "" {
+		where = append(where, `EXISTS (SELECT 1 FROM dict_value_source s
+			WHERE s.value_id = v.id AND s.entry_id = ?)`)
+		whereArgs = append(whereArgs, f.EntryID)
+	}
+	if f.OrphansOnly {
+		where = append(where, `NOT EXISTS (SELECT 1 FROM dict_value_source s WHERE s.value_id = v.id)`)
 	}
 	if q := strings.TrimSpace(f.Query); q != "" {
 		where = append(where, `(v.value LIKE ? ESCAPE '\' OR v.comment LIKE ? ESCAPE '\')`)
 		pattern := "%" + escapeLike(q) + "%"
-		args = append(args, pattern, pattern)
+		whereArgs = append(whereArgs, pattern, pattern)
 	}
 	if f.Category != "" {
 		where = append(where, `EXISTS (SELECT 1 FROM dict_value_category vc
 			JOIN dict_category c ON c.id = vc.category_id
 			WHERE vc.value_id = v.id AND c.name = ?)`)
-		args = append(args, f.Category)
+		whereArgs = append(whereArgs, f.Category)
 	}
 	if f.Tag != "" {
 		where = append(where, `EXISTS (SELECT 1 FROM dict_value_tag vt
 			JOIN dict_tag t ON t.id = vt.tag_id
 			WHERE vt.value_id = v.id AND t.name = ?)`)
-		args = append(args, f.Tag)
+		whereArgs = append(whereArgs, f.Tag)
 	}
 	whereSQL := " WHERE " + strings.Join(where, " AND ")
 
 	var total int
 	if err := d.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM dict_value v`+whereSQL, args...).Scan(&total); err != nil {
+		`SELECT COUNT(*) FROM dict_value_view v`+whereSQL, whereArgs...).Scan(&total); err != nil {
 		return nil, fmt.Errorf("kb: count dictionary values: %w", err)
 	}
 
-	allValues, err := d.ValueCount(ctx, f.EntryID)
+	// AllValues 是"筛选范围有多大"：给了 EntryID 就是这份字典收录多少值，
+	// 否则是池里有多少值。它**不受** query/category/tag 影响（那是筛选，不是范围）。
+	allValues := 0
+	if f.EntryID != "" {
+		n, err := d.ValueCount(ctx, f.EntryID)
+		if err != nil {
+			return nil, err
+		}
+		allValues = n
+	} else if err := d.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dict_value`).Scan(&allValues); err != nil {
+		return nil, fmt.Errorf("kb: count pool values: %w", err)
+	}
+
+	orphans, err := d.OrphanValueCount(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	// 排序键决定"并列时按什么再来一次"：没有稳定的第二排序键，同样权重的一页在两次刷新之间
 	// 顺序会变，翻页时就会看到重复或漏掉的行。
-	tiebreak := "v.sort_index ASC, v.id ASC"
-	if sortKey == "value" {
-		tiebreak = "v.sort_index ASC, v.id ASC"
-	}
-	q := `SELECT v.id, v.value, v.sort_index, v.author_weight, v.hint_count, v.success_count,
-	             v.comment, ` + weightExpr + ` AS weight
-	      FROM dict_value v` + whereSQL + `
-	      ORDER BY ` + sortKey + ` ` + direction + `, ` + tiebreak + `
+	const tiebreak = "v.value ASC, v.id ASC"
+	q := `SELECT v.id, v.value, v.author_weight, v.hint_count, v.success_count,
+	             v.comment, ` + weightExpr + ` AS weight,
+	             (SELECT COUNT(*) FROM dict_value_source s WHERE s.value_id = v.id) AS source_count
+	      FROM dict_value_view v` + whereSQL + `
+	      ORDER BY ` + orderExpr + ` ` + direction + `, ` + tiebreak + `
 	      LIMIT ? OFFSET ?`
-	rows, err := d.db.QueryContext(ctx, q, append(args, limit, offset)...)
+	all := append(append(weightArgs, whereArgs...), orderArgs...)
+	all = append(all, limit, offset)
+	rows, err := d.db.QueryContext(ctx, q, all...)
 	if err != nil {
 		return nil, fmt.Errorf("kb: query dictionary values: %w", err)
 	}
@@ -168,8 +231,8 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 	ids := make([]int64, 0, limit)
 	for rows.Next() {
 		var v DictValue
-		if err := rows.Scan(&v.ID, &v.Value, &v.SortIndex, &v.AuthorWeight,
-			&v.HintCount, &v.SuccessCount, &v.Comment, &v.Weight); err != nil {
+		if err := rows.Scan(&v.ID, &v.Value, &v.AuthorWeight, &v.HintCount,
+			&v.SuccessCount, &v.Comment, &v.Weight, &v.SourceCount); err != nil {
 			return nil, fmt.Errorf("kb: scan dictionary value: %w", err)
 		}
 		v.Categories = []string{}
@@ -196,13 +259,16 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 	}
 
 	return &DictPage{Items: items, Total: total, AllValues: allValues,
-		Limit: limit, Offset: offset, Sort: f.Sort, Desc: desc}, nil
+		Limit: limit, Offset: offset, Sort: f.Sort, Desc: desc, Orphans: orphans}, nil
 }
+
+// sqlNamed 是 sql.Named 的一层薄封装，只为让调用点读起来是想表达什么
+// （"这个参数按名字绑，别跟位置编号混"）。
+func sqlNamed(name string, value any) any { return sql.Named(name, value) }
 
 // descByDefault 报告一个排序键在**没显式给方向**时该不该倒序。
 //
-// 三个"越大越有用"的计数类键倒序；value 与 index（字典原文顺序）正序——把 a→z 反过来没有任何
-// 意义，而 index 正序才是"这份字典原本的样子"。
+// 三个"越大越有用"的计数类键倒序；value 正序——把 a→z 反过来没有任何意义。
 func descByDefault(sortKey string) bool {
 	switch sortKey {
 	case "weight", "author", "hint", "success":
@@ -256,18 +322,17 @@ func (d *DictDB) vocabForValues(ctx context.Context, ids []int64) (map[int64][]s
 	return cats, tags, nil
 }
 
-// GetValue 按 id 读一个值（含分类/标签/关联）。
+// GetValue 按 id 读一个值（含分类/标签/来源/关联）。
 func (d *DictDB) GetValue(ctx context.Context, rule WeightRule, id int64) (*DictValue, error) {
 	if rule == (WeightRule{}) {
 		rule = DefaultWeightRule()
 	}
 	var v DictValue
-	err := d.db.QueryRowContext(ctx, `SELECT id, value, sort_index, author_weight,
-		hint_count, success_count, comment,
+	err := d.db.QueryRowContext(ctx, `SELECT id, value, author_weight, hint_count, success_count, comment,
 		MIN(100.0, MAX(0.0, (author_weight * 1.0) + MIN(hint_count * ?1, ?2) + MIN(success_count * ?3, ?4))) AS weight
-		FROM dict_value WHERE id = ?5`,
+		FROM dict_value_view WHERE id = ?5`,
 		rule.HitPer, rule.HitCap, rule.SuccessPer, rule.SuccessCap, id).
-		Scan(&v.ID, &v.Value, &v.SortIndex, &v.AuthorWeight, &v.HintCount, &v.SuccessCount, &v.Comment, &v.Weight)
+		Scan(&v.ID, &v.Value, &v.AuthorWeight, &v.HintCount, &v.SuccessCount, &v.Comment, &v.Weight)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
@@ -286,7 +351,39 @@ func (d *DictDB) GetValue(ctx context.Context, rule WeightRule, id int64) (*Dict
 	if v.Tags == nil {
 		v.Tags = []string{}
 	}
+	sources, err := d.SourcesOf(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	v.Sources = sources
+	v.SourceCount = len(sources)
 	return &v, nil
+}
+
+// SourcesOf 读一个值被哪些字典收录（按 entry_id 排序）。
+//
+// 详情页要显示它：单池之下同一个值可能来自多份字典，读者得知道"这个 admin 是从哪几份字典
+// 进来、在那份字典里出现几次"，否则看不懂 hint_count 是哪来的。
+func (d *DictDB) SourcesOf(ctx context.Context, valueID int64) ([]Source, error) {
+	rows, err := d.db.QueryContext(ctx, `
+		SELECT entry_id, sort_index, occurrences
+		FROM dict_value_source WHERE value_id = ? ORDER BY entry_id`, valueID)
+	if err != nil {
+		return nil, fmt.Errorf("kb: read sources of value %d: %w", valueID, err)
+	}
+	defer rows.Close()
+	out := []Source{}
+	for rows.Next() {
+		var s Source
+		if err := rows.Scan(&s.EntryID, &s.SortIndex, &s.Occurrences); err != nil {
+			return nil, fmt.Errorf("kb: scan source: %w", err)
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("kb: read sources of value %d: %w", valueID, err)
+	}
+	return out, nil
 }
 
 // Association 是一条"admin : 123456"这样的配套关系。

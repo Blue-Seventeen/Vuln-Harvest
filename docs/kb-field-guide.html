@@ -447,30 +447,15 @@
         <p class="warn">不填：这个字典没有内容，导入会被拒绝。</p>
       </div>
 
-      <div class="field">
-        <div class="fname">文件指纹 <span class="key">values_sha256</span> <span class="pill req">必填</span></div>
-        <p class="what">给<b>归一后的文件</b>算的指纹。每次读取都重新算一遍，对不上就说明文件被改过或拿错了，会直接报错。同一份字典即使来自 GBK/CRLF 和 UTF-8/LF，归一后指纹相同，能认出是同一份。</p>
-        <p class="eg"><b>例：</b>3 万行的字典换成 5 万行，指纹就变了，系统不会把两批值混在一起统计。</p>
-      </div>
 
       <div class="field">
-        <div class="fname">原始文件指纹 <span class="key">source_sha256</span> <span class="pill opt">可选</span></div>
-        <p class="what">导入前那个原文件的指纹，单独记一份。它管“追溯原件”，上面的指纹管“归一后去重和校验”；两个不混。</p>
-        <p class="eg"><b>例：</b>同一个字典在 Windows 上是 GBK/CRLF、在 Linux 上是 UTF-8/LF，原始指纹不同，归一后指纹相同。</p>
+        <div class="fname">来源信息 <span class="key">source_encoding / source_line_terminator / source_sha256</span> <span class="pill opt">只在预览里</span></div>
+        <p class="what">导入时识别出来的三件事：原文件是什么编码、用什么换行、原件指纹是多少。<b>它们只在“导入预览”那一刻显示给你看，不写进字典文件。</b>这一版不回写条目文件——写一半比不写更糟：头里留着一个“看起来是上次导入、其实是更早某次”的编码值，下次排查乱码时会把你带偏。</p>
+        <p class="eg"><b>例：</b>预览里读到「编码 gbk，换行 crlf，值 2000 条，重复 3 行」，你确认之后才写库。</p>
+        <p class="warn">认不出或解不开：直接拒绝，不会写乱码（不会拿 <code>&#65533;</code> 凑数），也不偷偷猜。Big5 / Shift-JIS 会被 GB18030“成功”解成日文假名（没有任何报错），所以预览会在假名超过两成时警告你。</p>
       </div>
 
-      <div class="field">
-        <div class="fname">原始编码 <span class="key">source_encoding</span> <span class="pill opt">可选</span></div>
-        <p class="what">导入前原文件是什么编码：UTF-8、GBK、GB18030、UTF-16。导入向导会识别它，统一转成 UTF-8 再存；这里记的是“它原来是什么”，不是让读取方去解。</p>
-        <p class="eg"><b>例：</b>从旧工具导出的字典多半是 GBK；自己新建的一般是 UTF-8；带 BOM 的 UTF-8 也会被认出来。</p>
-        <p class="warn">认不出或解不开：直接拒绝，不会写乱码（不会拿 <code>�</code> 凑数），也不会偷偷猜。</p>
-      </div>
 
-      <div class="field">
-        <div class="fname">原始换行 <span class="key">source_line_terminator</span> <span class="pill opt">可选</span></div>
-        <p class="what">原文件每行结尾是 Windows 的 CRLF、Linux 的 LF、旧 Mac 的 CR，还是混着；只有一行、完全没换行的也算一种。导入后统一成 LF；这里记来源，方便追溯。换行是文件结构，不是值的一部分。</p>
-        <p class="eg"><b>例：</b>Windows 记事本存的是 CRLF；Linux 工具导出的是 LF；混合的也能导入，会统一。</p>
-      </div>
 
       <div class="field">
         <div class="fname">格式版本 <span class="key">values_version</span> <span class="pill req">必填</span></div>
@@ -478,12 +463,6 @@
         <p class="eg"><b>例：</b>现在是 <code>1</code>，不用改。</p>
       </div>
 
-      <div class="field">
-        <div class="fname">附加说明文件 <span class="key">metadata_file / metadata_sha256</span> <span class="pill opt">可选</span></div>
-        <p class="what">如果字典是纯文本（.txt），每个值的权重、关联、备注放在同目录的一个“旁注文件”里。旁注文件不重复存“值”本身，只按值的指纹挂说明。</p>
-        <p class="eg"><b>例：</b><code>values.txt</code> 旁边放一个 <code>values.meta.jsonl</code>，写“admin 权重 10，关联 123456”。</p>
-        <p class="warn">旁注里写了、字典里却没有这个值：导入报错，不会假装没看见。</p>
-      </div>
 
       <div class="field">
         <div class="fname">分类 <span class="key">categories</span> <span class="pill opt">可选</span></div>
@@ -501,29 +480,53 @@
     <div class="fields">
       <div class="field">
         <div class="fname">值 <span class="key">value</span> <span class="pill sub">值级</span></div>
-        <p class="what">真正要试的那个字符串。一行一个，最长 4KB（足够放很长的 payload）。导入时只做文件编码/换行归一，值本身一个字符都不改（首尾空格也算 payload 的一部分）。</p>
+        <p class="what">真正要试的那个字符串。一行一个，最长 4KB。导入时只做编码/换行归一，值本身一个字符都不改（首尾空格也算 payload 的一部分）。<b>整个知识库只有一个“值池”</b>：同一个 <code>admin</code> 不管被多少份字典收录，池里只有一行。</p>
         <p class="eg"><b>例：</b><code>admin</code>、<code>123456</code>、<code>/admin/login</code></p>
       </div>
       <div class="field">
-        <div class="fname">权重 <span class="key">weight</span> <span class="pill sub">值级</span></div>
-        <p class="what">这个值有多值得先试，0 到 100。分高的排前面。它是“作者的经验”，不是系统跑出来的。</p>
-        <p class="eg"><b>例：</b><code>admin</code> 权重 100，<code>qwerty</code> 权重 30。</p>
+        <div class="fname">作者权重 <span class="key">author_weight</span> <span class="pill sub">值级</span></div>
+        <p class="what">你自己认为这个值多重要，0 到 100，缺省 0（= 还没标）。它和下面那个“算出来的权重”相加：作者权重是你说的，算出来的权重是数据说的。</p>
+        <p class="eg"><b>例：</b>现场经验告诉你 <code>admin</code> 一定是第一个试的 → 作者权重给 80。</p>
       </div>
       <div class="field">
-        <div class="fname">关联值 <span class="key">associations</span> <span class="pill sub">值级</span></div>
-        <p class="what">和这个值“成对出现”的另一个值。比如用户名 admin 常配口令 123456，试的时候可以一起试。</p>
-        <p class="eg"><b>例：</b>admin 的关联值 = <code>123456</code>；关联的值必须在同一个字典文件里。</p>
-        <p class="warn">跨文件的关联 v1 不支持：否则会指向一个“这个字典里根本没有”的值，试了也白试。</p>
+        <div class="fname">权重（算出来的）<span class="key">calculated_weight</span> <span class="pill sub">值级 · 不是手填</span></div>
+        <p class="what">= 作者权重 + 重复次数 × 0.5（最多加 10）+ 实战命中 × 3（最多加 60），最后夹在 0–100。系数写在 <code>kb.json</code> 里，改系数不用迁移数据库；页面会写“这个分是哪套系数算的”。</p>
+        <p class="eg"><b>例：</b>作者权重 80 + 重复 1 次（0.5）+ 命中 0 次 = <b>80.5</b>。</p>
+        <p class="warn">为什么不存成手填字段：这个分随时会变（多收录一次就变），存下来就会在第二次导入时变成错的。它是算出来的，不是存下来的。</p>
+      </div>
+      <div class="field">
+        <div class="fname">收录 <span class="key">来源数</span> <span class="pill sub">值级 · 自动</span></div>
+        <p class="what"><b>被几份字典收录</b>。同一个 <code>admin</code> 可能既在“后台路径”字典里、又在“弱口令”字典里，那就是收录 2。删掉某一份字典只删它那份收录记录，<b>值本身留着</b>（它可能还被别的字典收录，也可能是你手写的）。</p>
+        <p class="eg"><b>例：</b>收录 1、重复 1 → 只在 1 份字典里出现 1 次。</p>
+      </div>
+      <div class="field">
+        <div class="fname">重复 <span class="key">hint_count</span> <span class="pill sub">值级 · 自动</span></div>
+        <p class="what">这个值在<b>所有字典</b>里的总出现次数（同一份字典里出现 3 遍也算 3 次）。原始 Fuzz Armory 文档管它叫“该值在字典中的重复命中次数”：一个被三份字典都收进去的值，通常比只在一份里出现的更值得先试。</p>
+        <p class="eg"><b>例：</b>A 字典收录 1 次、B 字典收录 1 次、C 字典里写了 2 遍 → 重复 4。</p>
+        <p class="warn">重新导入一份字典会重算它贡献的那部分，不会翻倍；你攒下来的实战命中也不会因此清零。</p>
+      </div>
+      <div class="field">
+        <div class="fname">实战命中 <span class="key">success_count</span> <span class="pill sub">值级 · 运行态</span></div>
+        <p class="what">这个值真的打中过几次。导入不动它——它是用出来的，不是导进来的。</p>
+        <p class="eg"><b>例：</b><code>admin</code> 在三个客户现场都进了后台 → 命中 3。</p>
+        <p class="warn">这一版还没有“判定”这一步把命中写进去，所以它暂时只会是 0。页面不会拿 0 装作“有效率 0%”。</p>
       </div>
       <div class="field">
         <div class="fname">分类 / 标签 / 备注 <span class="key">categories / tags / comment</span> <span class="pill sub">值级</span></div>
-        <p class="what">给单个值加的更细的说明：它属于什么类、有什么标签、为什么收录它。</p>
-        <p class="eg"><b>例：</b>备注“来自 2025 年某客户现场，命中过 3 次”。</p>
+        <p class="what">给单个值加的更细的说明：它属于什么类、有什么标签、为什么收录它。分类和标签都是固定表里的词（不会出现“弱口令”和“弱口令字典”两个选项）。</p>
+        <p class="eg"><b>例：</b>分类 <code>弱口令</code>、标签 <code>后台路径</code>、备注“来自 2025 年某客户现场，命中过 3 次”。</p>
+      </div>
+      <div class="field">
+        <div class="fname">关联值 <span class="key">associations</span> <span class="pill sub">值级</span></div>
+        <p class="what">和这个值“成对出现”的另一个值。比如用户名 admin 常配口令 123456，爆破时一组一组地试。关联自己也有重复/命中计数。</p>
+        <p class="eg"><b>例：</b>admin ↔ 123456，备注“经典组合”。</p>
+        <p class="warn">现在<b>允许跨字典</b>：用户名的值来自“用户名”字典、口令的值来自“弱口令”字典，照样能配成一对（因为整个库只有一个值池）。</p>
       </div>
     </div>
 
     <div class="note"><b>规模限制：</b>一个字典文件最大 32 MB、最多 20 万行、单个值最长 4KB。超了会明确报错，不会悄悄截断。空行和重复行保留并计数，不自动删——重复对“权重”是有意义的。归一化不增加或减少值，只把编码和换行统一。</div>
-    <div class="honest"><b>还没做的：</b>字典的“变形、生成、主动收集”是后面的能力；第一阶段只做“存进来、看得见、筛得出、导得出”。GBK/CRLF 的字典会在导入这一步直接转成 UTF-8/LF。</div>
+    <div class="honest"><b>已经做了什么：</b>导入（认编码 → 预览 → 确认 → 入库，可重导且幂等）、管理（按值搜、按权重/重复/命中/作者分/原始顺序排、按分类标签筛、分页、改作者分与备注、配关联值）。<br>
+      <b>还没做的：</b><b>导出</b>（Fuzz Armory 要求“预览可编辑后导出”）、<b>变形</b>（原文用 Python 脚本批量处理，与本项目“脚本只存不跑”的规矩冲突，要先定边界）、<b>生成</b>（社工/穷举/身份证）、<b>收集</b>（主动收集要发网络请求，授权与边界是项目级的事，不能由字典库自己发）、<b>统计页</b>与<b>社工字典视图</b>。</div>
   </section>
 
   <!-- ================= 指纹库 ================= -->

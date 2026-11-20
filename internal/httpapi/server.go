@@ -31,8 +31,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/analyzer"
+	"github.com/Blue-Seventeen/vuln-harvest/internal/kb"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/pipeline"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
 )
@@ -65,6 +67,36 @@ type Server struct {
 	// opener 是"在文件管理器里定位项目库"的能力（见 reveal.go）。默认 systemOpener；
 	// 测试用 SetOpener 注入记录调用的假实现，保证测试不会真的弹窗。
 	opener Opener
+
+	// kbDictErr 记下"启动时升级字典库"失败的原因。空 = 升级成功或本来就没有库。
+	//
+	// 为什么在启动时升级（而不是第一次访问 GET 时）：`GET` 不许有副作用，而"把这个库升到
+	// 新 schema"是写操作。曾经只在写路径上迁移，结果是——一个 v1 的库用 GET 打开会直接报
+	// `no such table: dict_value_view`，页面上那句错误对用户毫无意义，而且他没有任何动作能
+	// 触发升级。启动时升级一次，与 projects.db 的处理方式一致。
+	kbDictErr string
+}
+
+// ensureDictionarySchema 在**启动时**把字典库升到当前 schema（没有库就不管）。
+//
+// 不因为失败就退出：一个读不动的 kb.db 不该让整个控制台打不开，但它必须**说出来**——
+// 记进 kbDictErr，值列表接口会把它当成 problem 回给页面，而不是让页面显示一句
+// `no such table: ...` 的 SQL 错误。
+func (s *Server) ensureDictionarySchema() {
+	root := s.kbRoot()
+	if root == "" {
+		return
+	}
+	path := kb.DictDBPath(root)
+	if _, err := os.Stat(path); err != nil {
+		return // 还没有字典库：第一次导入时再建。
+	}
+	db, err := kb.OpenDictDB(path) // 这一步会迁移
+	if err != nil {
+		s.kbDictErr = "字典库升级失败：" + err.Error()
+		return
+	}
+	db.Close()
 }
 
 // SetRuntime 记下本进程的运行时事实（数据目录与构建版本），供 GET /api/meta 报告。
@@ -75,6 +107,10 @@ type Server struct {
 func (s *Server) SetRuntime(dataDir, version string) {
 	s.dataDir = dataDir
 	s.version = version
+	// 字典库的 schema 升级放在这里，而不是 New 里：New 的时候还不知道数据目录（那是
+	// SetRuntime 的事），所以 New 里调是空操作。升级一次、启动时做，与 projects.db 一致；
+	// 放在第一次 GET 里做会让读取带上写副作用（tests 里的读侧守卫就是为这个立的）。
+	s.ensureDictionarySchema()
 }
 
 // New 装配路由。registry 是 `<data>/projects.db` 的句柄（见 store.Registry）；项目内的

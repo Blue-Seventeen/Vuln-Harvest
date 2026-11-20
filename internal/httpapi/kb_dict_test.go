@@ -187,8 +187,13 @@ func TestKbValueDetailHasAssociations(t *testing.T) {
 	if detail["value"] != "admin" {
 		t.Fatalf("value = %v", detail["value"])
 	}
-	if detail["entry_id"] != entryID {
-		t.Fatalf("entry_id = %v, want %s", detail["entry_id"], entryID)
+	// 单池之下"这个值属于哪份字典"没有唯一答案，所以详情回的是 sources 列表。
+	sources, _ := detail["sources"].([]any)
+	if len(sources) != 1 {
+		t.Fatalf("sources = %v, want 1 条（只导入了这一份字典）", detail["sources"])
+	}
+	if got := sources[0].(map[string]any)["entry_id"]; got != entryID {
+		t.Fatalf("sources[0].entry_id = %v, want %s", got, entryID)
 	}
 	if _, ok := detail["associations"].([]any); !ok {
 		t.Fatalf("associations 形状不对：%v", detail["associations"])

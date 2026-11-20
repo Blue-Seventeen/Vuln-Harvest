@@ -13,7 +13,7 @@
 
 ---
 
-## 0. 十二个决策（先看这里）
+## 0. 十三个决策（先看这里）
 
 | # | 决策 | 关键理由 |
 |---|---|---|
@@ -28,6 +28,7 @@
 | D9 | `finding_kb` 放**项目库**（schema v3）；统计源也在项目库 | 跨库写不原子；finding 在哪个库，应用记录就跟到哪个库 |
 | D10 | tombstone/pin 属于**文件层**（`tombstones.jsonl` + 条目 `pinned`） | 只存可重建索引 → 重建一次就丢 |
 | D11 | 字典导入归一化：**UTF-8 无 BOM + LF**；GBK/GB18030 用 `golang.org/x/text` 解码；值本身不动 | 消费方（JS/Go/MCP/适配器）不再各自处理编码；换行是文件结构；payload 不能被静默改写 |
+| D13 | **值池是全局的（单池）**：`UNIQUE(value)`，一份 KB 只有一个值池；"哪份字典"由**来源表**表达，不由值表隔离 | 原文 Fuzz Armory 的 `dictionary` 就是一张全局值表，`hint_count` 的语义（一个值被几份字典重复收录）只在单池下成立（见 §3.9） |
 | D12 | **字典的"值"入库**（`<data>/kb/kb.db`），条目文件只留元数据 | 值有独立 id/权重/分类/标签/关联/命中；一个文件里有两万条数据，塞进"一份文档"等于把数据压成附件（见 §3.1） |
 
 **D8 需要你点头**：如果你更看重“手写 YAML 的舒适度”，可以改成 YAML frontmatter，代价是再加一个直接依赖（届时直接依赖为 sqlite + x/text + yaml），并改 README 的依赖条目。字段表不变，只换文件头解析。
@@ -97,44 +98,66 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 - 文件在、DB 里没有该 `entry_id` 的值 → 页面写"值还没入库"，并给导入入口（不是"这个字典是空的"）。
 - DB 里有 `entry_id` 但文件没了 → 摘要里报"孤儿值 N 条"，页面提供清理入口。
 
-### 3.2 表（SQLite，`kb.db`）
+### 3.2 表（SQLite，`kb.db`，schema 2）
 
 ```sql
--- 值：一份字典里的一行。value 在**同一份字典内**唯一（不是全库唯一，见 §3.4）
+-- 值：**全局唯一**的一池（原文 dictionary 表）。一份 KB 只有一个池。
+-- 没有 entry_id：值不属于某份字典，它属于知识本身；一个值可以被多份字典收录。
 CREATE TABLE IF NOT EXISTS dict_value (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    entry_id      TEXT    NOT NULL,          -- 'dictionary/admin-paths'
     value         TEXT    NOT NULL,
-    sort_index    INTEGER NOT NULL,          -- 原始行号，导出时保序
-    author_weight INTEGER NOT NULL DEFAULT 50 CHECK (author_weight BETWEEN 0 AND 100),
-    hit_count     INTEGER NOT NULL DEFAULT 0 CHECK (hit_count >= 0),
+    author_weight INTEGER NOT NULL DEFAULT 0 CHECK (author_weight BETWEEN 0 AND 100),
     success_count INTEGER NOT NULL DEFAULT 0 CHECK (success_count >= 0),
     comment       TEXT    NOT NULL DEFAULT '',
-    UNIQUE (entry_id, value)
+    UNIQUE (value)
 );
-CREATE INDEX IF NOT EXISTS dict_value_entry_sort ON dict_value(entry_id, sort_index);
 
--- 分类与标签：受控词表，两库共享（一份字典可以有多个分类，与原始文档一致）
+-- 来源：这个值**被哪份字典收录**、在那份字典的第几行、出现了几次。
+--
+-- 原文没有这张表（它的模型里值只在导入时进池，不记来源）。没有它做不到两件必须做到的事：
+--   1. 导出某一份字典（"我这份 dirsearch 字典"要能原样导出）；
+--   2. 删除一份字典而**不删值**（值还属于别的字典，或作为独立知识留着）。
+-- 有了它，hint_count 就变成派生量，不再是一列（见下）。
+CREATE TABLE IF NOT EXISTS dict_value_source (
+    value_id    INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
+    entry_id    TEXT    NOT NULL,
+    sort_index  INTEGER NOT NULL,                   -- 在该字典文件里的行号，导出保序
+    occurrences INTEGER NOT NULL DEFAULT 1 CHECK (occurrences >= 1),  -- 在该文件里出现几次
+    PRIMARY KEY (value_id, entry_id)
+);
+CREATE INDEX IF NOT EXISTS dict_source_entry ON dict_value_source(entry_id, sort_index);
+
+-- hint_count = 这个值在所有字典里的总出现次数。**派生，不是列**。
+-- 原文把 calculated_weight 存成列（"直接计算后的结果，所以省略"），理由是它的池只在导入时
+-- 变大、不回头改。单池 + 可重导之后，任何"存下来的汇总"都会在第二次导入时变成错的；
+-- 派生就没有这个窗口。用视图把它固定成一个可查询的名字。
+CREATE VIEW IF NOT EXISTS dict_value_view AS
+SELECT v.id, v.value, v.author_weight, v.success_count, v.comment,
+       COALESCE(SUM(s.occurrences), 0) AS hint_count
+FROM dict_value v
+LEFT JOIN dict_value_source s ON s.value_id = v.id
+GROUP BY v.id;
+
 CREATE TABLE IF NOT EXISTS dict_category (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS dict_tag      (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
 
--- 值 ↔ 分类 / 值 ↔ 标签
 CREATE TABLE IF NOT EXISTS dict_value_category (
-    value_id INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
+    value_id    INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
     category_id INTEGER NOT NULL REFERENCES dict_category(id) ON DELETE CASCADE,
     PRIMARY KEY (value_id, category_id)
 );
 CREATE TABLE IF NOT EXISTS dict_value_tag (
     value_id INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
-    tag_id  INTEGER NOT NULL REFERENCES dict_tag(id) ON DELETE CASCADE,
+    tag_id   INTEGER NOT NULL REFERENCES dict_tag(id) ON DELETE CASCADE,
     PRIMARY KEY (value_id, tag_id)
 );
 
--- 值 ↔ 值：admin : 123456 这种配套关系，自带计数（原始文档 §4 的核心诉求）
+-- 值 ↔ 值：admin : 123456 这种配套关系，自带计数（原文核心诉求）。
+-- 单池之下这条关系**天然跨字典**：用户名的值和密码的值可以来自两份不同的字典。
 CREATE TABLE IF NOT EXISTS dict_association (
     value_id      INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
     associated_id INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
-    hit_count     INTEGER NOT NULL DEFAULT 0 CHECK (hit_count >= 0),
+    hint_count    INTEGER NOT NULL DEFAULT 0 CHECK (hint_count >= 0),
     success_count INTEGER NOT NULL DEFAULT 0 CHECK (success_count >= 0),
     comment       TEXT    NOT NULL DEFAULT '',
     PRIMARY KEY (value_id, associated_id),
@@ -143,6 +166,12 @@ CREATE TABLE IF NOT EXISTS dict_association (
 ```
 
 `PRAGMA foreign_keys = ON` 必须每个连接都开（SQLite 默认关）；否则 `ON DELETE CASCADE` 是装饰。
+
+### 3.2.1 单池带来的两个语义（必须显式告诉用户）
+
+**① 值的属性是全局的。** 作者权重、实战命中、备注、分类、标签都挂在**值**上，不挂在"某份字典里的这一行"。在 A 字典里把 `admin` 的作者权重改成 90，B 字典里也是 90——因为它是同一个知识。这是单池的应有之义，但页面必须写出来，否则用户会以为改的是"这份字典里的这个值"。
+
+**② 删字典不删值。** 删掉一份字典只删它的来源记录；值是知识，可能还被别的字典收录，也可能作为独立条目留着。一个值**没有任何来源**时是"孤儿"（见 §3.1 的孤儿处理），不自动删——它可能是作者手写的。
 
 ### 3.3 权重：算出来，不是人写的
 
@@ -166,27 +195,32 @@ calculated_weight = clamp(0, 100, author_weight + min(hit_count*0.05, 20) + min(
 - **页面显示规则版本**：分数由哪套系数算出来必须写在详情里，否则半年后没人知道 73 分是什么。
 - 系数改动不改历史计数，只影响之后算出来的分数；这本身要显示（`rule_version`）。
 
-### 3.4 与原文档的三处有意偏离
+### 3.4 与原文档的偏离（留理由）
 
 | 原始文档 | 这里 | 为什么 |
 |---|---|---|
-| `dictionary.value` **全表唯一** | `(entry_id, value)` 唯一 | 同一个 `/admin` 会出现在多份字典里，各自有不同权重与排序；全库唯一会逼所有字典共享一行，改一份等于改全部 |
-| `associated_id` 跨文件也允许 | 允许（DB 里 id 稳定） | 关联变成表之后，"跨文件"不再是问题——这正是入库换来的 |
+| `dictionary.value` **全表唯一** | **同左**（单池，D13） | 上一版曾按 `(entry_id, value)` 隔离、让「多份字典各自一行」；那样 `hint_count` 只能表示"同一文件内重复"，原文的语义（一个值被几份字典重复收录 → 权重上升）就没了 |
+| 没有来源概念 | 加 `dict_value_source(value_id, entry_id, sort_index, occurrences)` | 单池之后仍必须能做两件事：原样导出某一份字典；删掉一份字典而不删值。没有来源表这两件事都做不到 |
+| `calculated_weight` 存成列 | **不存**，查询时算（§3.3） | 可重导之后，"存下来的汇总"在第二次导入时会变成错的；派生没有这个窗口。`hint_count` 同理，用视图算 |
+| `associated_id` 只在本表内 | 允许跨字典（单池下天然） | 用户名的值可以来自 dirsearch 字典、密码的值来自弱口令字典，`admin : 123456` 照样成立 |
 | 标签是受控表 | 受控表（同左） | 原文档对，我上一版把 tags 做成了自由字符串，错 |
 
 ### 3.5 导入（写路径，唯一的写入口）
 
 ```
-values.txt / values.jsonl  --(归一化 §3.6)-->  kb.db: dict_value
+values.txt / values.jsonl  --(归一化 §3.6)-->  单池：dict_value + dict_value_source
 ```
 
 - **先预览后写盘**：显示检测到的编码、值数、重复值数、空行数、无法解码的字节位置；用户确认才写。
-- 重复值：归一化阶段**计数**（`duplicate_value_count`），入库时按 `(entry_id, value)` 合并成一行，
-  `hit_count` 累加（"这个值在字典里重复出现 N 次"就是 `hint_count` 的原始定义）。
-- 重新导入同一份文件（同 `values_sha256`）→ 幂等 no-op，不动 `hit_count`/`success_count`。
-- 文件变了 → 值集合做差：新增插入、删除的行删除（连带关联）、保留的行**不重置计数与 author_weight**。
-- 全流程**先写临时表再事务替换**；中途失败回滚，不留半份字典。
-- 归一化失败 → **拒绝**，不写 `�`、不静默猜（D11 不变）。
+- 入库是"**把这份字典的来源换成文件的内容**"，三步一个事务：
+  1. `INSERT OR IGNORE INTO dict_value(value)` —— 池里已有这个值就什么都不做（这正是单池的合并点，`admin` 无论被几份字典收录都只是一行）；
+  2. `INSERT ... ON CONFLICT(value_id, entry_id) DO UPDATE` 写 `sort_index` 与 `occurrences`；
+  3. 删掉这份字典里已经不在文件中的来源行（`DELETE FROM dict_value_source WHERE entry_id=? AND value_id NOT IN (...)`）。
+- 重复值：归一化阶段**计数**，`occurrences` = 该值在这份文件里出现几次。`hint_count` 是所有来源的 `occurrences` 之和，所以"同一个值在三份字典里各出现一次" → hint_count=3，与原文一致。
+- 幂等：同一份文件重导 → 三步都变成 no-op（值已在池里、来源行内容相同、没有要删的）。
+- **不重置任何计数**：`success_count`、`author_weight`、`comment`、分类、标签都挂在值上，导入只碰来源与 `occurrences`。用户攒了半年的实战命中不会因为重导一次文件而清零。
+- 孤儿值：一份字典删掉后，某个值可能没有任何来源了。**不自动删**（它可能是作者手写的、或别的字典还没导回来）；摘要里报"孤儿值 N 条"，页面给清理入口。
+- 全流程事务；失败回滚，不留半份字典。
 
 ### 3.6 归一化（D11，不变）
 
@@ -226,6 +260,28 @@ values.txt / values.jsonl  --(归一化 §3.6)-->  kb.db: dict_value
 - 默认导出**规范格式**（UTF-8/LF、一行一值、原 `sort_index` 序）。
 - 预览页可编辑（原始文档的功能 3）：编辑结果走同一条导入归一化，再写回。
 - 导出是**产物**，不是第二份真源：导出后改导出文件不会影响库，除非重新导入。
+
+---
+
+### 3.9 迁移 v1 → v2（单池）
+
+v1 的 `dict_value` 每一行属于一份字典（`entry_id` + `UNIQUE(entry_id, value)`）；v2 全局唯一 +
+来源表。**不能删库重建**（那是用户数据）。迁移规则：
+
+1. 按 `value` 归并：同一个值在多份字典里的多行 → 合并成一行。取哪一行的
+   `author_weight`/`success_count`/`comment`？**取 `id` 最小的那一行**（最早进池的那次），
+   并把被合并掉的行的非空 `comment` 追加成"另注：…"，不静默丢弃。
+2. `hint_count` 不搬：v1 的列在 v2 里是派生量，由来源行的 `occurrences` 求和得出。v1 每行
+   的 `hint_count` 记的就是它在那份文件里的出现次数，所以直接写进 `occurrences`。
+3. `sort_index` 逐行搬进来源表。
+4. `dict_value_category` / `dict_value_tag` / `dict_association` 的 `value_id` 要按归并后的
+   映射重写（同一个值原来的多个 id → 新的一个 id，联表记录去重）。
+5. 版本号写进 `kb_meta.schema_version = '2'`；**认不出的版本显式拒绝**，不凑合着读
+   （读一个比自己新的库，最可能的后果是静默丢掉它不认识的列）。
+6. 迁移在一个事务里；中途失败回滚，旧表原样留着。
+
+迁移必须有测试：造一个 v1 库（含同一个值出现在两份字典里），跑迁移，断言值的行数、来源行数、
+`hint_count` 求和、分类/标签/关联都还在。
 
 ---
 

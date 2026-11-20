@@ -3402,19 +3402,19 @@ async function bootKb() {
     if (!valueRows) return;
     clear(valueRows);
     if (!dictEntry) {
-      emptyRow(valueRows, 7, '还没选中字典', '在上面选一份字典，这里会列出它里面的值。');
+      emptyRow(valueRows, 8, '还没选中字典', '在上面选一份字典，这里会列出它里面的值。');
       if (valueStatus) valueStatus.textContent = '—';
       return;
     }
     const items = (valuePage && Array.isArray(valuePage.items)) ? valuePage.items : [];
     if (!items.length) {
       if (valueQuery || valueCategoryKey || valueTagKey) {
-        emptyRow(valueRows, 7, '当前筛选没有匹配的值', '放宽关键词或清掉分类 / 标签筛选。');
+        emptyRow(valueRows, 8, '当前筛选没有匹配的值', '放宽关键词或清掉分类 / 标签筛选。');
       } else if (valuePage && valuePage.all_values === 0) {
-        emptyRow(valueRows, 7, '这份字典还没有值入库',
+        emptyRow(valueRows, 8, '这份字典还没有值入库',
           '点右下角「导入值文件」把文件里的值读进库（会先给你看一遍再写）。');
       } else {
-        emptyRow(valueRows, 7, '没有可显示的值', '刷新一次再试。');
+        emptyRow(valueRows, 8, '没有可显示的值', '刷新一次再试。');
       }
     }
     for (const it of items) {
@@ -3428,6 +3428,8 @@ async function bootKb() {
       vCell.appendChild(vText);
       tr.appendChild(vCell);
       tr.appendChild(el('td', 'num mono-cell', vWeightText(it.weight)));
+      // 收录 = 被几份字典收录。单池之下它与"重复"不是一回事：同一份字典里出现三遍只算收录 1。
+      tr.appendChild(el('td', 'num mono-cell', String(it.source_count)));
       tr.appendChild(el('td', 'num mono-cell', String(it.hint_count)));
       tr.appendChild(el('td', 'num mono-cell', String(it.success_count)));
       tr.appendChild(el('td', 'num mono-cell', String(it.author_weight)));
@@ -3453,6 +3455,9 @@ async function bootKb() {
       parts.push(valueQuery || valueCategoryKey || valueTagKey
         ? '筛选后 ' + total + ' / 全份 ' + all
         : '全份 ' + all);
+      if (valuePage && valuePage.orphans > 0) {
+        parts.push('另有 ' + valuePage.orphans + ' 条值不属于任何字典');
+      }
       if (valueRule) {
         parts.push('权重规则 v' + valueRule.rule_version +
           '：重复 ×' + valueRule.hit_per + ' 上限 ' + valueRule.hit_cap +
@@ -3486,7 +3491,7 @@ async function bootKb() {
       if (valueStatus) valueStatus.textContent = '值列表加载失败：' + err.message;
       if (valueRows) {
         clear(valueRows);
-        emptyRow(valueRows, 7, '值列表加载失败', err.message);
+        emptyRow(valueRows, 8, '值列表加载失败', err.message);
       }
       return;
     }
@@ -3551,7 +3556,8 @@ async function bootKb() {
       clear(detailHead);
       detailHead.appendChild(el('div', 'detail-title', String(data.value)));
       const bits = ['权重 ' + vWeightText(data.weight)];
-      if (data.entry_id) bits.push(data.entry_id);
+      const srcCount = Array.isArray(data.sources) ? data.sources.length : 0;
+      bits.push(srcCount > 0 ? '被 ' + srcCount + ' 份字典收录' : '不属于任何字典');
       detailHead.appendChild(el('div', 'detail-sub', bits.join(' · ')));
     }
     clear(detailBody);
@@ -3564,7 +3570,7 @@ async function bootKb() {
       ['作者权重', String(data.author_weight)],
       ['字典里重复', String(data.hint_count) + ' 次'],
       ['实战命中', String(data.success_count) + ' 次'],
-      ['原始行号', String(data.sort_index + 1)],
+      ['被几份字典收录', String((data.sources || []).length)],
       ['分类', (data.categories || []).length ? data.categories.join('、') : '—'],
       ['标签', (data.tags || []).length ? data.tags.join('、') : '—'],
       ['备注', data.comment || '—'],
@@ -3651,6 +3657,22 @@ async function bootKb() {
     });
 
     const assoc = Array.isArray(data.associations) ? data.associations : [];
+    // 来源：这个值从哪几份字典进来、在那份字典第几行、出现几次。
+    // 单池之下这是解释 hint_count 的唯一线索（跨字典累加），不显示读者会看不懂那个数。
+    const srcList = Array.isArray(data.sources) ? data.sources : [];
+    detailBody.appendChild(el('div', 'sub-h', '来自哪些字典'));
+    if (!srcList.length) {
+      detailBody.appendChild(el('div', 'msg-note',
+        '这个值不属于任何字典（孤儿值）。它可能是作者手写的，也可能是某份字典被删掉了。'));
+    } else {
+      const ul = el('ul', 'kb-assoc');
+      for (const src of srcList) {
+        ul.appendChild(el('li', '', src.entry_id + ' · 第 ' + (src.sort_index + 1) +
+            ' 行' + (src.occurrences > 1 ? '，出现 ' + src.occurrences + ' 次' : '')));
+      }
+      detailBody.appendChild(ul);
+    }
+
     detailBody.appendChild(el('div', 'sub-h', '关联值（配套值）'));
     if (!assoc.length) {
       detailBody.appendChild(el('div', 'msg-note',
@@ -3713,7 +3735,9 @@ async function bootKb() {
     detailBody.appendChild(linkRow);
 
     if (detailFoot) {
-      detailFoot.textContent = '值以数据库为源（kb.db）；这一行的 id 是 ' + data.id + '。';
+      detailFoot.textContent = '值以数据库为源（kb.db），一份 KB 只有一个值池：'
+        + '在这里改的作者分 / 备注 / 分类 / 标签是**全局**的，所有收录这个值的字典都会看到。'
+        + '（id ' + data.id + '）';
     }
     const sideTitle = $('kb-side-title');
     if (sideTitle) sideTitle.textContent = '值详情';

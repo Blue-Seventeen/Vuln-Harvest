@@ -1,11 +1,20 @@
-// 本文件是字典值的**存储层**：`<data>/kb/kb.db`（spec §3，D12）。
+// 本文件是字典值的**存储层**：`<data>/kb/kb.db`（spec §3，D12 + D13）。
 //
-// # 为什么字典破例进数据库
+// # 值池是全局的（单池，D13）
 //
-// 别的 kind 一份条目就是"一段说明 + 若干字段"；字典不是——一份字典里几万个值，每个值有自己
-// 的权重、分类、标签、关联、命中次数。压成一个附件之后，页面看不到值、按值搜不到、
-// `admin : 123456` 这种配套关系做不了。原始的 Fuzz Armory 文档（doc/ 下）就是按"值是一行
-// 数据"设计的，六张表照抄它的形状。
+// 一份 KB 只有**一个值池**，`dict_value.value` 全局唯一。这是原始 Fuzz Armory 文档的模型
+// （它的 `dictionary` 表就是一张全局值表），也是 `hint_count` 语义成立的前提：
+//
+//	hint_count = 这个值在**所有字典**里的总出现次数
+//
+// 上一版按"每份字典一批值"隔离，`hint_count` 就只能表示"同一文件内重复"，原文那个
+// "一个值被 dirsearch / top100 / 弱口令三份字典都收进去了 → 权重上升"就没了。
+//
+// # "哪份字典"由来源表表达
+//
+// 原文没有来源概念（值只在导入时进池）。但没有来源表做不到两件必须做到的事：原样导出某一份
+// 字典；删掉一份字典而**不删值**。所以加 `dict_value_source(value_id, entry_id, sort_index,
+// occurrences)`。
 //
 // # 两个权威，不重叠
 //
@@ -13,12 +22,13 @@
 //   - `kb.db`：值与值级事实。
 //
 // 文件里没有 `value`，库里没有 title/summary。两边对不上时**显式报出来**（见 OrphanEntryIDs、
-// ValueCount），绝不静默——"文件在、值没入库"必须与"这个字典是空的"分开说。
+// OrphanValueCount），绝不静默。
 //
 // # 计数语义（照原始文档，别改）
 //
-//	hint_count   该值在这份字典里重复出现的次数（导入时算出，重新导入会重算，不累加）
-//	success_count 该值实战命中的次数（运行态，导入不动它）
+//	occurrences  这个值在**某一份**字典文件里出现几次（导入时重算）
+//	hint_count   所有来源的 occurrences 之和 —— 派生量，不是列（视图 dict_value_view）
+//	success_count 实战命中次数（运行态，导入不动它）
 //
 // 权重是算出来的，不是人写的（spec §3.3）。`author_weight` 是作者态优先级，与两个计数分开存。
 package kb
@@ -37,12 +47,15 @@ import (
 )
 
 // DictSchemaVersion 是 kb.db 的 schema 版本，存进 kb_meta。
-const DictSchemaVersion = "1"
+//
+// v1：值按 entry_id 隔离（每份字典一批值），hint_count 是列。
+// v2：单池（value 全局唯一）+ dict_value_source 来源表 + hint_count 派生（视图）。
+const DictSchemaVersion = "2"
 
 // DictDBPath 是字典库在 KB 根下的位置。
 func DictDBPath(kbRoot string) string { return filepath.Join(kbRoot, "kb.db") }
 
-// dictSchema 是建表语句。全部 IF NOT EXISTS：重复打开是幂等的，不会因为"表已存在"失败。
+// dictSchema 是 v2 的建表语句。全部 IF NOT EXISTS：重复打开是幂等的。
 //
 // 外键必须靠 DSN 的 `_foreign_keys=1` 打开（store.Open 的 pragmaParams 里有），SQLite 默认
 // 是关的——关着的时候 ON DELETE CASCADE 只是句注释。
@@ -52,25 +65,39 @@ CREATE TABLE IF NOT EXISTS kb_meta (
     value TEXT NOT NULL
 );
 
--- 值：一份字典里的一行。value 在**同一份字典内**唯一（不是全库唯一：同一个 /admin 会出现在
--- 多份字典里，各自有不同权重与排序；全库唯一会逼所有字典共享一行）。
---
--- author_weight 缺省 **0**，不是"中性 50"：导入一份字典时没有任何人标过优先级，写成 50 等于
--- 替作者编了一个"全都中等重要"，而且它会把 0–100 的量程一次性吃掉一半，让权重看起来总是
--- 五十几分却分不出高下。0 的意思是"还没标"，显示成 0 分是诚实的。
+-- 值：**全局唯一**的一池（原文 dictionary 表）。没有 entry_id：值不属于某份字典，
+-- 它属于知识本身；一个值可以被多份字典收录（见 dict_value_source）。
 CREATE TABLE IF NOT EXISTS dict_value (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    entry_id      TEXT    NOT NULL,
     value         TEXT    NOT NULL,
-    sort_index    INTEGER NOT NULL,
     author_weight INTEGER NOT NULL DEFAULT 0  CHECK (author_weight BETWEEN 0 AND 100),
-    hint_count    INTEGER NOT NULL DEFAULT 0  CHECK (hint_count >= 0),
     success_count INTEGER NOT NULL DEFAULT 0  CHECK (success_count >= 0),
     comment       TEXT    NOT NULL DEFAULT '',
-    UNIQUE (entry_id, value)
+    UNIQUE (value)
 );
-CREATE INDEX IF NOT EXISTS dict_value_entry_sort ON dict_value(entry_id, sort_index);
-CREATE INDEX IF NOT EXISTS dict_value_entry_val  ON dict_value(entry_id, value);
+
+-- 来源：这个值被哪份字典收录、在那份字典的第几行、出现了几次。
+-- 单池的合并点在这里：同一个值被三份字典收录 = 一行值 + 三条来源。
+CREATE TABLE IF NOT EXISTS dict_value_source (
+    value_id    INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
+    entry_id    TEXT    NOT NULL,
+    sort_index  INTEGER NOT NULL,
+    occurrences INTEGER NOT NULL DEFAULT 1 CHECK (occurrences >= 1),
+    PRIMARY KEY (value_id, entry_id)
+);
+CREATE INDEX IF NOT EXISTS dict_source_entry ON dict_value_source(entry_id, sort_index);
+
+-- hint_count = 这个值在所有字典里的总出现次数。**派生，不是列**。
+--
+-- 原文把 calculated_weight 存成列（"直接计算后的结果，所以省略"），理由是它的池只在导入时
+-- 变大、不回头改。单池 + 可重导之后，任何"存下来的汇总"都会在第二次导入时变成错的；派生
+-- 就没有这个窗口。视图把它固定成一个可查询的名字，查询层与页面都用它。
+CREATE VIEW IF NOT EXISTS dict_value_view AS
+SELECT v.id, v.value, v.author_weight, v.success_count, v.comment,
+       COALESCE(SUM(s.occurrences), 0) AS hint_count
+FROM dict_value v
+LEFT JOIN dict_value_source s ON s.value_id = v.id
+GROUP BY v.id;
 
 CREATE TABLE IF NOT EXISTS dict_category (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS dict_tag      (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
@@ -86,7 +113,8 @@ CREATE TABLE IF NOT EXISTS dict_value_tag (
     PRIMARY KEY (value_id, tag_id)
 );
 
--- 值 ↔ 值：admin : 123456 这种配套关系，自带计数（原始文档 §4 的核心诉求）
+-- 值 ↔ 值：admin : 123456 这种配套关系，自带计数（原文核心诉求）。
+-- 单池之下这条关系天然跨字典：用户名的值和密码的值可以来自两份不同的字典。
 CREATE TABLE IF NOT EXISTS dict_association (
     value_id      INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
     associated_id INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
@@ -110,11 +138,10 @@ type WeightRule struct {
 	SuccessCap  float64 `json:"success_cap"`
 }
 
-// DefaultWeightRule 是缺省系数。数值的选择标准是"两个计数各能贡献多少分"：
-// 文件里出现 20 次就顶到上限（20 × 0.05 = 1.0... 见下），实战命中 25 次顶到上限。
+// DefaultWeightRule 是缺省系数：hint 每次 +0.5 分（最多 +10），success 每次 +3 分（最多 +60）。
 //
-// 实际取值：hint 每次 +0.5 分，最多 +10；success 每次 +3 分，最多 +60。理由是实战命中比
-// "字典里重复出现"强得多——一个只被重复收录、从没打中过的值不该排在前面。
+// 理由是实战命中比"字典里重复出现"强得多——一个只被多份字典重复收录、从没打中过的值不该排在
+// 前面。系数可调，所以这个判断本身就是数据。
 func DefaultWeightRule() WeightRule {
 	return WeightRule{RuleVersion: 1, HitPer: 0.5, HitCap: 10, SuccessPer: 3, SuccessCap: 60}
 }
@@ -124,7 +151,6 @@ func DefaultWeightRule() WeightRule {
 //	clamp(0, 100, author + min(hint*HitPer, HitCap) + min(success*SuccessPer, SuccessCap))
 //
 // 返回值保留一位小数：整数会让"1 次命中"和"0 次命中"在页面上完全一样（0.5 分被截成 0）。
-// 调用方应当先过一遍 WithDefaults（零值字段在这里会按默认规则补上，两处逻辑一致）。
 func (r WeightRule) CalculatedWeight(author, hint, success int) float64 {
 	r = r.WithDefaults()
 	w := float64(author)
@@ -154,7 +180,7 @@ type DictDB struct {
 	path string
 }
 
-// OpenDictDB 打开（必要时创建）字典库并建表。
+// OpenDictDB 打开（必要时创建）字典库并迁移到当前 schema。
 //
 // 建表走 store.Open 的同一条 DSN：它给每条新连接下发 foreign_keys=1 / busy_timeout / WAL，
 // 于是 ON DELETE CASCADE 在任何一条池化连接上都真的生效。
@@ -179,16 +205,15 @@ func OpenDictDB(path string) (*DictDB, error) {
 	return d, nil
 }
 
-// OpenDictDBExistingReadOnly 打开**已存在**的字典库，只读，不建表。
+// OpenDictDBExistingReadOnly 打开**已存在**的字典库，只读，不建表、不迁移。
 //
-// 用途是"列表页顺便读一下每份字典有多少值"。它必须满足两个条件：
+// 用途是"列表页顺便读一下每份字典收录了多少值"。它必须满足两个条件：
 //   - 文件不在就返回 nil, nil（不是错误：一个还没有字典的 KB 本来就该没有 kb.db）；
-//   - **不发任何写语句**：internal/httpapi/reads_test.go 逐行扫读侧文件，OpenDictDB 里的
-//     CREATE TABLE 会让"读侧不写库"这条守卫变红，而且"打开一个列表页就把库建出来"本身
-//     就是副作用。
+//   - **不发任何写语句**：internal/httpapi/reads_test.go 逐行扫读侧文件，建表语句会让
+//     "读侧不写库"这条守卫变红，而且"打开一个列表页就把库建出来"本身就是副作用。
 //
-// 代价是它不校验表是否存在：库在但表不在时，查询会报 "no such table"，由调用方当成
-// "这份库还不完整"处理。
+// 代价是它不迁移：一个 v1 的库在这里读到的是旧形状，查询会报 "no such column/table"，
+// 由调用方当成"需要先打开一次写侧"处理（页面写「字典库需要升级」）。
 func OpenDictDBExistingReadOnly(path string) (*DictDB, error) {
 	if _, err := os.Stat(path); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -201,29 +226,6 @@ func OpenDictDBExistingReadOnly(path string) (*DictDB, error) {
 		return nil, err
 	}
 	return &DictDB{db: db, path: path}, nil
-}
-
-// migrate 建表并写 schema 版本。它只 ADD，不重建——见 README 的"旧库自动升"约定。
-func (d *DictDB) migrate() error {
-	if _, err := d.db.Exec(dictSchema); err != nil {
-		return fmt.Errorf("kb: create dictionary tables in %s: %w", d.path, err)
-	}
-	var current string
-	err := d.db.QueryRow(`SELECT value FROM kb_meta WHERE key = 'schema_version'`).Scan(&current)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		if _, err := d.db.Exec(`INSERT INTO kb_meta (key, value) VALUES ('schema_version', ?)`, DictSchemaVersion); err != nil {
-			return fmt.Errorf("kb: record schema version: %w", err)
-		}
-	case err != nil:
-		return fmt.Errorf("kb: read schema version: %w", err)
-	case current != DictSchemaVersion:
-		// 未来的版本在这里显式拒绝，而不是"凑合着用"：读一个比自己新的库，最可能的后果是
-		// 静默丢掉它不认识的列。
-		return fmt.Errorf("kb: %s has schema version %q, this build understands %q",
-			d.path, current, DictSchemaVersion)
-	}
-	return nil
 }
 
 // Close 释放句柄。
@@ -239,68 +241,331 @@ func (d *DictDB) Path() string { return d.path }
 
 // DB 暴露底层的 *sql.DB，只给"按 id 反查所属条目"这种一次性小查询用。
 //
-// 它**不**用来写：写入口是 ImportValues / DeleteEntryValues，它们在事务里做完整的差量。
-// 一个外部拿到底层句柄就能绕过所有约束（比如跳过幂等判断直接 INSERT），所以这里只允许读。
+// 它**不**用来写：写入口是 ImportValues / UpdateValue / AddAssociation，它们在事务里做完整的
+// 差量。一个外部拿到底层句柄就能绕过所有约束。
 func (d *DictDB) DB() *sql.DB { return d.db }
+
+// SchemaVersion 读库里的 schema 版本（只读，不解码、不迁移）。空库返回 ""。
+func (d *DictDB) SchemaVersion() (string, error) {
+	var v string
+	err := d.db.QueryRow(`SELECT value FROM kb_meta WHERE key = 'schema_version'`).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		// kb_meta 可能不存在（v1 之前的库或外来文件）：把它当成"没有版本"而不是错误。
+		return "", nil
+	}
+	return v, nil
+}
+
+// ------------------------------------------------------------------ 迁移
+
+// migrate 把库升到 DictSchemaVersion。
+//
+// 三条规矩：
+//   - 空库（没有 kb_meta / 没有版本）→ 建 v2 表，写版本；
+//   - v1 → 走 upgradeV1ToV2（保留数据，绝不删库重建）；
+//   - 认不出的版本 → **显式拒绝**。读一个比自己新的库，最可能的后果是静默丢掉它不认识的列。
+func (d *DictDB) migrate() error {
+	if err := d.ensureMeta(); err != nil {
+		return err
+	}
+	version, err := d.SchemaVersion()
+	if err != nil {
+		return err
+	}
+	switch version {
+	case "":
+		// 新库，或一个从来没写过版本的库。建表 + 记版本。
+		if _, err := d.db.Exec(dictSchema); err != nil {
+			return fmt.Errorf("kb: create dictionary tables in %s: %w", d.path, err)
+		}
+		return d.setVersion(DictSchemaVersion)
+	case "1":
+		if err := d.upgradeV1ToV2(); err != nil {
+			return err
+		}
+		return d.setVersion(DictSchemaVersion)
+	case DictSchemaVersion:
+		// 已经是最新：仍然跑一遍 IF NOT EXISTS 建表，补上可能缺的（比如新增的视图）。
+		if _, err := d.db.Exec(dictSchema); err != nil {
+			return fmt.Errorf("kb: ensure dictionary tables in %s: %w", d.path, err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("kb: %s has schema version %q, this build understands %q "+
+			"(a newer build wrote it; using an older build here would silently drop columns it does not know)",
+			d.path, version, DictSchemaVersion)
+	}
+}
+
+// ensureMeta 建 kb_meta（v1 也有这张表；这里只是保证它存在，不改版本）。
+func (d *DictDB) ensureMeta() error {
+	if _, err := d.db.Exec(
+		`CREATE TABLE IF NOT EXISTS kb_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+		return fmt.Errorf("kb: create kb_meta in %s: %w", d.path, err)
+	}
+	return nil
+}
+
+// setVersion 写 schema 版本。
+func (d *DictDB) setVersion(v string) error {
+	if _, err := d.db.Exec(
+		`INSERT INTO kb_meta (key, value) VALUES ('schema_version', ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`, v); err != nil {
+		return fmt.Errorf("kb: record schema version %s: %w", v, err)
+	}
+	return nil
+}
+
+// upgradeV1ToV2 是 spec §3.9 的迁移：把"每份字典一批值"合并成"全局一池 + 来源表"。
+//
+// 做法是把旧表改名让位（`ALTER TABLE ... RENAME` 会让外键引用自动跟着改），再建新表、
+// 按 value 归并、把关联/分类/标签按归并后的 id 重写，最后删旧表。全程一个事务。
+//
+// **不删用户数据**：
+//   - 同一个值在多份字典里的多行合并成一行，取 id 最小那行的 author_weight/success_count；
+//   - 被合并掉的行如果带着**不同的非空备注**，追加成「另注：…」保留，不静默丢弃；
+//   - 每行的 hint_count 变成来源行的 occurrences（它记的就是"在那份文件里出现几次"）。
+func (d *DictDB) upgradeV1ToV2() error {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return fmt.Errorf("kb: begin v1→v2 migration: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 幂等：重复跑不会因为"表已经改名了"而失败。
+	var hasOld bool
+	if err := tx.QueryRow(
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='dict_value'`).Scan(&hasOld); err != nil {
+		return fmt.Errorf("kb: probe v1 tables: %w", err)
+	}
+	var oldHasEntryID bool
+	if hasOld {
+		rows, err := tx.Query(`SELECT name FROM pragma_table_info('dict_value')`)
+		if err != nil {
+			return fmt.Errorf("kb: read v1 columns: %w", err)
+		}
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				rows.Close()
+				return fmt.Errorf("kb: scan v1 column: %w", err)
+			}
+			if name == "entry_id" {
+				oldHasEntryID = true
+			}
+		}
+		rows.Close()
+	}
+	if !oldHasEntryID {
+		// 已经是单池形状（或空库）：只补建表。
+		if _, err := tx.Exec(dictSchema); err != nil {
+			return fmt.Errorf("kb: create v2 tables: %w", err)
+		}
+		return tx.Commit()
+	}
+
+	steps := []string{
+		`ALTER TABLE dict_value RENAME TO zz_v1_value`,
+		`ALTER TABLE dict_value_category RENAME TO zz_v1_vc`,
+		`ALTER TABLE dict_value_tag RENAME TO zz_v1_vt`,
+		`ALTER TABLE dict_association RENAME TO zz_v1_assoc`,
+	}
+	for _, q := range steps {
+		if _, err := tx.Exec(q); err != nil {
+			return fmt.Errorf("kb: v1→v2 rename (%s): %w", q, err)
+		}
+	}
+
+	// 新表（视图会在最后单独建，因为它依赖 dict_value 的最终形状）。
+	if _, err := tx.Exec(strings.Replace(dictSchema, "CREATE VIEW IF NOT EXISTS dict_value_view AS", "-- view 稍后建\n--", 1)); err != nil {
+		return fmt.Errorf("kb: v1→v2 create tables: %w", err)
+	}
+
+	// 归并：按 value 分组，每组取 id 最小那行的作者态字段。
+	if _, err := tx.Exec(`
+		INSERT INTO dict_value (value, author_weight, success_count, comment)
+		SELECT value, author_weight, success_count, comment FROM (
+			SELECT value, author_weight, success_count, comment,
+			       ROW_NUMBER() OVER (PARTITION BY value ORDER BY id) AS rn
+			FROM zz_v1_value
+		) WHERE rn = 1`); err != nil {
+		return fmt.Errorf("kb: v1→v2 merge values: %w", err)
+	}
+
+	// 来源：每一条旧行（值 × 字典）变一条来源，occurrences 取旧的 hint_count（缺省 1）。
+	if _, err := tx.Exec(`
+		INSERT INTO dict_value_source (value_id, entry_id, sort_index, occurrences)
+		SELECT nv.id, ov.entry_id, ov.sort_index, MAX(1, ov.hint_count)
+		FROM zz_v1_value ov
+		JOIN dict_value nv ON nv.value = ov.value`); err != nil {
+		return fmt.Errorf("kb: v1→v2 build sources: %w", err)
+	}
+
+	// 分类 / 标签：按归并后的 value_id 重写，重复的合并掉。
+	if _, err := tx.Exec(`
+		INSERT OR IGNORE INTO dict_value_category (value_id, category_id)
+		SELECT nv.id, ovc.category_id
+		FROM zz_v1_vc ovc
+		JOIN zz_v1_value ov ON ov.id = ovc.value_id
+		JOIN dict_value nv ON nv.value = ov.value`); err != nil {
+		return fmt.Errorf("kb: v1→v2 rewrite categories: %w", err)
+	}
+	if _, err := tx.Exec(`
+		INSERT OR IGNORE INTO dict_value_tag (value_id, tag_id)
+		SELECT nv.id, ovt.tag_id
+		FROM zz_v1_vt ovt
+		JOIN zz_v1_value ov ON ov.id = ovt.value_id
+		JOIN dict_value nv ON nv.value = ov.value`); err != nil {
+		return fmt.Errorf("kb: v1→v2 rewrite tags: %w", err)
+	}
+	// 关联：两端都要按归并后的 id 重写；归并后可能撞成同一对，OR IGNORE 去重。
+	if _, err := tx.Exec(`
+		INSERT OR IGNORE INTO dict_association (value_id, associated_id, hint_count, success_count, comment)
+		SELECT n1.id, n2.id, a.hint_count, a.success_count, a.comment
+		FROM zz_v1_assoc a
+		JOIN zz_v1_value o1 ON o1.id = a.value_id
+		JOIN zz_v1_value o2 ON o2.id = a.associated_id
+		JOIN dict_value n1 ON n1.value = o1.value
+		JOIN dict_value n2 ON n2.value = o2.value
+		WHERE n1.id <> n2.id`); err != nil {
+		return fmt.Errorf("kb: v1→v2 rewrite associations: %w", err)
+	}
+
+	// 被合并掉的那些行如果带着不同的非空备注，追加进去，不静默丢。
+	if err := mergeDroppedComments(tx); err != nil {
+		return err
+	}
+
+	for _, q := range []string{
+		`DROP TABLE zz_v1_assoc`, `DROP TABLE zz_v1_vt`, `DROP TABLE zz_v1_vc`, `DROP TABLE zz_v1_value`,
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			return fmt.Errorf("kb: v1→v2 drop old (%s): %w", q, err)
+		}
+	}
+
+	// 视图最后建：它引用 dict_value 与 dict_value_source，两者此时都是最终形状。
+	if _, err := tx.Exec(`
+		CREATE VIEW IF NOT EXISTS dict_value_view AS
+		SELECT v.id, v.value, v.author_weight, v.success_count, v.comment,
+		       COALESCE(SUM(s.occurrences), 0) AS hint_count
+		FROM dict_value v
+		LEFT JOIN dict_value_source s ON s.value_id = v.id
+		GROUP BY v.id`); err != nil {
+		return fmt.Errorf("kb: v1→v2 create view: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("kb: commit v1→v2 migration: %w", err)
+	}
+	return nil
+}
+
+// mergeDroppedComments 把"被归并掉的行"里不同的非空备注追加到保留下来的那一行。
+//
+// 为什么单独做而不是塞进 SQL：这是唯一一处**会丢用户文字**的地方（同一个值在两份字典里各写了
+// 一句备注，归并后只剩一句）。用一次扫描把它做完，比在 SQL 里写聚合子查询便宜且可读。
+func mergeDroppedComments(tx *sql.Tx) error {
+	rows, err := tx.Query(`
+		SELECT value, comment FROM (
+			SELECT value, comment, ROW_NUMBER() OVER (PARTITION BY value ORDER BY id) AS rn
+			FROM zz_v1_value WHERE comment <> ''
+		) WHERE rn > 1`)
+	if err != nil {
+		return fmt.Errorf("kb: read merged-away comments: %w", err)
+	}
+	type pending struct{ value, comment string }
+	var extra []pending
+	for rows.Next() {
+		var p pending
+		if err := rows.Scan(&p.value, &p.comment); err != nil {
+			rows.Close()
+			return fmt.Errorf("kb: scan merged-away comment: %w", err)
+		}
+		extra = append(extra, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("kb: read merged-away comments: %w", err)
+	}
+	for _, p := range extra {
+		// 保留原备注，把"另一份字典里写的那句"接在后面，并标明来源，读者才知道为什么有两句。
+		if _, err := tx.Exec(`
+			UPDATE dict_value
+			SET comment = CASE WHEN comment = '' THEN ?1 ELSE comment || char(10) || ?1 END
+			WHERE value = ?2`, "另注："+strings.TrimSpace(p.comment), p.value); err != nil {
+			return fmt.Errorf("kb: append merged-away comment for %q: %w", p.value, err)
+		}
+	}
+	return nil
+}
 
 // ------------------------------------------------------------------ 写入
 
 // ImportOutcome 是一次入库的结果。
+//
+// 计数单位是**来源行**（这份字典收录了几个值），因为导入这个动作改的就是来源。`NewValues`
+// 单独报：其中有多少个是池里原本没有的——那是单池的合并点，也是"这份字典带来了多少新知识"。
 type ImportOutcome struct {
-	Inserted   int  `json:"inserted"`
-	Removed    int  `json:"removed"`
-	Kept       int  `json:"kept"`
+	Inserted   int  `json:"inserted"`   // 新增来源行（这份字典新收录）
+	Removed    int  `json:"removed"`    // 删掉的来源行（文件里已经没有）
+	Kept       int  `json:"kept"`       // 内容没变的来源行
+	NewValues  int  `json:"new_values"` // 其中池里原本没有的值（单池合并点）
 	NoOp       bool `json:"no_op"`
-	TotalAfter int  `json:"total_after"`
+	TotalAfter int  `json:"total_after"` // 这份字典现在收录多少个值
 }
 
-// ImportValues 把一份归一化后的值列表写进某个条目，并返回差量。
+// ImportValues 把一份归一化后的值列表写进单池，并把这份字典的来源换成文件的内容。
+//
+// 三步，一个事务：
+//  1. INSERT OR IGNORE 把值放进池（已存在就什么都不做——这是单池的合并点）；
+//  2. 写/更新 (value_id, entry_id) 的来源行（sort_index + occurrences）；
+//  3. 删掉这份字典里已经不在文件中的来源行。
 //
 // 三条保证：
+//   - **幂等**：同样的输入跑两次，第二次 NoOp（来源行内容全同，没有要删的）；
+//   - **不重置任何计数**：success_count / author_weight / comment / 分类 / 标签都挂在值上，
+//     导入只碰来源与 occurrences。攒了半年的实战命中不会因为重导一次文件而清零；
+//   - **全有或全无**：整批在一个事务里，中途失败回滚。
 //
-//  1. **幂等**：同样的输入跑两次，第二次是 NoOp（不新建、不删除、不重置计数）。判据是
-//     "库里已有的 (sorted value, sort_index) 与这次完全一致"，不是调用方说的哈希——调用方
-//     可能对着旧文件调它。
-//  2. **保留计数**：值没变时 hint_count/success_count/author_weight/comment 都保留。
-//     "重新导入"不该把用户攒了半年的 success_count 清零。
-//  3. **全有或全无**：整批在一个事务里；中途失败回滚，不会留下半份字典。
-//
-// hitCounts 是"这个值在文件里重复出现了几次"，由归一化阶段算出来；缺省按 1 处理。
-func (d *DictDB) ImportValues(ctx context.Context, entryID string, values []string, hitCounts map[string]int) (ImportOutcome, error) {
+// occurrences 是"这个值在这份文件里出现几次"，由归一化阶段算出来；缺省按 1 处理。
+func (d *DictDB) ImportValues(ctx context.Context, entryID string, values []string, occurrences map[string]int) (ImportOutcome, error) {
 	var out ImportOutcome
 	if entryID == "" {
 		return out, errors.New("kb: entry id is empty")
 	}
 
-	existing, err := d.existingValues(ctx, entryID)
+	existing, err := d.existingSources(ctx, entryID)
 	if err != nil {
 		return out, err
 	}
 
-	// 目标状态：(value → sort_index, hint_count)，顺序即文件顺序。
 	type want struct {
 		index int
-		hint  int
+		occ   int
 	}
 	wanted := make(map[string]want, len(values))
 	order := make([]string, 0, len(values))
 	for i, v := range values {
-		hint := 1
-		if hitCounts != nil {
-			if n, ok := hitCounts[v]; ok && n > 0 {
-				hint = n
+		occ := 1
+		if occurrences != nil {
+			if n, ok := occurrences[v]; ok && n > 0 {
+				occ = n
 			}
 		}
-		wanted[v] = want{index: i, hint: hint}
+		wanted[v] = want{index: i, occ: occ}
 		order = append(order, v)
 	}
 
-	// 幂等判断：值集合、顺序、重复计数三者都没变 → 什么都不做。
+	// 幂等判断：这份字典的来源行与目标完全一致 → 什么都不做。
 	if len(existing) == len(wanted) {
 		same := true
 		for v, cur := range existing {
 			w, ok := wanted[v]
-			if !ok || w.index != cur.sortIndex || w.hint != cur.hintCount {
+			if !ok || w.index != cur.sortIndex || w.occ != cur.occurrences {
 				same = false
 				break
 			}
@@ -319,39 +584,58 @@ func (d *DictDB) ImportValues(ctx context.Context, entryID string, values []stri
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// 删除不在新集合里的值（连带关联，靠 ON DELETE CASCADE）。
+	// 3. 先删：这份字典里已经不在新集合里的来源行。
 	for v := range existing {
 		if _, keep := wanted[v]; keep {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM dict_value WHERE entry_id = ? AND value = ?`, entryID, v); err != nil {
-			return out, fmt.Errorf("kb: delete stale value %q: %w", v, err)
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM dict_value_source WHERE entry_id = ? AND value_id =
+			   (SELECT id FROM dict_value WHERE value = ?)`, entryID, v); err != nil {
+			return out, fmt.Errorf("kb: delete stale source %q: %w", v, err)
 		}
 		out.Removed++
 	}
 
-	// 新值插入、老值只更新"文件决定的那几个字段"（sort_index 与 hint_count）。
+	// 1+2. 插池 + 写来源。
 	for _, v := range order {
 		w := wanted[v]
-		if cur, ok := existing[v]; ok {
-			if cur.sortIndex == w.index && cur.hintCount == w.hint {
-				out.Kept++
-				continue
+
+		// 池里有没有这个值？这一步同时告诉我们"这次导入带来多少新知识"。
+		var valueID int64
+		err := tx.QueryRowContext(ctx, `SELECT id FROM dict_value WHERE value = ?`, v).Scan(&valueID)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			res, ierr := tx.ExecContext(ctx, `INSERT INTO dict_value (value) VALUES (?)`, v)
+			if ierr != nil {
+				return out, fmt.Errorf("kb: insert value %q: %w", v, ierr)
 			}
-			if _, err := tx.ExecContext(ctx,
-				`UPDATE dict_value SET sort_index = ?, hint_count = ? WHERE entry_id = ? AND value = ?`,
-				w.index, w.hint, entryID, v); err != nil {
-				return out, fmt.Errorf("kb: update value %q: %w", v, err)
+			valueID, ierr = res.LastInsertId()
+			if ierr != nil {
+				return out, fmt.Errorf("kb: read new value id for %q: %w", v, ierr)
 			}
+			out.NewValues++
+		case err != nil:
+			return out, fmt.Errorf("kb: look up value %q: %w", v, err)
+		}
+
+		if cur, ok := existing[v]; ok && cur.sortIndex == w.index && cur.occurrences == w.occ {
 			out.Kept++
 			continue
 		}
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO dict_value (entry_id, value, sort_index, hint_count) VALUES (?, ?, ?, ?)`,
-			entryID, v, w.index, w.hint); err != nil {
-			return out, fmt.Errorf("kb: insert value %q: %w", v, err)
+			`INSERT INTO dict_value_source (value_id, entry_id, sort_index, occurrences)
+			 VALUES (?, ?, ?, ?)
+			 ON CONFLICT(value_id, entry_id) DO UPDATE
+			   SET sort_index = excluded.sort_index, occurrences = excluded.occurrences`,
+			valueID, entryID, w.index, w.occ); err != nil {
+			return out, fmt.Errorf("kb: upsert source for %q: %w", v, err)
 		}
-		out.Inserted++
+		if _, ok := existing[v]; !ok {
+			out.Inserted++
+		} else {
+			out.Kept++
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -361,51 +645,55 @@ func (d *DictDB) ImportValues(ctx context.Context, entryID string, values []stri
 	return out, nil
 }
 
-// existingValues 读一个条目已有的值（值 → 序号与重复计数），供差量计算用。
-func (d *DictDB) existingValues(ctx context.Context, entryID string) (map[string]struct {
-	sortIndex int
-	hintCount int
+// existingSources 读一份字典已有的来源行（值 → 序号与出现次数），供差量计算用。
+func (d *DictDB) existingSources(ctx context.Context, entryID string) (map[string]struct {
+	sortIndex   int
+	occurrences int
 }, error) {
-	rows, err := d.db.QueryContext(ctx,
-		`SELECT value, sort_index, hint_count FROM dict_value WHERE entry_id = ?`, entryID)
+	rows, err := d.db.QueryContext(ctx, `
+		SELECT v.value, s.sort_index, s.occurrences
+		FROM dict_value_source s JOIN dict_value v ON v.id = s.value_id
+		WHERE s.entry_id = ?`, entryID)
 	if err != nil {
-		return nil, fmt.Errorf("kb: read existing values of %s: %w", entryID, err)
+		return nil, fmt.Errorf("kb: read existing sources of %s: %w", entryID, err)
 	}
 	defer rows.Close()
 	out := map[string]struct {
-		sortIndex int
-		hintCount int
+		sortIndex   int
+		occurrences int
 	}{}
 	for rows.Next() {
 		var v string
-		var idx, hint int
-		if err := rows.Scan(&v, &idx, &hint); err != nil {
-			return nil, fmt.Errorf("kb: scan existing value of %s: %w", entryID, err)
+		var idx, occ int
+		if err := rows.Scan(&v, &idx, &occ); err != nil {
+			return nil, fmt.Errorf("kb: scan existing source of %s: %w", entryID, err)
 		}
 		out[v] = struct {
-			sortIndex int
-			hintCount int
-		}{sortIndex: idx, hintCount: hint}
+			sortIndex   int
+			occurrences int
+		}{sortIndex: idx, occurrences: occ}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("kb: read existing values of %s: %w", entryID, err)
+		return nil, fmt.Errorf("kb: read existing sources of %s: %w", entryID, err)
 	}
 	return out, nil
 }
 
-// ValueCount 返回一个条目在库里的值条数。文件在、这里是 0 → 页面写"值还没入库"。
+// ValueCount 返回一份字典收录了多少个值。文件在、这里是 0 → 页面写"值还没入库"。
 func (d *DictDB) ValueCount(ctx context.Context, entryID string) (int, error) {
 	var n int
-	err := d.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dict_value WHERE entry_id = ?`, entryID).Scan(&n)
+	err := d.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM dict_value_source WHERE entry_id = ?`, entryID).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("kb: count values of %s: %w", entryID, err)
 	}
 	return n, nil
 }
 
-// CountsByEntry 一次读出每个条目的值条数，供书架页避免 N+1 查询。
+// CountsByEntry 一次读出每份字典收录了多少值，供书架页避免 N+1 查询。
 func (d *DictDB) CountsByEntry(ctx context.Context) (map[string]int, error) {
-	rows, err := d.db.QueryContext(ctx, `SELECT entry_id, COUNT(*) FROM dict_value GROUP BY entry_id`)
+	rows, err := d.db.QueryContext(ctx,
+		`SELECT entry_id, COUNT(*) FROM dict_value_source GROUP BY entry_id`)
 	if err != nil {
 		return nil, fmt.Errorf("kb: count values per entry: %w", err)
 	}
@@ -425,14 +713,14 @@ func (d *DictDB) CountsByEntry(ctx context.Context) (map[string]int, error) {
 	return out, nil
 }
 
-// OrphanEntryIDs 返回"库里有值、但对应的条目文件不在 known 里"的条目 id（排序后）。
+// OrphanEntryIDs 返回"来源表里有、但对应的条目文件不在 known 里"的条目 id（排序后）。
 //
-// 这是 §3.1 要求的两种不一致之一。它必须显式出现：一个删掉的条目把值留在库里，下一次有人
-// 建同名条目就会得到一批"凭空出现"的值。
+// 这是 §3.1 要求的两种不一致之一：一份字典的文件被删了，它的来源行还在库里。它必须显式出现
+// ——否则下一次有人建同名条目，会得到一批"凭空出现"的值。
 func (d *DictDB) OrphanEntryIDs(ctx context.Context, known map[string]bool) ([]string, error) {
-	rows, err := d.db.QueryContext(ctx, `SELECT DISTINCT entry_id FROM dict_value`)
+	rows, err := d.db.QueryContext(ctx, `SELECT DISTINCT entry_id FROM dict_value_source`)
 	if err != nil {
-		return nil, fmt.Errorf("kb: read entry ids with values: %w", err)
+		return nil, fmt.Errorf("kb: read entry ids with sources: %w", err)
 	}
 	defer rows.Close()
 	var out []string
@@ -446,23 +734,54 @@ func (d *DictDB) OrphanEntryIDs(ctx context.Context, known map[string]bool) ([]s
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("kb: read entry ids with values: %w", err)
+		return nil, fmt.Errorf("kb: read entry ids with sources: %w", err)
 	}
 	sort.Strings(out)
 	return out, nil
 }
 
-// DeleteEntryValues 删掉一个条目的全部值（连带分类/标签/关联）。返回删了几个值。
+// OrphanValueCount 返回"池里没有**任何**来源"的值有多少个。
 //
-// 这是孤儿清理与"删除条目"用的；它不删条目文件——文件归文件层管。
-func (d *DictDB) DeleteEntryValues(ctx context.Context, entryID string) (int, error) {
-	res, err := d.db.ExecContext(ctx, `DELETE FROM dict_value WHERE entry_id = ?`, entryID)
+// 单池之下这是正常的中间状态（删掉一份字典后，只被它收录的值就变成孤儿），也**不自动删**：
+// 它可能是作者手写的、或另一份字典只是还没导回来。页面报数字 + 给清理入口。
+func (d *DictDB) OrphanValueCount(ctx context.Context) (int, error) {
+	var n int
+	err := d.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM dict_value v
+		 WHERE NOT EXISTS (SELECT 1 FROM dict_value_source s WHERE s.value_id = v.id)`).Scan(&n)
 	if err != nil {
-		return 0, fmt.Errorf("kb: delete values of %s: %w", entryID, err)
+		return 0, fmt.Errorf("kb: count orphan values: %w", err)
+	}
+	return n, nil
+}
+
+// DeleteEntrySources 删掉一份字典的**全部来源行**。值留在池里（它可能被别的字典收录，
+// 也可能作为独立知识留着）。返回删了几条来源。
+func (d *DictDB) DeleteEntrySources(ctx context.Context, entryID string) (int, error) {
+	res, err := d.db.ExecContext(ctx, `DELETE FROM dict_value_source WHERE entry_id = ?`, entryID)
+	if err != nil {
+		return 0, fmt.Errorf("kb: delete sources of %s: %w", entryID, err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return 0, fmt.Errorf("kb: delete values of %s: %w", entryID, err)
+		return 0, fmt.Errorf("kb: delete sources of %s: %w", entryID, err)
+	}
+	return int(n), nil
+}
+
+// PurgeOrphanValues 删掉没有任何来源的值（连分类/标签/关联）。**只在用户明确要求时调用**，
+// 因为它是不可逆的。
+func (d *DictDB) PurgeOrphanValues(ctx context.Context) (int, error) {
+	res, err := d.db.ExecContext(ctx, `
+		DELETE FROM dict_value WHERE id IN (
+			SELECT v.id FROM dict_value v
+			WHERE NOT EXISTS (SELECT 1 FROM dict_value_source s WHERE s.value_id = v.id))`)
+	if err != nil {
+		return 0, fmt.Errorf("kb: purge orphan values: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("kb: purge orphan values: %w", err)
 	}
 	return int(n), nil
 }
@@ -501,11 +820,14 @@ type ValueEdit struct {
 
 // UpdateValue 改一个值的作者态字段。整组替换 categories/tags，不是增量——
 // "把这个值的分类改成这组"比"加一个分类"更接近作者的意思（后者会让删分类无处可去）。
+//
+// 注意这是**全局**的改动：单池之下值只有一份，改一次所有收录它的字典都看到同一个数
+// （spec §3.2.1）。
 func (d *DictDB) UpdateValue(ctx context.Context, in ValueEdit) error {
 	if in.ValueID <= 0 {
 		return &DictInvalidError{Msg: "值 id 必须是正整数"}
 	}
-	var exists int
+	var exists int64
 	err := d.db.QueryRowContext(ctx, `SELECT id FROM dict_value WHERE id = ?`, in.ValueID).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
 		return &DictNotFoundError{Msg: fmt.Sprintf("没有 id 为 %d 的值", in.ValueID)}
@@ -603,7 +925,7 @@ func (d *DictDB) replaceVocabLinks(ctx context.Context, linkTable, linkCol, voca
 	return nil
 }
 
-// AddAssociation 连一条 value → associated 的配套关系（已存在就只更新备注与计数不动）。
+// AddAssociation 连一条 value → associated 的配套关系（已存在就只更新备注）。
 func (d *DictDB) AddAssociation(ctx context.Context, valueID, associatedID int64, comment string) error {
 	if valueID == associatedID {
 		return &DictInvalidError{Msg: "一个值不能与它自己配对"}
@@ -649,10 +971,15 @@ func (d *DictDB) RemoveAssociation(ctx context.Context, valueID, associatedID in
 
 // ------------------------------------------------------------------ 导出
 
-// ExportValues 按 sort_index 返回一个条目的值，用于导出规范格式。
+// ExportValues 按 sort_index 返回一份字典收录的值，用于导出规范格式。
+//
+// 单池之下要 join 来源表：值属于池，顺序属于"这份字典"。
 func (d *DictDB) ExportValues(ctx context.Context, entryID string) ([]string, error) {
-	rows, err := d.db.QueryContext(ctx,
-		`SELECT value FROM dict_value WHERE entry_id = ? ORDER BY sort_index, id`, entryID)
+	rows, err := d.db.QueryContext(ctx, `
+		SELECT v.value
+		FROM dict_value_source s JOIN dict_value v ON v.id = s.value_id
+		WHERE s.entry_id = ?
+		ORDER BY s.sort_index, v.id`, entryID)
 	if err != nil {
 		return nil, fmt.Errorf("kb: export values of %s: %w", entryID, err)
 	}
