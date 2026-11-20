@@ -13,7 +13,7 @@
 
 ---
 
-## 0. 十一个决策（先看这里）
+## 0. 十二个决策（先看这里）
 
 | # | 决策 | 关键理由 |
 |---|---|---|
@@ -28,6 +28,7 @@
 | D9 | `finding_kb` 放**项目库**（schema v3）；统计源也在项目库 | 跨库写不原子；finding 在哪个库，应用记录就跟到哪个库 |
 | D10 | tombstone/pin 属于**文件层**（`tombstones.jsonl` + 条目 `pinned`） | 只存可重建索引 → 重建一次就丢 |
 | D11 | 字典导入归一化：**UTF-8 无 BOM + LF**；GBK/GB18030 用 `golang.org/x/text` 解码；值本身不动 | 消费方（JS/Go/MCP/适配器）不再各自处理编码；换行是文件结构；payload 不能被静默改写 |
+| D12 | **字典的"值"入库**（`<data>/kb/kb.db`），条目文件只留元数据 | 值有独立 id/权重/分类/标签/关联/命中；一个文件里有两万条数据，塞进"一份文档"等于把数据压成附件（见 §3.1） |
 
 **D8 需要你点头**：如果你更看重“手写 YAML 的舒适度”，可以改成 YAML frontmatter，代价是再加一个直接依赖（届时直接依赖为 sqlite + x/text + yaml），并改 README 的依赖条目。字段表不变，只换文件头解析。
 
@@ -37,6 +38,7 @@
 
 | 批次 | 内容 | 页面会展示什么 | 明确不做什么 |
 |---|---|---|---|
+| **P1a** | dictionary 值入库：`kb.db` 六张表、导入（归一化+预览）、按值搜/筛/排、导出 | 字典库从"一个附件"变成"一张能搜能排的值表" | 不做变形、不做生成、不做收集 |
 | **P1** | product / fingerprint / vulnerability（type+instance）/ dictionary | 六类中的四类：列表、筛选、详情、检索、导入导出 | 不自动识别、不自动匹配漏洞、不评分、不执行 |
 | **P2** | skill / playbook / tool / script（只存） | 六类补齐；详情里能看步骤/流程/脚本源码 | 不执行脚本、不调用工具、不跑流程 |
 | **P3** | finding ↔ KB、`finding.judge`、统计/评分、晋升 | 发现详情显示依据；知识显示被引用/有效率 | 不自动删知识；低分只进“待复核” |
@@ -74,46 +76,150 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 
 ---
 
-## 3. kind: dictionary
+## 3. kind: dictionary（值入库）
 
-| 字段 | 类型 | 必填 | 约束 | 消费者 |
-|---|---|---|---|---|
-| `values_file` | string | 是 | 相对 KB 根；**单数**；`.txt` 或 `.jsonl`；**规范格式：UTF-8 无 BOM + LF** | 索引/预览/导出 |
-| `values_sha256` | string(64hex) | 是 | **归一后**内容哈希；载入重算比对，不一致拒绝 | 去重/统计归因/导入 |
-| `source_sha256` | string(64hex) | 否 | 原始文件字节哈希；追溯/导入报告 | 导入/审计 |
-| `source_encoding` | enum | 否 | utf-8/gbk/gb18030/utf-16le/utf-16be；原始编码；规范文件可缺省 | 导入报告/追溯 |
-| `source_line_terminator` | enum | 否 | lf/crlf/cr/none/mixed；原始换行；规范文件可缺省 | 导入报告/追溯 |
-| `values_version` | int | 是 | 当前 `1` | 解析器 |
-| `metadata_file` | string | 否 | 仅 `.txt` + 同目录 `values.meta.jsonl`；**不得含 `value` 字段** | 值级元数据 |
-| `metadata_sha256` | string(64hex) | 否 | 与 `metadata_file` 成对 | 去重/导入 |
-| `categories` | string[] | 否 | 必须是 `kb.json` 里的受控词表成员 | 筛选 |
-| `when_to_use` | string | 否 | 什么时候用它（信封字段） | 搜索/AI |
+**为什么和别的 kind 不一样**：指纹/漏洞/技能/流程/工具，一份条目就是"一段说明 + 若干字段"。
+字典不是：一份字典里有几万个值，每个值都有自己的权重、分类、标签、关联、命中次数。
+把同一个信封套上去，等于把两万条数据压成一个附件——页面点开只看到"有个文件"，看不到任何值。
+原始 Fuzz Armory 文档（`doc/Hack3rX Fuzz Armory — 字典管理工具/`）的六张表就是按"值是一行数据"
+设计的。所以字典这一类破 C3（文件为源）：**值以数据库为源**。
 
-值级行（`values.jsonl` 或 `values.meta.jsonl`）：
+### 3.1 两个权威（不重叠，各自可查）
 
-| 字段 | 类型 | 约束 |
+| 权威 | 存什么 | 位置 | 丢了会怎样 |
+|---|---|---|---|
+| 条目文件 | 身份与元数据：id/title/summary/when_to_use/categories/status/pinned/时间戳 | `entries/dictionary/<slug>.md` | 书架列表少一条（可重建：重新写文件） |
+| `kb.db` | **值本身**、每个值的权重/分类/标签/关联/命中次数 | `<data>/kb/kb.db` | 值全丢（**不可重建**，只能重新导入） |
+
+两者靠 `id` 关联，字段不重复：文件里**没有** `value` 字段，DB 里**没有** title/summary。
+两种不一致都要显式报出来，不许静默：
+
+- 文件在、DB 里没有该 `entry_id` 的值 → 页面写"值还没入库"，并给导入入口（不是"这个字典是空的"）。
+- DB 里有 `entry_id` 但文件没了 → 摘要里报"孤儿值 N 条"，页面提供清理入口。
+
+### 3.2 表（SQLite，`kb.db`）
+
+```sql
+-- 值：一份字典里的一行。value 在**同一份字典内**唯一（不是全库唯一，见 §3.4）
+CREATE TABLE IF NOT EXISTS dict_value (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    entry_id      TEXT    NOT NULL,          -- 'dictionary/admin-paths'
+    value         TEXT    NOT NULL,
+    sort_index    INTEGER NOT NULL,          -- 原始行号，导出时保序
+    author_weight INTEGER NOT NULL DEFAULT 50 CHECK (author_weight BETWEEN 0 AND 100),
+    hit_count     INTEGER NOT NULL DEFAULT 0 CHECK (hit_count >= 0),
+    success_count INTEGER NOT NULL DEFAULT 0 CHECK (success_count >= 0),
+    comment       TEXT    NOT NULL DEFAULT '',
+    UNIQUE (entry_id, value)
+);
+CREATE INDEX IF NOT EXISTS dict_value_entry_sort ON dict_value(entry_id, sort_index);
+
+-- 分类与标签：受控词表，两库共享（一份字典可以有多个分类，与原始文档一致）
+CREATE TABLE IF NOT EXISTS dict_category (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS dict_tag      (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
+
+-- 值 ↔ 分类 / 值 ↔ 标签
+CREATE TABLE IF NOT EXISTS dict_value_category (
+    value_id INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
+    category_id INTEGER NOT NULL REFERENCES dict_category(id) ON DELETE CASCADE,
+    PRIMARY KEY (value_id, category_id)
+);
+CREATE TABLE IF NOT EXISTS dict_value_tag (
+    value_id INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
+    tag_id  INTEGER NOT NULL REFERENCES dict_tag(id) ON DELETE CASCADE,
+    PRIMARY KEY (value_id, tag_id)
+);
+
+-- 值 ↔ 值：admin : 123456 这种配套关系，自带计数（原始文档 §4 的核心诉求）
+CREATE TABLE IF NOT EXISTS dict_association (
+    value_id      INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
+    associated_id INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
+    hit_count     INTEGER NOT NULL DEFAULT 0 CHECK (hit_count >= 0),
+    success_count INTEGER NOT NULL DEFAULT 0 CHECK (success_count >= 0),
+    comment       TEXT    NOT NULL DEFAULT '',
+    PRIMARY KEY (value_id, associated_id),
+    CHECK (value_id <> associated_id)
+);
+```
+
+`PRAGMA foreign_keys = ON` 必须每个连接都开（SQLite 默认关）；否则 `ON DELETE CASCADE` 是装饰。
+
+### 3.3 权重：算出来，不是人写的
+
+原始文档定的规则是 `值权重 = hint_count * 系数 + success_count * 系数`，但**没给系数**。
+把它写成常量就是编一个数；写进 `kb.json` 则是可调的数据，改系数不用迁移：
+
+```json
+"dictionary_weight": {
+  "rule_version": 1,
+  "author": {"min": 0, "max": 100},
+  "hit_per": 0.05, "hit_cap": 20,
+  "success_per": 2.0, "success_cap": 50
+}
+```
+
+```
+calculated_weight = clamp(0, 100, author_weight + min(hit_count*0.05, 20) + min(success_count*2, 50))
+```
+
+- 排序默认按 `calculated_weight` 降序；`author_weight` 单独可排（"我认为重要的"）。
+- **页面显示规则版本**：分数由哪套系数算出来必须写在详情里，否则半年后没人知道 73 分是什么。
+- 系数改动不改历史计数，只影响之后算出来的分数；这本身要显示（`rule_version`）。
+
+### 3.4 与原文档的三处有意偏离
+
+| 原始文档 | 这里 | 为什么 |
 |---|---|---|
-| `value` | string | 仅值列表文件里有；≤4 KiB |
-| `weight` | int | 0–100；作者态优先级（“top100 先试”），不可从运行数据重算 |
-| `associations` | string[] | 目标值必须存在于**同一文件**；跨文件关联 v1 拒绝 |
-| `categories` | string[] | 受控词表 |
-| `tags` | string[] | 自由 |
-| `comment` | string | ≤500 |
+| `dictionary.value` **全表唯一** | `(entry_id, value)` 唯一 | 同一个 `/admin` 会出现在多份字典里，各自有不同权重与排序；全库唯一会逼所有字典共享一行，改一份等于改全部 |
+| `associated_id` 跨文件也允许 | 允许（DB 里 id 稳定） | 关联变成表之后，"跨文件"不再是问题——这正是入库换来的 |
+| 标签是受控表 | 受控表（同左） | 原文档对，我上一版把 tags 做成了自由字符串，错 |
 
-**导入归一化（A：已定，2026-11-19）**：
+### 3.5 导入（写路径，唯一的写入口）
 
-- 识别顺序：BOM（UTF-8/UTF-16）→ 合法 UTF-8 → GB18030 兜底；UTF-16 用标准库 `unicode/utf16` 解；GBK/GB18030 用 `golang.org/x/text/encoding/simplifiedchinese`。
-- **先预览后写盘**：显示检测到的编码、前/后若干值、行数、空行数、重复行数、无法解码的字节位置；用户确认后才写。
-- 解码失败/检测不确定 → **拒绝**，不写 `�`、不静默猜；Big5/Shift-JIS 等 v1 拒绝并提示另存。
-- 归一：UTF-8 无 BOM、LF、一行一个值、末尾一个 LF；空行和重复行**保留并计数**，不静默删；至少要有 1 个非空值，只有空行 → 拒绝。
-- **不做值级归一化**：全角/半角、大小写、首尾空格、Unicode NFC、URL 编码都不动；变形是未来的显式操作，不是静默归一化。
-- 记录：`values_sha256` 算归一后内容；`source_sha256`/`source_encoding`/`source_line_terminator` 记来源；导出默认规范格式。
-- 依赖：GBK/GB18030 需要 `golang.org/x/text`（官方、纯 Go）；实测只多约 0.15 MiB，30 MB 预算内。UTF-16 用标准库，不需要额外依赖。
+```
+values.txt / values.jsonl  --(归一化 §3.6)-->  kb.db: dict_value
+```
 
-- 运行态（`success_count`、命中）只进 DB；`hint_count` 导入时算出、只进索引，不回写文件。
-- 限制：单文件 ≤32 MiB、≤200k 行、单值 ≤4 KiB；超限**显式报错不截断**；重复行只计数（`duplicate_line_count`），不静默去重。
-- 一个字典只有**一个值列表文件**；“同 sha256 只存一份”放在 blob 层，不在字典条目不重复持有。
-- v1 消费者：索引（行数/大小/哈希）、页面预览、导出。
+- **先预览后写盘**：显示检测到的编码、值数、重复值数、空行数、无法解码的字节位置；用户确认才写。
+- 重复值：归一化阶段**计数**（`duplicate_value_count`），入库时按 `(entry_id, value)` 合并成一行，
+  `hit_count` 累加（"这个值在字典里重复出现 N 次"就是 `hint_count` 的原始定义）。
+- 重新导入同一份文件（同 `values_sha256`）→ 幂等 no-op，不动 `hit_count`/`success_count`。
+- 文件变了 → 值集合做差：新增插入、删除的行删除（连带关联）、保留的行**不重置计数与 author_weight**。
+- 全流程**先写临时表再事务替换**；中途失败回滚，不留半份字典。
+- 归一化失败 → **拒绝**，不写 `�`、不静默猜（D11 不变）。
+
+### 3.6 归一化（D11，不变）
+
+- 识别顺序：BOM（UTF-8/UTF-16）→ 合法 UTF-8 → GB18030 兜底；UTF-16 用标准库 `unicode/utf16`；
+  GBK/GB18030 用 `golang.org/x/text/encoding/simplifiedchinese`。
+- 归一：UTF-8 无 BOM、LF、一行一个值、末尾一个 LF；空行与重复行**保留并计数**，不静默删；
+  至少 1 个非空值，只有空行 → 拒绝。
+- **不做值级归一化**：全半角/大小写/首尾空格/NFC/URL 编码都不动（payload 的每个字符都可能是攻击的一部分）。
+- 记录：`values_sha256`（归一后内容）、`source_sha256`/`source_encoding`/`source_line_terminator`（来源）。
+- 限制：单文件 ≤32 MiB、≤200k 行、单值 ≤4 KiB；超限**显式报错不截断**。
+
+### 3.7 条目文件里剩下的字典字段
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `values_file` | string | 是 | 相对 KB 根；导入来源，也是导出产物 |
+| `source_sha256` / `source_encoding` / `source_line_terminator` | | 否 | 来源追溯（最近一次导入时的事实） |
+| `values_version` | int | 是 | 当前 `1` |
+| `categories` | string[] | 否 | 条目级分类（受控词表）；值级分类在 DB 里，两者不混 |
+
+**`values_sha256` / `values_count` / `values_imported_at` 不进条目头**（这一版把它们删了）：
+对账比的是**文件当前内容**与库里的内容（`kb.InspectImport`），库自己就是记录，头里再存一份哈希
+只是第二份会过期的真相——而且本批次不回写文件，那一份永远停在"上次谁手工写过"。实测过：
+头里写着一个手填的全 0 哈希，页面却报告"与文件一致"，因为比的是文件而不是它。
+
+`hint_count`/`success_count`/`calculated_weight` 同理不进文件：它们是运行态，每次命中都变，
+写回文件会让 git diff 爆掉、并发写互相覆盖（这正是原始文档把它们放在 SQL 表里的原因）。
+
+### 3.8 导出
+
+- 默认导出**规范格式**（UTF-8/LF、一行一值、原 `sort_index` 序）。
+- 预览页可编辑（原始文档的功能 3）：编辑结果走同一条导入归一化，再写回。
+- 导出是**产物**，不是第二份真源：导出后改导出文件不会影响库，除非重新导入。
 
 ---
 
@@ -360,10 +466,11 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 
 ```
 <data>/kb/
-  kb.json                      # files_schema, entry_schema, dictionary_categories, vuln_classes
+  kb.json                      # files_schema, entry_schema, dictionary_weight, dictionary_categories, vuln_classes
   products.json
   entries/<kind>/<slug>.md     # ---json 头 + Markdown 正文
-  dictionaries/<slug>/values.txt|jsonl[ + values.meta.jsonl]   # 规范 UTF-8/LF
+  kb.db                        # **字典的值为源**（§3.2 六张表）；权威，不可重建
+  dictionaries/<slug>/values.txt|jsonl   # 导入来源 / 导出产物（不是真源）
   blobs/<sha256>.bin           # 脚本内容，中性扩展名
   tombstones.jsonl             # 删除账本（不可重建）
   index.db                     # 全局索引；entry 可重建，stat_cache 可重算
@@ -371,6 +478,8 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 
 - `kb.json` 的 `files_schema`（目录布局）与 `entry_schema`（条目字段）**分开版本**；布局变更不重写每个文件。
 - 索引：启动时增量扫描 + 手动“重建索引”；`hash` 不符 = 文件被外部改（文件胜），重建索引，不拒绝；文件缺失标 `missing`，不自动 tombstone。
+- `kb.db` 与索引的关系：索引只覆盖**条目文件**；字典的值直接查 `kb.db`，不经索引。于是"重建索引"永远不会动值，
+  "清空索引"也不会让字典变空——这两件事必须分开，否则重建一次就把用户的字典删了。
 - 导入/导出：zip + `manifest.json{files_schema, entry_schema, entries[{id,kind,path,sha256,size}], deleted[], supersedes[]}`。
   - 同 id + 同 hash → 静默 no-op；同 id + 不同 hash → 默认拒绝，需 `supersedes` 链；`skip/overwrite/new id` 不做（会让引用断/统计错挂）。
   - 安全：路径穿越、符号链接、条目数/解压总量/压缩比上限、扩展名白名单、不预览执行。
@@ -384,7 +493,7 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 | 字段组 | P1 | P2 | P3 | v2+ |
 |---|---|---|---|---|
 | 信封（id/title/summary/when_to_use/stage/target/tags/source/status） | 索引/页面/搜索 | 同左 | 统计/晋升 | — |
-| dictionary（文件/编码归一/值级作者态） | 导入/索引/预览/导出 | — | 运行统计 | 字典变形/生成 |
+| dictionary（值入库 §3.2 / 权重 §3.3 / 编码归一） | 导入/预览/导出/按值搜 | — | 运行统计（hit/success 累加） | 字典变形/生成 |
 | fingerprint（match/version_extract） | 详情/索引 | 指纹分析器 | 命中统计 | — |
 | vulnerability（版本/checks/report/POC 等级） | 详情/索引 | 匹配器/分析器 | 报告映射/统计 | — |
 | skill / playbook | — | 详情/搜索/AI | 应用统计 | 导出 DSH skill（待定） |
@@ -410,6 +519,9 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 ## 17. 需要用户拍板的 4 件事
 
 > 已定：字典归一化选 **A**——UTF-8/LF 落盘，GBK/GB18030 用 `golang.org/x/text` 解，值本身不动（D11）。
+>
+> 已定（2026-11-20）：字典的**值入库**（D12，`<data>/kb/kb.db`），条目文件只留元数据。理由见 §3.1；
+> 代价是字典这一类**不可从文件重建**，所以 `kb.db` 要跟其它库一样进备份范围，@§14 已写明。
 
 1. **文件格式**：JSON 头 + Markdown（D8，推荐，JSON 本身不新增依赖）还是 YAML frontmatter（再加一个依赖，编辑更舒服）？
 2. **MCP 工具数**：`kb.get`（第 8 个）与 P3 的 `finding.judge`（第 9 个）都要改 spec §9。是否允许？只加 `kb.get`、判定暂走网页也行。
@@ -431,4 +543,6 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 | 脚本 `id` = 稳定 slug + 运行时更新 | 引用会指向“最新”而不可复现 → 内容哈希即身份，旧引用显式保留 |
 | GBK 原样存、读取时再转 | 每个消费方（JS/Go/MCP/适配器）都要各自解码，迟早某处乱码 → 导入时一次归一 |
 | 值级归一化（全半角/大小写/首尾空格/NFC/URL 编码） | payload 的每个字符都可能是攻击的一部分，改了就不是原 payload → 只动文件容器，不动值 |
+| 字典的值存 `values.txt` 单文件、条目只存指针 | 值有独立 id/权重/分类/标签/关联/命中，压成一个文件后页面看不到任何值、按值搜不到、`admin:123456` 做不了；运行计数写回文件还会让 git diff 爆掉 |
+| 字典值全库唯一（照抄原文档 `UNIQUE(value)`） | 同一个 `/admin` 出现在多份字典里且排序/权重不同，全库唯一会逼它们共享一行 |
 | 只收 UTF-8、不加 x/text（备选 B） | 中文 GBK 字典直接导入更实用；体积实测只多 0.15 MiB，30 MB 拦不住 → 用户已选 A |

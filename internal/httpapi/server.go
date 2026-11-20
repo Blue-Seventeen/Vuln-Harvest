@@ -105,6 +105,15 @@ func New(registry *store.Registry, reg *analyzer.Registry) *Server {
 	mux.HandleFunc("/api/kb/summary", s.handleKbSummary)
 	mux.HandleFunc("/api/kb/entries", s.handleKbEntries)
 	mux.HandleFunc("/api/kb/entry", s.handleKbEntry)
+	// 字典值：值以 kb.db 为源（spec §3，D12），与上面的条目端点各管各的权威。
+	// /api/kb/values 与 /api/kb/value 只读；/api/kb/dict/* 是唯一的写入口（预览 → 导入）。
+	mux.HandleFunc("/api/kb/values", s.handleKbValues)
+	mux.HandleFunc("/api/kb/value", s.handleKbValue)
+	mux.HandleFunc("/api/kb/dict/preview", s.handleKbDictPreview)
+	mux.HandleFunc("/api/kb/dict/import", s.handleKbDictImport)
+	// 值级编辑与"配套值"关联：分类/标签/关联三张表必须有写入口，否则页面上那三列永远是空的。
+	mux.HandleFunc("/api/kb/dict/value", s.handleKbDictValueEdit)
+	mux.HandleFunc("/api/kb/dict/association", s.handleKbDictAssociation)
 	// 报告预览：渲染后的 HTML + 下载入口 + MCP 连接信息。/api/report.md 仍然是那份可下载的
 	// Markdown 本身，两者读的是同一个 run 与同一个 renderer。
 	mux.HandleFunc("/api/report", s.handleReportPreview)

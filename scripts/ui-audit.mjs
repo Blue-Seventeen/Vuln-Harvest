@@ -118,6 +118,7 @@ function buildPages(projectId) {
     // 两种形状（网格 vs 表格 + 抽屉）都要量，所以书架单独占一条。
     { key: 'kb', path: '/kb' },
     { key: 'kb-shelf', path: '/kb/vulnerability' },
+    { key: 'kb-dict', path: '/kb/dictionary' },
     // ---- 两层之外的说明页与两种 404
     { key: 'why-utf8', path: '/why/utf8' },
     { key: 'not-found', path: '/no-such-page' },
@@ -353,11 +354,45 @@ async function main(argv) {
     return 0;
   }
 
+  /* auditDictEntryId 是 seedDictionary 写进去的那份字典的 id，后面 real-data 检查要用。
+     它必须**在调用之前**声明：let 在声明前引用是 ReferenceError（与 app.js 里 isDict
+     那次同一个坑），整段 setup 会当场中断。 */
+  let auditDictEntryId = '';
+
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'vhk-ui-audit-'));
   const dataDir = path.join(tmpDir, 'data');
   const profileDir = path.join(tmpDir, 'edge-profile');
   await fsp.mkdir(dataDir, { recursive: true });
   await fsp.mkdir(profileDir, { recursive: true });
+  auditDictEntryId = await seedDictionary(dataDir);
+
+  /* seedDictionary 往临时数据目录里铺一份字典（条目文件 + 值文件），返回条目的 id。
+   *
+   * 为什么要铺：值以 kb.db 为源（spec §3、D12），而"值显示出来了"是这一页唯一值得验的事。
+   * 空库上只能验空状态，那验不出"读了文件却只显示了一个文件名"这个真实故障。
+   *
+   * 值文件里第 3 行重复一次（/admin），于是它的 hint_count=2、权重最高——排序检查因此有
+   * 一个确定的期望值可看，而不是"随便什么顺序都算对"。 */
+  async function seedDictionary(dir) {
+    const entryId = 'dictionary/ui-audit-paths';
+    const slug = 'ui-audit-paths';
+    const valuesFile = 'dictionaries/' + slug + '/values.txt';
+    const header = {
+      schema: 1, id: entryId, kind: 'dictionary',
+      title: '界面自检用字典', summary: 'ui-audit 铺的假数据：值表必须与 /api/kb/values 逐行一致。',
+      values_file: valuesFile, values_version: 1,
+      created_at: '2026-11-20T10:00:00+08:00', updated_at: '2026-11-20T10:00:00+08:00'
+    };
+    const entryDir = path.join(dir, 'kb', 'entries', 'dictionary');
+    const valuesDir = path.join(dir, 'kb', 'dictionaries', slug);
+    await fsp.mkdir(entryDir, { recursive: true });
+    await fsp.mkdir(valuesDir, { recursive: true });
+    await fsp.writeFile(path.join(entryDir, slug + '.md'),
+      '---json\n' + JSON.stringify(header, null, 2) + '\n---\n# 界面自检用字典\n', 'utf8');
+    await fsp.writeFile(path.join(valuesDir, 'values.txt'),
+      ['/admin', '/login', '/admin', '/backup', '/manage'].join('\n') + '\n', 'utf8');
+    return entryId;
+  }
 
   let server = null;
   let browser = null;
@@ -441,6 +476,26 @@ async function main(argv) {
       }
     }
     if (args.verbose) log('[ui-audit] seeded ' + imported.length + ' requests');
+
+    /* 字典：条目文件与值文件是 seedDictionary 铺在磁盘上的，这里**真的导入一次**，于是
+       kb.db 里有值。不导入的话 /kb/dictionary 的值表只能是空的，而"值显示了没有"正是
+       这一页唯一值得验的事。导入失败是前置条件失败（不是可以跳过的警告）：那说明
+       /api/kb/dict/* 这条链坏了，而这一页的检查会因此静默退化成"验空状态"。 */
+    if (auditDictEntryId) {
+      const preview = await post('/api/kb/dict/preview', { entry_id: auditDictEntryId });
+      if (!preview || preview.problem) {
+        log('[ui-audit] FAIL: 字典预览失败：' + ((preview && preview.problem) || '无响应'));
+        return 2;
+      }
+      const res = await post('/api/kb/dict/import',
+        { entry_id: auditDictEntryId, expected_values_sha256: preview.values_sha256 });
+      if (!res || !res.outcome || res.outcome.inserted !== preview.values) {
+        log('[ui-audit] FAIL: 字典导入失败：' + JSON.stringify(res && res.outcome));
+        return 2;
+      }
+      if (args.verbose) log('[ui-audit] seeded dictionary ' + auditDictEntryId +
+        ' (' + res.outcome.inserted + ' values)');
+    }
 
     /* 项目：种子数据落在默认项目里（不传 project 就是那条回退），项目内六页要按它的 id
        拼 URL。拿不到项目 id 是前置条件失败——没有项目就没有项目内六页可测。 */
@@ -970,6 +1025,55 @@ async function main(argv) {
       const kbShelfModeOk = !!kbShelf && kbShelf.listHidden === false && kbShelf.title === '漏洞库';
       add('kb-shelf', !!(kbShelfRowsOk && kbShelfStatusOk && kbShelfNavOk && kbShelfModeOk),
         kbShelf ? { rows: kbShelf.rows.length, api: kbShelfApi.items.length, statusline: kbShelf.statusline, current: kbShelf.current } : {});
+
+      /* 字典书架 /kb/dictionary：它是唯一有第二层的书架——上面是"有哪些字典"，
+       * 下面是"这份字典里有哪些值"。值不在文件里（kb.db 是值的源），所以这一页必须验
+       * "值真的显示出来了"，而不只是"框架渲染了"。
+       *
+       * 这里能抓到的典型故障：值表是空的（只显示了一份文件指针）、排序与接口不一致、
+       * 默认没选中任何字典（值面板永远空着）。 */
+      await visit('/kb/dictionary');
+      const kbDict = await cdp.evaluate(`(() => {
+        const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
+        return {
+          dictBarHidden: document.querySelector('#kb-dict-bar').hidden,
+          valuesPanelHidden: document.querySelector('#kb-values-panel').hidden,
+          entryRows: [...document.querySelectorAll('#kb-rows tr[data-id]')].map((tr) => tr.getAttribute('data-id')),
+          selected: (document.querySelector('#kb-rows tr.is-selected') || {}).getAttribute
+            ? document.querySelector('#kb-rows tr.is-selected').getAttribute('data-id') : '',
+          valueRows: [...document.querySelectorAll('#kb-value-rows tr[data-value-id]')].map((tr) => ({
+            id: Number(tr.getAttribute('data-value-id')),
+            value: tr.children[0].textContent,
+            weight: tr.children[1].textContent
+          })),
+          valueStatus: t('#kb-value-statusline'),
+          state: t('#kb-value-state'),
+          riskHead: t('#kb-th-risk')
+        };
+      })()`);
+      const kbDictEntries = await (await fetch(base + '/api/kb/entries?kind=dictionary', { headers: { accept: 'application/json' } })).json();
+      const kbDictSelected = kbDict && kbDict.selected ? kbDict.selected : '';
+      const kbDictApi = kbDictSelected
+        ? await (await fetch(base + '/api/kb/values?entry=' + encodeURIComponent(kbDictSelected), { headers: { accept: 'application/json' } })).json()
+        : null;
+      // 值表的行必须与接口给的值逐行一致（顺序也要一致：排序是这一页的核心功能之一）。
+      // 种子数据保证了这里一定有值，所以"行数为 0"是失败而不是"空库的合理结果"。
+      const kbDictRowsOk = !!kbDictApi && Array.isArray(kbDictApi.items) && kbDictApi.items.length > 0
+        && kbDict.valueRows.length === kbDictApi.items.length
+        && kbDict.valueRows.every((r, i) => r.id === kbDictApi.items[i].id
+          && r.value === String(kbDictApi.items[i].value));
+      // 值数落在"这份字典有几个值"上：接口说有 N 条，值表就必须画出 N 条。
+      const kbDictCountOk = !!kbDictApi
+        && kbDict.valueStatus.indexOf('全份 ' + kbDictApi.all_values) >= 0;
+      // 第三列在字典书架上叫"值数"，不叫"风险"。
+      const kbDictHeadOk = !!kbDict && kbDict.riskHead === '值数';
+      // 两层都要在：值条显示、值面板显示；字典默认选中第一份（否则值面板永远空着）。
+      const kbDictModeOk = !!kbDict && kbDict.dictBarHidden === false && kbDict.valuesPanelHidden === false;
+      const kbDictDefaultOk = !!kbDict && kbDict.entryRows.length > 0 && kbDict.selected === kbDict.entryRows[0];
+      add('kb-dict', !!(kbDictRowsOk && kbDictCountOk && kbDictHeadOk && kbDictModeOk && kbDictDefaultOk),
+        kbDict ? { selected: kbDict.selected, rows: kbDict.valueRows.length,
+          api: kbDictApi ? kbDictApi.items.length : null, status: kbDict.valueStatus,
+          head: kbDict.riskHead, state: kbDict.state.slice(0, 40) } : {});
 
       await visit('/plugins');
       const plugins = await cdp.evaluate(`(() => {

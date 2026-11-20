@@ -58,6 +58,34 @@
   <div id="kb-problems"></div>
 </section>
 
+<!-- 字典书架的两层：先是"有哪些字典"，选中一份之后才是"这份字典里有哪些值"。
+     值不在文件里（spec §3、D12），所以它有自己的表格、搜索、排序、分页与导入入口。 -->
+<section id="kb-dict-bar" hidden>
+  <div class="toolbar plain kb-bar">
+    <label for="kb-value-search">搜值</label>
+    <input class="input w-search" id="kb-value-search" type="search" placeholder="值 / 备注" autocomplete="off">
+    <label for="kb-value-sort">排序</label>
+    <select class="input" id="kb-value-sort">
+      <option value="weight">权重（算出来的）</option>
+      <option value="author">作者权重</option>
+      <option value="hint">重复次数</option>
+      <option value="success">实战命中</option>
+      <option value="value">值（字典序）</option>
+      <option value="index">原始顺序</option>
+    </select>
+    <label for="kb-value-category">分类</label>
+    <select class="input" id="kb-value-category"><option value="">全部</option></select>
+    <label for="kb-value-tag">标签</label>
+    <select class="input" id="kb-value-tag"><option value="">全部</option></select>
+    <button class="btn" id="kb-value-reverse" type="button" aria-pressed="false">当前：从高到低</button>
+    <span class="spacer"></span>
+    <button class="btn" id="kb-value-prev" type="button">上一页</button>
+    <button class="btn" id="kb-value-next" type="button">下一页</button>
+    <button class="btn btn-primary" id="kb-value-import" type="button">导入值文件</button>
+  </div>
+  <div id="kb-value-state"></div>
+</section>
+
 <section class="page-fill" id="kb-list" hidden>
   <div class="tablewrap fill">
     <table class="grid kb-grid">
@@ -65,7 +93,7 @@
         <tr>
           <th>名称</th>
           <th>状态</th>
-          <th>风险</th>
+          <th id="kb-th-risk">风险</th>
           <th>更新时间</th>
           <th>编号</th>
         </tr>
@@ -76,6 +104,29 @@
     </table>
   </div>
   <p class="statusline" id="kb-statusline">加载中…</p>
+</section>
+
+<!-- 值表：一份字典里的值。列的顺序回答"先试哪个"：权重在最前。 -->
+<section class="page-fill" id="kb-values-panel" hidden>
+  <div class="tablewrap fill">
+    <table class="grid kb-value-grid">
+      <thead>
+        <tr>
+          <th>值</th>
+          <th class="num">权重</th>
+          <th class="num">重复</th>
+          <th class="num">命中</th>
+          <th class="num">作者分</th>
+          <th>分类 / 标签</th>
+          <th>备注</th>
+        </tr>
+      </thead>
+      <tbody id="kb-value-rows">
+        <tr><td class="empty-cell" colspan="7">选中一份字典后这里显示它的值。</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="statusline" id="kb-value-statusline">—</p>
 </section>
 </main>
 <aside class="side detail-drawer" id="kb-drawer" aria-label="知识详情">

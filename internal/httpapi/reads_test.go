@@ -53,6 +53,37 @@ var registryWriters = map[string]bool{
 	"DeleteProject": true,
 }
 
+// kbWriters 是**知识中心**的写/建库入口（internal/kb）。字典的值以 kb.db 为源，所以
+// internal/kb 里也有会写库的函数：读侧文件一个都不许出现它们。
+//
+// 这一条是补的：探测器原先只认 internal/store 的入口，于是 kb_dict_write.go 调用
+// kb.ApplyImport（真的在建表、真的在插值）却被判成"没有写"——反向守卫当场抓住了它。
+// 名字不带包前缀，探测器按"选择器链里出现 kb"来认。
+var kbWriters = map[string]bool{
+	"OpenDictDB":                 true, // 建表 + 写 schema_version
+	"OpenDictDBExistingReadOnly": false,
+	"ApplyImport":                true,
+	"ImportValues":               true,
+	"UpdateValue":                true,
+	"AddAssociation":             true,
+	"RemoveAssociation":          true,
+	"DeleteEntryValues":          true,
+	"EnsureCategories":           true,
+	"EnsureTags":                 true,
+}
+
+// kbDictWriters 是 *kb.DictDB（字典库句柄）上的写方法。与 registryWriters 同形：
+// 名字不带包前缀，探测器按"选择器链里出现 db"来认。
+var kbDictWriters = map[string]bool{
+	"ImportValues":      true,
+	"DeleteEntryValues": true,
+	"UpdateValue":       true,
+	"AddAssociation":    true,
+	"RemoveAssociation": true,
+	"EnsureCategories":  true,
+	"EnsureTags":        true,
+}
+
 // scanForWrites 解析一段 Go 源码，返回所有"会写数据库"的迹象（人类可读的描述）。
 // 解析失败是测试失败（不是"没有迹象"）：扫不动一个文件不等于这个文件是干净的。
 func scanForWrites(t *testing.T, name, src string) []string {
@@ -80,6 +111,18 @@ func scanForWrites(t *testing.T, name, src string) []string {
 			// s.registry.Xxx(...)：注册表上的写方法。判据是选择器链里有一环叫 registry。
 			if registryWriters[v.Sel.Name] && selectorChainNames(v.X)["registry"] {
 				hits = append(hits, fset.Position(v.Pos()).String()+" uses registry."+v.Sel.Name)
+			}
+			// kb.Xxx(...)：知识中心的写/建库入口。判据与上面两条同形——X 是标识符 kb。
+			// 少了这一条，kb_dict_write.go 里真的在建表、真的在插值的调用会被判成"没有写"，
+			// 于是"写侧必须真的在写"这条反向守卫会静默失效。
+			if x, ok := v.X.(*ast.Ident); ok && x.Name == "kb" && kbWriters[v.Sel.Name] {
+				hits = append(hits, fset.Position(v.Pos()).String()+" uses kb."+v.Sel.Name)
+			}
+			// db.Xxx(...)：*kb.DictDB 上的写方法。判据与 registry 那条同形——选择器链里有一环
+			// 叫 db。少了这一条，kb_dict_edit.go 里真的在改库的 UpdateValue / AddAssociation
+			// 会被判成"没有写"。
+			if kbDictWriters[v.Sel.Name] && selectorChainNames(v.X)["db"] {
+				hits = append(hits, fset.Position(v.Pos()).String()+" calls db."+v.Sel.Name)
 			}
 		case *ast.BasicLit:
 			if v.Kind == token.STRING && sqlWriteRe.MatchString(v.Value) {
@@ -136,6 +179,23 @@ var readSideFiles = map[string][]string{
 		"func (s *Server) handleProjects",
 		"registry.LoadProjectSummaries",
 	},
+	// kb.go 是知识中心的条目读侧（summary / entries / entry）。它还会**读** kb.db 的
+	// 每条字典有几个值（书架上的"值数"列），所以它必须走 OpenDictDBExistingReadOnly ——
+	// 那个函数不发任何写语句；用 OpenDictDB 会把 CREATE TABLE 带进来，这条守卫就会变红
+	// （而且"打开一个列表页就把库建出来"本身就是副作用）。
+	"kb.go": {
+		"func (s *Server) handleKbEntries",
+		"func (s *Server) handleKbSummary",
+		"kb.OpenDictDBExistingReadOnly",
+		"kb.ScanRoot",
+	},
+	// kb_dict.go 是字典值读侧（值列表 / 值详情）。它与 kb_dict_write.go 分开的理由与
+	// projectcreate.go 相同：一个文件里同时放 GET 与写端点，守卫就只能对整份文件弃权。
+	"kb_dict.go": {
+		"func (s *Server) handleKbValues",
+		"func (s *Server) handleKbValue",
+		"kb.InspectImportFromFile",
+	},
 }
 
 // 反向守卫：写侧文件**必须**真的在写（否则"读侧干净"这句话可能只是因为它什么都没做）。
@@ -154,6 +214,20 @@ var writeSideFiles = map[string][]string{
 		"func (s *Server) handleDeleteProject",
 		"registry.DeleteProject",
 		"ErrProjectConfirmMismatch",
+	},
+	// 字典的写侧。两条反向守卫各有分工：import 那条必须真的调用入库（否则"导入成功了"
+	// 可能只是回了个 200），edit 那条必须真的改库（否则分类/标签/关联三列永远是空的）。
+	"kb_dict_write.go": {
+		"func (s *Server) handleKbDictImport",
+		"func (s *Server) handleKbDictPreview",
+		"kb.ApplyImport",
+		"http.StatusConflict",
+	},
+	"kb_dict_edit.go": {
+		"func (s *Server) handleKbDictValueEdit",
+		"func (s *Server) handleKbDictAssociation",
+		"db.UpdateValue",
+		"db.AddAssociation",
 	},
 }
 
@@ -217,6 +291,10 @@ func g(s *Server) { s.registry.DeleteProject(1, "") }
 	if !sawPurge {
 		t.Fatalf("the detector did not recognise store.PurgeScope, the one store entry that deletes rows "+
 			"irreversibly; a read-side handler could call it and this guard would stay green: %v", hits)
+	}
+	if hits := scanForWrites(t, "sample_kb.go", "package httpapi\nvar _ = kb.ApplyImport\n"); len(hits) == 0 {
+		t.Fatalf("the detector did not recognise kb.ApplyImport: a read-side handler could import " +
+			"a dictionary and this guard would stay green")
 	}
 	if !sawRegistry {
 		t.Fatalf("the detector did not recognise s.registry.DeleteProject: a read-side handler could call "+

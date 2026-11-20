@@ -81,6 +81,7 @@ go run ./cmd/vhk serve
 | `/plugins` `/models` | 插件管理 / 模型管理 | 诚实页：将来放什么、现在为什么是空的、缺什么才能有；插件页列出真实注册的分析器 |
 | `/kb` | 知识中心（总览） | 六张书架卡片（各多少条、放什么、最近三条）+ 最近更新六条；卡片与「最近更新」都深链接到具体条目 |
 | `/kb/{kind}` | 六个书架 | `dictionary` `fingerprint` `vulnerability` `skill` `playbook` `tool` 各有自己的地址；列表 + 关键词/状态筛选 + 详情栏；数据来自 `<data>/kb/entries/<kind>/<slug>.md`（`---json` 头 + Markdown 正文），每次请求重扫目录，读不动的文件逐个列路径与原因 |
+| `/kb/{kind}` 的字典 | 值浏览（两层） | 字典是唯一"内容粒度 ≠ 条目粒度"的一类：一份字典里几万个值，每个值有自己的权重/分类/标签/配套关联。所以字典页是两层——上面"有哪些字典"（多一列**值数**），下面选中那份字典的**值表**（按权重排序、按值/备注搜、按分类/标签筛、分页、翻向），右栏可以改作者权重/备注/分类/标签、配 `admin : 123456` 这种配套值。值以 `<data>/kb/kb.db` 为源，不在 Markdown 里 |
 | `/p/{id}/overview` | 项目概览 | 四个真实数字（请求 / 主机 / 发现 / 高危），来自与报告同一批 loader 的 `total` |
 | `/p/{id}/scope` | 目标范围 | 原样显示 `project.scope_json` 原文与各键的来源（授权到期概念已整体移除：这里没有到期日/天数） |
 | `/p/{id}/recon` | 资产侦察 | 主机清单（`store.LoadHosts`），每行跳到 `/p/{id}/requests?host=…` |
@@ -174,8 +175,9 @@ go run ./cmd/vhk serve
 
 ## 设计约束（实现时严格遵守）
 
-- 单二进制，≤ 30 MB（当前 15.64 MB）
-- **唯一第三方直接依赖**：`modernc.org/sqlite`（纯 Go，无 cgo）
+- 单二进制，≤ 30 MB（当前 16.87 MB / 17,685,504 字节）
+- **两个第三方直接依赖**：`modernc.org/sqlite`（纯 Go，无 cgo）与 `golang.org/x/text`
+  （只用于字典导入时把 GBK / GB18030 解码成 UTF-8；实测给二进制加了约 0.35 MB）
 - SQLite 单文件；`auto_vacuum=FULL` 必须在 `journal_mode=WAL` **之前**；每个连接都带 `secure_delete=ON` 与 `foreign_keys=ON`
 - 多页 HTML，无框架、无构建链
 - MCP 仅 stdio，不开端口；不扫描 PATH

@@ -1,0 +1,649 @@
+// 本文件是字典层的测试：归一化、入库幂等、权重、查询。
+//
+// 归一化的用例**故意用真实字节**而不是"看起来像 GBK 的字符串"：编码 bug 全部发生在字节层，
+// 用 string 构造的测试永远碰不到它们。
+package kb
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"unicode/utf16"
+)
+
+func TestNormalizeUTF8Plain(t *testing.T) {
+	raw := []byte("/admin\n/login\n")
+	n, err := NormalizeDictionary(raw)
+	if err != nil {
+		t.Fatalf("NormalizeDictionary: %v", err)
+	}
+	if n.Encoding != EncodingUTF8 || n.LineTerminator != TerminatorLF {
+		t.Fatalf("encoding/terminator = %s/%s", n.Encoding, n.LineTerminator)
+	}
+	if len(n.Values) != 2 || n.Values[0] != "/admin" || n.Values[1] != "/login" {
+		t.Fatalf("values = %v", n.Values)
+	}
+	if n.BOMRemoved || n.DecodedFromNonUTF8 {
+		t.Errorf("不该报告 BOM 或非 UTF-8")
+	}
+	// 归一后内容的哈希必须是确定的：同样的值列表 → 同样的哈希。
+	n2, _ := NormalizeDictionary([]byte("/admin\r\n/login"))
+	if n2.ValuesSHA256 != n.ValuesSHA256 {
+		t.Errorf("CRLF 与 LF 应当得到同一个 values_sha256：%s vs %s", n.ValuesSHA256, n2.ValuesSHA256)
+	}
+	if n2.LineTerminator != TerminatorCRLF {
+		t.Errorf("terminator = %s, want crlf", n2.LineTerminator)
+	}
+}
+
+func TestNormalizeUTF8BOM(t *testing.T) {
+	raw := append([]byte{0xEF, 0xBB, 0xBF}, []byte("admin\n")...)
+	n, err := NormalizeDictionary(raw)
+	if err != nil {
+		t.Fatalf("NormalizeDictionary: %v", err)
+	}
+	if !n.BOMRemoved {
+		t.Error("没有报告 BOM")
+	}
+	if len(n.Values) != 1 || n.Values[0] != "admin" {
+		t.Fatalf("BOM 没被去掉：%q", n.Values)
+	}
+}
+
+func TestNormalizeGBK(t *testing.T) {
+	// "中文" 的 GBK 字节是 D6 D0 CE C4（不是 UTF-8）。
+	raw := []byte{0xD6, 0xD0, 0xCE, 0xC4, '\n'}
+	n, err := NormalizeDictionary(raw)
+	if err != nil {
+		t.Fatalf("NormalizeDictionary: %v", err)
+	}
+	if n.Encoding != EncodingGB18030 {
+		t.Errorf("encoding = %s, want gb18030（GBK 是它的子集）", n.Encoding)
+	}
+	if len(n.Values) != 1 || n.Values[0] != "中文" {
+		t.Fatalf("values = %q", n.Values)
+	}
+}
+
+func TestNormalizeUTF16WithBOM(t *testing.T) {
+	text := "admin\n123456\n"
+	units := utf16.Encode([]rune(text))
+	le := []byte{0xFF, 0xFE}
+	be := []byte{0xFE, 0xFF}
+	for _, b := range units {
+		le = append(le, byte(b), byte(b>>8))
+		be = append(be, byte(b>>8), byte(b))
+	}
+	for name, raw := range map[string][]byte{"le": le, "be": be} {
+		n, err := NormalizeDictionary(raw)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(n.Values) != 2 || n.Values[0] != "admin" || n.Values[1] != "123456" {
+			t.Fatalf("%s: values = %q", name, n.Values)
+		}
+		if !strings.HasPrefix(n.Encoding, "utf-16") {
+			t.Errorf("%s: encoding = %s", name, n.Encoding)
+		}
+	}
+}
+
+// UTF-16 不带 BOM 的纯 ASCII 是**合法 UTF-8**（每个字符后跟一个 NUL）。直接按 UTF-8 读会得到
+// 一堆带 NUL 的值，没有一个错误——所以这条必须单独测。
+func TestNormalizeUTF16WithoutBOM(t *testing.T) {
+	text := "admin\n123456\n"
+	units := utf16.Encode([]rune(text))
+	le := make([]byte, 0, len(units)*2)
+	for _, b := range units {
+		le = append(le, byte(b), byte(b>>8))
+	}
+	n, err := NormalizeDictionary(le)
+	if err != nil {
+		t.Fatalf("NormalizeDictionary: %v", err)
+	}
+	if n.Encoding != EncodingUTF16LE {
+		t.Fatalf("encoding = %s, want utf-16le（无 BOM 的 ASCII UTF-16 会被合法 UTF-8 骗过去）", n.Encoding)
+	}
+	for _, v := range n.Values {
+		if strings.ContainsRune(v, 0) {
+			t.Fatalf("值里带了 NUL：%q", v)
+		}
+	}
+	if len(n.Values) != 2 || n.Values[0] != "admin" {
+		t.Fatalf("values = %q", n.Values)
+	}
+}
+
+func TestNormalizeRejectsUndecodable(t *testing.T) {
+	cases := map[string][]byte{
+		"bare 0xFF 0xFF":     {0xFF, 0xFF, '\n'},
+		"truncated gb18030":  {0x81, 0x30, 0x81, '\n'},
+		"utf8 BOM then junk": {0xEF, 0xBB, 0xBF, 0xFF, 0xFE, '\n'},
+		"odd-length utf16":   {0xFF, 0xFE, 0x41},
+		"unpaired surrogate": {0xFF, 0xFE, 0x00, 0xD8, 0x0A, 0x00},
+	}
+	for name, raw := range cases {
+		if _, err := NormalizeDictionary(raw); !errors.Is(err, ErrUndecodable) {
+			t.Errorf("%s: error = %v, want ErrUndecodable", name, err)
+		}
+	}
+}
+
+func TestNormalizeCountsBlankAndDuplicate(t *testing.T) {
+	raw := []byte("admin\n\nadmin\n123456\n\n")
+	n, err := NormalizeDictionary(raw)
+	if err != nil {
+		t.Fatalf("NormalizeDictionary: %v", err)
+	}
+	if len(n.Values) != 2 {
+		t.Fatalf("values = %q, want 去重后的两条", n.Values)
+	}
+	if n.BlankLines != 2 {
+		t.Errorf("blank = %d, want 2", n.BlankLines)
+	}
+	if n.DuplicateLines != 1 {
+		t.Errorf("duplicate = %d, want 1", n.DuplicateLines)
+	}
+}
+
+func TestNormalizeRejectsOnlyBlank(t *testing.T) {
+	// 只收"完全空的行"。`"   \n\n"` 不在这里：三个空格是一个值（见
+	// TestNormalizeKeepsWhitespaceValues），把它也算成空会让一份"全是空格"的字典静默变成空字典。
+	for _, raw := range [][]byte{{}, []byte("\n\n\n"), []byte("\r\n\r\n")} {
+		if _, err := NormalizeDictionary(raw); !errors.Is(err, ErrNoValues) {
+			t.Errorf("%q: error = %v, want ErrNoValues", raw, err)
+		}
+	}
+}
+
+// 只有空白的行不是空行：一个空格是一个值。这条很容易被"trim 一下更干净"的念头改坏。
+func TestNormalizeKeepsWhitespaceValues(t *testing.T) {
+	n, err := NormalizeDictionary([]byte("  \n\t\n admin \n"))
+	if err != nil {
+		t.Fatalf("NormalizeDictionary: %v", err)
+	}
+	want := []string{"  ", "\t", " admin "}
+	if len(n.Values) != len(want) {
+		t.Fatalf("values = %q, want %q", n.Values, want)
+	}
+	for i := range want {
+		if n.Values[i] != want[i] {
+			t.Fatalf("values[%d] = %q, want %q（值本身不许归一化）", i, n.Values[i], want[i])
+		}
+	}
+	if n.BlankLines != 0 {
+		t.Errorf("blank = %d, want 0（只有完全空的行才算空行）", n.BlankLines)
+	}
+}
+
+func TestNormalizeRejectsOversizeValue(t *testing.T) {
+	big := strings.Repeat("a", MaxValueBytes+1)
+	if _, err := NormalizeDictionary([]byte(big + "\n")); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("error = %v, want ErrTooLarge", err)
+	}
+}
+
+func TestDetectLineTerminator(t *testing.T) {
+	cases := map[string]string{
+		"a\nb\n":     TerminatorLF,
+		"a\r\nb\r\n": TerminatorCRLF,
+		"a\rb\r":     TerminatorCR,
+		"a\nb\r\n":   TerminatorMixed,
+		"abc":        TerminatorNone,
+	}
+	for in, want := range cases {
+		if got := detectLineTerminator(in); got != want {
+			t.Errorf("detectLineTerminator(%q) = %s, want %s", in, got, want)
+		}
+	}
+}
+
+// Big5 的「中文」会被 GB18030 解成「いゅ」——没有错误、没有 U+FFFD。这里钉住"我们能看出来"。
+func TestSuspiciousKanaRatioCatchesBig5(t *testing.T) {
+	big5 := []byte{0xA4, 0xA4, 0xA4, 0xE5}
+	n, err := NormalizeDictionary(big5)
+	if err != nil {
+		t.Fatalf("NormalizeDictionary: %v", err)
+	}
+	if ratio := SuspiciousKanaRatio(canonicalValues(n.Values)); ratio < 0.9 {
+		t.Fatalf("kana ratio = %.2f, want ≥0.9（这份字节是 Big5，解出来应当几乎全是假名）", ratio)
+	}
+	if kanaWarning(n) == "" {
+		t.Error("预览层没有给警告：Big5 被当成 GB18030 是最典型的静默错误")
+	}
+	// 正常中文不该有警告。
+	zh, _ := NormalizeDictionary([]byte("后台路径\n登录页\n"))
+	if kanaWarning(zh) != "" {
+		t.Error("正常中文字典不该触发假名警告")
+	}
+}
+
+// ------------------------------------------------------------------ 入库
+
+func newTestDict(t *testing.T) *DictDB {
+	t.Helper()
+	db, err := OpenDictDB(filepath.Join(t.TempDir(), "kb.db"))
+	if err != nil {
+		t.Fatalf("OpenDictDB: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+func TestImportValuesIsIdempotent(t *testing.T) {
+	db := newTestDict(t)
+	ctx := context.Background()
+
+	first, err := db.ImportValues(ctx, "dictionary/admin", []string{"admin", "123456"}, map[string]int{"admin": 3, "123456": 1})
+	if err != nil {
+		t.Fatalf("first import: %v", err)
+	}
+	if first.Inserted != 2 || first.Removed != 0 || first.NoOp {
+		t.Fatalf("first = %+v", first)
+	}
+
+	// 第二次同样的输入：NoOp，不新增不删除。
+	second, err := db.ImportValues(ctx, "dictionary/admin", []string{"admin", "123456"}, map[string]int{"admin": 3, "123456": 1})
+	if err != nil {
+		t.Fatalf("second import: %v", err)
+	}
+	if !second.NoOp || second.Inserted != 0 || second.Removed != 0 {
+		t.Fatalf("second = %+v, want NoOp", second)
+	}
+
+	// 重复计数必须真的进了 hint_count（它是"这个值在字典里出现几次"）。
+	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: "dictionary/admin", Sort: "index"})
+	if err != nil {
+		t.Fatalf("QueryValues: %v", err)
+	}
+	if len(page.Items) != 2 || page.Items[0].Value != "admin" || page.Items[0].HintCount != 3 {
+		t.Fatalf("items = %+v", page.Items)
+	}
+}
+
+func TestImportValuesKeepsCountersAndRemovesStale(t *testing.T) {
+	db := newTestDict(t)
+	ctx := context.Background()
+	if _, err := db.ImportValues(ctx, "dictionary/d", []string{"a", "b", "c"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// 攒一个实战命中（运行态），然后重新导入一份不含 b 的文件。
+	if _, err := db.db.Exec(`UPDATE dict_value SET success_count = 7, author_weight = 90 WHERE value = 'a'`); err != nil {
+		t.Fatal(err)
+	}
+	out, err := db.ImportValues(ctx, "dictionary/d", []string{"a", "c", "d"}, nil)
+	if err != nil {
+		t.Fatalf("re-import: %v", err)
+	}
+	if out.Inserted != 1 || out.Removed != 1 || out.Kept != 2 {
+		t.Fatalf("outcome = %+v, want +1 -1 keep2", out)
+	}
+	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: "dictionary/d", Sort: "value"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 3 {
+		t.Fatalf("total = %d, want 3", page.Total)
+	}
+	for _, it := range page.Items {
+		if it.Value == "b" {
+			t.Fatal("被删掉的值还在：重新导入没有清掉旧行")
+		}
+		if it.Value == "a" && (it.SuccessCount != 7 || it.AuthorWeight != 90) {
+			t.Fatalf("a = %+v：重新导入把攒下来的计数清零了", it)
+		}
+	}
+}
+
+func TestImportValuesRemovesAssociationsViaCascade(t *testing.T) {
+	db := newTestDict(t)
+	ctx := context.Background()
+	if _, err := db.ImportValues(ctx, "dictionary/pair", []string{"admin", "123456"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var a, b int64
+	if err := db.db.QueryRow(`SELECT id FROM dict_value WHERE value = 'admin'`).Scan(&a); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.db.QueryRow(`SELECT id FROM dict_value WHERE value = '123456'`).Scan(&b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.Exec(`INSERT INTO dict_association (value_id, associated_id, hint_count) VALUES (?, ?, 5)`, a, b); err != nil {
+		t.Fatal(err)
+	}
+	// 把 123456 从文件里删掉 → 关联必须跟着消失（ON DELETE CASCADE 真的开着吗）。
+	if _, err := db.ImportValues(ctx, "dictionary/pair", []string{"admin"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.db.QueryRow(`SELECT COUNT(*) FROM dict_association`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("关联还剩 %d 条：foreign_keys 没开，CASCADE 是装饰", n)
+	}
+}
+
+func TestWeightRule(t *testing.T) {
+	rule := DefaultWeightRule()
+	cases := []struct {
+		author, hint, success int
+		want                  float64
+	}{
+		{0, 0, 0, 0},
+		{50, 0, 0, 50},
+		{100, 10, 10, 100}, // clamp 到 100
+		{0, 100, 0, 10},    // hint 顶到上限 10
+		{0, 0, 100, 60},    // success 顶到上限 60
+		{0, 1, 0, 0.5},     // 一位小数：0.5 不能被截成 0
+		{0, 0, 1, 3},
+	}
+	for _, c := range cases {
+		if got := rule.CalculatedWeight(c.author, c.hint, c.success); got != c.want {
+			t.Errorf("weight(author=%d,hint=%d,success=%d) = %v, want %v",
+				c.author, c.hint, c.success, got, c.want)
+		}
+	}
+}
+
+func TestQueryValuesSortsAndPaginates(t *testing.T) {
+	db := newTestDict(t)
+	ctx := context.Background()
+	values := []string{"a", "b", "c", "d", "e"}
+	if _, err := db.ImportValues(ctx, "dictionary/s", values, nil); err != nil {
+		t.Fatal(err)
+	}
+	// 给 c 攒命中，让它按权重排到第一。
+	if _, err := db.db.Exec(`UPDATE dict_value SET success_count = 10 WHERE value = 'c'`); err != nil {
+		t.Fatal(err)
+	}
+
+	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: "dictionary/s", Sort: "weight", Desc: boolPtr(true), Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 2 || page.Items[0].Value != "c" {
+		t.Fatalf("第一页 = %+v，期望 c 在最前", page.Items)
+	}
+	if page.Total != 5 {
+		t.Fatalf("total = %d, want 5（筛选后的总数）", page.Total)
+	}
+	if page.AllValues != 5 {
+		t.Fatalf("all_values = %d, want 5", page.AllValues)
+	}
+
+	// 第二页不能重复第一页的内容（分页稳定性）。
+	page2, err := db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: "dictionary/s", Sort: "weight", Desc: boolPtr(true), Limit: 2, Offset: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{page.Items[0].Value: true, page.Items[1].Value: true}
+	for _, it := range page2.Items {
+		if seen[it.Value] {
+			t.Fatalf("第二页出现了第一页的值 %q：分页不稳定", it.Value)
+		}
+	}
+}
+
+func TestQueryValuesSearchEscapesLikeWildcards(t *testing.T) {
+	db := newTestDict(t)
+	ctx := context.Background()
+	if _, err := db.ImportValues(ctx, "dictionary/q", []string{"admin", "a%min", "zzz"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: "dictionary/q", Query: "%", Sort: "value"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 1 || page.Items[0].Value != "a%min" {
+		t.Fatalf("搜索 %% 命中 %d 条 = %+v，want 只命中字面包含 %% 的那一条", page.Total, page.Items)
+	}
+}
+
+func TestImportPipelinePreviewThenApply(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "dictionaries", "admin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte("admin\nadmin\n123456\n")
+	if err := os.WriteFile(filepath.Join(root, "dictionaries", "admin", "values.txt"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	db := newTestDict(t)
+	ctx := context.Background()
+
+	preview, err := PreviewImport(root, "dictionary/admin", "dictionaries/admin/values.txt", db)
+	if err != nil {
+		t.Fatalf("PreviewImport: %v", err)
+	}
+	if preview.Problem != "" {
+		t.Fatalf("problem = %q", preview.Problem)
+	}
+	if preview.Values != 2 || preview.DuplicateLines != 1 {
+		t.Fatalf("preview = %+v", preview)
+	}
+	// 预览**不写盘**。
+	if n, err := db.ValueCount(ctx, "dictionary/admin"); err != nil || n != 0 {
+		t.Fatalf("预览动库了：count=%d err=%v", n, err)
+	}
+
+	res, err := ApplyImport(ctx, db, "dictionary/admin", raw, preview.ValuesSHA256)
+	if err != nil {
+		t.Fatalf("ApplyImport: %v", err)
+	}
+	if res.Outcome.Inserted != 2 {
+		t.Fatalf("outcome = %+v", res.Outcome)
+	}
+
+	// 对账：库里的值与**文件当前内容**一致 → InSync。
+	st, err := InspectImport(ctx, db, "dictionary/admin", raw, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.InSync || st.DBValues != 2 || st.FileValues != 2 {
+		t.Fatalf("state = %+v", st)
+	}
+
+	// 文件变了（库里还是旧的）→ 不 InSync，且两边条数不同。
+	changed := []byte("admin\n123456\n999999\n")
+	st2, err := InspectImport(ctx, db, "dictionary/admin", changed, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.InSync {
+		t.Fatalf("state = %+v，文件已经变了却报告一致", st2)
+	}
+	if st2.FileValues != 3 || st2.DBValues != 2 {
+		t.Fatalf("state = %+v", st2)
+	}
+
+	// 还没导入过 → NeverImported。
+	st3, err := InspectImport(ctx, db, "dictionary/other", nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st3.NeverImported || st3.Note == "" {
+		t.Fatalf("state = %+v, want NeverImported + 一句原因", st3)
+	}
+}
+
+func TestApplyImportRejectsChangedFile(t *testing.T) {
+	db := newTestDict(t)
+	ctx := context.Background()
+	_, err := ApplyImport(ctx, db, "dictionary/admin", []byte("admin\n"), "deadbeef")
+	if err == nil || !strings.Contains(err.Error(), "changed between preview and import") {
+		t.Fatalf("error = %v, want 拒绝（预览与写盘之间文件变了）", err)
+	}
+}
+
+func TestResolveKBRootPathRejectsEscape(t *testing.T) {
+	root := t.TempDir()
+	bad := []string{
+		"../outside.txt",
+		"dictionaries/../../outside.txt",
+		"C:/Windows/win.ini",
+	}
+	// 根路径的形状随平台而变：Windows 上 `/etc/passwd` 是一个**相对**路径（落在根里面，
+	// 不构成越界），类 Unix 上它是绝对的。断言平台的真实行为，而不是我希望的行为。
+	if runtime.GOOS != "windows" {
+		bad = append(bad, "/etc/passwd")
+	}
+	for _, rel := range bad {
+		if _, err := ResolveKBRootPath(root, rel); !errors.Is(err, ErrPathEscape) {
+			t.Errorf("ResolveKBRootPath(%q) error = %v, want ErrPathEscape", rel, err)
+		}
+	}
+	if _, err := ResolveKBRootPath(root, "dictionaries/admin/values.txt"); err != nil {
+		t.Errorf("合法路径被拒：%v", err)
+	}
+}
+
+func TestOrphanEntryIDs(t *testing.T) {
+	db := newTestDict(t)
+	ctx := context.Background()
+	if _, err := db.ImportValues(ctx, "dictionary/gone", []string{"x"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	orphans, err := db.OrphanEntryIDs(ctx, map[string]bool{"dictionary/alive": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(orphans) != 1 || orphans[0] != "dictionary/gone" {
+		t.Fatalf("orphans = %v", orphans)
+	}
+}
+
+// boolPtr 让测试能表达 desc 的三态（nil / true / false）。
+func boolPtr(b bool) *bool { return &b }
+
+// TestQueryValuesDefaultDirection 钉住"没给方向时按排序键的默认方向"。
+//
+// 这条是回归测试：早先的实现在"客户端显式传了 sort"时把方向退化成 ASC，于是页面默认
+// 把最没用的值排在最前——看起来像排序坏了，实际是方向默认值丢了。
+// TestAssociationsAppearOnceInBothDirections 钉住"配一条关系，两边各看到一次"。
+//
+// 回归测试：早先 AddAssociation 正反各插一行，AssociationsOf 于是把同一对关系返回两次，
+// 页面上 "admin : 123456" 出现两遍（一条 →、一条 ←），看起来像配重了。
+func TestAssociationsAppearOnceInBothDirections(t *testing.T) {
+	db := newTestDict(t)
+	ctx := context.Background()
+	if _, err := db.ImportValues(ctx, "dictionary/pair", []string{"admin", "123456"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var a, b int64
+	if err := db.db.QueryRow(`SELECT id FROM dict_value WHERE value = 'admin'`).Scan(&a); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.db.QueryRow(`SELECT id FROM dict_value WHERE value = '123456'`).Scan(&b); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddAssociation(ctx, a, b, "经典组合"); err != nil {
+		t.Fatalf("AddAssociation: %v", err)
+	}
+	for _, tc := range []struct {
+		id        int64
+		wantOther int64
+	}{{a, b}, {b, a}} {
+		got, err := db.AssociationsOf(ctx, tc.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 {
+			t.Fatalf("值 %d 看到 %d 条关联，want 1（同一条关系不该出现两次）", tc.id, len(got))
+		}
+	}
+	// 自关联必须被拒：一个值和它自己配对没有任何语义，而且会让页面上的箭头指回自己。
+	if err := db.AddAssociation(ctx, a, a, ""); err == nil {
+		t.Fatal("自关联没有被拒绝")
+	}
+	// 解一条之后两边都干净。
+	if err := db.RemoveAssociation(ctx, a, b); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.AssociationsOf(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("解除之后值 %d 还有 %d 条关联", b, len(got))
+	}
+}
+
+// TestUpdateValueValidatesInput 钉住三条边界：权重越界、名字太长、值不存在。
+func TestUpdateValueValidatesInput(t *testing.T) {
+	db := newTestDict(t)
+	ctx := context.Background()
+	if _, err := db.ImportValues(ctx, "dictionary/v", []string{"a"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	if err := db.db.QueryRow(`SELECT id FROM dict_value WHERE value = 'a'`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	bad := 101
+	if err := db.UpdateValue(ctx, ValueEdit{ValueID: id, AuthorWeight: &bad}); err == nil {
+		t.Error("权重 101 没有被拒绝")
+	}
+	tooLong := strings.Repeat("长", MaxVocabNameRunes+1)
+	if err := db.UpdateValue(ctx, ValueEdit{ValueID: id, Categories: &[]string{tooLong}}); err == nil {
+		t.Error("超长分类名没有被拒绝")
+	}
+	if err := db.UpdateValue(ctx, ValueEdit{ValueID: 999999}); err == nil {
+		t.Error("不存在的值没有被拒绝")
+	}
+	// 正常路径：分类与标签都落库，并且**整组替换**（第二次给一个，前一个要消失）。
+	two := []string{"弱口令", "Top100"}
+	if err := db.UpdateValue(ctx, ValueEdit{ValueID: id, Categories: &two}); err != nil {
+		t.Fatal(err)
+	}
+	one := []string{"弱口令"}
+	if err := db.UpdateValue(ctx, ValueEdit{ValueID: id, Categories: &one}); err != nil {
+		t.Fatal(err)
+	}
+	v, err := db.GetValue(ctx, WeightRule{}, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Categories) != 1 || v.Categories[0] != "弱口令" {
+		t.Fatalf("分类 = %v，want 只剩「弱口令」（整组替换，不是累加）", v.Categories)
+	}
+}
+
+func TestQueryValuesDefaultDirection(t *testing.T) {
+	db := newTestDict(t)
+	ctx := context.Background()
+	if _, err := db.ImportValues(ctx, "dictionary/dir", []string{"low", "high"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.Exec(`UPDATE dict_value SET author_weight = 90 WHERE value = 'high'`); err != nil {
+		t.Fatal(err)
+	}
+	// 显式给 sort、不给方向 → 权重类倒序，high 在前。
+	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: "dictionary/dir", Sort: "weight"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Items[0].Value != "high" || !page.Desc {
+		t.Fatalf("缺省方向 = desc:%v 首行 %q，want desc:true 首行 high", page.Desc, page.Items[0].Value)
+	}
+	// 显式给 desc=false → 正序，low 在前。这条证明"给了方向就听调用方的"。
+	page, err = db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: "dictionary/dir", Sort: "weight", Desc: boolPtr(false)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Items[0].Value != "low" || page.Desc {
+		t.Fatalf("显式正序 = desc:%v 首行 %q，want desc:false 首行 low", page.Desc, page.Items[0].Value)
+	}
+	// 值（字典序）的默认方向是正序：把 a→z 反过来没有任何意义。
+	page, err = db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: "dictionary/dir", Sort: "value"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Desc || page.Items[0].Value != "high" {
+		t.Fatalf("按值排序缺省方向 = desc:%v 首行 %q，want desc:false 首行 high", page.Desc, page.Items[0].Value)
+	}
+}

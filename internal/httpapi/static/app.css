@@ -2944,3 +2944,56 @@ body.modal-open {
   color: var(--teal);
   border-bottom-color: var(--teal-dim, rgba(78, 200, 220, .4));
 }
+
+/* ---------- 字典：值表 ---------- */
+/* 值表与条目表共用 .grid，只有列宽与值的显示需要额外规则：
+   值可能很长（一个 URL、一段 payload），必须能省略并带 title，不能把整张表撑破。 */
+.kb-value-grid td:nth-child(1) { max-width: 420px; }
+.kb-value-grid .ellipsis { max-width: 400px; }
+
+/* 关联列表：一行一条，方向箭头在最前。 */
+.kb-assoc {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 11.5px;
+  line-height: 1.7;
+  color: var(--ink-2);
+}
+
+.kb-assoc li { overflow-wrap: anywhere; }
+
+/* 值筛选条比条目筛选条更宽：它多了搜索、排序、分类、标签、翻页与导入。 */
+#kb-dict-bar .kb-bar { gap: 8px; }
+#kb-dict-bar .w-search { width: 160px; }
+#kb-dict-bar .input { max-width: 170px; }
+
+/* ---------- 字典：值编辑区 ---------- */
+/* 右栏里的编辑区。输入框铺满一行，标签左对齐固定宽——否则四个字段的输入框起点会参差。 */
+.kb-edit { margin: 0 0 14px; }
+
+.kb-edit-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.kb-edit-label {
+  flex: 0 0 74px;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+.kb-edit-row .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.kb-assoc-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+}
+
+.kb-assoc-del { flex: 0 0 auto; }

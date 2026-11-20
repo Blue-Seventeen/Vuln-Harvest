@@ -3277,6 +3277,9 @@ async function bootModels() {
 async function bootKb() {
   const shelf = kbShelf();
   const isShelf = shelf !== '';
+  // isDict 在 bootKb 的第一段就要用（决定值表区块显示与否），所以声明放在这里；
+  // 放在后半段会让它落进 TDZ：const 声明之前引用是 ReferenceError，整页 boot 当场中断。
+  const isDict = shelf === 'dictionary';
 
   const status = $('kb-statusline');
   const rows = $('kb-rows');
@@ -3312,16 +3315,527 @@ async function bootKb() {
   for (const [node, show] of [
     [$('kb-overview'), !isShelf],
     [$('kb-shelf-tools'), isShelf],
-    [$('kb-list'), isShelf]
+    [$('kb-list'), isShelf],
+    // 值表只属于字典书架：别的书架上它没有内容，留着会占掉半屏。
+    [$('kb-dict-bar'), isDict],
+    [$('kb-values-panel'), isDict]
   ]) {
     if (node) node.hidden = !show;
   }
   if (search) search.hidden = !isShelf;
+  // 字典书架把"风险"表头换成"值数"（内容列在 renderRows 里同步换）。
+  const riskHead = $('kb-th-risk');
+  if (riskHead) riskHead.textContent = isDict ? '值数' : '风险';
   // 总览页没有列表状态行（它属于书架页）。HTML 里那句「加载中…」是给书架页首屏用的，
   // 在总览页上它永远不会被改写成结果——留着就是一句永久挂着的谎（也会让"页面加载完了吗"
   // 这类等待条件永远等不到）。所以进总览时把它清空。
   if (!isShelf && status) status.textContent = '';
 
+// ---------------------------------------------------------------- 字典的值（第二层）
+  //
+  // 字典与别的书架不是同一个形状：书架页先列"有哪些字典"，选中一份之后才是"这份字典里有哪些值"。
+  // 值不在文件里（spec §3、D12），它有独立的表、搜索、排序、分页与导入入口。
+  //
+  // 状态分开管：selectEntry（左表选中哪个条目）与 selectedValue（值表里选中哪个值）。
+  // 两者都从地址读一次（#<entry> 与 #<entry>/<valueID>），于是链接可以指到具体一个值。
+  const valueBar = $('kb-dict-bar');
+  const valuePanel = $('kb-values-panel');
+  const valueRows = $('kb-value-rows');
+  const valueStatus = $('kb-value-statusline');
+  const valueState = $('kb-value-state');
+  const valueSearch = $('kb-value-search');
+  const valueSort = $('kb-value-sort');
+  const valueCategory = $('kb-value-category');
+  const valueTag = $('kb-value-tag');
+
+  let dictEntry = '';        // 当前选中的字典条目 id
+  let valueOffset = 0;
+  let valueQuery = '';
+  let valueSortKey = 'weight';
+  // null = 交给服务端按排序键决定（权重类倒序、值/原始顺序正序）；true/false = 用户明确反过来了。
+  let valueDesc = null;
+  let valueCategoryKey = '';
+  let valueTagKey = '';
+  let valuePage = null;
+  let valueRule = null;
+
+  // vWeightText 把权重写成人能读的一位小数：整数会让"1 次命中"和"0 次"看起来一样。
+  function vWeightText(w) {
+    const n = Number(w);
+    if (!Number.isFinite(n)) return '—';
+    return Number.isInteger(n) ? String(n) : n.toFixed(1);
+  }
+
+  // renderValueState 写"这份字典的入库状态"。三种话必须分得清，否则作者不知道该干什么：
+  //   never_imported → 还没导入，给导入按钮；
+  //   in_sync        → 已入库，显示条数；
+  //   都不是         → 库里是旧的（文件变了），提示重新导入。
+  function renderValueState() {
+    if (!valueState) return;
+    clear(valueState);
+    const st = valuePage && valuePage.state;
+    if (valuePage && valuePage.problem) {
+      valueState.appendChild(el('div', 'notice is-error', '字典库打不开：' + valuePage.problem));
+      return;
+    }
+    if (!st) return;
+    if (st.note) {
+      valueState.appendChild(el('div', 'notice is-warn', st.note));
+      return;
+    }
+    if (st.never_imported) {
+      valueState.appendChild(el('div', 'notice is-warn',
+        '这份字典的值还没入库（库里有 0 条，文件里有 ' + st.file_values + ' 条）。点右下角「导入值文件」。'));
+      return;
+    }
+    if (st.in_sync) {
+      valueState.appendChild(el('div', 'msg-note',
+        '库里 ' + st.db_values + ' 条值，与文件一致（' + String(st.db_hash).slice(0, 12) + '…）。'));
+      return;
+    }
+    valueState.appendChild(el('div', 'notice is-warn',
+      '库里的 ' + st.db_values + ' 条与文件里的 ' + st.file_values + ' 条不一致（文件改过了），需要重新导入。'));
+  }
+
+  // renderValues 画值表。列的顺序回答"先试哪个"，所以权重在最前。
+  function renderValues() {
+    if (!valueRows) return;
+    clear(valueRows);
+    if (!dictEntry) {
+      emptyRow(valueRows, 7, '还没选中字典', '在上面选一份字典，这里会列出它里面的值。');
+      if (valueStatus) valueStatus.textContent = '—';
+      return;
+    }
+    const items = (valuePage && Array.isArray(valuePage.items)) ? valuePage.items : [];
+    if (!items.length) {
+      if (valueQuery || valueCategoryKey || valueTagKey) {
+        emptyRow(valueRows, 7, '当前筛选没有匹配的值', '放宽关键词或清掉分类 / 标签筛选。');
+      } else if (valuePage && valuePage.all_values === 0) {
+        emptyRow(valueRows, 7, '这份字典还没有值入库',
+          '点右下角「导入值文件」把文件里的值读进库（会先给你看一遍再写）。');
+      } else {
+        emptyRow(valueRows, 7, '没有可显示的值', '刷新一次再试。');
+      }
+    }
+    for (const it of items) {
+      const tr = el('tr', 'is-clickable');
+      tr.setAttribute('data-value-id', String(it.id));
+      tr.tabIndex = 0;
+      tr.setAttribute('role', 'button');
+      const vCell = el('td', 'mono-cell');
+      const vText = el('span', 'ellipsis', String(it.value));
+      vText.title = String(it.value);
+      vCell.appendChild(vText);
+      tr.appendChild(vCell);
+      tr.appendChild(el('td', 'num mono-cell', vWeightText(it.weight)));
+      tr.appendChild(el('td', 'num mono-cell', String(it.hint_count)));
+      tr.appendChild(el('td', 'num mono-cell', String(it.success_count)));
+      tr.appendChild(el('td', 'num mono-cell', String(it.author_weight)));
+      const meta = [];
+      for (const c of (it.categories || [])) meta.push(c);
+      for (const t of (it.tags || [])) meta.push('#' + t);
+      tr.appendChild(el('td', '', meta.length ? meta.join(' · ') : '—'));
+      tr.appendChild(el('td', '', it.comment || '—'));
+      const pick = () => loadValueDetail(it.id);
+      tr.addEventListener('click', pick);
+      tr.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); pick(); }
+      });
+      valueRows.appendChild(tr);
+    }
+
+    if (valueStatus) {
+      const total = (valuePage && typeof valuePage.total === 'number') ? valuePage.total : items.length;
+      const all = (valuePage && typeof valuePage.all_values === 'number') ? valuePage.all_values : items.length;
+      const limit = (valuePage && valuePage.limit) || items.length;
+      const offset = (valuePage && valuePage.offset) || 0;
+      const parts = ['显示 ' + items.length + ' 条（第 ' + (offset + 1) + '–' + (offset + items.length) + '）'];
+      parts.push(valueQuery || valueCategoryKey || valueTagKey
+        ? '筛选后 ' + total + ' / 全份 ' + all
+        : '全份 ' + all);
+      if (valueRule) {
+        parts.push('权重规则 v' + valueRule.rule_version +
+          '：重复 ×' + valueRule.hit_per + ' 上限 ' + valueRule.hit_cap +
+          '，命中 ×' + valueRule.success_per + ' 上限 ' + valueRule.success_cap);
+      }
+      valueStatus.textContent = parts.join(' · ');
+    }
+  }
+
+  // loadValues 拉一页值。它对 dictEntry 为空时什么都不做——"没选字典"不是错误。
+  async function loadValues() {
+    if (!dictEntry) {
+      valuePage = null;
+      renderValues();
+      renderValueState();
+      return;
+    }
+    const p = new URLSearchParams();
+    p.set('entry', dictEntry);
+    p.set('sort', valueSortKey);
+    p.set('limit', '50');
+    p.set('offset', String(valueOffset));
+    if (valueQuery) p.set('query', valueQuery);
+    if (valueCategoryKey) p.set('category', valueCategoryKey);
+    if (valueTagKey) p.set('tag', valueTagKey);
+    if (valueDesc !== null) p.set('desc', valueDesc ? '1' : '0');
+    let data;
+    try {
+      data = await getJSON('/api/kb/values?' + p.toString());
+    } catch (err) {
+      if (valueStatus) valueStatus.textContent = '值列表加载失败：' + err.message;
+      if (valueRows) {
+        clear(valueRows);
+        emptyRow(valueRows, 7, '值列表加载失败', err.message);
+      }
+      return;
+    }
+    valuePage = data;
+    valueRule = data.weight_rule || null;
+    const rev = $('kb-value-reverse');
+    if (rev) {
+      rev.textContent = data.desc ? '当前：从高到低' : '当前：从低到高';
+      rev.setAttribute('aria-pressed', data.desc ? 'true' : 'false');
+    }
+    renderValues();
+    renderValueState();
+    fillValueVocab();
+  }
+
+  // fillValueVocab 把分类/标签的选项填进两个下拉。选项来自**这一页的值**，不是全库——
+  // 一个不在当前字典里的分类出现在筛选器里，选它只会得到空结果。
+  function fillValueVocab() {
+    if (!valuePage) return;
+    const cats = new Set();
+    const tags = new Set();
+    for (const it of (valuePage.items || [])) {
+      for (const c of (it.categories || [])) cats.add(c);
+      for (const t of (it.tags || [])) tags.add(t);
+    }
+    const fill = (node, values, current) => {
+      if (!node) return;
+      const keep = node.value;
+      while (node.options.length > 1) node.remove(1);
+      for (const v of [...values].sort()) {
+        const opt = el('option', '', v);
+        opt.value = v;
+        node.appendChild(opt);
+      }
+      node.value = values.has(keep) ? keep : (current || '');
+    };
+    fill(valueCategory, cats, valueCategoryKey);
+    fill(valueTag, tags, valueTagKey);
+  }
+
+  // loadValueDetail 画右栏：这一行值的全部事实 + 双向关联。
+  //
+  // 右栏与"条目详情"共用同一个抽屉：两者的形状一样（标题 + 字段 + 一段说明），分成两套
+  // 只会让打开/关闭、焦点回归、Esc 这些行为各写一遍。
+  async function loadValueDetail(id) {
+    if (detailId) detailId.textContent = '值 #' + id;
+    if (detailBody) {
+      clear(detailBody);
+      detailBody.appendChild(el('div', 'detail-empty', '加载中…'));
+    }
+    let data;
+    try {
+      data = await getJSON('/api/kb/value?id=' + encodeURIComponent(id));
+    } catch (err) {
+      if (detailBody) {
+        clear(detailBody);
+        detailBody.appendChild(el('div', 'notice is-error', '这个值读不动：' + err.message));
+      }
+      return;
+    }
+    if (detailHead) {
+      clear(detailHead);
+      detailHead.appendChild(el('div', 'detail-title', String(data.value)));
+      const bits = ['权重 ' + vWeightText(data.weight)];
+      if (data.entry_id) bits.push(data.entry_id);
+      detailHead.appendChild(el('div', 'detail-sub', bits.join(' · ')));
+    }
+    clear(detailBody);
+
+    const rule = data.weight_rule || {};
+    detailBody.appendChild(el('div', 'sub-h', '这个值'));
+    detailBody.appendChild(kvGrid([
+      ['值', String(data.value)],
+      ['算出来的权重', vWeightText(data.weight)],
+      ['作者权重', String(data.author_weight)],
+      ['字典里重复', String(data.hint_count) + ' 次'],
+      ['实战命中', String(data.success_count) + ' 次'],
+      ['原始行号', String(data.sort_index + 1)],
+      ['分类', (data.categories || []).length ? data.categories.join('、') : '—'],
+      ['标签', (data.tags || []).length ? data.tags.join('、') : '—'],
+      ['备注', data.comment || '—'],
+      ['权重规则', 'v' + (rule.rule_version || 1) + '：重复 ×' + (rule.hit_per || 0) +
+        '（上限 ' + (rule.hit_cap || 0) + '），命中 ×' + (rule.success_per || 0) +
+        '（上限 ' + (rule.success_cap || 0) + '）']
+    ]));
+
+    // 编辑区：这三个字段原先只有表、没有写入口，页面上永远是空。现在能改。
+    detailBody.appendChild(el('div', 'sub-h', '编辑这个值'));
+    const form = el('div', 'kb-edit');
+
+    const weightRow = el('label', 'kb-edit-row');
+    weightRow.appendChild(el('span', 'kb-edit-label', '作者权重'));
+    const weightInput = el('input', 'input');
+    weightInput.type = 'number';
+    weightInput.min = '0';
+    weightInput.max = '100';
+    weightInput.value = String(data.author_weight);
+    weightRow.appendChild(weightInput);
+    weightRow.appendChild(el('span', 'msg-note', '0–100，作者认为它多重要；与算出来的权重相加。'));
+    form.appendChild(weightRow);
+
+    const commentRow = el('label', 'kb-edit-row');
+    commentRow.appendChild(el('span', 'kb-edit-label', '备注'));
+    const commentInput = el('input', 'input');
+    commentInput.type = 'text';
+    commentInput.maxLength = 500;
+    commentInput.value = data.comment || '';
+    commentInput.placeholder = '这个值从哪来 / 什么时候用';
+    commentRow.appendChild(commentInput);
+    form.appendChild(commentRow);
+
+    const catRow = el('label', 'kb-edit-row');
+    catRow.appendChild(el('span', 'kb-edit-label', '分类'));
+    const catInput = el('input', 'input');
+    catInput.type = 'text';
+    catInput.value = (data.categories || []).join('、');
+    catInput.placeholder = '用顿号或逗号分隔，如：弱口令、Top100';
+    catRow.appendChild(catInput);
+    form.appendChild(catRow);
+
+    const tagRow = el('label', 'kb-edit-row');
+    tagRow.appendChild(el('span', 'kb-edit-label', '标签'));
+    const tagInput = el('input', 'input');
+    tagInput.type = 'text';
+    tagInput.value = (data.tags || []).join('、');
+    tagInput.placeholder = '用顿号或逗号分隔，如：后台路径、敏感信息';
+    tagRow.appendChild(tagInput);
+    form.appendChild(tagRow);
+
+    const saveRow = el('div', 'kb-edit-row');
+    const saveBtn = el('button', 'btn btn-primary', '保存');
+    saveBtn.type = 'button';
+    const editNote = el('span', 'msg-note', '');
+    saveRow.appendChild(saveBtn);
+    saveRow.appendChild(editNote);
+    form.appendChild(saveRow);
+    detailBody.appendChild(form);
+
+    // splitVocab 按顿号/逗号/换行切，去掉空项。中文输入法打出来的都是顿号，只认逗号等于
+    // 让一半人写的分类被当成一个长名字。
+    const splitVocab = (raw) => String(raw).split(/[、,，\n]/).map((x) => x.trim()).filter(Boolean);
+
+    saveBtn.addEventListener('click', async () => {
+      const body = {
+        value_id: data.id,
+        author_weight: Number(weightInput.value),
+        comment: commentInput.value,
+        categories: splitVocab(catInput.value),
+        tags: splitVocab(tagInput.value)
+      };
+      saveBtn.disabled = true;
+      editNote.textContent = '保存中…';
+      try {
+        await postJSON('/api/kb/dict/value', body);
+        editNote.textContent = '已保存';
+        await loadValues();
+        await loadValueDetail(data.id);
+      } catch (err) {
+        editNote.textContent = '保存失败：' + err.message;
+        saveBtn.disabled = false;
+      }
+    });
+
+    const assoc = Array.isArray(data.associations) ? data.associations : [];
+    detailBody.appendChild(el('div', 'sub-h', '关联值（配套值）'));
+    if (!assoc.length) {
+      detailBody.appendChild(el('div', 'msg-note',
+        '这个值还没有配关联。典型用法：admin 配上 123456，扫描时一组一组地试。'));
+    } else {
+      const ul = el('ul', 'kb-assoc');
+      for (const a of assoc) {
+        const other = a.value_id === data.id ? a.associated_value : a.value;
+        const otherId = a.value_id === data.id ? a.associated_id : a.value_id;
+        const dir = a.value_id === data.id ? '→' : '←';
+        const li = el('li', 'kb-assoc-row');
+        li.appendChild(el('span', '', dir + ' ' + other + (a.comment ? '（' + a.comment + '）' : '')));
+        const del = el('button', 'btn btn-quiet kb-assoc-del', '解除');
+        del.type = 'button';
+        del.addEventListener('click', async () => {
+          del.disabled = true;
+          try {
+            await postJSON('/api/kb/dict/association', {
+              value_id: data.id, associated_id: otherId, remove: true
+            });
+            await loadValueDetail(data.id);
+          } catch (err) {
+            del.disabled = false;
+            setStatus(valueStatus, '解除关联失败：' + err.message, true);
+          }
+        });
+        li.appendChild(del);
+        ul.appendChild(li);
+      }
+      detailBody.appendChild(ul);
+    }
+
+    // 连一个新关联：填**另一个值的 id**。用 id 而不是名字，是因为值可能重复出现在不同字典里，
+    // 而"和哪个值配对"必须是确定的某一个。
+    const linkRow = el('div', 'kb-edit-row');
+    linkRow.appendChild(el('span', 'kb-edit-label', '连一个值'));
+    const linkInput = el('input', 'input');
+    linkInput.type = 'number';
+    linkInput.min = '1';
+    linkInput.placeholder = '对方的值的 id';
+    linkRow.appendChild(linkInput);
+    const linkBtn = el('button', 'btn', '建立关联');
+    linkBtn.type = 'button';
+    linkBtn.addEventListener('click', async () => {
+      const otherId = Number(linkInput.value);
+      if (!Number.isInteger(otherId) || otherId <= 0) {
+        setStatus(valueStatus, '请填对方的值的 id（在值表里点一行，右栏标题会显示「值 #id」）。', true);
+        return;
+      }
+      linkBtn.disabled = true;
+      try {
+        await postJSON('/api/kb/dict/association', { value_id: data.id, associated_id: otherId });
+        await loadValueDetail(data.id);
+      } catch (err) {
+        linkBtn.disabled = false;
+        setStatus(valueStatus, '建立关联失败：' + err.message, true);
+      }
+    });
+    linkRow.appendChild(linkBtn);
+    detailBody.appendChild(linkRow);
+
+    if (detailFoot) {
+      detailFoot.textContent = '值以数据库为源（kb.db）；这一行的 id 是 ' + data.id + '。';
+    }
+    const sideTitle = $('kb-side-title');
+    if (sideTitle) sideTitle.textContent = '值详情';
+    openDrawer();
+  }
+
+  // importValues 走"预览 → 确认 → 写盘"。确认用的是 window.confirm：一个不可撤销的写动作
+  // 必须有一个明确的"是"，而不是点一下就直接写。
+  async function importValues() {
+    if (!dictEntry) {
+      setStatus(valueStatus, '先选一份字典再导入。', true);
+      return;
+    }
+    let preview;
+    try {
+      preview = await postJSON('/api/kb/dict/preview', { entry_id: dictEntry });
+    } catch (err) {
+      setStatus(valueStatus, '预览失败：' + err.message, true);
+      return;
+    }
+    if (preview.problem) {
+      setStatus(valueStatus, '这份文件不能导入：' + preview.problem, true);
+      return;
+    }
+    const lines = [
+      '文件：' + preview.path,
+      '编码：' + preview.encoding + '　换行：' + preview.line_terminator + (preview.bom_removed ? '（有 BOM，已去掉）' : ''),
+      '值：' + preview.values + ' 条　空行：' + preview.blank_lines + '　重复值：' + preview.duplicate_lines,
+      '',
+      '前几个值：',
+      preview.sample.slice(0, 8).map((v) => '  ' + v).join('\n'),
+      '',
+      '写入会替换这份字典在库里的全部值（重复次数会重算，实战命中与作者分保留）。继续？'
+    ];
+    if (preview.warning) lines.unshift('⚠ ' + preview.warning, '');
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+      if (!window.confirm(lines.join('\n'))) {
+        setStatus(valueStatus, '已取消，没有写入。', false);
+        return;
+      }
+    }
+    let result;
+    try {
+      result = await postJSON('/api/kb/dict/import', {
+        entry_id: dictEntry,
+        expected_values_sha256: preview.values_sha256
+      });
+    } catch (err) {
+      setStatus(valueStatus, '导入失败：' + err.message, true);
+      return;
+    }
+    const o = result.outcome || {};
+    valueOffset = 0;
+    await loadValues();
+    setStatus(valueStatus,
+      '导入完成：新增 ' + (o.inserted || 0) + '，删除 ' + (o.removed || 0) +
+      '，保留 ' + (o.kept || 0) + (o.no_op ? '（与库里一致，没有改动）' : '') + '。', false);
+    renderValueState();
+  }
+
+  if (isDict) {
+    let vTimer = null;
+    if (valueSearch) {
+      valueSearch.addEventListener('input', () => {
+        valueQuery = valueSearch.value.trim();
+        valueOffset = 0;
+        if (vTimer) clearTimeout(vTimer);
+        vTimer = setTimeout(loadValues, 180);
+      });
+    }
+    if (valueSort) {
+      valueSort.addEventListener('change', () => {
+        valueSortKey = valueSort.value;
+        // 换排序键时把方向交回给服务端的默认值（权重类倒序、值/原始顺序正序）。
+        // 不清掉的话，用户上一次点过"反序"会让新排序键也用反向，看起来像默认方向错了。
+        valueDesc = null;
+        valueOffset = 0;
+        loadValues();
+      });
+    }
+    const reverse = $('kb-value-reverse');
+    if (reverse) {
+      reverse.addEventListener('click', () => {
+        valueDesc = !(valuePage && valuePage.desc);
+        valueOffset = 0;
+        loadValues();
+      });
+    }
+    if (valueCategory) {
+      valueCategory.addEventListener('change', () => {
+        valueCategoryKey = valueCategory.value;
+        valueOffset = 0;
+        loadValues();
+      });
+    }
+    if (valueTag) {
+      valueTag.addEventListener('change', () => {
+        valueTagKey = valueTag.value;
+        valueOffset = 0;
+        loadValues();
+      });
+    }
+    const prev = $('kb-value-prev');
+    const next = $('kb-value-next');
+    if (prev) {
+      prev.addEventListener('click', () => {
+        valueOffset = Math.max(0, valueOffset - 50);
+        loadValues();
+      });
+    }
+    if (next) {
+      next.addEventListener('click', () => {
+        const total = (valuePage && typeof valuePage.total === 'number') ? valuePage.total : 0;
+        if (valueOffset + 50 < total) {
+          valueOffset += 50;
+          loadValues();
+        }
+      });
+    }
+    const imp = $('kb-value-import');
+    if (imp) imp.addEventListener('click', importValues);
+  }
   const narrow = () => (typeof window !== 'undefined' && window.matchMedia
     ? window.matchMedia('(max-width: 1180px)').matches
     : false);
@@ -3531,7 +4045,24 @@ async function bootKb() {
       tr.appendChild(nameCell);
 
       tr.appendChild(el('td', '', STATUS_TEXT[it.status] || it.status));
-      tr.appendChild(el('td', 'mono-cell', it.risk ? (RISK_TEXT[it.risk] || it.risk) : '—'));
+      // 第三列在字典书架上换成"值数"：字典没有风险等级，而有几个值才是挑字典时要看的数。
+      // 表头由 setRiskColumn 一起改，两处分开改会出现"表头写风险、内容写值数"。
+      if (isDict) {
+        const vCell = el('td', 'num mono-cell');
+        if (it.values_known) {
+          vCell.textContent = String(it.values_count);
+          if (it.values_count === 0) {
+            vCell.classList.add('status-absent');
+            vCell.title = '这份字典还没有值入库';
+          }
+        } else {
+          vCell.textContent = '—';
+          vCell.title = '字典库打不开，值数未知';
+        }
+        tr.appendChild(vCell);
+      } else {
+        tr.appendChild(el('td', 'mono-cell', it.risk ? (RISK_TEXT[it.risk] || it.risk) : '—'));
+      }
       tr.appendChild(el('td', 'mono-cell nowrap', it.updated_at));
       const idCell = el('td', 'mono-cell');
       idCell.appendChild(el('span', 'ellipsis', it.id));
@@ -3557,6 +4088,12 @@ async function bootKb() {
     }
     openDrawer();
     loadDetail(id).catch(() => {});
+    // 字典书架还有第二层：选中一份字典之后，它的值才有"上下文"。
+    if (isDict) {
+      dictEntry = id;
+      valueOffset = 0;
+      loadValues().catch(() => {});
+    }
   }
 
   // loadDetail 渲染右栏：名称/类别/状态 → 摘要 → 头里的全部字段 → 正文。
@@ -3697,6 +4234,12 @@ async function bootKb() {
     if (!selected && location.hash.length > 1) {
       const wanted = decodeURIComponent(location.hash.slice(1));
       if (items.some((it) => it.id === wanted)) selectEntry(wanted);
+    }
+
+    // 字典书架默认选中第一份字典：一进来就是"某份字典的值"，而不是一个空面板让人猜怎么用。
+    // 只在用户还没选过的时候做（selected 为空），于是刷新不会把他的选择顶掉。
+    if (isDict && !selected && items.length) {
+      selectEntry(items[0].id);
     }
 
     // 刷新后保持选中：还在就把详情重读一遍；不在了就清掉右栏，而不是显示一条已经不存在的知识。

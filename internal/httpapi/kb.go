@@ -73,6 +73,11 @@ type kbListItem struct {
 	UpdatedAt string   `json:"updated_at"`
 	Pinned    bool     `json:"pinned"`
 	Path      string   `json:"path"`
+	// ValuesCount 只对 dictionary 有意义：这份字典在 kb.db 里有几个值。
+	// 0 有两种含义（"没导入"与"导入了 0 条"），页面用 values_known 区分：
+	// values_known=false 表示字典库打不开/不存在，这个数不是 0 而是"不知道"。
+	ValuesCount int  `json:"values_count"`
+	ValuesKnown bool `json:"values_known"`
 }
 
 // kbListResponse 是 GET /api/kb/entries 的响应。
@@ -117,9 +122,23 @@ func (s *Server) handleKbEntries(w http.ResponseWriter, r *http.Request) {
 		res = &kb.ScanResult{Counts: map[string]int{}}
 	}
 
+	// 字典书架的"值数"列：只读打开 kb.db（不建表、不 create）。打不开时 values_known
+	// 保持 false，页面写"—"而不是 0——"这份字典有 0 个值"与"不知道它有几个值"是两件事。
+	counts := map[string]int{}
+	valuesKnown := false
+	if root := s.kbRoot(); root != "" {
+		if db, err := kb.OpenDictDBExistingReadOnly(kb.DictDBPath(root)); err == nil && db != nil {
+			if byEntry, err := db.CountsByEntry(r.Context()); err == nil {
+				counts = byEntry
+				valuesKnown = true
+			}
+			db.Close()
+		}
+	}
+
 	items := make([]kbListItem, 0, len(res.Entries))
 	for _, e := range res.FilterEntries(f) {
-		items = append(items, kbListItem{
+		item := kbListItem{
 			ID:        e.ID,
 			Kind:      e.Kind,
 			KindLabel: kb.KindLabels[e.Kind],
@@ -134,7 +153,12 @@ func (s *Server) handleKbEntries(w http.ResponseWriter, r *http.Request) {
 			UpdatedAt: e.EffectiveUpdatedAt().Format("2006-01-02 15:04"),
 			Pinned:    e.Header["pinned"] == true,
 			Path:      e.Path,
-		})
+		}
+		if e.Kind == "dictionary" && valuesKnown {
+			item.ValuesCount = counts[e.ID]
+			item.ValuesKnown = true
+		}
+		items = append(items, item)
 	}
 
 	errs := res.Errors
