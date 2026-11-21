@@ -588,7 +588,7 @@ func TestImportPipelinePreviewThenApply(t *testing.T) {
 	db := newTestDict(t)
 	ctx := context.Background()
 
-	preview, err := PreviewImport(root, "dictionaries/admin/values.txt", db)
+	preview, err := PreviewImport(root, "dictionaries/admin/values.txt", nil, db)
 	if err != nil {
 		t.Fatalf("PreviewImport: %v", err)
 	}

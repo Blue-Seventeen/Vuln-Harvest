@@ -1346,6 +1346,40 @@ func (d *DictDB) UpdateValue(ctx context.Context, in ValueEdit) error {
 		}
 	}
 	if in.Categories != nil {
+		// 路径规则（spec §17.5 Q）：把值归到路径类之后，它就不能再以前导斜杠开头。
+		//
+		// 只在 `Categories` 被设的时候检查：那时作者明确说了"这是一个接口路径"。改备注、改标签
+		// 与它无关，不该顺手改值——顺手改值是这条规则最容易被滥用的地方。
+		//
+		// 撞车时**拒绝**而不是自动合并：合并要迁来源、迁关联、合并备注，是一件需要用户确认的事，
+		// 不该藏在一个"保存"按钮背后。错误信息直接给出下一步怎么做。
+		if CategoriesHavePath(*in.Categories) {
+			var cur string
+			if err := d.db.QueryRowContext(ctx, `SELECT value FROM dict_value WHERE id = ?`, in.ValueID).Scan(&cur); err != nil {
+				return fmt.Errorf("kb: read value %d: %w", in.ValueID, err)
+			}
+			if stripped, removed := StripLeadingSlashes(cur); removed > 0 {
+				if stripped == "" {
+					return &DictInvalidError{Msg: fmt.Sprintf(
+						"值 %q 去掉前导斜杠之后是空的，路径类的值不能是空", cur)}
+				}
+				var other int64
+				err := d.db.QueryRowContext(ctx,
+					`SELECT id FROM dict_value WHERE value = ? AND id <> ?`, stripped, in.ValueID).Scan(&other)
+				switch {
+				case err == nil:
+					return &DictInvalidError{Msg: fmt.Sprintf(
+						"把 %q 归到路径类要去掉前导斜杠，但库里已经有值 %q（id %d）。"+
+							"此版本不会自动合并两个值——请直接编辑或删掉那一个。", cur, stripped, other)}
+				case !errors.Is(err, sql.ErrNoRows):
+					return fmt.Errorf("kb: look up %q: %w", stripped, err)
+				}
+				if _, err := d.db.ExecContext(ctx,
+					`UPDATE dict_value SET value = ? WHERE id = ?`, stripped, in.ValueID); err != nil {
+					return fmt.Errorf("kb: rename %q → %q: %w", cur, stripped, err)
+				}
+			}
+		}
 		if err := d.replaceVocabLinks(ctx, "dict_value_category", "category_id", "dict_category", in.ValueID, *in.Categories); err != nil {
 			return err
 		}

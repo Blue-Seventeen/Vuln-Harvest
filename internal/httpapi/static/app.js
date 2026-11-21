@@ -3809,10 +3809,10 @@ async function bootKb() {
           '例：dictionaries/top-common/values.txt。路径必须落在知识库目录里面。'));
         body.appendChild(field('分类（逗号分隔，可留空）', cats));
         body.appendChild(el('p', 'msg-note',
-          '这批值**属于什么**：后台路径 / 弱口令 / 参数名……分类是固定词表，新名字会被建进去。'));
+          '这批值「属于什么」：后台路径 / 弱口令 / 参数名……分类是固定词表，新名字会被建进去。'));
         body.appendChild(field('标签（逗号分隔，可留空）', tags));
         body.appendChild(el('p', 'msg-note',
-          '这批值**怎么用**：可爆破 / 常见 / 敏感。分类回答"它是什么"，标签回答"什么时候拿它出来"。'));
+          '这批值「怎么用」：可爆破 / 常见 / 敏感。分类回答它是什么，标签回答什么时候拿它出来。'));
         body.appendChild(previewBox);
       },
       onPrimary: async ({ setBusy, setError, finish }) => {
@@ -3872,7 +3872,10 @@ async function bootKb() {
       previewedFile = '';
       let preview;
       try {
-        preview = await postJSON('/api/kb/dict/preview', { file: rel });
+        // 分类要一起发：归到路径类的那批值会被去掉前导斜杠，而**值本身变了**。
+        // 不带分类的预览会显示一批不会被入库的样子，作者核对的就是错的东西。
+        preview = await postJSON('/api/kb/dict/preview',
+          { file: rel, categories: splitList(cats.value) });
       } catch (err) {
         setPreview('预览失败：' + (err.serverError || err.message), true);
         modal.refreshPrimary();
@@ -3893,6 +3896,21 @@ async function bootKb() {
           '　重复值：' + preview.duplicate_lines,
       ];
       if (preview.warning) lines.unshift('⚠ ' + preview.warning, '');
+      // 规则改值这件事必须显眼：它是本项目唯一会改值的地方。
+      const slash = preview.path_slash || {};
+      if (slash.applied && slash.changed > 0) {
+        lines.push('', '路径规则：' + slash.changed + ' 个值去掉了前导斜杠'
+          + (slash.merged > 0 ? '，另有 ' + slash.merged + ' 组撞成同一个值' : '')
+          + '（斜杠属于 URL 模板，不属于词）');
+        for (const c of (slash.changes || []).slice(0, 5)) {
+          lines.push('  ' + c.from + ' → ' + c.to);
+        }
+        if ((slash.changes || []).length > 5) {
+          lines.push('  …还有 ' + (slash.changed - 5) + ' 条');
+        }
+      } else if (slash.applied && slash.changed === 0) {
+        lines.push('', '路径规则：这批值已经是规范形状（没有前导斜杠）。');
+      }
       if (preview.sample && preview.sample.length) {
         lines.push('', '前几个值：');
         for (const v of preview.sample.slice(0, 8)) lines.push('  ' + v);

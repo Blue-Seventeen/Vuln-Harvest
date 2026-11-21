@@ -2061,6 +2061,25 @@ body.modal-open {
   align-items: center;
 }
 
+/* 导入预览的正文是多行的（编码/条数/规则改动/前几个值），要保留换行。
+ *
+ * `textContent` 里的 \n 在没有 white-space 声明时会被 HTML 折叠成一个空格——实测的表现是
+ * 整整一段挤成一行、读不出哪句是哪个字段。只在预览这一块放开：`.msg-note` 别处是单句说明，
+ * 那里保留默认的折叠行为才对。 */
+#kb-import-preview {
+  white-space: pre-line;
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 6px 8px;
+  background: var(--bg-2);
+}
+
+#kb-import-preview:empty {
+  display: none;
+}
+
 .modal-err {
   margin: 10px 0 0;
   font-size: 11px;

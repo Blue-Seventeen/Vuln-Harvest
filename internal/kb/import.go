@@ -80,6 +80,12 @@ type ImportPreview struct {
 	SourceSHA256 string   `json:"source_sha256"`
 	ValuesSHA256 string   `json:"values_sha256"`
 
+	// PathSlash 是"路径类值去掉前导斜杠"这条规则做了什么（spec §17.5 Q）。
+	//
+	// 规则会**改值**，所以它必须出现在预览里：作者在写盘之前就应该看到 /admin 会变成 admin，
+	// 而不是导完之后才发现值是别的样子。
+	PathSlash PathSlashReport `json:"path_slash"`
+
 	// Problem 非空 = 这份文件现在不能入库。Error 字段名留给"程序出错"，两者不混。
 	Problem string `json:"problem"`
 	// Warning 非空 = 能入库，但作者该看一眼（最典型的是"这份文件看起来像 Big5 被当成 GB18030"）。
@@ -90,7 +96,11 @@ type ImportPreview struct {
 //
 // valuesFile 是**相对 KB 根**的路径（导入的就是这个文件；不再经过"字典条目"那一层）。
 // db 可以为 nil：页面在没有字典库时也要能预览（"文件在这、库还没建"）。
-func PreviewImport(kbRoot, valuesFile string, db *DictDB) (*ImportPreview, error) {
+//
+// categories 参与预览，因为它会**改变值**：归到路径类的那批值要去掉前导斜杠（spec §17.5 Q）。
+// 早先预览只认 file（"分类是写下去的参数，预览不写盘就不该接受"），那条理由在分类能改值之后
+// 不成立了——不带分类的预览会显示一批**不会被入库的样子**。
+func PreviewImport(kbRoot, valuesFile string, categories []string, db *DictDB) (*ImportPreview, error) {
 	out := &ImportPreview{Path: strings.TrimSpace(valuesFile), Sample: []string{}}
 	if out.Path == "" {
 		out.Problem = "没有指定值文件：先选一个文件，或填一个相对知识库目录的路径。"
@@ -129,7 +139,7 @@ func PreviewImport(kbRoot, valuesFile string, db *DictDB) (*ImportPreview, error
 		out.Problem = "值文件读不动：" + err.Error()
 		return out, nil
 	}
-	if _, err := fillPreview(out, raw); err != nil {
+	if _, err := fillPreview(out, raw, categories); err != nil {
 		out.Problem = err.Error()
 	}
 	return out, nil
@@ -153,7 +163,7 @@ func kanaWarning(norm *Normalized) string {
 
 // fillPreview 归一化并把结果写进预览。归一化失败时也把"已经解出来的部分事实"留下：
 // 检测到的编码比"解不开"更有用。
-func fillPreview(out *ImportPreview, raw []byte) (*Normalized, error) {
+func fillPreview(out *ImportPreview, raw []byte, categories []string) (*Normalized, error) {
 	norm, err := NormalizeDictionary(raw)
 	if err != nil {
 		// 编码可以单独探测：NormalizeDictionary 失败通常发生在 splitValues 之后，
@@ -178,6 +188,24 @@ func fillPreview(out *ImportPreview, raw []byte) (*Normalized, error) {
 	}
 	out.Sample = append([]string{}, norm.Values[:n]...)
 	out.Warning = kanaWarning(norm)
+
+	// 路径规则：只报告，不改 norm —— norm 的哈希是**文件内容**的哈希，对账靠它，
+	// 一旦按规则算哈希，"库里的值"与"文件里的值"就再也对不上了（见 ApplyImport 的注释）。
+	if CategoriesHavePath(categories) {
+		values, occurrences := countOccurrences(raw, norm)
+		normed, _, rep, err := applyPathSlashRule(values, occurrences)
+		if err != nil {
+			return norm, err
+		}
+		out.PathSlash = rep
+		// 预览里显示的值要是**入库之后的样子**，否则"看到 2000 条、入库 1999 条"。
+		out.Values = len(normed)
+		sample := normed
+		if len(sample) > 20 {
+			sample = sample[:20]
+		}
+		out.Sample = append([]string{}, sample...)
+	}
 	return norm, nil
 }
 
@@ -214,14 +242,23 @@ func ApplyImport(ctx context.Context, db *DictDB, importPath string, raw []byte,
 			short(expectedHash), short(norm.ValuesSHA256))
 	}
 
-	hits := make(map[string]int, norm.NonEmpty)
-	for _, v := range norm.Values {
-		hits[v] = 1
-	}
-	// 重复计数：同一行出现 N 次 → hint_count = N。归一化阶段只给了"重复了几行"，
-	// 这里按文件顺序重扫一遍拿每行的出现次数（值本身可能很长，所以用规范渲染后的文本扫，
-	// 而不是再存一份原始行）。
+	// 每个值在这份文件里出现几次。归一化阶段只给了"重复了几行"，这里按文件顺序重扫一遍；
+	// 值本身可能很长，所以用规范渲染后的文本扫，而不是再存一份原始行。
 	values, hintCounts := countOccurrences(raw, norm)
+
+	// 路径规则在这里落地（spec §17.5 Q）：归到路径类的值不带前导斜杠。
+	//
+	// **哈希仍按文件内容算**（norm.ValuesSHA256，上面已经校验过）。这是刻意的：哈希的职责是
+	// "文件有没有变"，而不是"库里存的是什么形状"。假如按规则后的值算哈希，那么批量导入之后
+	// InspectImport 拿文件重算一次就对不上（它不知道当时用了哪些分类），会把"一致"报成
+	// "不一致"，逼用户无意义地重导。
+	var slashRep PathSlashReport
+	if CategoriesHavePath(categories) {
+		values, hintCounts, slashRep, err = applyPathSlashRule(values, hintCounts)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	rec := ImportRecord{
 		Path:         importPath,
@@ -242,16 +279,18 @@ func ApplyImport(ctx context.Context, db *DictDB, importPath string, raw []byte,
 	preview := ImportPreview{
 		Path: importPath, Exists: true, Size: len(raw),
 		Encoding: norm.Encoding, LineTerminator: norm.LineTerminator, BOMRemoved: norm.BOMRemoved,
-		Values: norm.NonEmpty, BlankLines: norm.BlankLines, DuplicateLines: norm.DuplicateLines,
+		// Values 与 Sample 用**规则之后**的值列表：这份预览是给"刚导完"看的，
+		// 显示的必须是库里真实存在的样子，否则"预览说 2000 条、库里 1999 条"。
+		Values: len(values), BlankLines: norm.BlankLines, DuplicateLines: norm.DuplicateLines,
 		TotalLines:   norm.NonEmpty + norm.BlankLines + norm.DuplicateLines,
 		SourceSHA256: norm.SourceSHA256, ValuesSHA256: norm.ValuesSHA256,
-		Sample: []string{}, Warning: kanaWarning(norm),
+		Sample: []string{}, Warning: kanaWarning(norm), PathSlash: slashRep,
 	}
-	n := len(norm.Values)
+	n := len(values)
 	if n > 20 {
 		n = 20
 	}
-	preview.Sample = append([]string{}, norm.Values[:n]...)
+	preview.Sample = append([]string{}, values[:n]...)
 	return &ImportResult{Preview: preview, Outcome: outcome}, nil
 }
 

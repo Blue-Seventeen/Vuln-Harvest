@@ -48,6 +48,11 @@ func (s *Server) dictDB(ctx context.Context) (*kb.DictDB, error) {
 type dictPreviewInput struct {
 	// File 是**相对 KB 根**的值文件路径，如 `dictionaries/dirsearch/values.txt`。
 	File string `json:"file"`
+	// Categories 会**改变预览结果**：归到路径类的那批值要去掉前导斜杠（spec §17.5 Q）。
+	//
+	// 它原先不在预览里（"分类是写下去的参数，预览不写盘就不该接受"）。分类能改值之后，
+	// 那条理由不成立了：不带分类的预览会显示一批**不会被入库的样子**，作者核对的是错的东西。
+	Categories []string `json:"categories"`
 }
 
 // dictImportInput 是 POST /api/kb/dict/import 的请求体。
@@ -112,7 +117,7 @@ func (s *Server) handleKbDictPreview(w http.ResponseWriter, r *http.Request) {
 	if dbErr == nil && db != nil {
 		defer db.Close()
 	}
-	preview, err := kb.PreviewImport(root, rel, db)
+	preview, err := kb.PreviewImport(root, rel, nonNilStrings(in.Categories), db)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

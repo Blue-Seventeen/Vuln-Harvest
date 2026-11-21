@@ -481,7 +481,8 @@
       <div class="field">
         <div class="fname">值 <span class="key">value</span> <span class="pill sub">值级</span></div>
         <p class="what">真正要试的那个字符串。一行一个，最长 4KB。导入时只做编码/换行归一，值本身一个字符都不改（首尾空格也算 payload 的一部分）。<b>整个知识库只有一个“值池”</b>：同一个 <code>admin</code> 不管被多少份字典收录，池里只有一行。</p>
-        <p class="eg"><b>例：</b><code>admin</code>、<code>123456</code>、<code>/admin/login</code></p>
+        <p class="eg"><b>例：</b><code>admin</code>、<code>123456</code>、<code>admin/login</code></p>
+        <p class="warn"><b>接口路径不带前导斜杠。</b>值被归到「路径」类时，开头的 <code>/</code> 会被去掉：<code>/admin</code> 存成 <code>admin</code>，<code>/admin/upload</code> 存成 <code>admin/upload</code>（连写两个也一起去掉）。理由是斜杠属于工具的 URL 模板，不属于词：<code>ffuf -u http://host/FUZZ</code> 拼上 <code>/admin</code> 就是 <code>//admin</code>，而 <code>//</code> 在部分服务器上是另一个东西。<b>尾斜杠保留</b>（<code>admin</code> 与 <code>admin/</code> 是两个不同的请求）。这是本项目唯一会改值的地方，所以每一条改动都会在导入预览里列出来，你确认之后才写库。</p>
       </div>
       <div class="field">
         <div class="fname">权重（算出来的）<span class="key">calculated_weight</span> <span class="pill sub">值级 · 不是手填</span></div>

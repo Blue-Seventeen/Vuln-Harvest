@@ -358,6 +358,7 @@ async function main(argv) {
      它必须**在调用之前**声明：let 在声明前引用是 ReferenceError（与 app.js 里 isDict
      那次同一个坑），整段 setup 会当场中断。 */
   let auditDictSpecs = [];
+  const auditSlashFile = 'dictionaries/ui-audit-slash/values.txt';
 
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'vhk-ui-audit-'));
   const dataDir = path.join(tmpDir, 'data');
@@ -439,6 +440,12 @@ async function seedDictionary(dir) {
       await fsp.mkdir(path.dirname(abs), { recursive: true });
       await fsp.writeFile(abs, spec.values.join('\n') + '\n', 'utf8');
     }
+    // 专门给「路径类值去掉前导斜杠」这条规则用的一份：两条带斜杠、一条不带。
+    // 不带分类导入它会让 /admin 留在池里，干扰上面那条「池里有几个值」的对账，
+    // 所以它**只用于预览**，不导入。
+    const slashAbs = path.join(dir, 'kb', 'dictionaries', 'ui-audit-slash', 'values.txt');
+    await fsp.mkdir(path.dirname(slashAbs), { recursive: true });
+    await fsp.writeFile(slashAbs, '/admin\n/api/users\nplain\n', 'utf8');
     return specs;
   }
 
@@ -1156,6 +1163,27 @@ async function seedDictionary(dir) {
       const kbDictNoAuthorOk = !!kbDict
         && kbDict.headers.indexOf('作者分') < 0
         && !Object.prototype.hasOwnProperty.call(kbDictApi.items[0] || {}, 'author_weight');
+      /* 路径规则（spec §17.5 Q）：归到路径类的值必须去掉前导斜杠。
+       *
+       * 这条规则会**改值**，是本项目唯一会改值的地方。它需要两道门：
+       *   ① API 层：预览按分类生效；**不带分类时必须原样**——否则口令字典里的 /admin
+       *      会被改掉，而那里斜杠是值本身；
+       *   ② 「重复」要对：/admin 与 admin 合并之后计数相加，不是覆盖。
+       *
+       * 只测"带分类能去掉"不够：范围放大到所有分类（一个很自然的写错）会让口令字典被改，
+       * 而那时"路径能去掉"这条还是绿的。所以两条都测。 */
+      const slashPreview = await post('/api/kb/dict/preview',
+        { file: auditSlashFile, categories: ['路径'] });
+      const slashPlain = await post('/api/kb/dict/preview', { file: auditSlashFile });
+      const kbSlashApiOk = !!slashPreview && !!slashPlain
+        && slashPreview.path_slash && slashPreview.path_slash.applied === true
+        && slashPreview.path_slash.changed === 2
+        && Array.isArray(slashPreview.path_slash.changes)
+        && slashPreview.path_slash.changes.length === 2
+        && slashPreview.sample.every((v) => v !== '' && v[0] !== '/')
+        && slashPlain.path_slash && slashPlain.path_slash.applied === false
+        && slashPlain.sample.some((v) => v[0] === '/');
+
       const kbDictWeightOk = !!kbDictApi.items.length && (() => {
         const it = kbDictApi.items[0];
         const rule = kbDictApi.weight_rule || {};
@@ -1165,12 +1193,13 @@ async function seedDictionary(dir) {
         return Math.abs(w - it.weight) < 1e-9;
       })();
       add('kb-dict', !!(kbDictRowsOk && kbDictCountOk && kbDictModeOk && kbDictSearchOk
-          && kbDictPoolOk && kbDictDrawerOk && kbDictNoAuthorOk && kbDictWeightOk),
+          && kbDictPoolOk && kbDictDrawerOk && kbDictNoAuthorOk && kbDictWeightOk && kbSlashApiOk),
         kbDict ? { rows: kbDict.valueRows.length, api: kbDictApi.items.length,
           status: kbDict.valueStatus, listHidden: kbDict.listHidden,
           statusHidden: kbDict.statusHidden, search: kbDict.searchPlaceholder,
           drawer: kbDict.drawerEmpty.slice(0, 30), headers: kbDict.headers,
           firstWeight: kbDictApi.items[0] ? kbDictApi.items[0].weight : null,
+          slash: slashPreview ? slashPreview.path_slash : null,
           sharedSources: kbDictShared ? kbDictShared.sources : null } : {});
 
       await visit('/plugins');
