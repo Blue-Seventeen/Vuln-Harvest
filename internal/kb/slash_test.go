@@ -50,14 +50,17 @@ func TestStripLeadingSlashes(t *testing.T) {
 }
 
 func TestIsPathCategory(t *testing.T) {
-	for _, name := range []string{"路径", "网站路径", " 路径 "} {
+	for _, name := range []string{"路径", " 路径 "} {
 		if !IsPathCategory(name) {
 			t.Errorf("%q 应该算路径类", name)
 		}
 	}
-	for _, name := range []string{"参数名", "口令", "攻击载荷", "漏洞路径", ""} {
+	// `网站路径` 是旧词，已按"系统未发布、不留双线"删掉（用户 2026-11-21）。
+	// 它必须**不再**被认作路径类：留着它，就等于留着一条"同一个概念两个名字"的暗线，
+	// 而那条暗线正是当初 /admin 与 admin 分成两行的成因之一。
+	for _, name := range []string{"参数名", "口令", "攻击载荷", "漏洞路径", "网站路径", ""} {
 		if IsPathCategory(name) {
-			t.Errorf("%q 不该算路径类：把范围放大，口令字典里的 /admin 也会被改", name)
+			t.Errorf("%q 不该算路径类：范围放大之后，口令字典里的 /admin 也会被改", name)
 		}
 	}
 }

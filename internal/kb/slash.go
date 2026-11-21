@@ -37,22 +37,16 @@ import (
 	"strings"
 )
 
-// PathCategoryNames 是"值是接口路径"的分类名。
+// PathCategoryName 是"值是接口路径"的分类名（spec §17.5 R）。
 //
-// 有两个名字是因为 `网站路径` 是 v6 之前积下来的旧词，而 `路径` 是新词表里的名字
-// （spec §17.5 R）。同时认这两个，是为了让规则在整理词表之前就能正确工作——否则一次
-// 导入会因"旧词还没改"而漏掉。两个名字在同一个常量里，也说明了它们是同一件事的两种写法。
-var PathCategoryNames = []string{"路径", "网站路径"}
+// **只有一个名字**。曾经为了兼容旧词 `网站路径` 而同时认两个，用户 2026-11-21 判定：系统还没
+// 发布，不存在技术债，不用维护双线。认两个名字的代价是"到底哪个才是正名"永远说不清，而收益
+// 只是让一个本可以改数据的旧词继续能跑——不划算。
+const PathCategoryName = "路径"
 
 // IsPathCategory 判断一个分类名是不是"路径"类。
 func IsPathCategory(name string) bool {
-	n := strings.TrimSpace(name)
-	for _, p := range PathCategoryNames {
-		if n == p {
-			return true
-		}
-	}
-	return false
+	return strings.TrimSpace(name) == PathCategoryName
 }
 
 // CategoriesHavePath 判断一组分类里有没有路径类。
