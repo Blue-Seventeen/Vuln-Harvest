@@ -64,6 +64,12 @@ type DictFilter struct {
 	Query      string // 在 value 与 comment 上做子串匹配
 	Category   string // 受控分类名；空 = 不筛
 	Tag        string // 受控标签名；空 = 不筛
+	// Categories / Tags 是**多选**，任一命中（OR）。非空时优先于 Category / Tag。
+	//
+	// 导出要用它：想导"所有跟凭据有关的"值，得同时勾三种凭据。单选下拉做不到这件事，
+	// 而"导三次再手动拼起来"正是导出功能该消灭的手工活。
+	Categories []string
+	Tags       []string
 	Sort       string // DictSortKeys 的键；缺省 weight
 	// Desc 是三态：nil = 按这个排序键的默认方向（权重/命中类倒序，值正序），
 	// true/false = 调用方明确要求的方向。
@@ -186,6 +192,25 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 			JOIN dict_tag t ON t.id = vt.tag_id
 			WHERE vt.value_id = v.id AND t.name = ?)`)
 		whereArgs = append(whereArgs, f.Tag)
+	}
+	// 多选：命中任一即可（OR）。占位符按名字个数拼，参数照顺序喂。
+	if len(f.Categories) > 0 {
+		marks := strings.TrimSuffix(strings.Repeat("?,", len(f.Categories)), ",")
+		where = append(where, `EXISTS (SELECT 1 FROM dict_value_category vc
+			JOIN dict_category c ON c.id = vc.category_id
+			WHERE vc.value_id = v.id AND c.name IN (`+marks+`))`)
+		for _, c := range f.Categories {
+			whereArgs = append(whereArgs, c)
+		}
+	}
+	if len(f.Tags) > 0 {
+		marks := strings.TrimSuffix(strings.Repeat("?,", len(f.Tags)), ",")
+		where = append(where, `EXISTS (SELECT 1 FROM dict_value_tag vt
+			JOIN dict_tag t ON t.id = vt.tag_id
+			WHERE vt.value_id = v.id AND t.name IN (`+marks+`))`)
+		for _, t := range f.Tags {
+			whereArgs = append(whereArgs, t)
+		}
 	}
 	whereSQL := " WHERE " + strings.Join(where, " AND ")
 

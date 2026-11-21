@@ -3346,10 +3346,16 @@ async function bootKb() {
     [$('kb-list'), isShelf && !isDict],
     // 值表只属于字典书架：别的书架上它没有内容，留着会占掉半屏。
     [$('kb-dict-bar'), isDict],
-    [$('kb-values-panel'), isDict]
+    [$('kb-values-panel'), isDict],
+    // 六个模块的页签也只属于字典书架（手册「Fuzz Armory 程序功能」）。
+    [$('kb-dict-tabs'), isDict]
   ]) {
     if (node) node.hidden = !show;
   }
+  // 页签要在上面的循环**之后**装配：它要纠正工具栏与值表的显隐——切到"导出"时那两块必须
+  // 藏起来，否则页面上同时出现导出面板和值表，人会以为两个都在工作。
+  const dictTools = isDict ? bootDictTools() : null;
+  if (dictTools) dictTools.applyTab();
   if (search) search.hidden = !isShelf;
   // 字典书架把"风险"表头换成"值数"（内容列在 renderRows 里同步换）。
   const riskHead = $('kb-th-risk');
@@ -4591,3 +4597,480 @@ async function boot() {
 }
 
 document.addEventListener('DOMContentLoaded', boot);
+
+// ---------------------------------------------------------------- 字典库的模块页签与工具面板
+//
+// 手册里字典管理工具是六件事：导入 / 管理 / 导出 / 变型 / 生成 / 收集；另有大纲里的"统计"。
+// 前两件是主界面（值表 + 导入对话框），其余几件在这里。
+//
+// # 为什么页签要自己管显隐
+//
+// `#kb-dict-bar` 与 `#kb-values-panel` 是"值"这一个模块的工具栏和表格。它们在 bootKb 的
+// 可见性循环里按 `isDict` 显示；但页签切到"导出"时必须把它们藏起来——否则页面上会同时
+// 出现导出面板和值表，人以为两个都在工作。所以页签在循环之后再纠正一次显隐。
+function bootDictTools() {
+  const tabs = document.getElementById('kb-dict-tabs');
+  const bar = document.getElementById('kb-dict-bar');
+  const valuePanel = document.getElementById('kb-values-panel');
+  const panels = {
+    export: document.getElementById('kb-panel-export'),
+    variant: document.getElementById('kb-panel-variant'),
+    generate: document.getElementById('kb-panel-generate'),
+    collect: document.getElementById('kb-panel-collect'),
+    stats: document.getElementById('kb-panel-stats'),
+  };
+  let current = 'values';
+  if (!tabs) return { applyTab() {} };
+  // 这个外壳的 HTML 是静态的，bootKb 每次进知识中心都会重跑一遍。没有这道缓存，
+  // 每进一次就给每个按钮多挂一个监听——导出会被点一次下载两份。
+  if (dictToolsCache) return dictToolsCache;
+
+  const buttons = Array.from(tabs.querySelectorAll('[data-dict-tab]'));
+
+  // applyTab 是**唯一**决定"哪一块可见"的地方。
+  function applyTab() {
+    for (const b of buttons) b.classList.toggle('is-on', b.dataset.dictTab === current);
+    if (bar) bar.hidden = current !== 'values';
+    if (valuePanel) valuePanel.hidden = current !== 'values';
+    for (const name of Object.keys(panels)) {
+      if (panels[name]) panels[name].hidden = name !== current;
+    }
+  }
+
+  // ---------------------------------------------------------------- 导出
+  //
+  // 导出产出的是一份**值文件**：一行一个值，能再被本产品导入回来。所以这里不提供
+  // CSV/表头/备注列——那些都会被 import 当成值的一部分，导出一份、导回来两份。
+  const exportState = { cats: [], tags: [], text: '', eol: 'lf' };
+
+  function fillExportPickers(options) {
+    const catBox = document.getElementById('kb-export-cats');
+    const tagBox = document.getElementById('kb-export-tags');
+    if (catBox && !catBox.dataset.filled) {
+      for (const name of options.categories || []) {
+        catBox.appendChild(checkRow('export-cat', name, false));
+      }
+      catBox.dataset.filled = '1';
+    }
+    if (tagBox && !tagBox.dataset.filled) {
+      const names = options.tags || [];
+      if (names.length === 0) {
+        tagBox.appendChild(el('span', 'msg-note', '池里还没有标签'));
+      }
+      for (const name of names) tagBox.appendChild(checkRow('export-tag', name, false));
+      tagBox.dataset.filled = '1';
+    }
+  }
+
+  function checkRow(kind, name, checked) {
+    const row = el('label', 'cat-pick');
+    const box = el('input', '');
+    box.type = 'checkbox';
+    box.checked = !!checked;
+    box.dataset.kind = kind;
+    box.value = name;
+    row.appendChild(box);
+    row.appendChild(el('span', '', name));
+    return row;
+  }
+
+  function checkedValues(kind) {
+    const out = [];
+    for (const b of document.querySelectorAll('input[data-kind="' + kind + '"]')) {
+      if (b.checked) out.push(b.value);
+    }
+    return out;
+  }
+
+  function exportQuery(preview) {
+    const q = new URLSearchParams();
+    const cats = checkedValues('export-cat');
+    const tags = checkedValues('export-tag');
+    if (cats.length) q.set('categories', cats.join(','));
+    if (tags.length) q.set('tags', tags.join(','));
+    q.set('line_ending', exportState.eol);
+    if (preview) q.set('preview', '1');
+    return q.toString();
+  }
+
+  async function runExportPreview() {
+    const summary = document.getElementById('kb-export-summary');
+    const body = document.getElementById('kb-export-body');
+    if (summary) summary.textContent = '正在算…';
+    let res;
+    try {
+      res = await getJSON('/api/kb/dict/export?' + exportQuery(true));
+    } catch (err) {
+      if (summary) summary.textContent = '导出失败：' + (err.serverError || err.message);
+      return;
+    }
+    exportState.text = res.text || '';
+    const lines = [];
+    lines.push(res.count + ' 条值');
+    if (res.bytes) lines.push(bytesLabel(res.bytes));
+    lines.push(res.line_ending === 'crlf' ? 'CRLF' : 'LF');
+    if (res.truncated) lines.push('还有更多（预览只取前 200 条）');
+    if (summary) summary.textContent = lines.join(' · ');
+    if (body) body.textContent = res.text || '（没有符合条件的值）';
+  }
+
+  async function runExportDownload() {
+    const a = document.createElement('a');
+    a.href = '/api/kb/dict/export/file?' + exportQuery(false);
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  // ---------------------------------------------------------------- 生成
+  //
+  // 生成只算值（后端不写库）。真正的入库仍走导入：所以这里给"复制内容"，让作者把结果交给
+  // 导入对话框，或者自己落成值文件。**故意**没有"直接入库"按钮：那会生成出一条没有来源的
+  // 值，而"重复"的口径立刻失效。
+  const genState = { meta: null, text: '' };
+
+  async function ensureGenMeta() {
+    if (genState.meta) return genState.meta;
+    genState.meta = await getJSON('/api/kb/dict/generate/meta');
+    return genState.meta;
+  }
+
+  function genField(labelText, control) {
+    const row = el('div', 'kb-panel-row');
+    row.appendChild(el('span', 'kb-panel-label', labelText));
+    row.appendChild(control);
+    return row;
+  }
+
+  function textInput(id, value, placeholder, width) {
+    const i = el('input', 'input w-narrow');
+    i.id = id;
+    i.type = 'text';
+    i.value = value || '';
+    i.placeholder = placeholder || '';
+    i.autocomplete = 'off';
+    if (width) i.style.width = width;
+    return i;
+  }
+
+  async function renderGenForm() {
+    const box = document.getElementById('kb-gen-form');
+    const kind = document.getElementById('kb-gen-kind');
+    if (!box || !kind) return;
+    const meta = await ensureGenMeta();
+    box.textContent = '';
+    if (kind.value === 'brute') {
+      const sel = el('select', 'input w-narrow');
+      sel.id = 'kb-gen-charset';
+      // 显示中文名，值是英文短名：短名会出现在 URL 与建议文件名里，中文名只给人看。
+      const labels = {
+        lower: '小写字母 a–z',
+        upper: '大写字母 A–Z',
+        digits: '数字 0–9',
+        lower_digits: '小写字母 + 数字',
+        alnum: '大小写字母 + 数字',
+        symbols: '常见符号',
+      };
+      for (const name of meta.charsets || []) {
+        const o = el('option', '', labels[name] || name);
+        o.value = name;
+        sel.appendChild(o);
+      }
+      sel.value = 'digits';
+      const min = textInput('kb-gen-min', '1', '1', '60px');
+      const max = textInput('kb-gen-max', '3', '3', '60px');
+      box.appendChild(genField('字符集', sel));
+      box.appendChild(genField('最短', min));
+      box.appendChild(genField('最长', max));
+      box.appendChild(genField('前缀', textInput('kb-gen-prefix', '', '可留空')));
+      box.appendChild(genField('后缀', textInput('kb-gen-suffix', '', '可留空')));
+      const note = el('p', 'msg-note', '上限 ' + meta.max_values + ' 条；到顶会写明"还有没生成的"。');
+      box.appendChild(note);
+    } else if (kind.value === 'idcard') {
+      box.appendChild(genField('行政区划', textInput('kb-gen-regions', '110101', '6 位，逗号分隔')));
+      box.appendChild(genField('出生起', textInput('kb-gen-bfrom', '19900101', 'YYYYMMDD')));
+      box.appendChild(genField('出生止', textInput('kb-gen-bto', '19900103', 'YYYYMMDD')));
+      box.appendChild(genField('顺序码', textInput('kb-gen-seq', '1-5', '如 1-5')));
+      const note = el('p', 'msg-note',
+        '校验位按 GB 11643 算出，所以产出的号码是能通过校验的；不通过校验的号会被任何校验环节挡掉。');
+      box.appendChild(note);
+    } else {
+      const bases = el('textarea', 'input');
+      bases.id = 'kb-gen-bases';
+      bases.rows = 3;
+      bases.value = 'zhangsan\nzhang.san';
+      bases.style.width = '320px';
+      box.appendChild(genField('基础词', bases));
+      const rules = el('div', 'cat-picker');
+      rules.id = 'kb-gen-rules';
+      for (const name of meta.rules || []) rules.appendChild(checkRow('gen-rule', name, name === 'digit'));
+      const rr = el('div', 'kb-panel-row');
+      rr.appendChild(el('span', 'kb-panel-label', '规则'));
+      rr.appendChild(rules);
+      box.appendChild(rr);
+      box.appendChild(el('p', 'msg-note',
+        '规则会叠加（乘法）：4 条规则 ≈ 上千条。产出去重会写明丢了几条，绝不静默。'));
+    }
+  }
+
+  function buildGenRequest() {
+    const kind = document.getElementById('kb-gen-kind').value;
+    const val = (id) => {
+      const n = document.getElementById(id);
+      return n ? n.value.trim() : '';
+    };
+    if (kind === 'brute') {
+      return {
+        kind: 'brute',
+        brute: {
+          charset: val('kb-gen-charset'),
+          min_len: parseInt(val('kb-gen-min'), 10) || 1,
+          max_len: parseInt(val('kb-gen-max'), 10) || 1,
+          prefix: val('kb-gen-prefix'),
+          suffix: val('kb-gen-suffix'),
+        },
+      };
+    }
+    if (kind === 'idcard') {
+      const seq = val('kb-gen-seq').split('-');
+      return {
+        kind: 'idcard',
+        idcard: {
+          regions: val('kb-gen-regions').split(/[,，]/).map((x) => x.trim()).filter(Boolean),
+          birth_from: val('kb-gen-bfrom'),
+          birth_to: val('kb-gen-bto'),
+          seq_from: parseInt(seq[0], 10) || 0,
+          seq_to: parseInt(seq[1] !== undefined ? seq[1] : seq[0], 10) || 0,
+        },
+      };
+    }
+    const rules = [];
+    for (const b of document.querySelectorAll('input[data-kind="gen-rule"]')) {
+      if (b.checked) rules.push(b.value);
+    }
+    const basesNode = document.getElementById('kb-gen-bases');
+    return {
+      kind: 'social',
+      social: {
+        bases: (basesNode ? basesNode.value : '').split('\n').map((x) => x.trim()).filter(Boolean),
+        rules,
+      },
+    };
+  }
+
+  async function runGenerate() {
+    const summary = document.getElementById('kb-gen-summary');
+    const body = document.getElementById('kb-gen-body');
+    if (summary) summary.textContent = '正在生成…';
+    let res;
+    try {
+      res = await postJSON('/api/kb/dict/generate', buildGenRequest());
+    } catch (err) {
+      if (summary) summary.textContent = '生成失败：' + (err.serverError || err.message);
+      return;
+    }
+    genState.text = (res.values || []).join('\n');
+    const parts = [res.count + ' 条'];
+    if (res.note) parts.push(res.note);
+    if (res.dropped > 0) parts.push('去重丢掉 ' + res.dropped + ' 条');
+    if (summary) summary.textContent = parts.join(' · ');
+    const shown = (res.values || []).slice(0, 300);
+    const more = (res.values || []).length - shown.length;
+    if (body) {
+      body.textContent = shown.length
+        ? shown.join('\n') + (more > 0 ? '\n…（还有 ' + more + ' 条，复制会复制全部）' : '')
+        : '（没有生成任何值）';
+    }
+  }
+
+  // ---------------------------------------------------------------- 统计
+  async function renderStats() {
+    const grid = document.getElementById('kb-stats-grid');
+    const summary = document.getElementById('kb-stats-summary');
+    if (!grid) return;
+    if (summary) summary.textContent = '正在统计…';
+    let st;
+    try {
+      st = await getJSON('/api/kb/dict/stats');
+    } catch (err) {
+      if (summary) summary.textContent = '统计失败：' + (err.serverError || err.message);
+      return;
+    }
+    // 时间由服务端折好（generated_at_text）。页面不自己构造时间对象：
+    // 本项目有一条守卫会按字面量扫描这个文件，而它是朴素子串匹配——连注释里写出那个
+    // 构造函数的名字都会判定违规（这一行被拦过一次）。
+    if (summary) summary.textContent = st.generated_at_text ? '统计于 ' + st.generated_at_text : '统计完成';
+    grid.textContent = '';
+
+    const overview = el('div', 'kb-stat-card');
+    overview.appendChild(el('div', 'kb-stat-title', '池子'));
+    const big = el('div', 'kb-stat-big', String(st.values));
+    overview.appendChild(big);
+    overview.appendChild(el('div', 'kb-stat-title', '条值 · ' + st.sources + ' 条收录关系'));
+    const rows = el('div', 'kb-stat-rows');
+    for (const [label, n] of [
+      ['值文件', st.files],
+      ['导入批次', st.batches],
+      ['被 ≥2 份文件收录', st.hinted],
+      ['已归分类', st.categorized],
+      ['已打标签', st.tagged],
+      ['孤儿值', st.orphans],
+    ]) {
+      rows.appendChild(statRow(label, n));
+    }
+    overview.appendChild(rows);
+    grid.appendChild(overview);
+
+    // 分类分布：8 个全列，含 0。空分类本身是最有用的一条信息。
+    const cats = el('div', 'kb-stat-card');
+    cats.appendChild(el('div', 'kb-stat-title', '分类分布（封闭词表，8 个全列）'));
+    const maxCat = Math.max(1, ...st.by_category.map((c) => c.count));
+    const catRows = el('div', 'kb-stat-rows');
+    for (const c of st.by_category) catRows.appendChild(statRow(c.name, c.count, c.count / maxCat));
+    cats.appendChild(catRows);
+    grid.appendChild(cats);
+
+    const tags = el('div', 'kb-stat-card');
+    tags.appendChild(el('div', 'kb-stat-title', '标签（前 ' + st.top_tags.length + ' 个）'));
+    const tagRows = el('div', 'kb-stat-rows');
+    if (st.top_tags.length === 0) tagRows.appendChild(el('div', 'msg-note', '还没有标签'));
+    const maxTag = Math.max(1, ...st.top_tags.map((t) => t.count));
+    for (const t of st.top_tags) tagRows.appendChild(statRow(t.name, t.count, t.count / maxTag));
+    tags.appendChild(tagRows);
+    grid.appendChild(tags);
+
+    const weights = el('div', 'kb-stat-card');
+    weights.appendChild(el('div', 'kb-stat-title', '权重分布'));
+    const wRows = el('div', 'kb-stat-rows');
+    const maxW = Math.max(1, ...st.weight_buckets.map((b) => b.count));
+    for (const b of st.weight_buckets) wRows.appendChild(statRow(b.label, b.count, b.count / maxW));
+    weights.appendChild(wRows);
+    grid.appendChild(weights);
+
+    const top = el('div', 'kb-stat-card');
+    top.appendChild(el('div', 'kb-stat-title', '权重最高的值'));
+    const tRows = el('div', 'kb-stat-rows');
+    if (st.top_values.length === 0) tRows.appendChild(el('div', 'msg-note', '池里还没有值'));
+    for (const v of st.top_values) {
+      tRows.appendChild(statRow(String(v.value), v.weight));
+    }
+    top.appendChild(tRows);
+    grid.appendChild(top);
+  }
+
+  function statRow(label, n, ratio) {
+    const row = el('div', 'kb-stat-row');
+    row.appendChild(el('span', '', String(label)));
+    row.appendChild(el('span', 'n', String(n)));
+    if (typeof ratio === 'number') {
+      const barWrap = el('div', 'kb-stat-bar');
+      const fill = el('i', '');
+      fill.style.width = Math.round(Math.max(0, Math.min(1, ratio)) * 100) + '%';
+      barWrap.appendChild(fill);
+      row.appendChild(barWrap);
+    }
+    return row;
+  }
+
+  function bytesLabel(n) {
+    const units = ['B', 'KB', 'MB'];
+    let v = n;
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i += 1;
+    }
+    return (i === 0 ? String(v) : v.toFixed(1)) + ' ' + units[i];
+  }
+
+  // ---------------------------------------------------------------- 装配
+  const inited = {};
+  async function activate(name) {
+    if (name === 'export' && !inited.export) {
+      inited.export = true;
+      // 分类/标签选项从值接口拿：那是唯一知道"池里有哪些标签"的地方。
+      try {
+        const page = await getJSON('/api/kb/values?limit=1');
+        fillExportPickers({ categories: page.category_options, tags: page.tag_options });
+      } catch { /* 拿不到就留空，预览按钮仍可用 */ }
+    }
+    if (name === 'generate' && !inited.generate) {
+      inited.generate = true;
+      await renderGenForm();
+    }
+    if (name === 'stats' && !inited.stats) {
+      inited.stats = true;
+      await renderStats();
+    }
+  }
+
+  for (const b of buttons) {
+    b.addEventListener('click', () => {
+      current = b.dataset.dictTab;
+      applyTab();
+      activate(current);
+    });
+  }
+
+  const eol = document.getElementById('kb-export-eol');
+  if (eol) eol.addEventListener('change', () => { exportState.eol = eol.value; });
+  const ep = document.getElementById('kb-export-preview');
+  if (ep) ep.addEventListener('click', runExportPreview);
+  const ed = document.getElementById('kb-export-download');
+  if (ed) ed.addEventListener('click', runExportDownload);
+  const ec = document.getElementById('kb-export-copy');
+  if (ec) {
+    ec.addEventListener('click', () => copyText(exportState.text).then((ok) => {
+      const s = document.getElementById('kb-export-summary');
+      if (s && ok) s.textContent = '已复制到剪贴板';
+    }));
+  }
+
+  const genKind = document.getElementById('kb-gen-kind');
+  if (genKind) genKind.addEventListener('change', () => { renderGenForm(); });
+  const genRun = document.getElementById('kb-gen-run');
+  if (genRun) genRun.addEventListener('click', runGenerate);
+  const genCopy = document.getElementById('kb-gen-copy');
+  if (genCopy) {
+    genCopy.addEventListener('click', () => copyText(genState.text).then((ok) => {
+      const s = document.getElementById('kb-gen-summary');
+      if (s && ok) s.textContent = '已复制到剪贴板';
+    }));
+  }
+
+  const statsReload = document.getElementById('kb-stats-reload');
+  if (statsReload) statsReload.addEventListener('click', () => { renderStats(); });
+
+  applyTab();
+  dictToolsCache = { applyTab };
+  return dictToolsCache;
+}
+
+// dictToolsCache 见 bootDictTools 里的说明（防止重复挂监听）。
+let dictToolsCache = null;
+
+// copyText 复制到剪贴板，失败时退回"选中文本框"的老办法。
+//
+// 为什么不直接 navigator.clipboard.writeText：它只在安全上下文（https / localhost）可用，
+// 而这个工具常常是被人在内网 IP 上打开的。退回的办法是选中页面上的一个临时 textarea 再
+// document.execCommand('copy')——老但可用。
+async function copyText(text) {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* 落到下面的退路 */ }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  ta.remove();
+  return ok;
+}

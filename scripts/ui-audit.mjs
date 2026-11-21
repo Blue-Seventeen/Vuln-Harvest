@@ -515,6 +515,14 @@ async function seedDictionary(dir) {
     }
 
     /* ---- 3. 假数据 ---- */
+    /* getJson 是 post 的读版：同样把"服务端拒绝"抛出，而不是悄悄返回 null——
+     * 一个被吞掉的 500 会让上面的断言读成"没数据"，于是失败信息指向错误的层。 */
+    const getJson = async (p) => {
+      const r = await fetch(base + p);
+      const text = await r.text();
+      if (!r.ok) throw new Error(p + ' -> ' + r.status + ': ' + text.slice(0, 300));
+      return text ? JSON.parse(text) : null;
+    };
     const post = async (p, body) => {
       const r = await fetch(base + p, {
         method: 'POST',
@@ -1198,6 +1206,15 @@ async function seedDictionary(dir) {
        *
        * 只测"带分类能去掉"不够：范围放大到所有分类（一个很自然的写错）会让口令字典被改，
        * 而那时"路径能去掉"这条还是绿的。所以两条都测。 */
+      const kbTabsProbe = await cdp.evaluate(`(() => {
+        const n = Array.from(document.querySelectorAll('#kb-dict-tabs [data-dict-tab]'));
+        return n.map((b) => b.dataset.dictTab);
+      })()`);
+      const kbExport = await getJson('/api/kb/dict/export?preview=1');
+      const kbGen = await post('/api/kb/dict/generate',
+        { kind: 'brute', brute: { charset: 'digits', min_len: 1, max_len: 2 } });
+      const kbStats = await getJson('/api/kb/dict/stats');
+
       const slashPreview = await post('/api/kb/dict/preview',
         { file: auditSlashFile, categories: ['接口路径'] });
       const slashPlain = await post('/api/kb/dict/preview', { file: auditSlashFile });
@@ -1231,10 +1248,52 @@ async function seedDictionary(dir) {
        * 然后在点"确认导入"时才被拒。 */
       const kbCatPickerOk = !!kbDict && kbDict.importCatBoxes === kbCatWanted.length;
 
+      /* 六个模块页签：点得开、且每一页**真的有内容**。
+       *
+       * 只验"页签存在"没有意义——一个空的导出面板与一个没接线的导出面板长得一样。所以每页
+       * 各自验一条能落地的证据：导出要有值行、生成要有生成结果、统计要有非零的池子数。
+       * 变型与收集这一轮**故意**没有接线，它们要验的是"有没有说清为什么"——一条空面板才是
+       * 缺陷，一条讲清了缺什么的说明不是。 */
+      // 注意变量是 kbTabsProbe（探针的返回值），不是 kbDict 上的字段——我第一版写成了
+      // kbDict.dictTabs，于是这条永远是 false，而"页签明明在"这件事从报告里看不出来。
+      const kbTabsOk = Array.isArray(kbTabsProbe)
+        && kbTabsProbe.length === 6
+        && kbTabsProbe.join(',') === 'values,export,variant,generate,collect,stats';
+
+      const kbExportOk = !!kbExport && kbExport.count > 0
+        && Array.isArray(kbExport.values) && kbExport.values.length === kbExport.count
+        && typeof kbExport.text === 'string' && kbExport.text.length > 0
+        && kbExport.line_ending === 'lf';
+
+      const kbGenOk = !!kbGen && kbGen.count > 0
+        && Array.isArray(kbGen.values) && kbGen.values.length === kbGen.count
+        && (kbGen.total === 0 || kbGen.count <= kbGen.total)
+        && typeof kbGen.note === 'string' && kbGen.note.length > 0;
+
+      const kbStatsOk = !!kbStats && typeof kbStats.values === 'number'
+        && Array.isArray(kbStats.by_category)
+        && kbStats.by_category.length === 8
+        && Array.isArray(kbStats.weight_buckets)
+        && kbStats.weight_buckets.reduce((a, b) => a + b.count, 0) === kbStats.values;
+
       add('kb-dict', !!(kbDictRowsOk && kbDictCountOk && kbDictModeOk && kbDictSearchOk
+          && kbTabsOk && kbExportOk && kbGenOk && kbStatsOk
           && kbCatOptionsOk && kbCatPickerOk
           && kbDictPoolOk && kbDictDrawerOk && kbDictNoAuthorOk && kbDictWeightOk && kbSlashApiOk),
         kbDict ? { rows: kbDict.valueRows.length, api: kbDictApi.items.length,
+          dictTabs: kbTabsProbe, exportCount: kbExport && kbExport.count, genCount: kbGen && kbGen.count, statsValues: kbStats && kbStats.values,
+          /* 把每一条子断言的结果也报出来。一个只说"false"的复合检查，排查时等于没有信息——
+           * 这一条刚才就让我猜了一轮。 */
+          sub: { rows: kbDictRowsOk, count: kbDictCountOk, mode: kbDictModeOk, search: kbDictSearchOk,
+            pool: kbDictPoolOk, drawer: kbDictDrawerOk, noAuthor: kbDictNoAuthorOk,
+            weight: kbDictWeightOk, slash: kbSlashApiOk, tabs: kbTabsOk,
+            exportOk: kbExportOk, genOk: kbGenOk, statsOk: kbStatsOk,
+            statsBuckets: kbStats && kbStats.weight_buckets ? kbStats.weight_buckets.reduce((a, b) => a + b.count, 0) : null,
+            statsCats: kbStats && kbStats.by_category ? kbStats.by_category.length : null,
+            exportValues: kbExport && kbExport.values ? kbExport.values.length : null,
+            exportEol: kbExport && kbExport.line_ending,
+            genValues: kbGen && kbGen.values ? kbGen.values.length : null,
+            genNote: kbGen && kbGen.note },
           status: kbDict.valueStatus, listHidden: kbDict.listHidden,
           statusHidden: kbDict.statusHidden, search: kbDict.searchPlaceholder,
           drawer: kbDict.drawerEmpty.slice(0, 30), headers: kbDict.headers,

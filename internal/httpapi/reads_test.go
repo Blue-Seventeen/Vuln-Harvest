@@ -198,6 +198,18 @@ var readSideFiles = map[string][]string{
 		"func (s *Server) handleKbValue",
 		"kb.InspectImportFromFile",
 	},
+	// kb_dict_tools.go 是字典库的工具面板：统计、导出、生成预览。
+	//
+	// 它从第一天起就在守卫之内，因为"生成"这两个字很容易让人以为它要写库——而它只算值。
+	// 真正把值放进池的是 kb_dict_write.go 的导入。这个界线一旦松掉，生成就会出现自己的
+	// 一套写库路径，于是"来源/重复"的口径多出一份。
+	"kb_dict_tools.go": {
+		"func (s *Server) handleKbDictStats",
+		"func (s *Server) handleKbDictExport",
+		"func (s *Server) handleKbDictExportFile",
+		"func (s *Server) handleKbDictGenerate",
+		"kb.Generate",
+	},
 }
 
 // 反向守卫：写侧文件**必须**真的在写（否则"读侧干净"这句话可能只是因为它什么都没做）。

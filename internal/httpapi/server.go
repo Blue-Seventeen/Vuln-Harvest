@@ -152,6 +152,13 @@ func New(registry *store.Registry, reg *analyzer.Registry) *Server {
 	// 值级编辑与"配套值"关联：分类/标签/关联三张表必须有写入口，否则页面上那三列永远是空的。
 	mux.HandleFunc("/api/kb/dict/value", s.handleKbDictValueEdit)
 	mux.HandleFunc("/api/kb/dict/association", s.handleKbDictAssociation)
+	// 字典库的工具面板（手册的六件事：统计 / 导出 / 变型 / 生成 / 收集）。
+	// 统计、导出、生成预览都**只读**：生成只算值，要入库得走下面的导入那条路。
+	mux.HandleFunc("/api/kb/dict/stats", s.handleKbDictStats)
+	mux.HandleFunc("/api/kb/dict/export", s.handleKbDictExport)
+	mux.HandleFunc("/api/kb/dict/export/file", s.handleKbDictExportFile)
+	mux.HandleFunc("/api/kb/dict/generate", s.handleKbDictGenerate)
+	mux.HandleFunc("/api/kb/dict/generate/meta", s.handleKbDictGenerateMeta)
 	// 报告预览：渲染后的 HTML + 下载入口 + MCP 连接信息。/api/report.md 仍然是那份可下载的
 	// Markdown 本身，两者读的是同一个 run 与同一个 renderer。
 	mux.HandleFunc("/api/report", s.handleReportPreview)

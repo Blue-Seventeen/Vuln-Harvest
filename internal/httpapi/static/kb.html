@@ -61,6 +61,90 @@
 <!-- 字典库是**一层**（spec §17.5 J）：打开就是一个值池，按分类 / 标签 / 权重筛。
      没有"先选哪份字典"这一步——"这组值什么时候用"由分类与标签回答，不由文件名回答。
      值不在文件里（spec §3、D12），所以它有自己的表格、搜索、排序、分页与导入入口。 -->
+        <!-- 字典库的六个模块（手册「Fuzz Armory 程序功能」）。
+             页签放在工具栏**之上**：工具栏属于「值」这一个模块，把它留在页签下面会让
+             "我在哪一页"这件事在别处失去提示。 -->
+        <nav class="kb-tabs" id="kb-dict-tabs" hidden aria-label="字典库模块">
+          <button class="kb-tab is-on" type="button" data-dict-tab="values">值</button>
+          <button class="kb-tab" type="button" data-dict-tab="export">导出</button>
+          <button class="kb-tab" type="button" data-dict-tab="variant">变型</button>
+          <button class="kb-tab" type="button" data-dict-tab="generate">生成</button>
+          <button class="kb-tab" type="button" data-dict-tab="collect">收集</button>
+          <button class="kb-tab" type="button" data-dict-tab="stats">统计</button>
+        </nav>
+
+        <section id="kb-panel-export" class="kb-panel" hidden>
+          <div class="kb-panel-row">
+            <span class="kb-panel-label">按分类</span>
+            <div class="cat-picker" id="kb-export-cats"></div>
+          </div>
+          <div class="kb-panel-row">
+            <span class="kb-panel-label">按标签</span>
+            <div class="cat-picker" id="kb-export-tags"></div>
+          </div>
+          <div class="kb-panel-row">
+            <span class="kb-panel-label">换行</span>
+            <select class="input w-narrow" id="kb-export-eol">
+              <option value="lf">LF（Unix / ffuf / dirsearch）</option>
+              <option value="crlf">CRLF（Windows 工具）</option>
+            </select>
+            <button class="btn" id="kb-export-preview" type="button">先看一遍</button>
+            <button class="btn btn-primary" id="kb-export-download" type="button">下载值文件</button>
+            <button class="btn" id="kb-export-copy" type="button">复制内容</button>
+          </div>
+          <p class="msg-note" id="kb-export-summary">—</p>
+          <pre class="kb-pre" id="kb-export-body">—</pre>
+        </section>
+
+        <section id="kb-panel-generate" class="kb-panel" hidden>
+          <div class="kb-panel-row">
+            <span class="kb-panel-label">生成方式</span>
+            <select class="input w-narrow" id="kb-gen-kind">
+              <option value="brute">穷举</option>
+              <option value="idcard">身份证</option>
+              <option value="social">社工</option>
+            </select>
+            <button class="btn btn-primary" id="kb-gen-run" type="button">生成预览</button>
+            <button class="btn" id="kb-gen-copy" type="button">复制内容</button>
+          </div>
+          <div id="kb-gen-form"></div>
+          <p class="msg-note" id="kb-gen-summary">—</p>
+          <pre class="kb-pre" id="kb-gen-body">—</pre>
+        </section>
+
+        <section id="kb-panel-variant" class="kb-panel" hidden>
+          <div class="kb-panel-head">变型</div>
+          <p class="kb-panel-text">手册里这一步的定义是：<b>保存用户编写的 Python 脚本，批量对字典进行处理</b>。
+            变型不是「多几个输入框」，它要先决定三件现在还没有答案的事，所以这个模块<b>还没有接线</b>。</p>
+          <ul class="kb-panel-list">
+            <li><b>执行模型</b>：Python 解释器从哪来（系统 python 还是内置）、脚本能读什么、
+              能不能联网。字典里的值是攻击面，脚本是第二个攻击面。</li>
+            <li><b>边界</b>：单次运行的超时、内存、输出条数上限。没有上限的变型脚本可以一键把池子写成 0 条。</li>
+            <li><b>产物落到哪</b>：变型结果是覆盖原值文件、另存一份、还是只进池？这决定"重复"怎么算。</li>
+          </ul>
+          <p class="msg-note" id="kb-variant-note">工具库里的脚本会在这里列出来（等工具库接线后）。</p>
+        </section>
+
+        <section id="kb-panel-collect" class="kb-panel" hidden>
+          <div class="kb-panel-head">收集</div>
+          <p class="kb-panel-text">手册里这一步分两种：<b>主动收集</b>（按目标抓取页面/目录，提取路径与参数名）
+            与<b>被动收集</b>（从已经抓到的流量里提取）。这个模块<b>还没有接线</b>，同样是因为它需要先定规则。</p>
+          <ul class="kb-panel-list">
+            <li><b>主动收集要联网</b>：往目标发请求，就涉及授权范围、并发、被拦之后怎么办。这不是本地功能。</li>
+            <li><b>被动收集要跨库</b>：请求存在项目库里，字典是全局的。"把某个项目的请求变成全局字典"需要一个
+              明确的确认步骤，否则一次误操作会把客户现场的数据写进通用字典。</li>
+            <li><b>提取什么</b>：路径段落、参数名、报错里的路径……每种都有误报，得先定判据。</li>
+          </ul>
+        </section>
+
+        <section id="kb-panel-stats" class="kb-panel" hidden>
+          <div class="kb-panel-row">
+            <button class="btn" id="kb-stats-reload" type="button">重新统计</button>
+            <span class="msg-note" id="kb-stats-summary">—</span>
+          </div>
+          <div class="kb-stats-grid" id="kb-stats-grid"></div>
+        </section>
+
 <section id="kb-dict-bar" hidden>
   <div class="toolbar plain kb-bar">
     <label for="kb-value-search">搜值</label>
