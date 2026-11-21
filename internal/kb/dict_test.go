@@ -255,14 +255,58 @@ func TestImportValuesIsIdempotent(t *testing.T) {
 		t.Fatalf("second = %+v, want NoOp", second)
 	}
 
-	// 重复计数必须真的进了 hint_count（它是"这个值在字典里出现几次"）。
+	// hint_count 是"**被几个值文件收录**"，不是"在这个文件里出现几次"。
+	// admin 在这里写了 3 遍、123456 写了 1 遍 —— 两个值都只被这**一份**文件收录，所以都是 1。
+	// 2026-11-21 起刻意如此：一份啰嗦的词表把同一个值抄十遍，不该让它的权重凭空变高。
 	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{ImportPath: "dictionaries/admin/values.txt", Sort: "index"})
 	if err != nil {
 		t.Fatalf("QueryValues: %v", err)
 	}
-	if len(page.Items) != 2 || page.Items[0].Value != "admin" || page.Items[0].HintCount != 3 {
+	if len(page.Items) != 2 || page.Items[0].Value != "admin" || page.Items[0].HintCount != 1 {
 		t.Fatalf("items = %+v", page.Items)
 	}
+}
+
+// TestHintCountIsFileCountNotRepetition 钉住 2026-11-21 的语义变更（spec §17.5 N）：
+// `hint_count` = **被几个值文件收录**，同一份文件里把同一个值写多遍只算一次。
+//
+// 为什么这条必须单独存在：旧的实现是 SUM(occurrences)，于是"一份啰嗦的词表把 admin 抄十遍"
+// 会让它的权重凭空多 +5 分（10 × 0.5，上限 10）。用户的判断很直接：在同一个文件里重复写
+// 一个值没有任何意义。这条测试就是那句话的可执行形式。
+func TestHintCountIsFileCountNotRepetition(t *testing.T) {
+	db := newTestDict(t)
+	ctx := context.Background()
+
+	// 一个文件里 admin 写 10 遍（occurrences=10），另一个文件写 1 遍。
+	if _, err := db.ImportValues(ctx, "dictionaries/noisy/values.txt",
+		[]string{"admin"}, map[string]int{"admin": 10}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{Sort: "value"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := page.Items[0].HintCount; got != 1 {
+		t.Fatalf("一个文件里写 10 遍 → hint_count = %d, want 1（数文件，不数行）", got)
+	}
+
+	if _, err := db.ImportValues(ctx, "dictionaries/quiet/values.txt",
+		[]string{"admin"}, map[string]int{"admin": 1}); err != nil {
+		t.Fatal(err)
+	}
+	page, err = db.QueryValues(ctx, WeightRule{}, DictFilter{Sort: "value"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := page.Items[0].HintCount; got != 2 {
+		t.Fatalf("两份文件收录 → hint_count = %d, want 2（10 + 1 行的旧算法会给 11）", got)
+	}
+
+	// 权重只按 2 分（2 × 0.5 = 1）加分，不按 11 分（封顶 10）。
+	if w := page.Items[0].Weight; w != 1.0 {
+		t.Fatalf("权重 = %v, want 1（作者分 0 + 重复 2 × 0.5）；按行数算会封顶到 10", w)
+	}
+	assertHintCountsConsistent(t, db)
 }
 
 func TestImportValuesKeepsCountersAndRemovesStale(t *testing.T) {
@@ -513,11 +557,9 @@ func TestSinglePoolHintCountSpansDictionaries(t *testing.T) {
 		t.Fatalf("池里有 %d 个值，want 1（三份字典都收 admin，池里只有一行）", len(page.Items))
 	}
 	v := page.Items[0]
-	if v.HintCount != 4 {
-		t.Fatalf("hint_count = %d, want 4（1 + 1 + 2，跨字典累加）", v.HintCount)
-	}
-	if v.SourceCount != 3 {
-		t.Fatalf("source_count = %d, want 3（被三份字典收录）", v.SourceCount)
+	// 三份文件都收它，其中 c 里写了两遍——**只算 3**（文件数），不是 4（行数之和）。
+	if v.HintCount != 3 {
+		t.Fatalf("hint_count = %d, want 3（被三份文件收录；同一文件里写两遍不算两次）", v.HintCount)
 	}
 	assertHintCountsConsistent(t, db)
 	// 删掉一份字典的来源，hint_count 应当跟着降下来（派生量，不是存下来的数）。
@@ -796,6 +838,8 @@ func TestQueryValuesDefaultDirection(t *testing.T) {
 
 // assertHintCountsConsistent 检查"物化列与来源永远一致"这条不变量。
 //
+// 等式是 `hint_count == 来源行数`（**不是** occurrences 之和）：同一份文件里写多遍只算一次。
+//
 // hint_count 从 v2 的视图改成 v3 的物化列，代价就是这条不变量不再由数据库保证，而要靠
 // 每个改 dict_value_source 的地方都调 refreshHintCounts。这是最容易悄悄坏掉的东西：
 // 列错了不会报错，只会让排序微微不对，没人看得出来。所以每个改来源的用例末尾都调它一次。
@@ -803,7 +847,7 @@ func assertHintCountsConsistent(t *testing.T, db *DictDB) {
 	t.Helper()
 	rows, err := db.db.Query(`
 		SELECT v.id, v.value, v.hint_count,
-		       (SELECT COALESCE(SUM(occurrences), 0) FROM dict_value_source s WHERE s.value_id = v.id) AS want
+		       (SELECT COUNT(*) FROM dict_value_source s WHERE s.value_id = v.id) AS want
 		FROM dict_value v`)
 	if err != nil {
 		t.Fatalf("check hint_count: %v", err)
@@ -817,7 +861,7 @@ func assertHintCountsConsistent(t *testing.T, db *DictDB) {
 			t.Fatalf("scan hint_count: %v", err)
 		}
 		if got != want {
-			t.Fatalf("值 %q（id %d）的 hint_count = %d，但它是所有来源之和 %d —— 物化列与来源不一致",
+			t.Fatalf("值 %q（id %d）的 hint_count = %d，但它被 %d 个值文件收录 —— 物化列与来源不一致",
 				value, id, got, want)
 		}
 	}

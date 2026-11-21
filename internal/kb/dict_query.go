@@ -31,15 +31,17 @@ type DictValue struct {
 	Weight       float64  `json:"weight"`
 	Categories   []string `json:"categories"`
 	Tags         []string `json:"tags"`
-	// Sources 是这个值被哪些字典收录（import_path → 在该字典里的行号）。列表页只填
-	// SourceCount，详情页才填全量——一页 50 行各带一串来源是没必要的负担。
-	SourceCount int      `json:"source_count"`
-	Sources     []Source `json:"sources,omitempty"`
+	// Sources 是这个值被哪些值文件收录（路径 → 在那份文件里的行号）。
+	//
+	// 列表页**不填**（一页 50 行各带一串来源是没必要的负担），详情页才填全量。
+	// "被几个文件收录"这个数就是 HintCount —— 2026-11-21 起两者是同一个东西（spec §17.5 N），
+	// 所以这里不再有单独的 source_count。两个数长得一样、名字不同，是纯粹的读错机会。
+	Sources []Source `json:"sources,omitempty"`
 }
 
 // Source 是"这个值被某份字典收录"这一事实。
 type Source struct {
-	ImportPath     string `json:"import_path"`
+	ImportPath  string `json:"import_path"`
 	SortIndex   int    `json:"sort_index"`
 	Occurrences int    `json:"occurrences"`
 }
@@ -60,11 +62,11 @@ var DictSortKeys = map[string]string{
 // DictFilter 是列表查询条件。零值有意义：ImportPath 为空时返回池里的全部值。
 type DictFilter struct {
 	// ImportPath 非空时只返回**这份字典收录的**值（来源表 EXISTS）。
-	ImportPath  string
-	Query    string // 在 value 与 comment 上做子串匹配
-	Category string // 受控分类名；空 = 不筛
-	Tag      string // 受控标签名；空 = 不筛
-	Sort     string // DictSortKeys 的键；缺省 weight
+	ImportPath string
+	Query      string // 在 value 与 comment 上做子串匹配
+	Category   string // 受控分类名；空 = 不筛
+	Tag        string // 受控标签名；空 = 不筛
+	Sort       string // DictSortKeys 的键；缺省 weight
 	// Desc 是三态：nil = 按这个排序键的默认方向（权重/命中类倒序，值正序），
 	// true/false = 调用方明确要求的方向。
 	//
@@ -264,15 +266,6 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 		return nil, fmt.Errorf("kb: query dictionary values: %w", err)
 	}
 
-	// 来源数：只对这一页的 id 算（与分类/标签同一批思路）。
-	sourceCounts, err := d.sourceCountsForValues(ctx, ids)
-	if err != nil {
-		return nil, err
-	}
-	for i := range items {
-		items[i].SourceCount = sourceCounts[items[i].ID]
-	}
-
 	// 分类与标签批量取：按需查一次，而不是每行一次（50 行就是 100 次查询）。
 	cats, tags, err := d.vocabForValues(ctx, ids)
 	if err != nil {
@@ -304,41 +297,6 @@ func descByDefault(sortKey string) bool {
 		return true
 	}
 	return false
-}
-
-// sourceCountsForValues 批量读一批值"被几份字典收录"。
-//
-// 单独一条 IN 查询，而不是塞进主查询的相关子查询：主查询会对池里每一行求值，而这里只对
-// 当前页的几十个 id 求值。同一条 SQL 写在不同的位置，代价差三四个数量级。
-func (d *DictDB) sourceCountsForValues(ctx context.Context, ids []int64) (map[int64]int, error) {
-	out := map[int64]int{}
-	if len(ids) == 0 {
-		return out, nil
-	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		args[i] = id
-	}
-	rows, err := d.db.QueryContext(ctx,
-		`SELECT value_id, COUNT(*) FROM dict_value_source
-		 WHERE value_id IN (`+placeholders+`) GROUP BY value_id`, args...)
-	if err != nil {
-		return nil, fmt.Errorf("kb: count sources per value: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id int64
-		var n int
-		if err := rows.Scan(&id, &n); err != nil {
-			return nil, fmt.Errorf("kb: scan source count: %w", err)
-		}
-		out[id] = n
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("kb: count sources per value: %w", err)
-	}
-	return out, nil
 }
 
 // vocabForValues 批量读一批值的分类与标签。
@@ -420,7 +378,6 @@ func (d *DictDB) GetValue(ctx context.Context, rule WeightRule, id int64) (*Dict
 		return nil, err
 	}
 	v.Sources = sources
-	v.SourceCount = len(sources)
 	return &v, nil
 }
 

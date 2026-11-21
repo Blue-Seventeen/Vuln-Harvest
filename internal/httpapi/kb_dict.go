@@ -62,9 +62,6 @@ type dictValueRow struct {
 	Weight       float64  `json:"weight"`
 	Categories   []string `json:"categories"`
 	Tags         []string `json:"tags"`
-	// SourceCount 是这个值被**几份字典**收录（单池 D13 之后 hint_count 与它不再是一回事：
-	// hint_count 是所有来源的 occurrences 之和，同一份字典里重复三遍也算三次）。
-	SourceCount int `json:"source_count"`
 }
 
 // dictListResponse 是 GET /api/kb/values 的响应。
@@ -153,7 +150,7 @@ func (s *Server) handleKbValues(w http.ResponseWriter, r *http.Request) {
 		out.Items = append(out.Items, dictValueRow{
 			ID: it.ID, Value: it.Value,
 			AuthorWeight: it.AuthorWeight, HintCount: it.HintCount, SuccessCount: it.SuccessCount,
-			Comment: it.Comment, Weight: it.Weight, SourceCount: it.SourceCount,
+			Comment: it.Comment, Weight: it.Weight,
 			Categories: nonNil(it.Categories), Tags: nonNil(it.Tags),
 		})
 	}
@@ -277,7 +274,7 @@ func (s *Server) handleKbValue(w http.ResponseWriter, r *http.Request) {
 		dictValueRow: dictValueRow{
 			ID: v.ID, Value: v.Value,
 			AuthorWeight: v.AuthorWeight, HintCount: v.HintCount, SuccessCount: v.SuccessCount,
-			Comment: v.Comment, Weight: v.Weight, SourceCount: v.SourceCount,
+			Comment: v.Comment, Weight: v.Weight,
 			Categories: nonNil(v.Categories), Tags: nonNil(v.Tags),
 		},
 		Associations: assoc, WeightRule: rule, Sources: nonNilSources(v.Sources),

@@ -67,7 +67,7 @@ import (
 // 区分这组值什么时候用"。条目承载的标题/摘要/什么时候用对一个值池没有意义；"这是哪份字典"
 // 由分类+标签回答。于是 `entries/dictionary/*.md` 不再是字典库的一部分，导入的幂等与溯源
 // 改由 `dict_import`（一个文件一行）承担。
-const DictSchemaVersion = "4"
+const DictSchemaVersion = "5"
 
 // DictDBName 是字典库的文件名。
 //
@@ -356,6 +356,11 @@ func (d *DictDB) migrate() error {
 			return err
 		}
 		return d.setVersion(DictSchemaVersion)
+	case "4":
+		if err := d.upgradeV4ToV5(); err != nil {
+			return err
+		}
+		return d.setVersion(DictSchemaVersion)
 	case DictSchemaVersion:
 		// 已经是最新：仍然跑一遍 IF NOT EXISTS 建表，补上可能缺的（比如新增的视图）。
 		if _, err := d.db.Exec(dictSchema); err != nil {
@@ -519,7 +524,7 @@ func (d *DictDB) upgradeV1ToV2() error {
 	// hint_count 物化一次：它现在是列，不是视图。
 	if _, err := tx.Exec(`
 		UPDATE dict_value SET hint_count = (
-			SELECT COALESCE(SUM(occurrences), 0) FROM dict_value_source s WHERE s.value_id = dict_value.id)`); err != nil {
+			SELECT COUNT(*) FROM dict_value_source s WHERE s.value_id = dict_value.id)`); err != nil {
 		return fmt.Errorf("kb: v1→v2 materialize hint_count: %w", err)
 	}
 
@@ -567,7 +572,7 @@ func (d *DictDB) upgradeV2ToV3() error {
 	}
 	if _, err := tx.Exec(`
 		UPDATE dict_value SET hint_count = (
-			SELECT COALESCE(SUM(occurrences), 0) FROM dict_value_source s WHERE s.value_id = dict_value.id)`); err != nil {
+			SELECT COUNT(*) FROM dict_value_source s WHERE s.value_id = dict_value.id)`); err != nil {
 		return fmt.Errorf("kb: v2→v3 backfill hint_count: %w", err)
 	}
 	if _, err := tx.Exec(`DROP VIEW IF EXISTS dict_value_view`); err != nil {
@@ -710,12 +715,26 @@ func (d *DictDB) upgradeV3ToV4() error {
 	// 列，没有理由在一个已经重写来源表的迁移里还去信它。
 	if _, err := tx.Exec(`
 		UPDATE dict_value SET hint_count = (
-			SELECT COALESCE(SUM(occurrences), 0) FROM dict_value_source s WHERE s.value_id = dict_value.id)`); err != nil {
+			SELECT COUNT(*) FROM dict_value_source s WHERE s.value_id = dict_value.id)`); err != nil {
 		return fmt.Errorf("kb: v3→v4 refresh hint_count: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("kb: commit v3→v4 migration: %w", err)
+	}
+	return nil
+}
+
+// upgradeV4ToV5 把 hint_count 从"occurrences 之和"改成"来源行数"。
+//
+// **只改含义、不改列**：一条 UPDATE 就够，没有重建表。这是最轻的一次迁移，但它改变的是
+// 每个值的排序依据，所以必须显式记版本——不记的话，一个 v4 库里存的是旧含义的数，
+// 页面上却按新含义去解释，两者差多少完全取决于当初那些文件里重复了多少行。
+func (d *DictDB) upgradeV4ToV5() error {
+	if _, err := d.db.Exec(`
+		UPDATE dict_value SET hint_count = (
+			SELECT COUNT(*) FROM dict_value_source s WHERE s.value_id = dict_value.id)`); err != nil {
+		return fmt.Errorf("kb: v4→v5 recompute hint_count: %w", err)
 	}
 	return nil
 }
@@ -1052,7 +1071,7 @@ func refreshHintCounts(ctx context.Context, tx *sql.Tx, touched []int64) error {
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE dict_value SET hint_count = (
-			SELECT COALESCE(SUM(occurrences), 0) FROM dict_value_source s WHERE s.value_id = dict_value.id)
+			SELECT COUNT(*) FROM dict_value_source s WHERE s.value_id = dict_value.id)
 		WHERE id IN (`+placeholders+`)`, args...); err != nil {
 		return fmt.Errorf("kb: refresh hint_count: %w", err)
 	}

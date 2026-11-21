@@ -80,8 +80,13 @@ func importDict(t *testing.T, srv *Server, file string, categories, tags []strin
 }
 
 func TestKbValuesAreVisibleAfterImport(t *testing.T) {
-	srv, _, file := dictTestServer(t, "/admin\n/login\n/admin\n")
+	srv, kbRoot, file := dictTestServer(t, "/admin\n/login\n")
 	importDict(t, srv, file, nil, nil)
+	// 第二份文件也收 /admin。**跨文件的重复**才是 hint_count 该数到的东西：
+	// 同一份文件里写两遍只算一次（spec §17.5 N），所以这里要靠第二份文件把它顶上去。
+	second := "dictionaries/top-common/values.txt"
+	writeValuesFile(t, kbRoot, second, "/admin\n")
+	importDict(t, srv, second, nil, nil)
 
 	code, out := getKBJSON(t, srv, "/api/kb/values?file="+file)
 	if code != http.StatusOK {
@@ -98,7 +103,8 @@ func TestKbValuesAreVisibleAfterImport(t *testing.T) {
 	if first["value"] == "" {
 		t.Fatal("值没有出现在响应里：这正是这次要修的问题")
 	}
-	// /admin 在文件里出现两次 → hint_count = 2，于是它的权重最高、排在最前。
+	// /admin 被**两份文件**收录 → hint_count = 2，于是它的权重最高、排在最前。
+	// （在同一份文件里写两遍不会得到这个结果：那是我们要否掉的旧语义。）
 	if first["value"] != "/admin" {
 		t.Fatalf("第一行 = %v, want /admin（重复次数最高）", first["value"])
 	}

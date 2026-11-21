@@ -98,7 +98,7 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 - 文件在、DB 里没有该 `entry_id` 的值 → 页面写"值还没入库"，并给导入入口（不是"这个字典是空的"）。
 - DB 里有 `entry_id` 但文件没了 → 摘要里报"孤儿值 N 条"，页面提供清理入口。
 
-### 3.2 表（SQLite，`<data>/kb/dictionary.db`，schema 4）
+### 3.2 表（SQLite，`<data>/kb/dictionary.db`，schema 5）
 
 ```sql
 -- 值：**全局唯一**的一池（原文 dictionary 表）。一份 KB 只有一个池。
@@ -119,7 +119,7 @@ CREATE TABLE IF NOT EXISTS dict_value (
 -- 原文没有这张表（它的模型里值只在导入时进池，不记来源）。保留它的理由现在是三条：
 --   1. 导入幂等：同一份文件重导不翻倍（比"文件里有多少值"与"池里有多少值"）；
 --   2. 溯源：这个值是从哪来的；
---   3. `hint_count` 的归因：重复次数 = 各份字典对它的出现次数之和。
+--   3. `hint_count` 的归因：被几个值文件收录（数行，不数 occurrences）。
 -- **不再**用来"原样导出某一份字典"——导出按分类/标签筛（见 §17.5 J）。
 CREATE TABLE IF NOT EXISTS dict_value_source (
     value_id    INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
@@ -209,7 +209,7 @@ CREATE TABLE IF NOT EXISTS dict_association (
 不变量（有测试守着，见 `assertHintCountsConsistent`）：
 
 ```
-dict_value.hint_count == SUM(dict_value_source.occurrences for that value)
+dict_value.hint_count == COUNT(dict_value_source rows for that value)   -- 数文件，不数行
 ```
 
 这条不变量还顺带支撑一个便宜的等价式：**孤儿值 ⟺ `hint_count = 0`**（因为
@@ -707,6 +707,14 @@ GET 打开会直接报 `no such table`，用户没有任何动作能修好它。
 `dictSchema`，于是 `dict_import` 不存在、写批次记录失败——而**页面一路正常**，因为值列表的
 SELECT 不引用 `import_path`。一个能跑的查询把"迁移失败"盖住了。教训：迁移之后要显式查一次
 "新表在不在、索引在不在"（`TestMigrateV3ToV4SourcesBecomeFilePaths` 就是这么守的）。
+
+### 2026-11-21 · 「收录」并入「重复」（v5）
+
+| # | 决定 | 理由 / 后果 |
+|---|---|---|
+| N | **删掉"收录"这一列**。`hint_count` 的含义从"所有来源的 occurrences 之和"改成**来源行数**（= 被几个值文件收录） | 用户的判断：*"如果我导入的一个字典中，一个值重复很多遍，肯定是没有意义的"*。两个数本来就指的是同一件事（"多少份东西收它"），摆两列只会让人问"到底差在哪"。同一文件里的重复是排版噪声，不能用来抬权重 |
+| N-1 | 迁移 v4→v5 只有一条 `UPDATE`（重算 `hint_count`），不重建表 | 只改含义不改列。但必须显式记版本：v4 库里存的是旧含义的数，页面上按新含义解释会错得毫无痕迹 |
+| N-2 | 权重公式不变：`作者分 + min(重复×0.5, 10) + min(命中×3, 60)` | 系数没动，动的是"重复"的定义。副作用：一份啰嗦的文件不再能靠抄十遍把权重顶到 +10 |
 
 ### 待定（下一个要拍的）
 

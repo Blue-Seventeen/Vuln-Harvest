@@ -495,15 +495,10 @@
         <p class="warn">为什么不存成手填字段：这个分随时会变（多收录一次就变），存下来就会在第二次导入时变成错的。它是算出来的，不是存下来的。</p>
       </div>
       <div class="field">
-        <div class="fname">收录 <span class="key">来源数</span> <span class="pill sub">值级 · 自动</span></div>
-        <p class="what"><b>被几份字典收录</b>。同一个 <code>admin</code> 可能既在“后台路径”字典里、又在“弱口令”字典里，那就是收录 2。删掉某一份字典只删它那份收录记录，<b>值本身留着</b>（它可能还被别的字典收录，也可能是你手写的）。</p>
-        <p class="eg"><b>例：</b>收录 1、重复 1 → 只在 1 份字典里出现 1 次。</p>
-      </div>
-      <div class="field">
         <div class="fname">重复 <span class="key">hint_count</span> <span class="pill sub">值级 · 自动</span></div>
-        <p class="what">这个值在<b>所有字典</b>里的总出现次数（同一份字典里出现 3 遍也算 3 次）。原始 Fuzz Armory 文档管它叫“该值在字典中的重复命中次数”：一个被三份字典都收进去的值，通常比只在一份里出现的更值得先试。</p>
-        <p class="eg"><b>例：</b>A 字典收录 1 次、B 字典收录 1 次、C 字典里写了 2 遍 → 重复 4。</p>
-        <p class="warn">重新导入一份字典会重算它贡献的那部分，不会翻倍；你攒下来的实战命中也不会因此清零。</p>
+        <p class="what"><b>被几个值文件收录</b>。同一个 <code>admin</code> 可能既在“后台路径”那份里、又在“弱口令”那份里，那就是重复 2。<b>同一份文件里把同一个值写五遍，也只算 1</b>——那只是排版噪声，不代表它更重要。</p>
+        <p class="eg"><b>例：</b>A 文件有它、B 文件有它、C 文件里写了两遍 → 重复 2（不是 4）。</p>
+        <p class="warn">这个数参与权重计算（重复 × 0.5，最多 +10 分）。所以“把值抄很多遍来抬高权重”这件事行不通——同文件内的重复不计。删掉一份值文件只删它那份来源记录，<b>值本身留着</b>（它可能还被别的文件收录，也可能是你手写的）。重新导入同一份文件会重算，不会翻倍；攒下来的实战命中也不会清零。</p>
       </div>
       <div class="field">
         <div class="fname">实战命中 <span class="key">success_count</span> <span class="pill sub">值级 · 运行态</span></div>

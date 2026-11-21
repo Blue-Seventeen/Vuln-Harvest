@@ -3437,12 +3437,12 @@ async function bootKb() {
     const items = (valuePage && Array.isArray(valuePage.items)) ? valuePage.items : [];
     if (!items.length) {
       if (valueQuery || valueCategoryKey || valueTagKey) {
-        emptyRow(valueRows, 8, '当前筛选没有匹配的值', '放宽关键词或清掉分类 / 标签筛选。');
+        emptyRow(valueRows, 7, '当前筛选没有匹配的值', '放宽关键词或清掉分类 / 标签筛选。');
       } else if (valuePage && valuePage.all_values === 0) {
-        emptyRow(valueRows, 8, '这份字典还没有值入库',
-          '点右下角「导入值文件」把文件里的值读进库（会先给你看一遍再写）。');
+        emptyRow(valueRows, 7, '还没有任何值',
+          '点上方「导入值文件」，选一个值文件导进来（会先给你看一遍再写）。');
       } else {
-        emptyRow(valueRows, 8, '没有可显示的值', '刷新一次再试。');
+        emptyRow(valueRows, 7, '没有可显示的值', '刷新一次再试。');
       }
     }
     for (const it of items) {
@@ -3456,8 +3456,8 @@ async function bootKb() {
       vCell.appendChild(vText);
       tr.appendChild(vCell);
       tr.appendChild(el('td', 'num mono-cell', vWeightText(it.weight)));
-      // 收录 = 被几份字典收录。单池之下它与"重复"不是一回事：同一份字典里出现三遍只算收录 1。
-      tr.appendChild(el('td', 'num mono-cell', String(it.source_count)));
+      // 重复 = **被几个值文件收录**（同一文件里写多遍只算一次）。
+      // 2026-11-21 起它取代了原来的"收录"列：两个数含义重叠，摆两列只会让人问"到底差在哪"。
       tr.appendChild(el('td', 'num mono-cell', String(it.hint_count)));
       tr.appendChild(el('td', 'num mono-cell', String(it.success_count)));
       tr.appendChild(el('td', 'num mono-cell', String(it.author_weight)));
@@ -3484,7 +3484,7 @@ async function bootKb() {
         ? '筛选后 ' + total + ' / 全份 ' + all
         : '全份 ' + all);
       if (valuePage && valuePage.orphans > 0) {
-        parts.push('另有 ' + valuePage.orphans + ' 条值不属于任何字典');
+        parts.push('另有 ' + valuePage.orphans + ' 条值不属于任何值文件');
       }
       if (valueRule) {
         parts.push('权重规则 v' + valueRule.rule_version +
@@ -3513,7 +3513,7 @@ async function bootKb() {
       if (valueStatus) valueStatus.textContent = '值列表加载失败：' + err.message;
       if (valueRows) {
         clear(valueRows);
-        emptyRow(valueRows, 8, '值列表加载失败', err.message);
+        emptyRow(valueRows, 7, '值列表加载失败', err.message);
       }
       return;
     }
@@ -3576,8 +3576,7 @@ async function bootKb() {
       clear(detailHead);
       detailHead.appendChild(el('div', 'detail-title', String(data.value)));
       const bits = ['权重 ' + vWeightText(data.weight)];
-      const srcCount = Array.isArray(data.sources) ? data.sources.length : 0;
-      bits.push(srcCount > 0 ? '被 ' + srcCount + ' 个文件收录' : '不属于任何文件');
+      bits.push(data.hint_count > 0 ? '被 ' + data.hint_count + ' 个值文件收录' : '不属于任何值文件');
       detailHead.appendChild(el('div', 'detail-sub', bits.join(' · ')));
     }
     clear(detailBody);
@@ -3590,7 +3589,7 @@ async function bootKb() {
       ['作者权重', String(data.author_weight)],
       ['字典里重复', String(data.hint_count) + ' 次'],
       ['实战命中', String(data.success_count) + ' 次'],
-      ['被几个文件收录', String((data.sources || []).length)],
+      ['被几个值文件收录', String(data.hint_count)],
       ['分类', (data.categories || []).length ? data.categories.join('、') : '—'],
       ['标签', (data.tags || []).length ? data.tags.join('、') : '—'],
       ['备注', data.comment || '—'],

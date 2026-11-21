@@ -137,12 +137,15 @@ func TestMigrateV1ToV2SinglePool(t *testing.T) {
 	if !ok {
 		t.Fatal("迁移后 admin 不见了")
 	}
-	if admin.SourceCount != 2 {
-		t.Errorf("admin 的来源 = %d 条，want 2", admin.SourceCount)
+	if admin.Sources != nil && len(admin.Sources) != 2 {
+		t.Errorf("admin 的来源 = %d 条，want 2", len(admin.Sources))
 	}
 	// hint_count 是派生量 = 2 + 4（两条来源的 occurrences 之和）。
-	if admin.HintCount != 6 {
-		t.Errorf("admin 的 hint_count = %d, want 6（2 + 4，跨字典累加）", admin.HintCount)
+	// v1 在两份字典里各有一行 admin（hint_count 2 和 4）→ v5 的语义下它是**两个文件**，
+	// 所以是 2 而不是 6：那是同一批行数之和的旧含义。
+	if admin.HintCount != 2 {
+		t.Errorf("admin 的 hint_count = %d, want 2（被两份文件收录；旧语义会把 2+4 算成 6）",
+			admin.HintCount)
 	}
 	// 作者态字段取 id 最小那行（A 字典的 10 / 1）。
 	if admin.AuthorWeight != 10 || admin.SuccessCount != 1 {
@@ -298,10 +301,15 @@ func TestMigrateV2ToV3MaterializesHintCount(t *testing.T) {
 			t.Fatalf("seed v2 (%s): %v", q, err)
 		}
 	}
-	// 迁移前：视图算出来的就是"权威"。
+	// 迁移前：v2 的视图按**旧语义**算（全部来源 occurrences 之和）。
+	// 演进到 v5 之后，列里装的已经是新语义（来源行数），所以这两个数**不再应该相等**——
+	// 下面比的是"来源行数"，而不是"迁移前那个数"。seed 里 admin 有两行来源、occurrences 1+2。
 	var before int
 	if err := seed.QueryRow(`SELECT hint_count FROM dict_value_view WHERE value = 'admin'`).Scan(&before); err != nil {
 		t.Fatal(err)
+	}
+	if before != 3 {
+		t.Fatalf("v2 视图算出的 admin hint_count = %d，want 3（旧语义：1+2）", before)
 	}
 	seed.Close()
 
@@ -319,8 +327,10 @@ func TestMigrateV2ToV3MaterializesHintCount(t *testing.T) {
 	if err := db.db.QueryRow(`SELECT hint_count FROM dict_value WHERE value = 'admin'`).Scan(&after); err != nil {
 		t.Fatal(err)
 	}
-	if after != before {
-		t.Fatalf("hint_count 迁移前后不一致：迁移前视图 %d，迁移后列 %d", before, after)
+	// 迁移本身只做 v2→v3（物化）；随后 v4→v5 会把它重算成新语义。
+	// 最终值是"来源行数"：admin 被两份文件收录 → 2。
+	if after != 2 {
+		t.Fatalf("hint_count = %d, want 2（v5 语义：被几个值文件收录）；v2 视图当时算的是 %d", after, before)
 	}
 	// 视图必须没了。
 	var views int

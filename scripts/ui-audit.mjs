@@ -413,8 +413,9 @@ async function main(argv) {
 async function seedDictionary(dir) {
     /* 铺**两份值文件**，而且让它们有共同的值。
      *
-     * 为什么必须两份：单池（spec D13）唯一看得见的证据就是"同一个值被两份文件收录 → 收录=2、
-     * 重复=3"。曾经只铺一份，于是"值表渲染对了"这条检查对单池/多池完全不敏感——
+     * 为什么必须两份：单池（spec D13）唯一看得见的证据就是"同一个值被两份文件收录 → 重复=2"。
+     * 第一份文件里 /admin 写了两遍，用来证明**文件内的重复不计数**（spec §17.5 N）；否则这个数
+     * 会被旧实现算成 3。曾经只铺一份，于是"值表渲染对了"这条检查对单池/多池完全不敏感——
      * 数据模型改了、界面看不出任何区别，用户看到的就是"你说改了，我没看出变"。
      *
      * v4 起**不再铺字典条目**：字典库没有条目这一层（spec §17.5 J），值文件就是导入的输入。 */
@@ -423,6 +424,7 @@ async function seedDictionary(dir) {
         file: 'dictionaries/ui-audit-paths/values.txt',
         categories: ['后台路径'],
         tags: ['可爆破'],
+        // /admin 在这里写**两遍**：它只该被算作"本文件收录了它"一次。
         values: ['/admin', '/login', '/admin', '/backup', '/manage']
       },
       {
@@ -1106,7 +1108,8 @@ async function seedDictionary(dir) {
             id: Number(tr.getAttribute('data-value-id')),
             value: tr.children[0].textContent,
             weight: tr.children[1].textContent,
-            // 第三列是"收录"（被几个值文件收录）。单池唯一看得见的证据就在这一列上。
+            // 第三列是"重复" = 被几个值文件收录。单池唯一看得见的证据就在这一列上。
+            // （2026-11-21 起原来单独的"收录"列已并入这一列，spec §17.5 N。）
             sources: tr.children[2].textContent
           })),
           valueStatus: t('#kb-value-statusline'),
