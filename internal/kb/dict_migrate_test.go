@@ -147,10 +147,14 @@ func TestMigrateV1ToV2SinglePool(t *testing.T) {
 		t.Errorf("admin 的 hint_count = %d, want 2（被两份文件收录；旧语义会把 2+4 算成 6）",
 			admin.HintCount)
 	}
-	// 作者态字段取 id 最小那行（A 字典的 10 / 1）。
-	if admin.AuthorWeight != 10 || admin.SuccessCount != 1 {
-		t.Errorf("admin 的作者态 = weight %d / success %d，want 10 / 1（取最早进池那行）",
-			admin.AuthorWeight, admin.SuccessCount)
+	// 运行态计数取 id 最小那行（A 字典的成功次数 1）。
+	if admin.SuccessCount != 1 {
+		t.Errorf("admin 的 success_count = %d，want 1（取最早进池那行）", admin.SuccessCount)
+	}
+	// v6 删掉了 author_weight（原文没有这个字段）。但它承载的是**人写下过的判断**，不能静默丢：
+	// 折进备注，页面上看得见，用户能自己决定要不要删掉这句话。
+	if !strings.Contains(admin.Comment, "原版作者分 10") {
+		t.Errorf("admin 的备注 = %q：v1 里填过的作者分（10）没有折进备注，等于静默丢失", admin.Comment)
 	}
 	// 被归并掉的那句备注不许丢。
 	if !strings.Contains(admin.Comment, "来自 A 字典") || !strings.Contains(admin.Comment, "来自 B 字典") {
@@ -282,7 +286,9 @@ CREATE TABLE IF NOT EXISTS dict_association (
 //
 // 这条迁移改的是**性能布局**，不是语义：迁移前后"每个值被收录几次"必须完全一致。
 // 视图也必须真的被删掉——留着它会有两个 hint_count 同时存在，且它们能在不同查询里给出不同的数。
-func TestMigrateV2ToV3MaterializesHintCount(t *testing.T) {
+// buildV2DB 造一个 v2 库（hint_count 只有视图，没有列），返回 db 路径。
+func buildV2DB(t *testing.T) string {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "kb.db")
 	seed, err := store.Open(path)
 	if err != nil {
@@ -300,6 +306,16 @@ func TestMigrateV2ToV3MaterializesHintCount(t *testing.T) {
 		if _, err := seed.Exec(q); err != nil {
 			t.Fatalf("seed v2 (%s): %v", q, err)
 		}
+	}
+	seed.Close()
+	return path
+}
+
+func TestMigrateV2ToV3MaterializesHintCount(t *testing.T) {
+	path := buildV2DB(t)
+	seed, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
 	}
 	// 迁移前：v2 的视图按**旧语义**算（全部来源 occurrences 之和）。
 	// 演进到 v5 之后，列里装的已经是新语义（来源行数），所以这两个数**不再应该相等**——

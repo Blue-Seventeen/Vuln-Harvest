@@ -55,7 +55,6 @@ func (s *Server) weightRule() (kb.WeightRule, string) {
 type dictValueRow struct {
 	ID           int64    `json:"id"`
 	Value        string   `json:"value"`
-	AuthorWeight int      `json:"author_weight"`
 	HintCount    int      `json:"hint_count"`
 	SuccessCount int      `json:"success_count"`
 	Comment      string   `json:"comment"`
@@ -149,7 +148,7 @@ func (s *Server) handleKbValues(w http.ResponseWriter, r *http.Request) {
 	for _, it := range page.Items {
 		out.Items = append(out.Items, dictValueRow{
 			ID: it.ID, Value: it.Value,
-			AuthorWeight: it.AuthorWeight, HintCount: it.HintCount, SuccessCount: it.SuccessCount,
+			HintCount: it.HintCount, SuccessCount: it.SuccessCount,
 			Comment: it.Comment, Weight: it.Weight,
 			Categories: nonNil(it.Categories), Tags: nonNil(it.Tags),
 		})
@@ -273,7 +272,7 @@ func (s *Server) handleKbValue(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, dictValueDetail{
 		dictValueRow: dictValueRow{
 			ID: v.ID, Value: v.Value,
-			AuthorWeight: v.AuthorWeight, HintCount: v.HintCount, SuccessCount: v.SuccessCount,
+			HintCount: v.HintCount, SuccessCount: v.SuccessCount,
 			Comment: v.Comment, Weight: v.Weight,
 			Categories: nonNil(v.Categories), Tags: nonNil(v.Tags),
 		},

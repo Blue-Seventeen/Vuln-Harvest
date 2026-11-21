@@ -316,7 +316,7 @@ func TestImportValuesKeepsCountersAndRemovesStale(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 攒一个实战命中（运行态），然后重新导入一份不含 b 的文件。
-	if _, err := db.db.Exec(`UPDATE dict_value SET success_count = 7, author_weight = 90 WHERE value = 'a'`); err != nil {
+	if _, err := db.db.Exec(`UPDATE dict_value SET success_count = 7 WHERE value = 'a'`); err != nil {
 		t.Fatal(err)
 	}
 	out, err := db.ImportValues(ctx, "dictionaries/d/values.txt", []string{"a", "c", "d"}, nil)
@@ -337,8 +337,8 @@ func TestImportValuesKeepsCountersAndRemovesStale(t *testing.T) {
 		if it.Value == "b" {
 			t.Fatal("被删掉的值还在：重新导入没有清掉旧行")
 		}
-		if it.Value == "a" && (it.SuccessCount != 7 || it.AuthorWeight != 90) {
-			t.Fatalf("a = %+v：重新导入把攒下来的计数清零了", it)
+		if it.Value == "a" && it.SuccessCount != 7 {
+			t.Fatalf("a = %+v：重新导入把攒下来的实战命中清零了", it)
 		}
 	}
 }
@@ -761,7 +761,10 @@ func TestAssociationsAppearOnceInBothDirections(t *testing.T) {
 	}
 }
 
-// TestUpdateValueValidatesInput 钉住三条边界：权重越界、名字太长、值不存在。
+// TestUpdateValueValidatesInput 钉住边界：名字太长、值不存在。
+//
+// 原本这里还有一条"作者权重越界"，v6 删掉 author_weight 之后它没有对象了——注释留在这里，
+// 是因为"少了一条断言"和"这条断言不该存在了"看起来一样，需要一句话区分。
 func TestUpdateValueValidatesInput(t *testing.T) {
 	db := newTestDict(t)
 	ctx := context.Background()
@@ -771,10 +774,6 @@ func TestUpdateValueValidatesInput(t *testing.T) {
 	var id int64
 	if err := db.db.QueryRow(`SELECT id FROM dict_value WHERE value = 'a'`).Scan(&id); err != nil {
 		t.Fatal(err)
-	}
-	bad := 101
-	if err := db.UpdateValue(ctx, ValueEdit{ValueID: id, AuthorWeight: &bad}); err == nil {
-		t.Error("权重 101 没有被拒绝")
 	}
 	tooLong := strings.Repeat("长", MaxVocabNameRunes+1)
 	if err := db.UpdateValue(ctx, ValueEdit{ValueID: id, Categories: &[]string{tooLong}}); err == nil {
@@ -807,7 +806,8 @@ func TestQueryValuesDefaultDirection(t *testing.T) {
 	if _, err := db.ImportValues(ctx, "dictionaries/dir/values.txt", []string{"low", "high"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.db.Exec(`UPDATE dict_value SET author_weight = 90 WHERE value = 'high'`); err != nil {
+	// 制造分数差：**不用作者分**（v6 已删），用"命中"这个真实计数。
+	if _, err := db.db.Exec(`UPDATE dict_value SET success_count = 5 WHERE value = 'high'`); err != nil {
 		t.Fatal(err)
 	}
 	// 显式给 sort、不给方向 → 权重类倒序，high 在前。

@@ -1,4 +1,4 @@
-// 本文件是字典值的**编辑写侧**：改一个值的作者权重/备注/分类/标签，以及配置"配套值"关联。
+// 本文件是字典值的**编辑写侧**：改一个值的备注/分类/标签，以及配置"配套值"关联。
 //
 // # 为什么这些必须能写
 //
@@ -24,14 +24,13 @@ import (
 
 // dictValueEditInput 是 POST /api/kb/dict/value 的请求体。
 //
-// 指针字段表示"没给就不改"：改一个备注不该把作者权重一起重置成 0。这是本项目其它写端点的
+// 指针字段表示"没给就不改"：改一个备注不该把分类一起清空。这是本项目其它写端点的
 // 同一套三态约定（对比 createProjectInput 里"都是字符串"的理由：那里每次都是新建一行）。
 type dictValueEditInput struct {
-	ValueID      int64     `json:"value_id"`
-	AuthorWeight *int      `json:"author_weight"`
-	Comment      *string   `json:"comment"`
-	Categories   *[]string `json:"categories"` // 整组替换，不是增量
-	Tags         *[]string `json:"tags"`
+	ValueID    int64     `json:"value_id"`
+	Comment    *string   `json:"comment"`
+	Categories *[]string `json:"categories"` // 整组替换，不是增量
+	Tags       *[]string `json:"tags"`
 }
 
 // dictAssocInput 是 POST /api/kb/dict/association 的请求体。
@@ -70,11 +69,10 @@ func (s *Server) handleKbDictValueEdit(w http.ResponseWriter, r *http.Request) {
 	defer db.Close()
 
 	if err := db.UpdateValue(r.Context(), kb.ValueEdit{
-		ValueID:      in.ValueID,
-		AuthorWeight: in.AuthorWeight,
-		Comment:      in.Comment,
-		Categories:   in.Categories,
-		Tags:         in.Tags,
+		ValueID:    in.ValueID,
+		Comment:    in.Comment,
+		Categories: in.Categories,
+		Tags:       in.Tags,
 	}); err != nil {
 		writeDictWriteError(w, err)
 		return

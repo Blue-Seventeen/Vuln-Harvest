@@ -98,7 +98,7 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 - 文件在、DB 里没有该 `entry_id` 的值 → 页面写"值还没入库"，并给导入入口（不是"这个字典是空的"）。
 - DB 里有 `entry_id` 但文件没了 → 摘要里报"孤儿值 N 条"，页面提供清理入口。
 
-### 3.2 表（SQLite，`<data>/kb/dictionary.db`，schema 5）
+### 3.2 表（SQLite，`<data>/kb/dictionary.db`，schema 6）
 
 ```sql
 -- 值：**全局唯一**的一池（原文 dictionary 表）。一份 KB 只有一个池。
@@ -106,7 +106,7 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 CREATE TABLE IF NOT EXISTS dict_value (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     value         TEXT    NOT NULL,
-    author_weight INTEGER NOT NULL DEFAULT 0 CHECK (author_weight BETWEEN 0 AND 100),
+    -- v6 起没有 author_weight（§17.5 P）：原文没有"作者分"，权重只由两个计数得出。
     success_count INTEGER NOT NULL DEFAULT 0 CHECK (success_count >= 0),
     comment       TEXT    NOT NULL DEFAULT '',
     -- 所有来源行的 occurrences 之和。**物化列**（v3），只有导入与删来源会改它。
@@ -184,6 +184,8 @@ CREATE TABLE IF NOT EXISTS dict_association (
 
 原始文档定的规则是 `值权重 = hint_count * 系数 + success_count * 系数`，但**没给系数**，也没说
 这一列是存还是算。我们定：**系数进 `kb.json`（可改、不迁移），权重每次查的时候算，不存列。**
+
+**只有这两个输入**（v6 起，§17.5 P）：曾经多一项"作者分"（人填的 0–100），已删——原文没有它。
 
 **为什么不存 `calculated_weight`**（实测支撑，见 `internal/kb/dict_bench_test.go`）：
 
@@ -716,6 +718,27 @@ SELECT 不引用 `import_path`。一个能跑的查询把"迁移失败"盖住了
 | N-1 | 迁移 v4→v5 只有一条 `UPDATE`（重算 `hint_count`），不重建表 | 只改含义不改列。但必须显式记版本：v4 库里存的是旧含义的数，页面上按新含义解释会错得毫无痕迹 |
 | N-2 | 权重公式不变：`作者分 + min(重复×0.5, 10) + min(命中×3, 60)` | 系数没动，动的是"重复"的定义。副作用：一份啰嗦的文件不再能靠抄十遍把权重顶到 +10 |
 | O | **删掉 leftovers 提示机制**（页面与 `/api/kb/summary`、`/api/kb/entries` 都不再有 `leftovers`） | 用户 2026-11-21：那三个旧条目文件"连同页面这个提示都删掉"。它服务的是一次性迁移通知，迁移完成后只剩噪音。三个文件已备份到 `.superpowers/sdd/tmp/kb-leftover-backup/` 后删除；"字典目录里还有文件"这个状态现在**扫到就跳过、不读不报**（`TestScanRootIgnoresDictionaryEntryDirectory` 守） |
+
+### 2026-11-21 · 删掉「作者分」（v6）
+
+| # | 决定 | 理由 / 后果 |
+|---|---|---|
+| P | **删掉 `author_weight`（作者分）** | 用户：*"我原本的 Fuzz Armory 应该没有这个值吧，删掉吧"*。核对手册确认：它的 `dictionary` 表里没有这个字段，权重只由 `hint_count` 与 `success_count` 两项得出。作者分是本项目自己加的"人给的优先级"，不是原文的东西 |
+| P-1 | 已填过的分数**折进 `comment`**，不静默丢 | 那一列里装着人写下过的判断（"admin 我一定是第一个试的"）。先折后删——删完列就再也做不成这个判断了。备注在页面上看得见，用户可以自己决定要不要保留那句话 |
+| P-2 | 权重公式变回两项：`min(重复×0.5, 10) + min(命中×3, 60)` | 直接后果：演示库里的 `/admin` 从 81 掉到 1（那 80 分是作者分）。这**不是回归**，是"只有两个输入"的应然结果 |
+
+**顺手修掉的两个真缺陷**（都由"加 v6"这件事逼出来）：
+
+1. **迁移链跳步**。`migrate()` 曾经每个 `case` 只跑自己那一步，然后把版本号**直接盖成最新**。
+   于是 v1 的库跑完 v1→v2 就被标成最新版，v3→v4、v4→v5、v5→v6 全被跳过。跳过"改形状"的
+   步骤因为 `dictSchema` 永远是当前形状而看不出来；跳过"改语义"的步骤（v5 的 `hint_count`
+   重算、v6 的删列）会留下一个**版本号说对了、数据其实是旧的**库，而页面一切正常。
+   现在改成逐级循环，每一级单独记版本。`TestMigrateChainReachesLatestFromEveryVersion` 从
+   v1/v2/v3/v5 四个起点各走一遍。
+2. **v3→v4 里的建表顺序**。`dictSchema` 含 `CREATE INDEX ... ON dict_value_source(import_path)`，
+   而 v3 的旧表只有 `entry_id`——在新表重建**之前**跑它会直接报 `no such column`。它原来被
+   "同名索引恰好已存在 → `IF NOT EXISTS` 空操作"挡着，所以没炸；一个 v2 的库顺着链式迁移走到
+   这一步（没有那个索引）立刻炸出来。现在建表排在重建之后。
 
 ### 待定（下一个要拍的）
 

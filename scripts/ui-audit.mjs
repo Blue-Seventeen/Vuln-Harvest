@@ -1112,6 +1112,7 @@ async function seedDictionary(dir) {
             // （2026-11-21 起原来单独的"收录"列已并入这一列，spec §17.5 N。）
             sources: tr.children[2].textContent
           })),
+          headers: [...document.querySelectorAll('#kb-values-panel thead th')].map((th) => th.textContent.trim()),
           valueStatus: t('#kb-value-statusline'),
           state: t('#kb-value-state'),
           drawerEmpty: t('#kb-drawer .detail-empty')
@@ -1143,12 +1144,33 @@ async function seedDictionary(dir) {
       /* 右栏空态在字典书架上必须说"点一个值"，不能说"选一条知识"——后者对字典库是错话
        * （它没有条目）。这句话在首屏就会显示，所以它会出现在每一张截图里。 */
       const kbDictDrawerOk = !!kbDict && kbDict.drawerEmpty.indexOf('点一个值') >= 0;
+      /* v6 删掉了「作者分」：原文 Fuzz Armory 没有这个字段。
+       *
+       * 三条一起守，因为"删了一列"很容易变成"删错了一列"：
+       *   ① 表里没有「作者分」这个表头；
+       *   ② 接口不返回 author_weight；
+       *   ③ 权重真的只由两个计数算出——拿接口返回的第一个值手算一遍，必须对得上。
+       *
+       * ③ 是关键：①② 只证明"看不见了"，不证明"不算了"。一列删了但权重仍把它算进去，
+       * 页面上是看不出来的（数字照样有，只是没来由）。 */
+      const kbDictNoAuthorOk = !!kbDict
+        && kbDict.headers.indexOf('作者分') < 0
+        && !Object.prototype.hasOwnProperty.call(kbDictApi.items[0] || {}, 'author_weight');
+      const kbDictWeightOk = !!kbDictApi.items.length && (() => {
+        const it = kbDictApi.items[0];
+        const rule = kbDictApi.weight_rule || {};
+        // 与 internal/kb 的公式同构：min(重复*0.5,10) + min(命中*3,60)，夹在 0–100。
+        const w = Math.min(100, Math.max(0, Math.min((it.hint_count || 0) * rule.hit_per, rule.hit_cap)
+          + Math.min((it.success_count || 0) * rule.success_per, rule.success_cap)));
+        return Math.abs(w - it.weight) < 1e-9;
+      })();
       add('kb-dict', !!(kbDictRowsOk && kbDictCountOk && kbDictModeOk && kbDictSearchOk
-          && kbDictPoolOk && kbDictDrawerOk),
+          && kbDictPoolOk && kbDictDrawerOk && kbDictNoAuthorOk && kbDictWeightOk),
         kbDict ? { rows: kbDict.valueRows.length, api: kbDictApi.items.length,
           status: kbDict.valueStatus, listHidden: kbDict.listHidden,
           statusHidden: kbDict.statusHidden, search: kbDict.searchPlaceholder,
-          drawer: kbDict.drawerEmpty.slice(0, 30),
+          drawer: kbDict.drawerEmpty.slice(0, 30), headers: kbDict.headers,
+          firstWeight: kbDictApi.items[0] ? kbDictApi.items[0].weight : null,
           sharedSources: kbDictShared ? kbDictShared.sources : null } : {});
 
       await visit('/plugins');

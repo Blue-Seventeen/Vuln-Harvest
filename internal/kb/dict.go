@@ -27,10 +27,11 @@
 // # 计数语义（照原始文档，别改）
 //
 //	occurrences  这个值在**某一份**字典文件里出现几次（导入时重算）
-//	hint_count   所有来源的 occurrences 之和 —— **物化列**，由导入单点维护（见 DictSchemaVersion）
+//	hint_count   被几个值文件收录 —— **物化列**，由导入单点维护（见 DictSchemaVersion）
 //	success_count 实战命中次数（运行态，导入不动它）
 //
-// 权重是算出来的，不是人写的（spec §3.3）。`author_weight` 是作者态优先级，与两个计数分开存。
+// 权重是算出来的，不是人写的（spec §3.3）：只由上面两个计数得出（原文如此，v6 起不再有
+// "作者分"这第三个输入）。
 package kb
 
 import (
@@ -67,7 +68,14 @@ import (
 // 区分这组值什么时候用"。条目承载的标题/摘要/什么时候用对一个值池没有意义；"这是哪份字典"
 // 由分类+标签回答。于是 `entries/dictionary/*.md` 不再是字典库的一部分，导入的幂等与溯源
 // 改由 `dict_import`（一个文件一行）承担。
-const DictSchemaVersion = "5"
+//
+// v5：`hint_count` 的含义从"所有来源的 occurrences 之和"改成"**被几个值文件收录**"（来源行数）。
+// 同一份文件里把同一个值写五遍只算一次——那是排版噪声，不是重要性。
+//
+// v6：**删掉 `author_weight`（作者分）**。原文 Fuzz Armory 里没有这个字段，它的权重只由
+// `hint_count` 与 `success_count` 两项得出；作者分是本项目自己加的，用户 2026-11-21 判定去掉。
+// 已经填过的分数折进 `comment`，不静默丢（见 upgradeV5ToV6）。
+const DictSchemaVersion = "6"
 
 // DictDBName 是字典库的文件名。
 //
@@ -138,7 +146,7 @@ CREATE TABLE IF NOT EXISTS dict_import (
 CREATE TABLE IF NOT EXISTS dict_value (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     value         TEXT    NOT NULL,
-    author_weight INTEGER NOT NULL DEFAULT 0  CHECK (author_weight BETWEEN 0 AND 100),
+    -- v6 起没有 author_weight：原文没有"作者分"这个概念，权重只由下面两个计数得出。
     success_count INTEGER NOT NULL DEFAULT 0  CHECK (success_count >= 0),
     comment       TEXT    NOT NULL DEFAULT '',
     -- 这个值在**所有**字典里的总出现次数（= 所有来源行的 occurrences 之和）。
@@ -334,44 +342,56 @@ func (d *DictDB) migrate() error {
 	if err != nil {
 		return err
 	}
-	switch version {
-	case "":
-		// 新库，或一个从来没写过版本的库。建表 + 记版本。
-		if _, err := d.db.Exec(dictSchema); err != nil {
-			return fmt.Errorf("kb: create dictionary tables in %s: %w", d.path, err)
+	// **一步一步往上走，每一步只走一级**。
+	//
+	// 曾经是"每个 case 跑自己那一步，然后把版本号直接盖成最新"——那样一个 v1 的库跑完 v1→v2
+	// 就被标成最新版，后面的步骤全被跳过。跳过改形状的步骤也许看不出来（因为 dictSchema 永远
+	// 是当前形状），但跳过**改语义**的步骤（v5 的 hint_count 重算、v6 的删列）会留下一个
+	// "版本号说对了、数据其实没改"的库，而页面上一切正常。
+	for hop := 0; hop <= 16; hop++ {
+		if version == DictSchemaVersion {
+			break
 		}
-		return d.setVersion(DictSchemaVersion)
-	case "1":
-		if err := d.upgradeV1ToV2(); err != nil {
+		if hop == 16 {
+			return fmt.Errorf("kb: migration of %s does not converge (stuck at %q)", d.path, version)
+		}
+		var err error
+		next := ""
+		switch version {
+		case "":
+			// 新库，或一个从来没写过版本的库。建表之后就是最新形状。
+			if _, err = d.db.Exec(dictSchema); err == nil {
+				next = DictSchemaVersion
+			}
+		case "1":
+			err, next = d.upgradeV1ToV2(), "2"
+		case "2":
+			err, next = d.upgradeV2ToV3(), "3"
+		case "3":
+			err, next = d.upgradeV3ToV4(), "4"
+		case "4":
+			err, next = d.upgradeV4ToV5(), "5"
+		case "5":
+			err, next = d.upgradeV5ToV6(), "6"
+		default:
+			return fmt.Errorf("kb: %s has schema version %q, this build understands %q "+
+				"(a newer build wrote it; using an older build here would silently drop columns it does not know)",
+				d.path, version, DictSchemaVersion)
+		}
+		if err != nil {
 			return err
 		}
-		return d.setVersion(DictSchemaVersion)
-	case "2":
-		if err := d.upgradeV2ToV3(); err != nil {
+		if err := d.setVersion(next); err != nil {
 			return err
 		}
-		return d.setVersion(DictSchemaVersion)
-	case "3":
-		if err := d.upgradeV3ToV4(); err != nil {
-			return err
-		}
-		return d.setVersion(DictSchemaVersion)
-	case "4":
-		if err := d.upgradeV4ToV5(); err != nil {
-			return err
-		}
-		return d.setVersion(DictSchemaVersion)
-	case DictSchemaVersion:
-		// 已经是最新：仍然跑一遍 IF NOT EXISTS 建表，补上可能缺的（比如新增的视图）。
-		if _, err := d.db.Exec(dictSchema); err != nil {
-			return fmt.Errorf("kb: ensure dictionary tables in %s: %w", d.path, err)
-		}
-		return nil
-	default:
-		return fmt.Errorf("kb: %s has schema version %q, this build understands %q "+
-			"(a newer build wrote it; using an older build here would silently drop columns it does not know)",
-			d.path, version, DictSchemaVersion)
+		version = next
 	}
+
+	// 已经是最新：仍然跑一遍 IF NOT EXISTS 建表，补上可能缺的（比如新增的视图）。
+	if _, err := d.db.Exec(dictSchema); err != nil {
+		return fmt.Errorf("kb: ensure dictionary tables in %s: %w", d.path, err)
+	}
+	return nil
 }
 
 // ensureMeta 建 kb_meta（v1 也有这张表；这里只是保证它存在，不改版本）。
@@ -399,7 +419,8 @@ func (d *DictDB) setVersion(v string) error {
 // 按 value 归并、把关联/分类/标签按归并后的 id 重写，最后删旧表。全程一个事务。
 //
 // **不删用户数据**：
-//   - 同一个值在多份字典里的多行合并成一行，取 id 最小那行的 author_weight/success_count；
+//   - 同一个值在多份字典里的多行合并成一行，取 id 最小那行的 success_count；
+//   - 那一行的 author_weight 折进备注（这个列在 v6 已经删了，见 upgradeV5ToV6）；
 //   - 被合并掉的行如果带着**不同的非空备注**，追加成「另注：…」保留，不静默丢弃；
 //   - 每行的 hint_count 变成来源行的 occurrences（它记的就是"在那份文件里出现几次"）。
 func (d *DictDB) upgradeV1ToV2() error {
@@ -459,9 +480,16 @@ func (d *DictDB) upgradeV1ToV2() error {
 	}
 
 	// 归并：按 value 分组，每组取 id 最小那行的作者态字段。
+	//
+	// v6 起 `dict_value` 没有 author_weight，所以旧库里填过的分数**折进备注**。这里必须处理，
+	// 而不是等到 v5→v6：这条 INSERT 直接对着"当前形状"的 DDL 写，列不存在就整条失败。
 	if _, err := tx.Exec(`
-		INSERT INTO dict_value (value, author_weight, success_count, comment)
-		SELECT value, author_weight, success_count, comment FROM (
+		INSERT INTO dict_value (value, success_count, comment)
+		SELECT value, success_count,
+		       CASE WHEN author_weight > 0
+		            THEN comment || char(10) || '（原版作者分 ' || author_weight || '）'
+		            ELSE comment END
+		FROM (
 			SELECT value, author_weight, success_count, comment,
 			       ROW_NUMBER() OVER (PARTITION BY value ORDER BY id) AS rn
 			FROM zz_v1_value
@@ -600,14 +628,6 @@ func (d *DictDB) upgradeV3ToV4() error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// **先建表**。migrate() 的 case "3" 直接调到这里，没有先跑 dictSchema；不建的话
-	// dict_import 不存在，后面写批次记录会直接报 `no such table`（实测踩过：迁移静默失败，
-	// 而值列表照样能跑，因为那条 SELECT 不引用 import_path）。
-	// dictSchema 里的语句全是 IF NOT EXISTS，重复执行是幂等的。
-	if _, err := tx.Exec(dictSchema); err != nil {
-		return fmt.Errorf("kb: v3→v4 create tables: %w", err)
-	}
-
 	// 已经改过就不用再来（迁移可能被中断后重跑）。
 	var hasLegacyColumn bool
 	rows, err := tx.Query(`SELECT name FROM pragma_table_info('dict_value_source')`)
@@ -654,6 +674,21 @@ func (d *DictDB) upgradeV3ToV4() error {
 				return fmt.Errorf("kb: v3→v4 rebuild sources: %w", err)
 			}
 		}
+	}
+
+	// **建表必须排在重建之后**。
+	//
+	// 两件事都被这个顺序卡住：
+	//   1. dictSchema 里的 `CREATE INDEX ... ON dict_value_source(import_path, ...)` 在旧表（只有
+	//      entry_id）上会直接报 `no such column: import_path`。曾经它在重建**之前**跑，只是碰巧
+	//      没炸——同名索引恰好已经存在，`IF NOT EXISTS` 让它变成空操作。一个 v2 的库顺着链式
+	//      迁移走到这一步（没有那个索引），立刻炸出来。
+	//   2. dict_import 必须存在，否则后面写批次记录报 `no such table`（也踩过：迁移静默失败，
+	//      而值列表照样能跑，因为那条 SELECT 不引用 import_path）。
+	//
+	// 重建之后表已经是新形状，dictSchema 里全是 IF NOT EXISTS，跑它是幂等的。
+	if _, err := tx.Exec(dictSchema); err != nil {
+		return fmt.Errorf("kb: v3→v4 create tables: %w", err)
 	}
 
 	// 把来源身份从"条目 id"解析成"值文件路径"。
@@ -739,6 +774,62 @@ func (d *DictDB) upgradeV4ToV5() error {
 	return nil
 }
 
+// upgradeV5ToV6 删掉 `author_weight`（作者分）。
+//
+// 为什么会删：原文 Fuzz Armory 的 `dictionary` 表里**没有这个字段**，它的权重只有
+// `hint_count * 系数 + success_count * 系数` 两项。作者分是本项目自己加的"人给的优先级"，
+// 用户 2026-11-21 判定应当去掉（spec §17.5 P）。
+//
+// **不静默丢数据**：已经填过的分数先折进 `comment`（备注那一列在页面上看得见，用户能自己判断
+// 要不要删掉这句话）。顺序必须是先折后删——删完列，这个判断就没法做了。
+func (d *DictDB) upgradeV5ToV6() error {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return fmt.Errorf("kb: begin v5→v6 migration: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 幂等：列已经没了就只补建表（重跑不会因为"没有这一列"而失败）。
+	var hasColumn bool
+	rows, err := tx.Query(`SELECT name FROM pragma_table_info('dict_value')`)
+	if err != nil {
+		return fmt.Errorf("kb: v5→v6 read columns: %w", err)
+	}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return fmt.Errorf("kb: v5→v6 scan column: %w", err)
+		}
+		if name == "author_weight" {
+			hasColumn = true
+		}
+	}
+	rows.Close()
+	if !hasColumn {
+		if _, err := tx.Exec(dictSchema); err != nil {
+			return fmt.Errorf("kb: v5→v6 create tables: %w", err)
+		}
+		return tx.Commit()
+	}
+
+	if _, err := tx.Exec(`
+		UPDATE dict_value
+		SET comment = CASE WHEN comment = ''
+		                   THEN '（原版作者分 ' || author_weight || '）'
+		                   ELSE comment || char(10) || '（原版作者分 ' || author_weight || '）' END
+		WHERE author_weight > 0`); err != nil {
+		return fmt.Errorf("kb: v5→v6 keep author weights as comments: %w", err)
+	}
+	if _, err := tx.Exec(`ALTER TABLE dict_value DROP COLUMN author_weight`); err != nil {
+		return fmt.Errorf("kb: v5→v6 drop author_weight: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("kb: commit v5→v6 migration: %w", err)
+	}
+	return nil
+}
+
 // mergeDroppedComments 把"被归并掉的行"里不同的非空备注追加到保留下来的那一行。
 //
 // 为什么单独做而不是塞进 SQL：这是唯一一处**会丢用户文字**的地方（同一个值在两份字典里各写了
@@ -802,7 +893,7 @@ type ImportOutcome struct {
 //
 // 三条保证：
 //   - **幂等**：同样的输入跑两次，第二次 NoOp（来源行内容全同，没有要删的）；
-//   - **不重置任何计数**：success_count / author_weight / comment / 分类 / 标签都挂在值上，
+//   - **不重置任何计数**：success_count / comment / 分类 / 标签都挂在值上，
 //     导入只碰来源与 occurrences。攒了半年的实战命中不会因为重导一次文件而清零；
 //   - **全有或全无**：整批在一个事务里，中途失败回滚。
 //
@@ -1220,14 +1311,13 @@ const (
 
 // ValueEdit 是一次值级编辑。指针为 nil 表示"这个字段不动"。
 type ValueEdit struct {
-	ValueID      int64
-	AuthorWeight *int
-	Comment      *string
-	Categories   *[]string
-	Tags         *[]string
+	ValueID    int64
+	Comment    *string
+	Categories *[]string
+	Tags       *[]string
 }
 
-// UpdateValue 改一个值的作者态字段。整组替换 categories/tags，不是增量——
+// UpdateValue 改一个值的作者可改字段（备注、分类、标签）。整组替换 categories/tags，不是增量——
 // "把这个值的分类改成这组"比"加一个分类"更接近作者的意思（后者会让删分类无处可去）。
 //
 // 注意这是**全局**的改动：单池之下值只有一份，改一次所有收录它的字典都看到同一个数
@@ -1245,16 +1335,6 @@ func (d *DictDB) UpdateValue(ctx context.Context, in ValueEdit) error {
 		return fmt.Errorf("kb: look up value %d: %w", in.ValueID, err)
 	}
 
-	if in.AuthorWeight != nil {
-		w := *in.AuthorWeight
-		if w < 0 || w > 100 {
-			return &DictInvalidError{Msg: fmt.Sprintf("作者权重必须在 0–100 之间（给了 %d）", w)}
-		}
-		if _, err := d.db.ExecContext(ctx,
-			`UPDATE dict_value SET author_weight = ? WHERE id = ?`, w, in.ValueID); err != nil {
-			return fmt.Errorf("kb: update author weight of %d: %w", in.ValueID, err)
-		}
-	}
 	if in.Comment != nil {
 		c := strings.TrimSpace(*in.Comment)
 		if n := len([]rune(c)); n > MaxCommentRunes {

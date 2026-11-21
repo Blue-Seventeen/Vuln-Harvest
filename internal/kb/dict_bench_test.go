@@ -40,12 +40,14 @@ func buildBenchmarkPool(b testing.TB) *DictDB {
 	if err != nil {
 		b.Fatal(err)
 	}
-	insValue, err := tx.Prepare(`INSERT INTO dict_value (value, author_weight, success_count, hint_count) VALUES (?, ?, ?, ?)`)
+	// v6 起 dict_value 没有 author_weight；v4 起来源列是 import_path（不是 entry_id）。
+	// 夹具必须跟**当前**形状一致，否则量的是一个已经不存在的查询。
+	insValue, err := tx.Prepare(`INSERT INTO dict_value (value, success_count, hint_count) VALUES (?, ?, ?)`)
 	if err != nil {
 		b.Fatal(err)
 	}
 	defer insValue.Close()
-	insSource, err := tx.Prepare(`INSERT INTO dict_value_source (value_id, entry_id, sort_index, occurrences) VALUES (?, ?, ?, ?)`)
+	insSource, err := tx.Prepare(`INSERT INTO dict_value_source (value_id, import_path, sort_index, occurrences) VALUES (?, ?, ?, ?)`)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -59,7 +61,7 @@ func buildBenchmarkPool(b testing.TB) *DictDB {
 		if i%2 == 0 {
 			hint = 2
 		}
-		res, err := insValue.Exec(value, i%101, i%7, hint)
+		res, err := insValue.Exec(value, i%7, hint)
 		if err != nil {
 			b.Fatalf("insert value %d: %v", i, err)
 		}
@@ -67,11 +69,11 @@ func buildBenchmarkPool(b testing.TB) *DictDB {
 		if err != nil {
 			b.Fatal(err)
 		}
-		if _, err := insSource.Exec(id, "dictionary/import-a", i, 1); err != nil {
+		if _, err := insSource.Exec(id, "dictionaries/a/values.txt", i, 1); err != nil {
 			b.Fatalf("insert source a %d: %v", i, err)
 		}
 		if i%2 == 0 { // 一半的值还被第二份"字典"收录
-			if _, err := insSource.Exec(id, "dictionary/import-b", i, 1); err != nil {
+			if _, err := insSource.Exec(id, "dictionaries/b/values.txt", i, 1); err != nil {
 				b.Fatalf("insert source b %d: %v", i, err)
 			}
 		}
@@ -116,8 +118,7 @@ func TestDictWeightAtScaleNumbers(t *testing.T) {
 	start := nowMillis()
 	if _, err := db.db.Exec(`
 		UPDATE dict_value SET calculated_weight = MIN(100.0, MAX(0.0,
-			(author_weight * 1.0)
-			+ MIN((SELECT COALESCE(SUM(occurrences),0) FROM dict_value_source s WHERE s.value_id = dict_value.id) * ?1, ?2)
+			MIN((SELECT COUNT(*) FROM dict_value_source s WHERE s.value_id = dict_value.id) * ?1, ?2)
 			+ MIN(success_count * ?3, ?4)))`, rule.HitPer, rule.HitCap, rule.SuccessPer, rule.SuccessCap); err != nil {
 		t.Fatalf("materialize: %v", err)
 	}
@@ -130,7 +131,7 @@ func TestDictWeightAtScaleNumbers(t *testing.T) {
 	for i := 0; i < times; i++ {
 		start := nowMillis()
 		rows, err := db.db.QueryContext(ctx, `
-			SELECT id, value, author_weight, success_count, comment, calculated_weight
+			SELECT id, value, success_count, comment, calculated_weight
 			FROM dict_value ORDER BY calculated_weight DESC, value ASC LIMIT 50`)
 		if err != nil {
 			t.Fatalf("stored query: %v", err)
@@ -139,10 +140,10 @@ func TestDictWeightAtScaleNumbers(t *testing.T) {
 		for rows.Next() {
 			var id int64
 			var v string
-			var aw, sc int
+			var sc int
 			var c string
 			var w float64
-			if err := rows.Scan(&id, &v, &aw, &sc, &c, &w); err != nil {
+			if err := rows.Scan(&id, &v, &sc, &c, &w); err != nil {
 				rows.Close()
 				t.Fatalf("scan: %v", err)
 			}
@@ -215,10 +216,20 @@ func TestDictWeightWhereTheTimeGoes(t *testing.T) {
 	timeit("② ORDER BY success_count（真列，无聚合）", `
 		SELECT id, value, success_count * 1.0 FROM dict_value ORDER BY success_count DESC, value ASC LIMIT 50`)
 
-	// ③ 走视图（GROUP BY 全部来源）+ 表达式排序：这就是现在线上的形状。
-	timeit("③ 视图 + 表达式（现在的实现）", `
+	// ③ 走视图（GROUP BY 全部来源）+ 表达式排序。
+	//
+	// 这个视图在 v3 就被删掉了（hint_count 改成了物化列）。这里临时重建一个同名 TEMP VIEW，
+	// 只为把"当年为什么物化"这个对比留住——量的是一个**已经不存在的实现**，别把它读成现状。
+	if _, err := db.db.Exec(`
+		CREATE TEMP VIEW dict_value_view AS
+		SELECT v.id, v.value, v.success_count,
+		       COALESCE((SELECT COUNT(*) FROM dict_value_source s WHERE s.value_id = v.id), 0) AS hint_count
+		FROM dict_value v`); err != nil {
+		t.Fatal(err)
+	}
+	timeit("③ 视图 + 表达式（v2 的做法，已废弃）", `
 		SELECT id, value,
-		       MIN(100.0, MAX(0.0, (author_weight * 1.0) + MIN(hint_count * ?1, ?2) + MIN(success_count * ?3, ?4)))
+		       MIN(100.0, MAX(0.0, MIN(hint_count * ?1, ?2) + MIN(success_count * ?3, ?4)))
 		FROM dict_value_view ORDER BY 3 DESC, value ASC LIMIT 50`,
 		rule.HitPer, rule.HitCap, rule.SuccessPer, rule.SuccessCap)
 
@@ -232,9 +243,9 @@ func TestDictWeightWhereTheTimeGoes(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("%-46s %d ms", "（把 hint_count 物化一次）", nowMillis()-start)
-	timeit("④ 物化 hint_count + 表达式排序", `
+	timeit("④ 物化 hint_count + 表达式排序（现状）", `
 		SELECT id, value,
-		       MIN(100.0, MAX(0.0, (author_weight * 1.0) + MIN(hint_count_cached * ?1, ?2) + MIN(success_count * ?3, ?4)))
+		       MIN(100.0, MAX(0.0, MIN(hint_count_cached * ?1, ?2) + MIN(success_count * ?3, ?4)))
 		FROM dict_value ORDER BY 3 DESC, value ASC LIMIT 50`,
 		rule.HitPer, rule.HitCap, rule.SuccessPer, rule.SuccessCap)
 }
@@ -270,7 +281,7 @@ func TestDictQueryValuesAtScale(t *testing.T) {
 	}
 
 	run("按权重排（全池，无筛选）", DictFilter{Sort: "weight", Limit: 50})
-	run("按权重排 + 限定一份字典", DictFilter{ImportPath: "dictionary/import-a", Sort: "weight", Limit: 50})
+	run("按权重排 + 限定一份值文件", DictFilter{ImportPath: "dictionaries/a/values.txt", Sort: "weight", Limit: 50})
 	run("按值排（全池）", DictFilter{Sort: "value", Limit: 50})
 	run("搜关键词 '9999'", DictFilter{Query: "9999", Sort: "weight", Limit: 50})
 }
@@ -307,10 +318,10 @@ func TestDictPageCostBreakdown(t *testing.T) {
 		SELECT COUNT(*) FROM dict_value v
 		WHERE NOT EXISTS (SELECT 1 FROM dict_value_source s WHERE s.value_id = v.id)`)
 	timeMs("③ 主查询：按值排 50 行（含权重表达式）", `
-		SELECT id, value, MIN(100.0, MAX(0.0, (author_weight*1.0) + MIN(hint_count*0.5,10) + MIN(success_count*3,60))) AS w
+		SELECT id, value, MIN(100.0, MAX(0.0, MIN(hint_count*0.5,10) + MIN(success_count*3,60))) AS w
 		FROM dict_value ORDER BY value ASC, id ASC LIMIT 50`)
 	timeMs("④ 主查询：按权重排 50 行", `
-		SELECT id, value, MIN(100.0, MAX(0.0, (author_weight*1.0) + MIN(hint_count*0.5,10) + MIN(success_count*3,60))) AS w
+		SELECT id, value, MIN(100.0, MAX(0.0, MIN(hint_count*0.5,10) + MIN(success_count*3,60))) AS w
 		FROM dict_value ORDER BY w DESC, value ASC, id ASC LIMIT 50`)
 	timeMs("⑤ 主查询：不做任何排序，只取 50 行", `
 		SELECT id, value FROM dict_value LIMIT 50`)

@@ -17,14 +17,13 @@ import (
 
 // DictValue 是列表里的一行值。
 //
-// Weight 是算出来的（WeightRule），AuthorWeight 是作者填的；两个都返回，因为页面上
-// "为什么它排第一"必须能回答——只看 Weight 看不出是作者标的还是打出来的。
+// Weight 是算出来的（WeightRule）：两个计数按系数加权后夹在 0–100。v6 起没有"作者分"，
+// 所以页面上"为什么它排第一"只有一种解释——它被更多值文件收录，或它被打中过更多次。
 //
-// HintCount 在单池下是**跨字典**的：这个值被所有字典收录的总次数（含同一文件内重复）。
+// HintCount 在单池下是**跨文件**的：这个值被几个值文件收录（同一文件内写多遍只算一次）。
 type DictValue struct {
 	ID           int64    `json:"id"`
 	Value        string   `json:"value"`
-	AuthorWeight int      `json:"author_weight"`
 	HintCount    int      `json:"hint_count"`
 	SuccessCount int      `json:"success_count"`
 	Comment      string   `json:"comment"`
@@ -50,7 +49,6 @@ type Source struct {
 // 而且拼错时 SQLite 会静默按别的列排，页面看起来"排序没生效"。
 var DictSortKeys = map[string]string{
 	"weight":  "weight",
-	"author":  "author_weight",
 	"hint":    "hint_count",
 	"success": "success_count",
 	"value":   "value",
@@ -150,7 +148,9 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 	}
 
 	// 权重表达式：两次标量 min（不是聚合）、一次 clamp。参数顺序必须与问号一致。
-	const weightExpr = `MIN(100.0, MAX(0.0, (author_weight * 1.0) + MIN(hint_count * ?1, ?2) + MIN(success_count * ?3, ?4)))`
+	//
+	// 只有两个输入，与原文一致（v6 起没有"作者分"）：重复次数、实战命中次数。
+	const weightExpr = `MIN(100.0, MAX(0.0, MIN(hint_count * ?1, ?2) + MIN(success_count * ?3, ?4)))`
 
 	// v 直接是 dict_value：hint_count 已经是物化列（spec §3.2，schema v3），
 	// 所以这里不再有视图，也不再每次查询做一次全来源的 GROUP BY。
@@ -236,7 +236,7 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 	// 注意这里**没有** `(SELECT COUNT(*) FROM dict_value_source WHERE value_id = v.id)`。
 	// 那个写法会对池里**每一行**求值一次（20 万行 = 20 万个相关子查询），而结果只用到一页 50 行。
 	// 实测它是"打开一页要 3 秒"的主要来源之一。改成翻页之后按 id 批量查一次。
-	q := `SELECT v.id, v.value, v.author_weight, v.hint_count, v.success_count,
+	q := `SELECT v.id, v.value, v.hint_count, v.success_count,
 	             v.comment, ` + weightExpr + ` AS weight
 	      FROM dict_value v` + whereSQL + `
 	      ORDER BY ` + orderExpr + ` ` + direction + `, ` + tiebreak + `
@@ -253,7 +253,7 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 	ids := make([]int64, 0, limit)
 	for rows.Next() {
 		var v DictValue
-		if err := rows.Scan(&v.ID, &v.Value, &v.AuthorWeight, &v.HintCount,
+		if err := rows.Scan(&v.ID, &v.Value, &v.HintCount,
 			&v.SuccessCount, &v.Comment, &v.Weight); err != nil {
 			return nil, fmt.Errorf("kb: scan dictionary value: %w", err)
 		}
@@ -350,11 +350,11 @@ func (d *DictDB) GetValue(ctx context.Context, rule WeightRule, id int64) (*Dict
 		rule = DefaultWeightRule()
 	}
 	var v DictValue
-	err := d.db.QueryRowContext(ctx, `SELECT id, value, author_weight, hint_count, success_count, comment,
-		MIN(100.0, MAX(0.0, (author_weight * 1.0) + MIN(hint_count * ?1, ?2) + MIN(success_count * ?3, ?4))) AS weight
+	err := d.db.QueryRowContext(ctx, `SELECT id, value, hint_count, success_count, comment,
+		MIN(100.0, MAX(0.0, MIN(hint_count * ?1, ?2) + MIN(success_count * ?3, ?4))) AS weight
 		FROM dict_value WHERE id = ?5`,
 		rule.HitPer, rule.HitCap, rule.SuccessPer, rule.SuccessCap, id).
-		Scan(&v.ID, &v.Value, &v.AuthorWeight, &v.HintCount, &v.SuccessCount, &v.Comment, &v.Weight)
+		Scan(&v.ID, &v.Value, &v.HintCount, &v.SuccessCount, &v.Comment, &v.Weight)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil

@@ -3437,12 +3437,12 @@ async function bootKb() {
     const items = (valuePage && Array.isArray(valuePage.items)) ? valuePage.items : [];
     if (!items.length) {
       if (valueQuery || valueCategoryKey || valueTagKey) {
-        emptyRow(valueRows, 7, '当前筛选没有匹配的值', '放宽关键词或清掉分类 / 标签筛选。');
+        emptyRow(valueRows, 6, '当前筛选没有匹配的值', '放宽关键词或清掉分类 / 标签筛选。');
       } else if (valuePage && valuePage.all_values === 0) {
-        emptyRow(valueRows, 7, '还没有任何值',
+        emptyRow(valueRows, 6, '还没有任何值',
           '点上方「导入值文件」，选一个值文件导进来（会先给你看一遍再写）。');
       } else {
-        emptyRow(valueRows, 7, '没有可显示的值', '刷新一次再试。');
+        emptyRow(valueRows, 6, '没有可显示的值', '刷新一次再试。');
       }
     }
     for (const it of items) {
@@ -3460,7 +3460,6 @@ async function bootKb() {
       // 2026-11-21 起它取代了原来的"收录"列：两个数含义重叠，摆两列只会让人问"到底差在哪"。
       tr.appendChild(el('td', 'num mono-cell', String(it.hint_count)));
       tr.appendChild(el('td', 'num mono-cell', String(it.success_count)));
-      tr.appendChild(el('td', 'num mono-cell', String(it.author_weight)));
       const meta = [];
       for (const c of (it.categories || [])) meta.push(c);
       for (const t of (it.tags || [])) meta.push('#' + t);
@@ -3513,7 +3512,7 @@ async function bootKb() {
       if (valueStatus) valueStatus.textContent = '值列表加载失败：' + err.message;
       if (valueRows) {
         clear(valueRows);
-        emptyRow(valueRows, 7, '值列表加载失败', err.message);
+        emptyRow(valueRows, 6, '值列表加载失败', err.message);
       }
       return;
     }
@@ -3586,7 +3585,6 @@ async function bootKb() {
     detailBody.appendChild(kvGrid([
       ['值', String(data.value)],
       ['算出来的权重', vWeightText(data.weight)],
-      ['作者权重', String(data.author_weight)],
       ['字典里重复', String(data.hint_count) + ' 次'],
       ['实战命中', String(data.success_count) + ' 次'],
       ['被几个值文件收录', String(data.hint_count)],
@@ -3601,17 +3599,6 @@ async function bootKb() {
     // 编辑区：这三个字段原先只有表、没有写入口，页面上永远是空。现在能改。
     detailBody.appendChild(el('div', 'sub-h', '编辑这个值'));
     const form = el('div', 'kb-edit');
-
-    const weightRow = el('label', 'kb-edit-row');
-    weightRow.appendChild(el('span', 'kb-edit-label', '作者权重'));
-    const weightInput = el('input', 'input');
-    weightInput.type = 'number';
-    weightInput.min = '0';
-    weightInput.max = '100';
-    weightInput.value = String(data.author_weight);
-    weightRow.appendChild(weightInput);
-    weightRow.appendChild(el('span', 'msg-note', '0–100，作者认为它多重要；与算出来的权重相加。'));
-    form.appendChild(weightRow);
 
     const commentRow = el('label', 'kb-edit-row');
     commentRow.appendChild(el('span', 'kb-edit-label', '备注'));
@@ -3657,7 +3644,6 @@ async function bootKb() {
     saveBtn.addEventListener('click', async () => {
       const body = {
         value_id: data.id,
-        author_weight: Number(weightInput.value),
         comment: commentInput.value,
         categories: splitVocab(catInput.value),
         tags: splitVocab(tagInput.value)
@@ -3755,7 +3741,7 @@ async function bootKb() {
 
     if (detailFoot) {
       detailFoot.textContent = '值以数据库为源（kb.db），一份 KB 只有一个值池：'
-        + '在这里改的作者分 / 备注 / 分类 / 标签是**全局**的，所有收录这个值的字典都会看到。'
+        + '在这里改的备注 / 分类 / 标签是**全局**的，所有收录这个值的文件都会看到。'
         + '（id ' + data.id + '）';
     }
     const sideTitle = $('kb-side-title');
