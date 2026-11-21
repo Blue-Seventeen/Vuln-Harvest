@@ -270,7 +270,7 @@ func TestDictQueryValuesAtScale(t *testing.T) {
 	}
 
 	run("按权重排（全池，无筛选）", DictFilter{Sort: "weight", Limit: 50})
-	run("按权重排 + 限定一份字典", DictFilter{EntryID: "dictionary/import-a", Sort: "weight", Limit: 50})
+	run("按权重排 + 限定一份字典", DictFilter{ImportPath: "dictionary/import-a", Sort: "weight", Limit: 50})
 	run("按值排（全池）", DictFilter{Sort: "value", Limit: 50})
 	run("搜关键词 '9999'", DictFilter{Query: "9999", Sort: "weight", Limit: 50})
 }

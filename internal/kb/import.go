@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // ErrPathEscape 是"这个相对路径跑到 KB 根外面去了"。
@@ -62,10 +63,9 @@ func ResolveKBRootPath(kbRoot, rel string) (string, error) {
 // 预览的职责是把"为什么不能用"连同"检测到了什么"一起显示出来——一个只回 500 的预览，
 // 作者看不出是编码问题还是文件放错了地方。
 type ImportPreview struct {
-	EntryID string `json:"entry_id"`
-	Path    string `json:"path"` // 相对 KB 根
-	Exists  bool   `json:"exists"`
-	Size    int    `json:"size"`
+	Path   string `json:"path"` // 相对 KB 根
+	Exists bool   `json:"exists"`
+	Size   int    `json:"size"`
 
 	Encoding       string `json:"encoding"`
 	LineTerminator string `json:"line_terminator"`
@@ -86,17 +86,14 @@ type ImportPreview struct {
 	Warning string `json:"warning"`
 }
 
-// PreviewImport 读一个条目的值文件并给出预览。它只读。
+// PreviewImport 读一个值文件并给出预览。它只读。
 //
+// valuesFile 是**相对 KB 根**的路径（导入的就是这个文件；不再经过"字典条目"那一层）。
 // db 可以为 nil：页面在没有字典库时也要能预览（"文件在这、库还没建"）。
-func PreviewImport(kbRoot, entryID, valuesFile string, db *DictDB) (*ImportPreview, error) {
-	entryID = strings.TrimSpace(entryID)
-	if entryID == "" {
-		return nil, errors.New("kb: entry id is empty")
-	}
-	out := &ImportPreview{EntryID: entryID, Path: strings.TrimSpace(valuesFile), Sample: []string{}}
+func PreviewImport(kbRoot, valuesFile string, db *DictDB) (*ImportPreview, error) {
+	out := &ImportPreview{Path: strings.TrimSpace(valuesFile), Sample: []string{}}
 	if out.Path == "" {
-		out.Problem = "条目头里没有 values_file：这份字典没有指定值文件。"
+		out.Problem = "没有指定值文件：先选一个文件，或填一个相对知识库目录的路径。"
 		return out, nil
 	}
 
@@ -197,9 +194,15 @@ type ImportResult struct {
 // 静默不一致。两次归一化的结果不同 → 拒绝，让调用方重新预览。
 //
 // expectedHash 是预览时算出的 values_sha256；传空表示"不校验"（脚本化导入）。
-func ApplyImport(ctx context.Context, db *DictDB, entryID string, raw []byte, expectedHash string) (*ImportResult, error) {
+// categories / tags 打给这批值（只增不减，见 ImportBatch 的注释）。
+func ApplyImport(ctx context.Context, db *DictDB, importPath string, raw []byte, expectedHash string,
+	categories, tags []string) (*ImportResult, error) {
 	if db == nil {
 		return nil, errors.New("kb: dictionary database is not open")
+	}
+	importPath = strings.TrimSpace(importPath)
+	if importPath == "" {
+		return nil, errors.New("kb: import path is empty")
 	}
 	norm, err := NormalizeDictionary(raw)
 	if err != nil {
@@ -220,13 +223,24 @@ func ApplyImport(ctx context.Context, db *DictDB, entryID string, raw []byte, ex
 	// 而不是再存一份原始行）。
 	values, hintCounts := countOccurrences(raw, norm)
 
-	outcome, err := db.ImportValues(ctx, entryID, values, hintCounts)
+	rec := ImportRecord{
+		Path:         importPath,
+		ValuesSHA256: norm.ValuesSHA256,
+		SourceSHA256: norm.SourceSHA256,
+		ValuesCount:  len(values),
+		Note:         "",
+		ImportedAt:   time.Now().Format(time.RFC3339),
+	}
+	if w := kanaWarning(norm); w != "" {
+		rec.Note = w
+	}
+	outcome, err := db.ImportBatch(ctx, rec, values, hintCounts, categories, tags)
 	if err != nil {
 		return nil, err
 	}
 
 	preview := ImportPreview{
-		EntryID: entryID, Exists: true, Size: len(raw),
+		Path: importPath, Exists: true, Size: len(raw),
 		Encoding: norm.Encoding, LineTerminator: norm.LineTerminator, BOMRemoved: norm.BOMRemoved,
 		Values: norm.NonEmpty, BlankLines: norm.BlankLines, DuplicateLines: norm.DuplicateLines,
 		TotalLines:   norm.NonEmpty + norm.BlankLines + norm.DuplicateLines,
@@ -276,21 +290,21 @@ func countOccurrences(raw []byte, norm *Normalized) ([]string, map[string]int) {
 	return out, hits
 }
 
-// ImportState 是"库里的值，与磁盘上那份值文件，还一致吗"。
+// ImportState 是"库里的值与磁盘上那份值文件，还一致吗"。
 //
-// 比的对象是**文件当前内容**，不是条目头里的 values_sha256：本批次不回写条目文件（P1a 不碰
-// 文件层），所以头里的哈希只反映"上次谁手工写过它"，与库里的现状无关。拿它去比较，
-// in_sync 会永远为假——那比没有这个字段更糟，因为页面会一直提示"需要重新导入"。
+// 比的对象是**批次记录里的哈希**与**文件当前内容**。v4 之前比的是"条目头里的哈希"，
+// 那条路已经不存在了（字典库没有条目）。哈希也可能**为空**——从 v3 迁过来的批次没有哈希，
+// 这时 InSync 必须是假并且让人看得出是"不知道"，而不是"不一致"。
 type ImportState struct {
-	EntryID    string `json:"entry_id"`
-	DBHash     string `json:"db_hash"` // 库里现有值按规范格式渲染后算出的哈希
+	Path       string `json:"path"`
+	DBHash     string `json:"db_hash"` // 上次导入时记下的 values_sha256；空 = 不知道
 	DBValues   int    `json:"db_values"`
 	FileHash   string `json:"file_hash"` // 文件归一化后的 values_sha256；文件读不到时为空
 	FileValues int    `json:"file_values"`
 	InSync     bool   `json:"in_sync"`
-	// NeverImported：库里一条都没有（文件有或没有都可能）。
+	// NeverImported：这个路径没有任何导入记录（库里一条都没有）。
 	NeverImported bool `json:"never_imported"`
-	// Note：为什么对不了账（文件读不到、文件太大跳过等）。空 = 比对过。
+	// Note：为什么对不了账（文件读不到、太大跳过、批次没有哈希等）。空 = 比对过。
 	Note string `json:"note,omitempty"`
 }
 
@@ -300,22 +314,29 @@ type ImportState struct {
 // 大小就**明确跳过**并写 Note，而不是偷偷用行数估算——"没对账"与"对上了"必须能分辨。
 const maxInspectFileBytes = 4 << 20
 
-// InspectImport 对账一个条目：库里的值 vs 文件当前内容。
+// InspectImport 对账一个导入批次：批次记录里的哈希 vs 文件当前内容。
 //
 // raw 为 nil 表示"文件没有读"（不存在或太大），此时 Note 会说明原因，InSync 保持 false。
 // db 为 nil（字典库还没建）时只报 NeverImported。
-func InspectImport(ctx context.Context, db *DictDB, entryID string, raw []byte, note string) (*ImportState, error) {
-	st := &ImportState{EntryID: entryID, Note: note}
+func InspectImport(ctx context.Context, db *DictDB, importPath string, raw []byte, note string) (*ImportState, error) {
+	st := &ImportState{Path: importPath, Note: note}
+	var rec ImportRecord
 	if db != nil {
-		values, err := db.ExportValues(ctx, entryID)
-		if err != nil {
+		got, err := db.Import(ctx, importPath)
+		switch {
+		case errors.Is(err, ErrImportMissing):
+			st.NeverImported = true
+		case err != nil:
 			return nil, err
+		default:
+			rec = got
+			st.DBHash = rec.ValuesSHA256
+			st.DBValues = rec.ValuesCount
 		}
-		st.DBValues = len(values)
-		st.DBHash = sha256Hex([]byte(canonicalValues(values)))
+	} else {
+		st.NeverImported = true
 	}
 	if raw == nil {
-		st.NeverImported = st.DBValues == 0
 		if st.Note == "" {
 			st.Note = "值文件读不到，未对账"
 		}
@@ -323,41 +344,46 @@ func InspectImport(ctx context.Context, db *DictDB, entryID string, raw []byte, 
 	}
 	norm, err := NormalizeDictionary(raw)
 	if err != nil {
-		// 文件读得到但解不开：那是"文件坏了"，对账无从谈起，但要把原因留住。
 		st.Note = "值文件解不开，未对账：" + err.Error()
-		st.NeverImported = st.DBValues == 0
 		return st, nil
 	}
 	st.FileHash = norm.ValuesSHA256
 	st.FileValues = norm.NonEmpty
-	st.InSync = st.DBValues > 0 && st.FileHash == st.DBHash
-	st.NeverImported = st.DBValues == 0
+	if !rec.HasHash() {
+		// 迁移过来的批次没有哈希。**不能**因此说"不一致"：那是把一个"我不知道"报成
+		// "它错了"，用户会去重导，然后发现内容本来就没变。说清并指出修法。
+		if st.Note == "" {
+			st.Note = "这条批次是旧版迁移过来的，没有存文件哈希；重导一次即可补齐"
+		}
+		return st, nil
+	}
+	st.InSync = st.FileHash == rec.ValuesSHA256
 	return st, nil
 }
 
 // InspectImportFromFile 读值文件（有上限）并对账。它是 handler 的便捷入口。
-func InspectImportFromFile(ctx context.Context, db *DictDB, kbRoot, entryID, valuesFile string) (*ImportState, error) {
-	if strings.TrimSpace(valuesFile) == "" {
-		return InspectImport(ctx, db, entryID, nil, "条目头里没有 values_file")
+func InspectImportFromFile(ctx context.Context, db *DictDB, kbRoot, importPath string) (*ImportState, error) {
+	if strings.TrimSpace(importPath) == "" {
+		return InspectImport(ctx, db, importPath, nil, "没有指定值文件")
 	}
-	full, err := ResolveKBRootPath(kbRoot, valuesFile)
+	full, err := ResolveKBRootPath(kbRoot, importPath)
 	if err != nil {
-		return InspectImport(ctx, db, entryID, nil, "values_file 路径不合法："+err.Error())
+		return InspectImport(ctx, db, importPath, nil, "值文件路径不合法："+err.Error())
 	}
 	info, err := os.Stat(full)
 	if err != nil {
-		return InspectImport(ctx, db, entryID, nil, "值文件不在这里："+valuesFile)
+		return InspectImport(ctx, db, importPath, nil, "值文件不在这里："+importPath)
 	}
 	if info.Size() > maxInspectFileBytes {
-		return InspectImport(ctx, db, entryID, nil, fmt.Sprintf(
+		return InspectImport(ctx, db, importPath, nil, fmt.Sprintf(
 			"值文件 %d MiB，超过对账读取上限 %d MiB，未对账（打开预览会读出实际条数）",
 			info.Size()>>20, maxInspectFileBytes>>20))
 	}
 	raw, err := os.ReadFile(full)
 	if err != nil {
-		return InspectImport(ctx, db, entryID, nil, "值文件读不动："+err.Error())
+		return InspectImport(ctx, db, importPath, nil, "值文件读不动："+err.Error())
 	}
-	return InspectImport(ctx, db, entryID, raw, "")
+	return InspectImport(ctx, db, importPath, raw, "")
 }
 
 // short 把哈希截短，用在给人看的错误信息里。

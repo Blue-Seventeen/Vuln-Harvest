@@ -4,7 +4,7 @@
 // WeightRule 在 SQL 里一次算出来，于是"排序"与"显示"用的必然是同一个数；在 Go 里再算一遍
 // 迟早会与 SQL 的顺序对不上（浮点、clamp 边界），表现为"第 2 页里有个数比第 1 页的大"。
 //
-// 单池（D13）之后多了一个维度：**按字典筛**。值属于池，`entry_id` 只在来源表上，所以
+// 单池（D13）之后多了一个维度：**按字典筛**。值属于池，`import_path` 只在来源表上，所以
 // "这份字典里有哪些值"是一次 EXISTS 子查询，而不是值表里的一列。
 package kb
 
@@ -31,7 +31,7 @@ type DictValue struct {
 	Weight       float64  `json:"weight"`
 	Categories   []string `json:"categories"`
 	Tags         []string `json:"tags"`
-	// Sources 是这个值被哪些字典收录（entry_id → 在该字典里的行号）。列表页只填
+	// Sources 是这个值被哪些字典收录（import_path → 在该字典里的行号）。列表页只填
 	// SourceCount，详情页才填全量——一页 50 行各带一串来源是没必要的负担。
 	SourceCount int      `json:"source_count"`
 	Sources     []Source `json:"sources,omitempty"`
@@ -39,7 +39,7 @@ type DictValue struct {
 
 // Source 是"这个值被某份字典收录"这一事实。
 type Source struct {
-	EntryID     string `json:"entry_id"`
+	ImportPath     string `json:"import_path"`
 	SortIndex   int    `json:"sort_index"`
 	Occurrences int    `json:"occurrences"`
 }
@@ -53,14 +53,14 @@ var DictSortKeys = map[string]string{
 	"success": "success_count",
 	"value":   "value",
 	// index = 这份字典里的原始行号。它是**来源**的属性，不是值的属性（单池 D13），
-	// 所以只在给了 entry_id 时有意义；没给字典时退化成按值排（见 QueryValues）。
+	// 所以只在给了 import_path 时有意义；没给字典时退化成按值排（见 QueryValues）。
 	"index": "index",
 }
 
-// DictFilter 是列表查询条件。零值有意义：EntryID 为空时返回池里的全部值。
+// DictFilter 是列表查询条件。零值有意义：ImportPath 为空时返回池里的全部值。
 type DictFilter struct {
-	// EntryID 非空时只返回**这份字典收录的**值（来源表 EXISTS）。
-	EntryID  string
+	// ImportPath 非空时只返回**这份字典收录的**值（来源表 EXISTS）。
+	ImportPath  string
 	Query    string // 在 value 与 comment 上做子串匹配
 	Category string // 受控分类名；空 = 不筛
 	Tag      string // 受控标签名；空 = 不筛
@@ -87,7 +87,7 @@ const (
 
 // DictPage 是一页值与分页事实。
 //
-// Total 是**筛选后**的条数；AllValues 是"筛选范围"的总数（给了 EntryID 就是这份字典收录
+// Total 是**筛选后**的条数；AllValues 是"筛选范围"的总数（给了 ImportPath 就是这份字典收录
 // 多少值，否则是整个池有多少值）。两个数分开，页面才写得出"显示 50 / 共 2000（筛选后 137）"。
 type DictPage struct {
 	Items     []DictValue `json:"items"`
@@ -131,19 +131,19 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 		direction = "DESC"
 	}
 
-	// index（原始行号）是来源的属性：order 表达式要用到 entry_id，而 entry_id 同时也出现在
+	// index（原始行号）是来源的属性：order 表达式要用到 import_path，而 import_path 同时也出现在
 	// WHERE 里。用**命名参数**单独喂它，避免与"权重占位符在 SELECT、筛选占位符在 WHERE"那套
 	// 位置编号纠缠（那里已经踩过一次：COUNT 查询没有 ?1..?4，却被绑了权重参数）。
 	orderExpr := sortKey
 	orderArgs := []any{}
 	if sortKey == "index" {
-		if f.EntryID == "" {
+		if f.ImportPath == "" {
 			// 没有字典就没有"原始顺序"：退化成按值排，而不是排成随机顺序。
 			orderExpr, f.Sort = "value", "value"
 		} else {
 			orderExpr = `(SELECT s.sort_index FROM dict_value_source s
-				WHERE s.value_id = v.id AND s.entry_id = :sort_entry)`
-			orderArgs = append(orderArgs, sqlNamed("sort_entry", f.EntryID))
+				WHERE s.value_id = v.id AND s.import_path = :sort_entry)`
+			orderArgs = append(orderArgs, sqlNamed("sort_entry", f.ImportPath))
 		}
 	}
 
@@ -154,16 +154,16 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 	// 所以这里不再有视图，也不再每次查询做一次全来源的 GROUP BY。
 	//
 	// **两套参数分开**：权重表达式的 ?1..?4 只出现在主查询的 SELECT 列表里，COUNT 查询没有
-	// 那四个占位符。曾经把一套参数同时喂给两条 SQL，于是 COUNT 的第一个 `?`（entry_id）
+	// 那四个占位符。曾经把一套参数同时喂给两条 SQL，于是 COUNT 的第一个 `?`（import_path）
 	// 被绑成了 hit_per（0.5）——筛选永远匹配不到，页面上"共 0 条"而列表里明明有行。
 	// 这个 bug 只在"计数与明细不是同一条 SQL"时才出现，测出来的方式是 total 与 len(items) 不一致。
 	weightArgs := []any{rule.HitPer, rule.HitCap, rule.SuccessPer, rule.SuccessCap}
 	var whereArgs []any
 	where := []string{"1 = 1"}
-	if f.EntryID != "" {
+	if f.ImportPath != "" {
 		where = append(where, `EXISTS (SELECT 1 FROM dict_value_source s
-			WHERE s.value_id = v.id AND s.entry_id = ?)`)
-		whereArgs = append(whereArgs, f.EntryID)
+			WHERE s.value_id = v.id AND s.import_path = ?)`)
+		whereArgs = append(whereArgs, f.ImportPath)
 	}
 	if f.OrphansOnly {
 		where = append(where, `NOT EXISTS (SELECT 1 FROM dict_value_source s WHERE s.value_id = v.id)`)
@@ -198,10 +198,10 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 		if err := d.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dict_value`).Scan(&total); err != nil {
 			return nil, fmt.Errorf("kb: count pool values: %w", err)
 		}
-	case f.EntryID != "" && strings.TrimSpace(f.Query) == "" && f.Category == "" && f.Tag == "" && !f.OrphansOnly:
+	case f.ImportPath != "" && strings.TrimSpace(f.Query) == "" && f.Category == "" && f.Tag == "" && !f.OrphansOnly:
 		if err := d.db.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM dict_value_source WHERE entry_id = ?`, f.EntryID).Scan(&total); err != nil {
-			return nil, fmt.Errorf("kb: count values of %s: %w", f.EntryID, err)
+			`SELECT COUNT(*) FROM dict_value_source WHERE import_path = ?`, f.ImportPath).Scan(&total); err != nil {
+			return nil, fmt.Errorf("kb: count values of %s: %w", f.ImportPath, err)
 		}
 	default:
 		if err := d.db.QueryRowContext(ctx,
@@ -210,11 +210,11 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 		}
 	}
 
-	// AllValues 是"筛选范围有多大"：给了 EntryID 就是这份字典收录多少值，
+	// AllValues 是"筛选范围有多大"：给了 ImportPath 就是这份字典收录多少值，
 	// 否则是池里有多少值。它**不受** query/category/tag 影响（那是筛选，不是范围）。
 	allValues := 0
-	if f.EntryID != "" {
-		n, err := d.ValueCount(ctx, f.EntryID)
+	if f.ImportPath != "" {
+		n, err := d.ValueCount(ctx, f.ImportPath)
 		if err != nil {
 			return nil, err
 		}
@@ -424,14 +424,14 @@ func (d *DictDB) GetValue(ctx context.Context, rule WeightRule, id int64) (*Dict
 	return &v, nil
 }
 
-// SourcesOf 读一个值被哪些字典收录（按 entry_id 排序）。
+// SourcesOf 读一个值被哪些字典收录（按 import_path 排序）。
 //
 // 详情页要显示它：单池之下同一个值可能来自多份字典，读者得知道"这个 admin 是从哪几份字典
 // 进来、在那份字典里出现几次"，否则看不懂 hint_count 是哪来的。
 func (d *DictDB) SourcesOf(ctx context.Context, valueID int64) ([]Source, error) {
 	rows, err := d.db.QueryContext(ctx, `
-		SELECT entry_id, sort_index, occurrences
-		FROM dict_value_source WHERE value_id = ? ORDER BY entry_id`, valueID)
+		SELECT import_path, sort_index, occurrences
+		FROM dict_value_source WHERE value_id = ? ORDER BY import_path`, valueID)
 	if err != nil {
 		return nil, fmt.Errorf("kb: read sources of value %d: %w", valueID, err)
 	}
@@ -439,7 +439,7 @@ func (d *DictDB) SourcesOf(ctx context.Context, valueID int64) ([]Source, error)
 	out := []Source{}
 	for rows.Next() {
 		var s Source
-		if err := rows.Scan(&s.EntryID, &s.SortIndex, &s.Occurrences); err != nil {
+		if err := rows.Scan(&s.ImportPath, &s.SortIndex, &s.Occurrences); err != nil {
 			return nil, fmt.Errorf("kb: scan source: %w", err)
 		}
 		out = append(out, s)

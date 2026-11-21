@@ -98,7 +98,7 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 - 文件在、DB 里没有该 `entry_id` 的值 → 页面写"值还没入库"，并给导入入口（不是"这个字典是空的"）。
 - DB 里有 `entry_id` 但文件没了 → 摘要里报"孤儿值 N 条"，页面提供清理入口。
 
-### 3.2 表（SQLite，`<data>/kb/dictionary.db`，schema 3）
+### 3.2 表（SQLite，`<data>/kb/dictionary.db`，schema 4）
 
 ```sql
 -- 值：**全局唯一**的一池（原文 dictionary 表）。一份 KB 只有一个池。
@@ -123,10 +123,26 @@ CREATE TABLE IF NOT EXISTS dict_value (
 -- **不再**用来"原样导出某一份字典"——导出按分类/标签筛（见 §17.5 J）。
 CREATE TABLE IF NOT EXISTS dict_value_source (
     value_id    INTEGER NOT NULL REFERENCES dict_value(id) ON DELETE CASCADE,
-    entry_id    TEXT    NOT NULL,
+    -- 相对 KB 根的值文件路径，如 dictionaries/top-common/values.txt。
+    -- v4 之前这里是 entry_id（一个字典条目）；字典库没有条目了（§17.5 J/K）。
+    import_path TEXT    NOT NULL,
     sort_index  INTEGER NOT NULL,          -- 在这份字典文件里的行号（0 起）
     occurrences INTEGER NOT NULL DEFAULT 1 CHECK (occurrences >= 1),
     PRIMARY KEY (value_id, entry_id)
+);
+
+-- 导入批次：**一个值文件一行**。字典库里唯一还带"文件名/时间"的东西。
+--
+-- 它不叫"字典"：它不是实体，只记"这批值从哪个文件、什么时候、以什么内容进来"。三条用途：
+-- 幂等（同路径重导不翻倍）、溯源（hint_count 是跨文件累加的，不显示来源就没法解释）、
+-- 差量（重导时算出新增 N / 删除 M）。标题与摘要**不记**：那是知识条目的字段，对值池没有意义。
+CREATE TABLE IF NOT EXISTS dict_import (
+    path          TEXT PRIMARY KEY,
+    values_sha256 TEXT    NOT NULL,            -- 归一后值的哈希
+    source_sha256 TEXT    NOT NULL DEFAULT '', -- 原件哈希
+    values_count  INTEGER NOT NULL DEFAULT 0,
+    note          TEXT    NOT NULL DEFAULT '',
+    imported_at   TEXT    NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS dict_category (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
@@ -288,6 +304,29 @@ v1 的 `dict_value` 每一行属于一份字典（`entry_id` + `UNIQUE(entry_id,
 `hint_count` 求和、分类/标签/关联都还在。
 
 ---
+
+### 3.9.2 迁移 v3 → v4（来源身份从条目变成值文件）
+
+比前两条重，因为它**要读文件**：v3 的来源记的是 `dictionary/<slug>`（一个条目 id），v4 要的是
+`dictionaries/<slug>/values.txt`（值文件路径），两者之间没有可推导的关系（条目可以用任意
+`values_file`）。唯一的桥是条目文件头里的那个字段。
+
+1. **先跑 `dictSchema`**（全是 `IF NOT EXISTS`）。`migrate()` 的 `case "3"` 不会替你跑——不建的话
+   `dict_import` 不存在，写批次记录直接报 `no such table`，而值列表照样能跑（它的 SELECT 不引用
+   `import_path`），于是"迁移失败"被一个能跑的查询盖住了。
+2. 读 `entries/dictionary/*.md`，把 `条目 id → values_file` 建成映射。读不到 / 路径越界的保留旧 id。
+3. 重建 `dict_value_source`：`DROP INDEX` → `RENAME` → `CREATE`（新形状）→ `INSERT SELECT` → `DROP` → `CREATE INDEX`。
+   **索引必须先删**：SQLite 在 RENAME TABLE 时会把索引一起带走，于是 `CREATE INDEX IF NOT EXISTS`
+   因为"名字已存在"什么都不做，随后那个同名索引跟旧表一起被删掉——新表上一个索引都没有，页面照跑，
+   只是每次按文件筛都全表扫。
+4. 每个来源路径补一条 `dict_import`：`values_sha256` 留**空**（旧模型把哈希放在条目文件头上，库这边
+   没存），`note` 写明来历。留空而不是编一个：一个假哈希会让"这份文件重导过吗"永远答错；空哈希的
+   含义是"不知道"，页面据此显示"重导一次即可补齐"。
+5. 重算 `hint_count`：刚重建过来源表，迁移的职责是"搬完之后数据仍然自洽"。
+
+验收（`dict_migrate_v4_test.go`）：路径按条目头里的 `values_file` 解析（含 `values/shared-list.txt`
+这种非默认位置）、解析不到的保留旧 id、每条批次有来历且没有哈希、`hint_count` 与来源一致、
+**索引在新表上**、分类与关联没丢、再打开一次不重做。
 
 ### 3.9.1 迁移 v2 → v3（hint_count 物化）
 
@@ -550,12 +589,12 @@ GET 打开会直接报 `no such table`，用户没有任何动作能修好它。
 <data>/kb/
   kb.json                      # files_schema, entry_schema, dictionary_weight, dictionary_categories, vuln_classes
   products.json
-  entries/<kind>/<slug>.md     # ---json 头 + Markdown 正文（六类里的五类；字典库没有这一层，见 §17.5 J）
-  dictionary.db                # **字典的值为源**（§3.2 七张表）；权威，不可重建
+  entries/<kind>/<slug>.md     # ---json 头 + Markdown 正文（**只有五类**；字典库没有这一层，见 §17.5 J/K）
+  dictionary.db                # **字典的值为源**（§3.2 八张表，含 dict_import）；权威，不可重建
   fingerprint.db               # 指纹库的值（用到才建）
   vulnerability.db             # 漏洞库的值（用到才建）
   skill.db / process.db / tool.db        # 同上
-  dictionaries/<slug>/values.txt|jsonl   # 导入来源 / 导出产物（不是真源）
+  dictionaries/<slug>/values.txt|jsonl   # 导入的输入 / 导出的产物（不是真源）
   blobs/<sha256>.bin           # 脚本内容，中性扩展名
   tombstones.jsonl             # 删除账本（不可重建）
   index.db                     # 全局索引；entry 可重建，stat_cache 可重算
@@ -655,6 +694,19 @@ GET 打开会直接报 `no such table`，用户没有任何动作能修好它。
 **跨库不是新问题**：项目库与知识库本来就在两个文件里（D9 已记"跨库写不原子"）。拆成每库一个文件之后这条不变，只是把"一次跨两库"变成"可能跨三库"——所以**任何跨库写都必须显式排序并接受"可能一半成功"**，或者干脆避免（见 §11：`finding_kb` 放在项目库里，就是为了避免这种写）。
 
 **备份与损坏范围**：一个库损坏只影响它自己；备份 = 复制整个 `<data>/kb/` 目录。反过来，**只复制其中某几个 `.db` 会得到"部分知识库"**，这一点要在界面上说清（清空单个库 = 删它那一个文件 + 它的条目文件）。
+
+### 2026-11-21 · 字典库塌成一层（v4 落地）
+
+| # | 决定 | 理由 / 后果 |
+|---|---|---|
+| K | **字典库没有条目层**。导入 = 选一个值文件 → 打分类/标签 → 倒进池；批次身份是**值文件路径** | 落地 J。`dict_value_source.entry_id` → `import_path`；`entries/dictionary/*.md` 不再被读取（旧文件报成 leftovers，可删）；新增 `dict_import` 记批次（路径、两个哈希、值数、来历、时间） |
+| L | 导入时的**分类/标签只增不减** | 值与分类的关联分不清"导入加的"还是"手工加的"；摘掉会破坏用户手写的判断。要减少就逐个值手工改 |
+| M | 分类/标签的**筛选下拉来自全池词表**，不从当前页凑 | 一页 50 行只带得到它们自己的分类，用户想筛的分类大概率不在这一页 |
+
+**已知的假象（记下来不要再踩）**：`migrate()` 的 `case "3"` 直接调迁移函数，没有先跑
+`dictSchema`，于是 `dict_import` 不存在、写批次记录失败——而**页面一路正常**，因为值列表的
+SELECT 不引用 `import_path`。一个能跑的查询把"迁移失败"盖住了。教训：迁移之后要显式查一次
+"新表在不在、索引在不在"（`TestMigrateV3ToV4SourcesBecomeFilePaths` 就是这么守的）。
 
 ### 待定（下一个要拍的）
 

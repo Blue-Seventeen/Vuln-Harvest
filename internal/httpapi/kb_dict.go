@@ -72,7 +72,7 @@ type dictValueRow struct {
 // total 是**筛选后**的条数，all_values 是这个条目在库里的全部值数；两个数都要，
 // 页面才写得出"显示 50 / 共 2000（筛选后 137）"。
 type dictListResponse struct {
-	EntryID        string          `json:"entry_id"`
+	File           string          `json:"file"`
 	Items          []dictValueRow  `json:"items"`
 	Total          int             `json:"total"`
 	AllValues      int             `json:"all_values"`
@@ -84,9 +84,15 @@ type dictListResponse struct {
 	WeightRuleFrom string          `json:"weight_rule_source"`
 	State          *kb.ImportState `json:"state,omitempty"`
 	// Orphans 是池里没有任何来源的值的总条数（与筛选无关）。>0 时页面提示"有 N 条值不属于
-	// 任何字典"，并给清理入口——它们可能是删掉字典留下的，也可能是作者手写的，不能自动删。
-	Orphans int    `json:"orphans"`
-	Problem string `json:"problem,omitempty"`
+	// 任何文件"，并给清理入口——它们可能是删掉值文件留下的，也可能是手工加的，不能自动删。
+	Orphans int `json:"orphans"`
+	// CategoryOptions / TagOptions 是**全池**的词表，供筛选下拉用。
+	//
+	// 不从当前页的值里凑：一页 50 行只带得到它们自己的分类，用户想筛的分类大概率不在这一页，
+	// 于是那个下拉看起来"永远只有三个选项"，而库里其实有二十个。
+	CategoryOptions []string `json:"category_options"`
+	TagOptions      []string `json:"tag_options"`
+	Problem         string   `json:"problem,omitempty"`
 }
 
 // handleKbValues 返回 GET /api/kb/values?entry=&query=&category=&tag=&sort=&desc=&limit=&offset=
@@ -102,23 +108,22 @@ func (s *Server) handleKbValues(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	entryID := strings.TrimSpace(q.Get("entry"))
 
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	offset, _ := strconv.Atoi(q.Get("offset"))
 	f := kb.DictFilter{
-		EntryID:  entryID,
-		Query:    strings.TrimSpace(q.Get("query")),
-		Category: strings.TrimSpace(q.Get("category")),
-		Tag:      strings.TrimSpace(q.Get("tag")),
-		Sort:     strings.TrimSpace(q.Get("sort")),
-		Desc:     optionalBool(q),
-		Limit:    limit,
-		Offset:   offset,
+		ImportPath: strings.TrimSpace(q.Get("file")),
+		Query:      strings.TrimSpace(q.Get("query")),
+		Category:   strings.TrimSpace(q.Get("category")),
+		Tag:        strings.TrimSpace(q.Get("tag")),
+		Sort:       strings.TrimSpace(q.Get("sort")),
+		Desc:       optionalBool(q),
+		Limit:      limit,
+		Offset:     offset,
 	}
 	rule, ruleFrom := s.weightRule()
 
-	out := dictListResponse{EntryID: entryID, Items: []dictValueRow{}, Sort: f.Sort,
+	out := dictListResponse{File: f.ImportPath, Items: []dictValueRow{}, Sort: f.Sort,
 		WeightRule: rule, WeightRuleFrom: ruleFrom}
 
 	db, err := s.dictDBIfPresent()
@@ -130,15 +135,6 @@ func (s *Server) handleKbValues(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer db.Close()
-
-	// 条目存在性先查一次：不存在就是 404，而不是"空列表"。
-	if entryID != "" {
-		res := kb.ScanRoot(s.kbRoot())
-		if res.Find(entryID) == nil {
-			writeErr(w, http.StatusNotFound, "没有这条字典："+entryID)
-			return
-		}
-	}
 
 	if db == nil {
 		// 库还不存在 = 还没有任何字典导入过。这不是错误，但也不是"这个字典是空的"。
@@ -161,6 +157,13 @@ func (s *Server) handleKbValues(w http.ResponseWriter, r *http.Request) {
 			Categories: nonNil(it.Categories), Tags: nonNil(it.Tags),
 		})
 	}
+	// 词表：小表查询，每次列表都带一份（页面据此填两个下拉）。
+	if cats, err := db.VocabList(r.Context(), "category"); err == nil {
+		out.CategoryOptions = nonNilStrings(cats)
+	}
+	if tags, err := db.VocabList(r.Context(), "tag"); err == nil {
+		out.TagOptions = nonNilStrings(tags)
+	}
 	out.Total = page.Total
 	out.AllValues = page.AllValues
 	out.Orphans = page.Orphans
@@ -169,16 +172,11 @@ func (s *Server) handleKbValues(w http.ResponseWriter, r *http.Request) {
 	out.Sort = page.Sort
 	out.Desc = page.Desc
 
-	// 对账：库里的值与磁盘上那份值文件一致吗。页面据此写"值还没入库 / 已入库 / 是旧的"。
-	// 比的是**文件当前内容**（见 kb.InspectImport 的注释：本批次不回写条目头，拿头里的哈希
-	// 比会永远不相等）。
-	if entryID != "" {
-		entry := kb.ScanRoot(s.kbRoot()).Find(entryID)
-		file := ""
-		if entry != nil {
-			file = entry.StringField("values_file")
-		}
-		if st, err := kb.InspectImportFromFile(r.Context(), db, s.kbRoot(), entryID, file); err == nil {
+	// 对账：库里的值与磁盘上那份值文件一致吗（只在指明了 file 时做一次）。
+	//
+	// 比的是**文件当前内容**与批次记录里的哈希，不是条目头（字典库不再有条目）。
+	if f.ImportPath != "" {
+		if st, err := kb.InspectImportFromFile(r.Context(), db, s.kbRoot(), f.ImportPath); err == nil {
 			out.State = st
 		}
 	}

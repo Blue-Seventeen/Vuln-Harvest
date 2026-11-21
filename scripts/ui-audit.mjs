@@ -354,17 +354,18 @@ async function main(argv) {
     return 0;
   }
 
-  /* auditDictEntryId 是 seedDictionary 写进去的那份字典的 id，后面 real-data 检查要用。
+  /* auditDictSpecs 是 seedDictionary 铺好的那几份值文件，后面 real-data 检查要用。
      它必须**在调用之前**声明：let 在声明前引用是 ReferenceError（与 app.js 里 isDict
      那次同一个坑），整段 setup 会当场中断。 */
-  let auditDictEntryIds = [];
+  let auditDictSpecs = [];
 
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'vhk-ui-audit-'));
   const dataDir = path.join(tmpDir, 'data');
   const profileDir = path.join(tmpDir, 'edge-profile');
   await fsp.mkdir(dataDir, { recursive: true });
   await fsp.mkdir(profileDir, { recursive: true });
-  auditDictEntryIds = await seedDictionary(dataDir);
+  auditDictSpecs = await seedDictionary(dataDir);
+    await seedKbEntries(dataDir);
 
   /* seedDictionary 往临时数据目录里铺一份字典（条目文件 + 值文件），返回条目的 id。
    *
@@ -373,42 +374,70 @@ async function main(argv) {
    *
    * 值文件里第 3 行重复一次（/admin），于是它的 hint_count=2、权重最高——排序检查因此有
    * 一个确定的期望值可看，而不是"随便什么顺序都算对"。 */
-  async function seedDictionary(dir) {
-    /* 铺**两份**字典，而且让它们有共同的值。
+  async function seedKbEntries(dir) {
+    /* 铺两条真条目：指纹库一条、漏洞库一条。
      *
-     * 为什么必须两份：单池（spec D13）唯一看得见的证据就是"同一个值被两份字典收录 → 收录=2、
-     * 重复=2"。曾经只铺一份，于是"值表渲染对了"这条检查对单池/多池完全不敏感——
-     * 数据模型改了、界面看不出任何区别，用户看到的就是"你说改了，我没看出变"。 */
+     * 为什么必须铺：字典库在 v4 之后**没有条目文件**（spec §17.5 J），如果其它五类也一条
+     * 都没有，总览页的"六类计数 / 最近更新"就全是 0——那种页面上一个写错的数字和正确的
+     * 0 长得一模一样，"总览有真实内容"这条检查等于没检查。 */
+    const entries = [
+      {
+        kind: 'fingerprint', slug: 'ui-audit-weblogic',
+        header: {
+          schema: 1, id: 'fingerprint/ui-audit-weblogic', kind: 'fingerprint',
+          title: 'Oracle WebLogic Server', summary: '用 Server 响应头与 Console 标题识别 WebLogic。',
+          product_id: 'oracle/weblogic', match: { headers: { Server: 'WebLogic' } },
+          created_at: '2026-11-20T10:00:00+08:00', updated_at: '2026-11-20T10:00:00+08:00'
+        },
+        body: '# Oracle WebLogic Server\n'
+      },
+      {
+        kind: 'vulnerability', slug: 'ui-audit-upload',
+        header: {
+          schema: 1, id: 'vulnerability/ui-audit-upload', kind: 'vulnerability',
+          title: '任意文件上传（手法）', summary: '上传只读测试文件并访问它，用可回读的内容证明写入。',
+          vuln_class: 'upload', created_at: '2026-11-20T10:00:00+08:00',
+          updated_at: '2026-11-20T10:00:00+08:00'
+        },
+        body: '# 任意文件上传\n'
+      }
+    ];
+    for (const e of entries) {
+      const abs = path.join(dir, 'kb', 'entries', e.kind, e.slug + '.md');
+      await fsp.mkdir(path.dirname(abs), { recursive: true });
+      await fsp.writeFile(abs,
+        '---json\n' + JSON.stringify(e.header, null, 2) + '\n---\n' + e.body, 'utf8');
+    }
+  }
+
+async function seedDictionary(dir) {
+    /* 铺**两份值文件**，而且让它们有共同的值。
+     *
+     * 为什么必须两份：单池（spec D13）唯一看得见的证据就是"同一个值被两份文件收录 → 收录=2、
+     * 重复=3"。曾经只铺一份，于是"值表渲染对了"这条检查对单池/多池完全不敏感——
+     * 数据模型改了、界面看不出任何区别，用户看到的就是"你说改了，我没看出变"。
+     *
+     * v4 起**不再铺字典条目**：字典库没有条目这一层（spec §17.5 J），值文件就是导入的输入。 */
     const specs = [
       {
-        id: 'dictionary/ui-audit-paths', slug: 'ui-audit-paths', title: '界面自检用字典',
-        summary: 'ui-audit 铺的假数据：值表必须与 /api/kb/values 逐行一致。',
+        file: 'dictionaries/ui-audit-paths/values.txt',
+        categories: ['后台路径'],
+        tags: ['可爆破'],
         values: ['/admin', '/login', '/admin', '/backup', '/manage']
       },
       {
-        id: 'dictionary/ui-audit-shared', slug: 'ui-audit-shared', title: '界面自检·共享值',
-        summary: '与上一份共享 /admin：单池之下收录=2、重复=3。',
+        file: 'dictionaries/ui-audit-shared/values.txt',
+        categories: ['Top100'],
+        tags: ['常见'],
         values: ['/admin', '/admin', '/other']
       }
     ];
-    const entryDir = path.join(dir, 'kb', 'entries', 'dictionary');
-    await fsp.mkdir(entryDir, { recursive: true });
     for (const spec of specs) {
-      const valuesFile = 'dictionaries/' + spec.slug + '/values.txt';
-      const header = {
-        schema: 1, id: spec.id, kind: 'dictionary',
-        title: spec.title, summary: spec.summary,
-        values_file: valuesFile, values_version: 1,
-        created_at: '2026-11-20T10:00:00+08:00', updated_at: '2026-11-20T10:00:00+08:00'
-      };
-      const valuesDir = path.join(dir, 'kb', 'dictionaries', spec.slug);
-      await fsp.mkdir(valuesDir, { recursive: true });
-      await fsp.writeFile(path.join(entryDir, spec.slug + '.md'),
-        '---json\n' + JSON.stringify(header, null, 2) + '\n---\n# ' + spec.title + '\n', 'utf8');
-      await fsp.writeFile(path.join(valuesDir, 'values.txt'),
-        spec.values.join('\n') + '\n', 'utf8');
+      const abs = path.join(dir, 'kb', ...spec.file.split('/'));
+      await fsp.mkdir(path.dirname(abs), { recursive: true });
+      await fsp.writeFile(abs, spec.values.join('\n') + '\n', 'utf8');
     }
-    return specs.map((x) => x.id);
+    return specs;
   }
 
   let server = null;
@@ -498,19 +527,23 @@ async function main(argv) {
        kb.db 里有值。不导入的话 /kb/dictionary 的值表只能是空的，而"值显示了没有"正是
        这一页唯一值得验的事。导入失败是前置条件失败（不是可以跳过的警告）：那说明
        /api/kb/dict/* 这条链坏了，而这一页的检查会因此静默退化成"验空状态"。 */
-    for (const id of auditDictEntryIds) {
-      const preview = await post('/api/kb/dict/preview', { entry_id: id });
+    for (const spec of auditDictSpecs) {
+      const preview = await post('/api/kb/dict/preview', { file: spec.file });
       if (!preview || preview.problem) {
-        log('[ui-audit] FAIL: 字典预览失败（' + id + '）：' + ((preview && preview.problem) || '无响应'));
+        log('[ui-audit] FAIL: 字典预览失败（' + spec.file + '）：' + ((preview && preview.problem) || '无响应'));
         return 2;
       }
-      const res = await post('/api/kb/dict/import',
-        { entry_id: id, expected_values_sha256: preview.values_sha256 });
+      const res = await post('/api/kb/dict/import', {
+        file: spec.file,
+        expected_values_sha256: preview.values_sha256,
+        categories: spec.categories,
+        tags: spec.tags
+      });
       if (!res || !res.outcome || res.outcome.inserted !== preview.values) {
-        log('[ui-audit] FAIL: 字典导入失败（' + id + '）：' + JSON.stringify(res && res.outcome));
+        log('[ui-audit] FAIL: 字典导入失败（' + spec.file + '）：' + JSON.stringify(res && res.outcome));
         return 2;
       }
-      if (args.verbose) log('[ui-audit] seeded dictionary ' + id + ' (' + res.outcome.inserted + ' values)');
+      if (args.verbose) log('[ui-audit] seeded ' + spec.file + ' (' + res.outcome.inserted + ' values)');
     }
 
     /* 项目：种子数据落在默认项目里（不传 project 就是那条回退），项目内六页要按它的 id
@@ -1001,9 +1034,18 @@ async function main(argv) {
       const kbApi = await (await fetch(base + '/api/kb/entries?include_draft=1&include_old=1', { headers: { accept: 'application/json' } })).json();
       const kbSummary = await (await fetch(base + '/api/kb/summary', { headers: { accept: 'application/json' } })).json();
       const kbKinds = ['dictionary', 'fingerprint', 'vulnerability', 'skill', 'playbook', 'tool'];
+      /* 左栏六个数：五个书架数**条目**，字典库数**值池**。
+       *
+       * 字典库没有条目（spec §17.5 J），拿 counts.dictionary 去比会永远得到 "字典库0"，
+       * 而用户看到的那一项其实是池里有多少个值。 */
+      const kbShelfNavCount = (k) => (k === 'dictionary'
+        ? String(kbSummary.dictionary_values || 0)
+        : String((kbSummary.counts && kbSummary.counts[k]) || 0));
       const kbSubsOk = !!kb && kb.subs.length === 6
         && kbKinds.every((k, i) => kb.subs[i].href === '/kb/' + k
-          && kb.subs[i].text === kbShelfLabel(k) + String((kbSummary.counts && kbSummary.counts[k]) || 0));
+          && kb.subs[i].text === kbShelfLabel(k) + kbShelfNavCount(k));
+      // 总览不能是"全 0 也算过"：至少有一条真实条目、池里至少有一个值。
+      const kbHasDataOk = (kbSummary.total || 0) > 0 && (kbSummary.dictionary_values || 0) > 0;
       const kbCardsOk = !!kb && kb.cards.length === 6
         && kbKinds.every((k, i) => kb.cards[i].href === '/kb/' + k
           && kb.cards[i].name === kbShelfLabel(k) && kb.cards[i].n !== '');
@@ -1015,7 +1057,7 @@ async function main(argv) {
       const kbOverviewOk = !!kb && kb.listHidden === true && kb.searchHidden === true
         && kb.sideTitle === '知识库状态' && kb.sideKV >= 9;
       const kbCountOk = !!kb && kb.count === ('共 ' + kbSummary.total + ' 条');
-      add('kb', !!(kbSubsOk && kbCardsOk && kbRecentOk && kbOverviewOk && kbCountOk),
+      add('kb', !!(kbSubsOk && kbCardsOk && kbRecentOk && kbOverviewOk && kbCountOk && kbHasDataOk),
         kb ? { subs: kb.subs.map((x) => x.text), cards: kb.cards.length, recent: kb.recent.length, count: kb.count } : {});
 
       /* 书架页 /kb/vulnerability：表格行必须与接口逐行一致，状态行写"本库"的条数，
@@ -1051,55 +1093,59 @@ async function main(argv) {
       await visit('/kb/dictionary');
       const kbDict = await cdp.evaluate(`(() => {
         const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
+        const q = (sel) => document.querySelector(sel);
         return {
-          dictBarHidden: document.querySelector('#kb-dict-bar').hidden,
-          valuesPanelHidden: document.querySelector('#kb-values-panel').hidden,
-          entryRows: [...document.querySelectorAll('#kb-rows tr[data-id]')].map((tr) => tr.getAttribute('data-id')),
-          selected: (document.querySelector('#kb-rows tr.is-selected') || {}).getAttribute
-            ? document.querySelector('#kb-rows tr.is-selected').getAttribute('data-id') : '',
+          dictBarHidden: q('#kb-dict-bar').hidden,
+          valuesPanelHidden: q('#kb-values-panel').hidden,
+          // 字典库**没有条目表**（spec §17.5 J）：这张表必须藏着，否则页面上会多一张空表。
+          listHidden: q('#kb-list').hidden,
+          // 状态筛选是条目字段，字典库没有它，所以它也必须藏着。
+          statusHidden: q('#kb-status').hidden,
+          searchPlaceholder: q('#kb-search') ? q('#kb-search').placeholder : '',
           valueRows: [...document.querySelectorAll('#kb-value-rows tr[data-value-id]')].map((tr) => ({
             id: Number(tr.getAttribute('data-value-id')),
             value: tr.children[0].textContent,
             weight: tr.children[1].textContent,
-            // 第三列是"收录"（被几份字典收录）。单池唯一看得见的证据就在这一列上。
+            // 第三列是"收录"（被几个值文件收录）。单池唯一看得见的证据就在这一列上。
             sources: tr.children[2].textContent
           })),
           valueStatus: t('#kb-value-statusline'),
           state: t('#kb-value-state'),
-          riskHead: t('#kb-th-risk')
+          drawerEmpty: t('#kb-drawer .detail-empty')
         };
       })()`);
-      const kbDictEntries = await (await fetch(base + '/api/kb/entries?kind=dictionary', { headers: { accept: 'application/json' } })).json();
-      const kbDictSelected = kbDict && kbDict.selected ? kbDict.selected : '';
-      const kbDictApi = kbDictSelected
-        ? await (await fetch(base + '/api/kb/values?entry=' + encodeURIComponent(kbDictSelected), { headers: { accept: 'application/json' } })).json()
-        : null;
+
+      // 首屏就是整个池（不再有"选中某份字典"这一步），所以按**全池**对账。
+      const kbDictApi = await (await fetch(base + '/api/kb/values?sort=weight&limit=50',
+        { headers: { accept: 'application/json' } })).json();
       // 值表的行必须与接口给的值逐行一致（顺序也要一致：排序是这一页的核心功能之一）。
       // 种子数据保证了这里一定有值，所以"行数为 0"是失败而不是"空库的合理结果"。
-      const kbDictRowsOk = !!kbDictApi && Array.isArray(kbDictApi.items) && kbDictApi.items.length > 0
+      const kbDictRowsOk = Array.isArray(kbDictApi.items) && kbDictApi.items.length > 0
         && kbDict.valueRows.length === kbDictApi.items.length
         && kbDict.valueRows.every((r, i) => r.id === kbDictApi.items[i].id
           && r.value === String(kbDictApi.items[i].value));
-      // 值数落在"这份字典有几个值"上：接口说有 N 条，值表就必须画出 N 条。
-      const kbDictCountOk = !!kbDictApi
-        && kbDict.valueStatus.indexOf('全份 ' + kbDictApi.all_values) >= 0;
-      // 第三列在字典书架上叫"值数"，不叫"风险"。
-      const kbDictHeadOk = !!kbDict && kbDict.riskHead === '值数';
-      // 两层都要在：值条显示、值面板显示；字典默认选中第一份（否则值面板永远空着）。
-      const kbDictModeOk = !!kbDict && kbDict.dictBarHidden === false && kbDict.valuesPanelHidden === false;
-      const kbDictDefaultOk = !!kbDict && kbDict.entryRows.length > 0 && kbDict.selected === kbDict.entryRows[0];
-      /* 单池必须**看得出来**：两份字典共享 /admin，所以那份字典里 /admin 的"收录"必须是 2。
+      const kbDictCountOk = kbDict.valueStatus.indexOf('全份 ' + kbDictApi.all_values) >= 0;
+      // 值条显示、值面板显示、条目表藏起来、状态筛选藏起来、搜索框搜的是"值"。
+      const kbDictModeOk = !!kbDict && kbDict.dictBarHidden === false
+        && kbDict.valuesPanelHidden === false && kbDict.listHidden === true
+        && kbDict.statusHidden === true;
+      const kbDictSearchOk = !!kbDict && kbDict.searchPlaceholder.indexOf('搜值') >= 0;
+      /* 单池必须**看得出来**：两份值文件共享 /admin，所以 /admin 的"收录"必须是 2。
        *
        * 这条守的是"数据模型改对了、界面看不出变化"——一个真实发生过的事故：模型换成单池、
        * 页面也加了收录列，但浏览器缓存着旧 JS，用户看到的就是"你说改了，我没看出变"。
        * 只比对"行数与接口一致"抓不到它：那一条在多池模型下同样成立。 */
       const kbDictShared = kbDict && kbDict.valueRows.find((r) => r.value === '/admin');
-      const kbDictPoolOk = !!kbDictShared && kbDictShared.sources === '2'
-      add('kb-dict', !!(kbDictRowsOk && kbDictCountOk && kbDictHeadOk && kbDictModeOk
-          && kbDictDefaultOk && kbDictPoolOk),
-        kbDict ? { selected: kbDict.selected, rows: kbDict.valueRows.length,
-          api: kbDictApi ? kbDictApi.items.length : null, status: kbDict.valueStatus,
-          head: kbDict.riskHead, state: kbDict.state.slice(0, 40),
+      const kbDictPoolOk = !!kbDictShared && kbDictShared.sources === '2';
+      /* 右栏空态在字典书架上必须说"点一个值"，不能说"选一条知识"——后者对字典库是错话
+       * （它没有条目）。这句话在首屏就会显示，所以它会出现在每一张截图里。 */
+      const kbDictDrawerOk = !!kbDict && kbDict.drawerEmpty.indexOf('点一个值') >= 0;
+      add('kb-dict', !!(kbDictRowsOk && kbDictCountOk && kbDictModeOk && kbDictSearchOk
+          && kbDictPoolOk && kbDictDrawerOk),
+        kbDict ? { rows: kbDict.valueRows.length, api: kbDictApi.items.length,
+          status: kbDict.valueStatus, listHidden: kbDict.listHidden,
+          statusHidden: kbDict.statusHidden, search: kbDict.searchPlaceholder,
+          drawer: kbDict.drawerEmpty.slice(0, 30),
           sharedSources: kbDictShared ? kbDictShared.sources : null } : {});
 
       await visit('/plugins');

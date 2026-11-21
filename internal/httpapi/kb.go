@@ -53,8 +53,18 @@ func (s *Server) handleKbSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res := kb.ScanRoot(root)
+	out := res.Summarize()
+	// 字典库的值池：只读打开（不建表）。打不开时 DictionaryKnown 保持 false，页面写"—"
+	// 而不是 0——"字典库有 0 个值"与"不知道它有几个值"是两件事。
+	if db, err := kb.OpenDictDBExistingReadOnly(kb.DictDBPath(root)); err == nil && db != nil {
+		if n, err := db.ValueCount(r.Context(), ""); err == nil {
+			out.DictionaryValues = n
+			out.DictionaryKnown = true
+		}
+		db.Close()
+	}
 	noStore(w)
-	writeJSON(w, res.Summarize())
+	writeJSON(w, out)
 }
 
 // kbListItem 是列表里的一行：只带列表要显示的东西（正文不上列表）。
@@ -73,11 +83,6 @@ type kbListItem struct {
 	UpdatedAt string   `json:"updated_at"`
 	Pinned    bool     `json:"pinned"`
 	Path      string   `json:"path"`
-	// ValuesCount 只对 dictionary 有意义：这份字典在 kb.db 里有几个值。
-	// 0 有两种含义（"没导入"与"导入了 0 条"），页面用 values_known 区分：
-	// values_known=false 表示字典库打不开/不存在，这个数不是 0 而是"不知道"。
-	ValuesCount int  `json:"values_count"`
-	ValuesKnown bool `json:"values_known"`
 }
 
 // kbListResponse 是 GET /api/kb/entries 的响应。
@@ -90,6 +95,9 @@ type kbListResponse struct {
 	Matched   int            `json:"matched"`
 	Truncated bool           `json:"truncated"`
 	Errors    []kb.ScanError `json:"errors"`
+	// Leftovers 是"存在但已不起作用"的文件（旧版字典条目）。与 Errors 分开：一个要修，
+	// 一个可以删，而它们在页面上长得一样。
+	Leftovers []kb.ScanError `json:"leftovers"`
 	ScannedAt string         `json:"scanned_at"`
 }
 
@@ -122,20 +130,6 @@ func (s *Server) handleKbEntries(w http.ResponseWriter, r *http.Request) {
 		res = &kb.ScanResult{Counts: map[string]int{}}
 	}
 
-	// 字典书架的"值数"列：只读打开 kb.db（不建表、不 create）。打不开时 values_known
-	// 保持 false，页面写"—"而不是 0——"这份字典有 0 个值"与"不知道它有几个值"是两件事。
-	counts := map[string]int{}
-	valuesKnown := false
-	if root := s.kbRoot(); root != "" {
-		if db, err := kb.OpenDictDBExistingReadOnly(kb.DictDBPath(root)); err == nil && db != nil {
-			if byEntry, err := db.CountsByEntry(r.Context()); err == nil {
-				counts = byEntry
-				valuesKnown = true
-			}
-			db.Close()
-		}
-	}
-
 	items := make([]kbListItem, 0, len(res.Entries))
 	for _, e := range res.FilterEntries(f) {
 		item := kbListItem{
@@ -154,16 +148,15 @@ func (s *Server) handleKbEntries(w http.ResponseWriter, r *http.Request) {
 			Pinned:    e.Header["pinned"] == true,
 			Path:      e.Path,
 		}
-		if e.Kind == "dictionary" && valuesKnown {
-			item.ValuesCount = counts[e.ID]
-			item.ValuesKnown = true
-		}
 		items = append(items, item)
 	}
 
-	errs := res.Errors
+	errs, left := res.Errors, res.Leftovers
 	if errs == nil {
 		errs = []kb.ScanError{}
+	}
+	if left == nil {
+		left = []kb.ScanError{}
 	}
 	noStore(w)
 	writeJSON(w, kbListResponse{
@@ -172,6 +165,7 @@ func (s *Server) handleKbEntries(w http.ResponseWriter, r *http.Request) {
 		Matched:   len(items),
 		Truncated: res.Truncated,
 		Errors:    errs,
+		Leftovers: left,
 		ScannedAt: res.ScannedAt.Format("2006-01-02 15:04:05"),
 	})
 }

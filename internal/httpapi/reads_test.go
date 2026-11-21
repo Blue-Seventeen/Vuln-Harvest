@@ -179,14 +179,16 @@ var readSideFiles = map[string][]string{
 		"func (s *Server) handleProjects",
 		"registry.LoadProjectSummaries",
 	},
-	// kb.go 是知识中心的条目读侧（summary / entries / entry）。它还会**读** kb.db 的
-	// 每条字典有几个值（书架上的"值数"列），所以它必须走 OpenDictDBExistingReadOnly ——
-	// 那个函数不发任何写语句；用 OpenDictDB 会把 CREATE TABLE 带进来，这条守卫就会变红
-	// （而且"打开一个列表页就把库建出来"本身就是副作用）。
+	// kb.go 是知识中心的条目读侧（summary / entries / entry）。
+	//
+	// v4 之后它**不再碰字典库**：字典库没有条目了（spec §17.5 J），"每份字典有几个值"这个
+	// 列也随之消失。值全部走 kb_dict.go 自己的端点与自己的只读打开方式
+	// （dictDBIfPresent → OpenDictDBExistingReadOnly）。约束因此从"必须只读打开"变成
+	// "根本不打开"——更强，所以锚点换成它确实处理的三件事。
 	"kb.go": {
 		"func (s *Server) handleKbEntries",
 		"func (s *Server) handleKbSummary",
-		"kb.OpenDictDBExistingReadOnly",
+		"func (s *Server) handleKbEntry",
 		"kb.ScanRoot",
 	},
 	// kb_dict.go 是字典值读侧（值列表 / 值详情）。它与 kb_dict_write.go 分开的理由与

@@ -3,14 +3,20 @@
 // # 为什么单独一个文件
 //
 // internal/httpapi/reads_test.go 逐行扫"读侧文件"的源码，拒绝任何写库入口。kb_dict.go 是
-// 纯读（值列表、值详情），所以它在读侧清单上；本文件会写 kb.db，刻意不进去——同一个文件里
-// 有 GET 与 POST，那条守卫就只能对整份文件弃权，于是下一次有人往 GET 里加一句写库，守卫是绿的。
+// 纯读（值列表、值详情），所以它在读侧清单上；本文件会写 dictionary.db，刻意不进去——同一个
+// 文件里有 GET 与 POST，那条守卫就只能对整份文件弃权，于是下一次有人往 GET 里加一句写库，守卫是绿的。
 //
 // # 两次调用而不是一次
 //
 // 归一化会改变字节（GBK → UTF-8、CRLF → LF），并在失败时拒绝。让"预览"与"写盘"是两个显式
 // 的调用，作者就有机会在看到"我以为 2000 条，其实 40 条"时停手。写盘带 expected_values_sha256，
 // 预览与写盘之间文件被改过时拒绝（不是"写最新的"——那会让入库内容与作者确认的内容不一致）。
+//
+// # v4：输入是一个**值文件路径**，不是条目标题
+//
+// 字典库没有条目了（spec §17.5 J）：导入 = 选一个文件 → 给它打分类/标签 → 倒进池。
+// 路径由调用方给（页面从文件选择器里取），但**必须相对 KB 根**：`ResolveKBRootPath` 挡住
+// `../` 与绝对路径，所以这个端点不能被用来读任意文件。
 package httpapi
 
 import (
@@ -39,19 +45,41 @@ func (s *Server) dictDB(ctx context.Context) (*kb.DictDB, error) {
 }
 
 // dictPreviewInput 是 POST /api/kb/dict/preview 的请求体。
-//
-// EntryID 是**唯一的输入**：值文件路径从条目头里读（`values_file`），不由调用方指定。
-// 让调用方指定路径等于把"任意文件读取"做成一个公开端点——`ResolveKBRootPath` 会挡越界，
-// 但根本不需要走到那一步：条目头里已经有它。
 type dictPreviewInput struct {
-	EntryID string `json:"entry_id"`
+	// File 是**相对 KB 根**的值文件路径，如 `dictionaries/dirsearch/values.txt`。
+	File string `json:"file"`
 }
 
 // dictImportInput 是 POST /api/kb/dict/import 的请求体。
 type dictImportInput struct {
-	EntryID string `json:"entry_id"`
+	File string `json:"file"`
 	// ExpectedValuesSHA256 是预览时给出的哈希；给了就必须一致。空表示"不校验"（脚本化导入）。
 	ExpectedValuesSHA256 string `json:"expected_values_sha256"`
+	// Categories / Tags 打给这批值（只增不减）。这是"这组值什么时候用"的唯一表达方式——
+	// 字典库没有条目，所以分类与标签必须在导入时就带上，否则倒进池的值就是一盘散沙。
+	Categories []string `json:"categories"`
+	Tags       []string `json:"tags"`
+}
+
+// normaliseImportPath 把调用方给的路径规整成"相对 KB 根的斜杠路径"，并挡掉越界。
+//
+// 规整而不是直接拒：用户从资源管理器拿到的路径可能是反斜杠的（`dictionaries\x\values.txt`），
+// 直接拒会让他以为"这个文件不能导"。但**不解析**成绝对路径再转相对——那会让 `../` 看起来
+// 合法。规则很简单：必须是相对路径，且 ResolveKBRootPath 认它。
+func normaliseImportPath(root, raw string) (string, error) {
+	rel := strings.TrimSpace(raw)
+	if rel == "" {
+		return "", errors.New("缺少 file（相对知识库目录的值文件路径）")
+	}
+	rel = filepath.ToSlash(rel)
+	rel = strings.TrimPrefix(rel, "./")
+	if filepath.IsAbs(rel) || (len(rel) > 1 && rel[1] == ':') {
+		return "", errors.New("file 必须是相对知识库目录的路径，不能是绝对路径：" + rel)
+	}
+	if _, err := kb.ResolveKBRootPath(root, rel); err != nil {
+		return "", err
+	}
+	return rel, nil
 }
 
 // handleKbDictPreview 返回预览，**不写任何东西**。
@@ -68,33 +96,23 @@ func (s *Server) handleKbDictPreview(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	entryID := strings.TrimSpace(in.EntryID)
-	if entryID == "" {
-		writeErr(w, http.StatusBadRequest, "缺少 entry_id")
-		return
-	}
 	root := s.kbRoot()
 	if root == "" {
 		writeErr(w, http.StatusInternalServerError, "没有数据目录")
 		return
 	}
-
-	entry := kb.ScanRoot(root).Find(entryID)
-	if entry == nil {
-		writeErr(w, http.StatusNotFound, "没有这条字典："+entryID)
-		return
-	}
-	if entry.Kind != "dictionary" {
-		writeErr(w, http.StatusBadRequest, entryID+" 不是字典（kind="+entry.Kind+"）")
+	rel, err := normaliseImportPath(root, in.File)
+	if err != nil {
+		writeErr(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 
-	// dictDBIfPresent：预览是纯读，不能因为它把 kb.db 建出来。
+	// dictDBIfPresent：预览是纯读，不能因为它把 dictionary.db 建出来。
 	db, dbErr := s.dictDBIfPresent()
 	if dbErr == nil && db != nil {
 		defer db.Close()
 	}
-	preview, err := kb.PreviewImport(root, entryID, entry.StringField("values_file"), db)
+	preview, err := kb.PreviewImport(root, rel, db)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -103,13 +121,12 @@ func (s *Server) handleKbDictPreview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, preview)
 }
 
-// handleKbDictImport 归一化并写进 kb.db。
+// handleKbDictImport 归一化并写进 dictionary.db。
 //
 // 状态码分工（页面据此决定是"改地址"还是"重试"）：
-//   - 400：请求形状不对（缺 entry_id、body 不是 JSON）；
-//   - 404：没有这个条目；
+//   - 400：请求形状不对（body 不是 JSON）；
 //   - 409：文件在预览与写盘之间变了（**不是** 400：调用方没错，是文件变了）；
-//   - 422：文件本身不能用（解不开、没有值、超限）——这是数据问题，重试没用；
+//   - 422：文件本身不能用（解不开、没有值、超限、路径越界）——这是数据问题，重试没用；
 //   - 500：库打不开、写失败。
 func (s *Server) handleKbDictImport(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
@@ -124,30 +141,20 @@ func (s *Server) handleKbDictImport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	entryID := strings.TrimSpace(in.EntryID)
-	if entryID == "" {
-		writeErr(w, http.StatusBadRequest, "缺少 entry_id")
-		return
-	}
 	root := s.kbRoot()
 	if root == "" {
 		writeErr(w, http.StatusInternalServerError, "没有数据目录")
 		return
 	}
-	entry := kb.ScanRoot(root).Find(entryID)
-	if entry == nil {
-		writeErr(w, http.StatusNotFound, "没有这条字典："+entryID)
-		return
-	}
-	if entry.Kind != "dictionary" {
-		writeErr(w, http.StatusBadRequest, entryID+" 不是字典（kind="+entry.Kind+"）")
+	rel, err := normaliseImportPath(root, in.File)
+	if err != nil {
+		writeErr(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 
-	raw, full, err := kb.LoadValuesFile(root, entry.StringField("values_file"))
+	raw, full, err := kb.LoadValuesFile(root, rel)
 	if err != nil {
 		if errors.Is(err, kb.ErrPathEscape) {
-			// 路径越界是条目文件写错了，不是服务器坏了：422。
 			writeErr(w, http.StatusUnprocessableEntity, err.Error())
 			return
 		}
@@ -162,7 +169,7 @@ func (s *Server) handleKbDictImport(w http.ResponseWriter, r *http.Request) {
 	}
 	defer db.Close()
 
-	res, err := kb.ApplyImport(r.Context(), db, entryID, raw, in.ExpectedValuesSHA256)
+	res, err := kb.ApplyImport(r.Context(), db, rel, raw, in.ExpectedValuesSHA256, in.Categories, in.Tags)
 	if err != nil {
 		switch {
 		case strings.Contains(err.Error(), "changed between preview and import"):
@@ -176,11 +183,22 @@ func (s *Server) handleKbDictImport(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	// 把"写的是哪个文件"带上：同一份字典可能有多个 values_file（历史上改过名），
-	// 读者需要确认这次真的写的是它想写的那一个。
+	// 把"写的是哪个文件"带上：读者需要确认这次真的写的是它想写的那一个。
 	writeJSONStatus(w, http.StatusOK, struct {
-		EntryID string `json:"entry_id"`
-		File    string `json:"file"`
+		File       string   `json:"file"`
+		Categories []string `json:"applied_categories"`
 		*kb.ImportResult
-	}{EntryID: entryID, File: filepath.ToSlash(full), ImportResult: res})
+	}{
+		File:         filepath.ToSlash(full),
+		Categories:   nonNilStrings(in.Categories),
+		ImportResult: res,
+	})
+}
+
+// nonNilStrings 保证页面拿到的是数组而不是 null（JS 里 for...of null 会炸）。
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
 }

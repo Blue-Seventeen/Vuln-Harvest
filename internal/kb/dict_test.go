@@ -238,7 +238,7 @@ func TestImportValuesIsIdempotent(t *testing.T) {
 	db := newTestDict(t)
 	ctx := context.Background()
 
-	first, err := db.ImportValues(ctx, "dictionary/admin", []string{"admin", "123456"}, map[string]int{"admin": 3, "123456": 1})
+	first, err := db.ImportValues(ctx, "dictionaries/admin/values.txt", []string{"admin", "123456"}, map[string]int{"admin": 3, "123456": 1})
 	if err != nil {
 		t.Fatalf("first import: %v", err)
 	}
@@ -247,7 +247,7 @@ func TestImportValuesIsIdempotent(t *testing.T) {
 	}
 
 	// 第二次同样的输入：NoOp，不新增不删除。
-	second, err := db.ImportValues(ctx, "dictionary/admin", []string{"admin", "123456"}, map[string]int{"admin": 3, "123456": 1})
+	second, err := db.ImportValues(ctx, "dictionaries/admin/values.txt", []string{"admin", "123456"}, map[string]int{"admin": 3, "123456": 1})
 	if err != nil {
 		t.Fatalf("second import: %v", err)
 	}
@@ -256,7 +256,7 @@ func TestImportValuesIsIdempotent(t *testing.T) {
 	}
 
 	// 重复计数必须真的进了 hint_count（它是"这个值在字典里出现几次"）。
-	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: "dictionary/admin", Sort: "index"})
+	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{ImportPath: "dictionaries/admin/values.txt", Sort: "index"})
 	if err != nil {
 		t.Fatalf("QueryValues: %v", err)
 	}
@@ -268,21 +268,21 @@ func TestImportValuesIsIdempotent(t *testing.T) {
 func TestImportValuesKeepsCountersAndRemovesStale(t *testing.T) {
 	db := newTestDict(t)
 	ctx := context.Background()
-	if _, err := db.ImportValues(ctx, "dictionary/d", []string{"a", "b", "c"}, nil); err != nil {
+	if _, err := db.ImportValues(ctx, "dictionaries/d/values.txt", []string{"a", "b", "c"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	// 攒一个实战命中（运行态），然后重新导入一份不含 b 的文件。
 	if _, err := db.db.Exec(`UPDATE dict_value SET success_count = 7, author_weight = 90 WHERE value = 'a'`); err != nil {
 		t.Fatal(err)
 	}
-	out, err := db.ImportValues(ctx, "dictionary/d", []string{"a", "c", "d"}, nil)
+	out, err := db.ImportValues(ctx, "dictionaries/d/values.txt", []string{"a", "c", "d"}, nil)
 	if err != nil {
 		t.Fatalf("re-import: %v", err)
 	}
 	if out.Inserted != 1 || out.Removed != 1 || out.Kept != 2 {
 		t.Fatalf("outcome = %+v, want +1 -1 keep2", out)
 	}
-	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: "dictionary/d", Sort: "value"})
+	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{ImportPath: "dictionaries/d/values.txt", Sort: "value"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +310,7 @@ func TestImportValuesKeepsCountersAndRemovesStale(t *testing.T) {
 func TestSinglePoolKeepsValuesWhenADictionaryDropsThem(t *testing.T) {
 	db := newTestDict(t)
 	ctx := context.Background()
-	if _, err := db.ImportValues(ctx, "dictionary/pair", []string{"admin", "123456"}, nil); err != nil {
+	if _, err := db.ImportValues(ctx, "dictionaries/pair/values.txt", []string{"admin", "123456"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	var a, b int64
@@ -325,7 +325,7 @@ func TestSinglePoolKeepsValuesWhenADictionaryDropsThem(t *testing.T) {
 	}
 
 	// 文件里删掉 123456：这份字典的来源没了，值还在池里。
-	if _, err := db.ImportValues(ctx, "dictionary/pair", []string{"admin"}, nil); err != nil {
+	if _, err := db.ImportValues(ctx, "dictionaries/pair/values.txt", []string{"admin"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	var values int
@@ -335,7 +335,7 @@ func TestSinglePoolKeepsValuesWhenADictionaryDropsThem(t *testing.T) {
 	if values != 2 {
 		t.Fatalf("池里还剩 %d 个值，want 2（重导字典不许删值）", values)
 	}
-	if n, err := db.ValueCount(ctx, "dictionary/pair"); err != nil || n != 1 {
+	if n, err := db.ValueCount(ctx, "dictionaries/pair/values.txt"); err != nil || n != 1 {
 		t.Fatalf("这份字典的来源 = %d, want 1", n)
 	}
 	if n, err := db.OrphanValueCount(ctx); err != nil || n != 1 {
@@ -386,7 +386,7 @@ func TestQueryValuesSortsAndPaginates(t *testing.T) {
 	db := newTestDict(t)
 	ctx := context.Background()
 	values := []string{"a", "b", "c", "d", "e"}
-	if _, err := db.ImportValues(ctx, "dictionary/s", values, nil); err != nil {
+	if _, err := db.ImportValues(ctx, "dictionaries/s/values.txt", values, nil); err != nil {
 		t.Fatal(err)
 	}
 	// 给 c 攒命中，让它按权重排到第一。
@@ -394,7 +394,7 @@ func TestQueryValuesSortsAndPaginates(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: "dictionary/s", Sort: "weight", Desc: boolPtr(true), Limit: 2})
+	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{ImportPath: "dictionaries/s/values.txt", Sort: "weight", Desc: boolPtr(true), Limit: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -409,7 +409,7 @@ func TestQueryValuesSortsAndPaginates(t *testing.T) {
 	}
 
 	// 第二页不能重复第一页的内容（分页稳定性）。
-	page2, err := db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: "dictionary/s", Sort: "weight", Desc: boolPtr(true), Limit: 2, Offset: 2})
+	page2, err := db.QueryValues(ctx, WeightRule{}, DictFilter{ImportPath: "dictionaries/s/values.txt", Sort: "weight", Desc: boolPtr(true), Limit: 2, Offset: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -424,10 +424,10 @@ func TestQueryValuesSortsAndPaginates(t *testing.T) {
 func TestQueryValuesSearchEscapesLikeWildcards(t *testing.T) {
 	db := newTestDict(t)
 	ctx := context.Background()
-	if _, err := db.ImportValues(ctx, "dictionary/q", []string{"admin", "a%min", "zzz"}, nil); err != nil {
+	if _, err := db.ImportValues(ctx, "dictionaries/q/values.txt", []string{"admin", "a%min", "zzz"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: "dictionary/q", Query: "%", Sort: "value"})
+	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{ImportPath: "dictionaries/q/values.txt", Query: "%", Sort: "value"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,10 +444,10 @@ func TestQueryValuesBySourceOrder(t *testing.T) {
 	db := newTestDict(t)
 	ctx := context.Background()
 	// 同一批值，两份字典里的顺序相反。
-	if _, err := db.ImportValues(ctx, "dictionary/a", []string{"zzz", "mmm", "aaa"}, nil); err != nil {
+	if _, err := db.ImportValues(ctx, "dictionaries/a/values.txt", []string{"zzz", "mmm", "aaa"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ImportValues(ctx, "dictionary/b", []string{"aaa", "mmm", "zzz"}, nil); err != nil {
+	if _, err := db.ImportValues(ctx, "dictionaries/b/values.txt", []string{"aaa", "mmm", "zzz"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	// 池里只有 3 个值：单池把它们合并了。
@@ -461,7 +461,7 @@ func TestQueryValuesBySourceOrder(t *testing.T) {
 	assertHintCountsConsistent(t, db)
 
 	order := func(entry string) []string {
-		page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: entry, Sort: "index"})
+		page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{ImportPath: entry, Sort: "index"})
 		if err != nil {
 			t.Fatalf("QueryValues(%s): %v", entry, err)
 		}
@@ -471,10 +471,10 @@ func TestQueryValuesBySourceOrder(t *testing.T) {
 		}
 		return out
 	}
-	if got := order("dictionary/a"); len(got) != 3 || got[0] != "zzz" || got[2] != "aaa" {
+	if got := order("dictionaries/a/values.txt"); len(got) != 3 || got[0] != "zzz" || got[2] != "aaa" {
 		t.Fatalf("A 字典的原始顺序 = %v, want [zzz mmm aaa]", got)
 	}
-	if got := order("dictionary/b"); len(got) != 3 || got[0] != "aaa" || got[2] != "zzz" {
+	if got := order("dictionaries/b/values.txt"); len(got) != 3 || got[0] != "aaa" || got[2] != "zzz" {
 		t.Fatalf("B 字典的原始顺序 = %v, want [aaa mmm zzz]", got)
 	}
 	// 不给字典：没有"原始顺序"，退化成按值排。
@@ -496,13 +496,13 @@ func TestSinglePoolHintCountSpansDictionaries(t *testing.T) {
 	db := newTestDict(t)
 	ctx := context.Background()
 	// a 字典：admin 出现 1 次；b 字典：admin 出现 1 次；c 字典：admin 出现 2 次（文件内重复）。
-	if _, err := db.ImportValues(ctx, "dictionary/a", []string{"admin"}, map[string]int{"admin": 1}); err != nil {
+	if _, err := db.ImportValues(ctx, "dictionaries/a/values.txt", []string{"admin"}, map[string]int{"admin": 1}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ImportValues(ctx, "dictionary/b", []string{"admin"}, map[string]int{"admin": 1}); err != nil {
+	if _, err := db.ImportValues(ctx, "dictionaries/b/values.txt", []string{"admin"}, map[string]int{"admin": 1}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ImportValues(ctx, "dictionary/c", []string{"admin"}, map[string]int{"admin": 2}); err != nil {
+	if _, err := db.ImportValues(ctx, "dictionaries/c/values.txt", []string{"admin"}, map[string]int{"admin": 2}); err != nil {
 		t.Fatal(err)
 	}
 	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{Sort: "value"})
@@ -521,7 +521,7 @@ func TestSinglePoolHintCountSpansDictionaries(t *testing.T) {
 	}
 	assertHintCountsConsistent(t, db)
 	// 删掉一份字典的来源，hint_count 应当跟着降下来（派生量，不是存下来的数）。
-	if _, err := db.DeleteEntrySources(ctx, "dictionary/c"); err != nil {
+	if _, err := db.DeleteImportSources(ctx, "dictionaries/c/values.txt"); err != nil {
 		t.Fatal(err)
 	}
 	page, err = db.QueryValues(ctx, WeightRule{}, DictFilter{Sort: "value"})
@@ -546,7 +546,7 @@ func TestImportPipelinePreviewThenApply(t *testing.T) {
 	db := newTestDict(t)
 	ctx := context.Background()
 
-	preview, err := PreviewImport(root, "dictionary/admin", "dictionaries/admin/values.txt", db)
+	preview, err := PreviewImport(root, "dictionaries/admin/values.txt", db)
 	if err != nil {
 		t.Fatalf("PreviewImport: %v", err)
 	}
@@ -557,11 +557,11 @@ func TestImportPipelinePreviewThenApply(t *testing.T) {
 		t.Fatalf("preview = %+v", preview)
 	}
 	// 预览**不写盘**。
-	if n, err := db.ValueCount(ctx, "dictionary/admin"); err != nil || n != 0 {
+	if n, err := db.ValueCount(ctx, "dictionaries/admin/values.txt"); err != nil || n != 0 {
 		t.Fatalf("预览动库了：count=%d err=%v", n, err)
 	}
 
-	res, err := ApplyImport(ctx, db, "dictionary/admin", raw, preview.ValuesSHA256)
+	res, err := ApplyImport(ctx, db, "dictionaries/admin/values.txt", raw, preview.ValuesSHA256, nil, nil)
 	if err != nil {
 		t.Fatalf("ApplyImport: %v", err)
 	}
@@ -570,7 +570,7 @@ func TestImportPipelinePreviewThenApply(t *testing.T) {
 	}
 
 	// 对账：库里的值与**文件当前内容**一致 → InSync。
-	st, err := InspectImport(ctx, db, "dictionary/admin", raw, "")
+	st, err := InspectImport(ctx, db, "dictionaries/admin/values.txt", raw, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -580,7 +580,7 @@ func TestImportPipelinePreviewThenApply(t *testing.T) {
 
 	// 文件变了（库里还是旧的）→ 不 InSync，且两边条数不同。
 	changed := []byte("admin\n123456\n999999\n")
-	st2, err := InspectImport(ctx, db, "dictionary/admin", changed, "")
+	st2, err := InspectImport(ctx, db, "dictionaries/admin/values.txt", changed, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -592,7 +592,7 @@ func TestImportPipelinePreviewThenApply(t *testing.T) {
 	}
 
 	// 还没导入过 → NeverImported。
-	st3, err := InspectImport(ctx, db, "dictionary/other", nil, "")
+	st3, err := InspectImport(ctx, db, "dictionaries/other/values.txt", nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -604,7 +604,7 @@ func TestImportPipelinePreviewThenApply(t *testing.T) {
 func TestApplyImportRejectsChangedFile(t *testing.T) {
 	db := newTestDict(t)
 	ctx := context.Background()
-	_, err := ApplyImport(ctx, db, "dictionary/admin", []byte("admin\n"), "deadbeef")
+	_, err := ApplyImport(ctx, db, "dictionaries/admin/values.txt", []byte("admin\n"), "deadbeef", nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "changed between preview and import") {
 		t.Fatalf("error = %v, want 拒绝（预览与写盘之间文件变了）", err)
 	}
@@ -632,18 +632,34 @@ func TestResolveKBRootPathRejectsEscape(t *testing.T) {
 	}
 }
 
-func TestOrphanEntryIDs(t *testing.T) {
+// TestImportPathsWithSources 钉住"哪些导入路径真的在库里留下了来源"。
+//
+// 它是 v4 的溯源对账：页面上"这个值来自哪几个文件"取自这张表。与 dict_import 记录分开
+// 读，是为了能发现"有来源但没有批次记录"（写一半中断、或手工改过库）——那种状态下
+// 溯源断了但值还在，页面必须能显式说出来。
+func TestImportPathsWithSources(t *testing.T) {
 	db := newTestDict(t)
 	ctx := context.Background()
-	if _, err := db.ImportValues(ctx, "dictionary/gone", []string{"x"}, nil); err != nil {
+	if _, err := db.ImportValues(ctx, "dictionaries/a/values.txt", []string{"x"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	orphans, err := db.OrphanEntryIDs(ctx, map[string]bool{"dictionary/alive": true})
+	if _, err := db.ImportValues(ctx, "dictionaries/b/values.txt", []string{"y"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// ImportValues 不写批次记录（只有 ImportBatch 写）→ 两条来源都没有记录。
+	paths, err := db.ImportPaths(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(orphans) != 1 || orphans[0] != "dictionary/gone" {
-		t.Fatalf("orphans = %v", orphans)
+	if len(paths) != 2 || paths[0] != "dictionaries/a/values.txt" || paths[1] != "dictionaries/b/values.txt" {
+		t.Fatalf("带来源的路径 = %v", paths)
+	}
+	imports, err := db.Imports(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(imports) != 0 {
+		t.Fatalf("ImportValues 不该写批次记录，却写了 %d 条", len(imports))
 	}
 }
 
@@ -661,7 +677,7 @@ func boolPtr(b bool) *bool { return &b }
 func TestAssociationsAppearOnceInBothDirections(t *testing.T) {
 	db := newTestDict(t)
 	ctx := context.Background()
-	if _, err := db.ImportValues(ctx, "dictionary/pair", []string{"admin", "123456"}, nil); err != nil {
+	if _, err := db.ImportValues(ctx, "dictionaries/pair/values.txt", []string{"admin", "123456"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	var a, b int64
@@ -707,7 +723,7 @@ func TestAssociationsAppearOnceInBothDirections(t *testing.T) {
 func TestUpdateValueValidatesInput(t *testing.T) {
 	db := newTestDict(t)
 	ctx := context.Background()
-	if _, err := db.ImportValues(ctx, "dictionary/v", []string{"a"}, nil); err != nil {
+	if _, err := db.ImportValues(ctx, "dictionaries/v/values.txt", []string{"a"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	var id int64
@@ -746,14 +762,14 @@ func TestUpdateValueValidatesInput(t *testing.T) {
 func TestQueryValuesDefaultDirection(t *testing.T) {
 	db := newTestDict(t)
 	ctx := context.Background()
-	if _, err := db.ImportValues(ctx, "dictionary/dir", []string{"low", "high"}, nil); err != nil {
+	if _, err := db.ImportValues(ctx, "dictionaries/dir/values.txt", []string{"low", "high"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.db.Exec(`UPDATE dict_value SET author_weight = 90 WHERE value = 'high'`); err != nil {
 		t.Fatal(err)
 	}
 	// 显式给 sort、不给方向 → 权重类倒序，high 在前。
-	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: "dictionary/dir", Sort: "weight"})
+	page, err := db.QueryValues(ctx, WeightRule{}, DictFilter{ImportPath: "dictionaries/dir/values.txt", Sort: "weight"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -761,7 +777,7 @@ func TestQueryValuesDefaultDirection(t *testing.T) {
 		t.Fatalf("缺省方向 = desc:%v 首行 %q，want desc:true 首行 high", page.Desc, page.Items[0].Value)
 	}
 	// 显式给 desc=false → 正序，low 在前。这条证明"给了方向就听调用方的"。
-	page, err = db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: "dictionary/dir", Sort: "weight", Desc: boolPtr(false)})
+	page, err = db.QueryValues(ctx, WeightRule{}, DictFilter{ImportPath: "dictionaries/dir/values.txt", Sort: "weight", Desc: boolPtr(false)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -769,7 +785,7 @@ func TestQueryValuesDefaultDirection(t *testing.T) {
 		t.Fatalf("显式正序 = desc:%v 首行 %q，want desc:false 首行 low", page.Desc, page.Items[0].Value)
 	}
 	// 值（字典序）的默认方向是正序：把 a→z 反过来没有任何意义。
-	page, err = db.QueryValues(ctx, WeightRule{}, DictFilter{EntryID: "dictionary/dir", Sort: "value"})
+	page, err = db.QueryValues(ctx, WeightRule{}, DictFilter{ImportPath: "dictionaries/dir/values.txt", Sort: "value"})
 	if err != nil {
 		t.Fatal(err)
 	}

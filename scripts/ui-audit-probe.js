@@ -296,8 +296,16 @@ globalThis.__vhkAudit = function (opts) {
     var node = document.querySelector(landmarkSelectors[k]);
     if (!node) continue;
     if (seen.indexOf(node) >= 0) continue;
+    /* 跳过**没渲染**的元素。
+     *
+     * querySelector 取的是 DOM 里第一个匹配，而页面上可能有藏着的那一个：字典书架把条目表
+     * 藏起来之后，`main table` 取到的就是它——一个 hidden 元素的 rect 是 0x0，于是量出
+     * "main table 左边缘 0px"，报一次假的不对齐。量一个看不见的东西没有意义。 */
+    var nr = node.getBoundingClientRect();
+    if (nr.width === 0 && nr.height === 0) continue;
+    if (getComputedStyle(node).visibility === 'hidden') continue;
     seen.push(node);
-    var l = node.getBoundingClientRect().left;
+    var l = nr.left;
     var key = landmarkSelectors[k];
     landmarks[key] = Math.round(l * 100) / 100;
     values.push({ sel: key, left: l });

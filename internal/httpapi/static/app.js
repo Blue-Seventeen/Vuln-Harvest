@@ -565,6 +565,17 @@ function applyNavCounts(nav) {
     } else {
       setCount('kb', kbSum.total, kbSum.total ? '知识库共 ' + kbSum.total + ' 条（文件为源）' : '知识库还是空的');
       for (const entry of KB_SHELVES) {
+        // 字典库数的是**值池**，不是条目（它没有条目，spec §17.5 J）。拿 counts.dictionary
+        // 显示会永远写 0，而那个 0 会被读成"字典库是空的"。
+        if (entry[0] === 'dictionary') {
+          if (kbSum.dictionary_known) {
+            setCount('kb-dictionary', kbSum.dictionary_values,
+              '字典库：' + kbSum.dictionary_values + ' 个值（存在 dictionary.db 里）');
+          } else {
+            setCount('kb-dictionary', '—', '字典库打不开或还没建');
+          }
+          continue;
+        }
         const n = (kbSum.counts && kbSum.counts[entry[0]]) || 0;
         setCount('kb-' + entry[0], n, entry[1] + '：' + n + ' 条');
       }
@@ -2389,6 +2400,129 @@ async function bootReport() {
 // 每个项目是一个独立的 SQLite 文件：db_path 与 size_bytes 都是后端实测值，界面只负责
 // 格式化与展开/复制，不自己拼路径、不估算大小。编辑走 PATCH、删除走 DELETE（confirm 是
 // 项目名），两个动作都只改本地这一行，不整页刷新。
+// createModal 是新建/删除/编辑共用的模态壳：遮罩、居中、aria、body 锁滚动、焦点循环、
+// Esc/遮罩/取消关闭、提交中锁关闭。业务只提供标题、正文和主按钮回调，避免多套行为分叉。
+function createModal(opts) {
+  const scrim = el('div', 'modal-scrim');
+  scrim.id = opts.scrimId;
+  const dialog = el('div', 'modal');
+  dialog.id = opts.dialogId;
+  dialog.setAttribute('role', 'dialog');
+  dialog.setAttribute('aria-modal', 'true');
+  dialog.setAttribute('aria-labelledby', opts.titleId);
+  if (opts.describedBy) dialog.setAttribute('aria-describedby', opts.describedBy);
+
+  const title = el('h2', 'modal-title', opts.title);
+  title.id = opts.titleId;
+  dialog.appendChild(title);
+
+  const body = el('div', 'modal-body');
+  opts.renderBody(body);
+  dialog.appendChild(body);
+
+  const actions = el('div', 'modal-actions');
+  const cancel = el('button', 'btn-link', '取消');
+  cancel.id = opts.cancelId;
+  cancel.type = 'button';
+  const primary = el('button', 'btn ' + (opts.danger ? 'btn-danger' : 'btn-primary'), opts.primaryLabel);
+  primary.id = opts.primaryId;
+  primary.type = 'button';
+  actions.appendChild(cancel);
+  actions.appendChild(primary);
+  dialog.appendChild(actions);
+
+  const err = el('p', 'modal-err');
+  err.id = opts.errorId;
+  err.hidden = true;
+  err.setAttribute('role', 'alert');
+  dialog.appendChild(err);
+
+  let submitting = false;
+  let closed = false;
+
+  const refreshPrimary = () => {
+    if (submitting) {
+      primary.disabled = true;
+      return;
+    }
+    primary.disabled = !!(opts.primaryDisabled && opts.primaryDisabled());
+  };
+  const setBusy = (v) => {
+    submitting = !!v;
+    dialog.querySelectorAll('input, textarea, select').forEach((n) => { n.disabled = submitting; });
+    cancel.disabled = submitting;
+    primary.disabled = submitting || !!(opts.primaryDisabled && opts.primaryDisabled());
+    primary.textContent = submitting ? opts.busyLabel : opts.primaryLabel;
+  };
+  const setError = (text) => {
+    err.textContent = text || '';
+    err.hidden = !text;
+  };
+  const teardown = (focusEl) => {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener('keydown', onKey, true);
+    scrim.remove();
+    document.body.classList.remove('modal-open');
+    const target = focusEl && focusEl.isConnected ? focusEl
+      : (opts.returnFocus && opts.returnFocus.isConnected ? opts.returnFocus
+        : document.getElementById('act-new'));
+    if (target) target.focus();
+  };
+  const close = () => { if (!submitting) teardown(); };
+  const finish = (focusEl) => teardown(focusEl);
+  const onKey = (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      close();
+      return;
+    }
+    if (e.key !== 'Tab') return;
+    const list = [...dialog.querySelectorAll('input:not([disabled]), textarea:not([disabled]), button:not([disabled]), select:not([disabled])')];
+    if (!list.length) return;
+    const first = list[0];
+    const last = list[list.length - 1];
+    if (e.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+
+  dialog.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target && e.target.matches('input') && !primary.disabled) {
+      e.preventDefault();
+      primary.click();
+    }
+  });
+  cancel.addEventListener('click', close);
+  scrim.addEventListener('click', (e) => {
+    if (e.target === scrim) close();
+  });
+
+  const api = { scrim, dialog, cancel, primary, error: err, setBusy, setError, refreshPrimary, close, finish };
+  primary.addEventListener('click', () => {
+    if (primary.disabled || submitting) return;
+    const ret = opts.onPrimary(api);
+    if (ret && typeof ret.catch === 'function') {
+      ret.catch((e) => {
+        setBusy(false);
+        setError((e && (e.serverError || e.message)) || '操作失败');
+      });
+    }
+  });
+
+  refreshPrimary();
+  scrim.appendChild(dialog);
+  document.body.appendChild(scrim);
+  document.body.classList.add('modal-open');
+  document.addEventListener('keydown', onKey, true);
+  if (opts.initialFocus) opts.initialFocus.focus();
+  return api;
+}
+
 async function bootProjects() {
   const status = $('list-status');
   const rowsBox = $('project-rows');
@@ -2458,128 +2592,7 @@ async function bootProjects() {
     return b;
   }
 
-  // createModal 是新建/删除/编辑共用的模态壳：遮罩、居中、aria、body 锁滚动、焦点循环、
-  // Esc/遮罩/取消关闭、提交中锁关闭。业务只提供标题、正文和主按钮回调，避免多套行为分叉。
-  function createModal(opts) {
-    const scrim = el('div', 'modal-scrim');
-    scrim.id = opts.scrimId;
-    const dialog = el('div', 'modal');
-    dialog.id = opts.dialogId;
-    dialog.setAttribute('role', 'dialog');
-    dialog.setAttribute('aria-modal', 'true');
-    dialog.setAttribute('aria-labelledby', opts.titleId);
-    if (opts.describedBy) dialog.setAttribute('aria-describedby', opts.describedBy);
 
-    const title = el('h2', 'modal-title', opts.title);
-    title.id = opts.titleId;
-    dialog.appendChild(title);
-
-    const body = el('div', 'modal-body');
-    opts.renderBody(body);
-    dialog.appendChild(body);
-
-    const actions = el('div', 'modal-actions');
-    const cancel = el('button', 'btn-link', '取消');
-    cancel.id = opts.cancelId;
-    cancel.type = 'button';
-    const primary = el('button', 'btn ' + (opts.danger ? 'btn-danger' : 'btn-primary'), opts.primaryLabel);
-    primary.id = opts.primaryId;
-    primary.type = 'button';
-    actions.appendChild(cancel);
-    actions.appendChild(primary);
-    dialog.appendChild(actions);
-
-    const err = el('p', 'modal-err');
-    err.id = opts.errorId;
-    err.hidden = true;
-    err.setAttribute('role', 'alert');
-    dialog.appendChild(err);
-
-    let submitting = false;
-    let closed = false;
-
-    const refreshPrimary = () => {
-      if (submitting) {
-        primary.disabled = true;
-        return;
-      }
-      primary.disabled = !!(opts.primaryDisabled && opts.primaryDisabled());
-    };
-    const setBusy = (v) => {
-      submitting = !!v;
-      dialog.querySelectorAll('input, textarea, select').forEach((n) => { n.disabled = submitting; });
-      cancel.disabled = submitting;
-      primary.disabled = submitting || !!(opts.primaryDisabled && opts.primaryDisabled());
-      primary.textContent = submitting ? opts.busyLabel : opts.primaryLabel;
-    };
-    const setError = (text) => {
-      err.textContent = text || '';
-      err.hidden = !text;
-    };
-    const teardown = (focusEl) => {
-      if (closed) return;
-      closed = true;
-      document.removeEventListener('keydown', onKey, true);
-      scrim.remove();
-      document.body.classList.remove('modal-open');
-      const target = focusEl && focusEl.isConnected ? focusEl
-        : (opts.returnFocus && opts.returnFocus.isConnected ? opts.returnFocus
-          : document.getElementById('act-new'));
-      if (target) target.focus();
-    };
-    const close = () => { if (!submitting) teardown(); };
-    const finish = (focusEl) => teardown(focusEl);
-    const onKey = (e) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        close();
-        return;
-      }
-      if (e.key !== 'Tab') return;
-      const list = [...dialog.querySelectorAll('input:not([disabled]), textarea:not([disabled]), button:not([disabled]), select:not([disabled])')];
-      if (!list.length) return;
-      const first = list[0];
-      const last = list[list.length - 1];
-      if (e.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
-
-    dialog.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && e.target && e.target.matches('input') && !primary.disabled) {
-        e.preventDefault();
-        primary.click();
-      }
-    });
-    cancel.addEventListener('click', close);
-    scrim.addEventListener('click', (e) => {
-      if (e.target === scrim) close();
-    });
-
-    const api = { scrim, dialog, cancel, primary, error: err, setBusy, setError, refreshPrimary, close, finish };
-    primary.addEventListener('click', () => {
-      if (primary.disabled || submitting) return;
-      const ret = opts.onPrimary(api);
-      if (ret && typeof ret.catch === 'function') {
-        ret.catch((e) => {
-          setBusy(false);
-          setError((e && (e.serverError || e.message)) || '操作失败');
-        });
-      }
-    });
-
-    refreshPrimary();
-    scrim.appendChild(dialog);
-    document.body.appendChild(scrim);
-    document.body.classList.add('modal-open');
-    document.addEventListener('keydown', onKey, true);
-    if (opts.initialFocus) opts.initialFocus.focus();
-    return api;
-  }
 
   // 新建模态：与编辑/删除同一个壳。字段只有名称（必填）与备注；名称空时主按钮不可用。
   // 成功后只用 201 返回的那一行更新本地列表——与编辑/删除一样不整页刷新，所以刚建出来的
@@ -3284,6 +3297,20 @@ async function bootKb() {
   const status = $('kb-statusline');
   const rows = $('kb-rows');
   const search = $('kb-search');
+  if (isDict) {
+    // 字典书架没有条目，所以两件属于条目的事都要收起来：
+    //   - 搜索框搜的是"值"，不是"名称/摘要"；
+    //   - 状态筛选（草稿/已过时）是条目字段，字典库没有它——留着会让人以为值有状态。
+    if (search) search.placeholder = '搜值 / 备注';
+    const statusSel = $('kb-status');
+    if (statusSel) {
+      const label = statusSel.previousElementSibling;
+      if (label && label.tagName === 'LABEL') label.hidden = true;
+      statusSel.hidden = true;
+    }
+    const rootNote = $('kb-root');
+    if (rootNote) rootNote.textContent = '知识目录：' + '(加载中…)';
+  }
   const statusSel = $('kb-status');
   const problems = $('kb-problems');
   const problemsOverview = $('kb-problems-overview');
@@ -3315,7 +3342,8 @@ async function bootKb() {
   for (const [node, show] of [
     [$('kb-overview'), !isShelf],
     [$('kb-shelf-tools'), isShelf],
-    [$('kb-list'), isShelf],
+    // 条目表只属于那五个"一条知识一个文件"的书架。字典库有值表，没有条目表。
+    [$('kb-list'), isShelf && !isDict],
     // 值表只属于字典书架：别的书架上它没有内容，留着会占掉半屏。
     [$('kb-dict-bar'), isDict],
     [$('kb-values-panel'), isDict]
@@ -3329,7 +3357,9 @@ async function bootKb() {
   // 总览页没有列表状态行（它属于书架页）。HTML 里那句「加载中…」是给书架页首屏用的，
   // 在总览页上它永远不会被改写成结果——留着就是一句永久挂着的谎（也会让"页面加载完了吗"
   // 这类等待条件永远等不到）。所以进总览时把它清空。
-  if (!isShelf && status) status.textContent = '';
+  // 字典书架也一样：它没有条目表，那条状态行永远不会被填，留着就是一句永久挂着的
+  // 「加载中…」。真实后果是"页面加载完了吗"这类等待条件永远等不到（门禁实测卡在这里）。
+  if ((!isShelf || isDict) && status) status.textContent = '';
 
 // ---------------------------------------------------------------- 字典的值（第二层）
   //
@@ -3348,7 +3378,10 @@ async function bootKb() {
   const valueCategory = $('kb-value-category');
   const valueTag = $('kb-value-tag');
 
-  let dictEntry = '';        // 当前选中的字典条目 id
+  // dictEntry 在这个版本里**不再表示"选中的字典"**——字典库没有条目了（spec §17.5 J）。
+  // 它是"按哪个导入批次筛"，空字符串 = 看整个值池（默认就是这个）。
+  // 传空串给 /api/kb/values 会返回全池，所以它不再是一个"必须选点什么"的前置条件。
+  let dictEntry = '';
   let valueOffset = 0;
   let valueQuery = '';
   let valueSortKey = 'weight';
@@ -3401,11 +3434,6 @@ async function bootKb() {
   function renderValues() {
     if (!valueRows) return;
     clear(valueRows);
-    if (!dictEntry) {
-      emptyRow(valueRows, 8, '还没选中字典', '在上面选一份字典，这里会列出它里面的值。');
-      if (valueStatus) valueStatus.textContent = '—';
-      return;
-    }
     const items = (valuePage && Array.isArray(valuePage.items)) ? valuePage.items : [];
     if (!items.length) {
       if (valueQuery || valueCategoryKey || valueTagKey) {
@@ -3467,16 +3495,10 @@ async function bootKb() {
     }
   }
 
-  // loadValues 拉一页值。它对 dictEntry 为空时什么都不做——"没选字典"不是错误。
+  // loadValues 拉一页值。dictEntry 为空时就是"看整个池"——这正是字典书架的默认视图。
   async function loadValues() {
-    if (!dictEntry) {
-      valuePage = null;
-      renderValues();
-      renderValueState();
-      return;
-    }
     const p = new URLSearchParams();
-    p.set('entry', dictEntry);
+    if (dictEntry) p.set('file', dictEntry);
     p.set('sort', valueSortKey);
     p.set('limit', '50');
     p.set('offset', String(valueOffset));
@@ -3499,7 +3521,7 @@ async function bootKb() {
     valueRule = data.weight_rule || null;
     const rev = $('kb-value-reverse');
     if (rev) {
-      rev.textContent = data.desc ? '当前：从高到低' : '当前：从低到高';
+      rev.textContent = data.desc ? '从高到低' : '从低到高';
       rev.setAttribute('aria-pressed', data.desc ? 'true' : 'false');
     }
     renderValues();
@@ -3507,16 +3529,14 @@ async function bootKb() {
     fillValueVocab();
   }
 
-  // fillValueVocab 把分类/标签的选项填进两个下拉。选项来自**这一页的值**，不是全库——
-  // 一个不在当前字典里的分类出现在筛选器里，选它只会得到空结果。
+  // fillValueVocab 把分类/标签的选项填进两个下拉。
+  //
+  // 选项来自**服务端的全池词表**，不是这一页的值：一页 50 行只带得到它们自己的分类，用户
+  // 想筛的分类大概率不在这一页，于是下拉看起来"永远只有三个选项"，而库里其实有二十个。
   function fillValueVocab() {
     if (!valuePage) return;
-    const cats = new Set();
-    const tags = new Set();
-    for (const it of (valuePage.items || [])) {
-      for (const c of (it.categories || [])) cats.add(c);
-      for (const t of (it.tags || [])) tags.add(t);
-    }
+    const cats = new Set(valuePage.category_options || []);
+    const tags = new Set(valuePage.tag_options || []);
     const fill = (node, values, current) => {
       if (!node) return;
       const keep = node.value;
@@ -3557,7 +3577,7 @@ async function bootKb() {
       detailHead.appendChild(el('div', 'detail-title', String(data.value)));
       const bits = ['权重 ' + vWeightText(data.weight)];
       const srcCount = Array.isArray(data.sources) ? data.sources.length : 0;
-      bits.push(srcCount > 0 ? '被 ' + srcCount + ' 份字典收录' : '不属于任何字典');
+      bits.push(srcCount > 0 ? '被 ' + srcCount + ' 个文件收录' : '不属于任何文件');
       detailHead.appendChild(el('div', 'detail-sub', bits.join(' · ')));
     }
     clear(detailBody);
@@ -3570,7 +3590,7 @@ async function bootKb() {
       ['作者权重', String(data.author_weight)],
       ['字典里重复', String(data.hint_count) + ' 次'],
       ['实战命中', String(data.success_count) + ' 次'],
-      ['被几份字典收录', String((data.sources || []).length)],
+      ['被几个文件收录', String((data.sources || []).length)],
       ['分类', (data.categories || []).length ? data.categories.join('、') : '—'],
       ['标签', (data.tags || []).length ? data.tags.join('、') : '—'],
       ['备注', data.comment || '—'],
@@ -3660,14 +3680,14 @@ async function bootKb() {
     // 来源：这个值从哪几份字典进来、在那份字典第几行、出现几次。
     // 单池之下这是解释 hint_count 的唯一线索（跨字典累加），不显示读者会看不懂那个数。
     const srcList = Array.isArray(data.sources) ? data.sources : [];
-    detailBody.appendChild(el('div', 'sub-h', '来自哪些字典'));
+    detailBody.appendChild(el('div', 'sub-h', '来自哪些文件'));
     if (!srcList.length) {
       detailBody.appendChild(el('div', 'msg-note',
-        '这个值不属于任何字典（孤儿值）。它可能是作者手写的，也可能是某份字典被删掉了。'));
+        '这个值不属于任何导入批次（孤儿值）。它可能是手工加的，也可能是某份值文件被删掉了。'));
     } else {
       const ul = el('ul', 'kb-assoc');
       for (const src of srcList) {
-        ul.appendChild(el('li', '', src.entry_id + ' · 第 ' + (src.sort_index + 1) +
+        ul.appendChild(el('li', '', src.import_path + ' · 第 ' + (src.sort_index + 1) +
             ' 行' + (src.occurrences > 1 ? '，出现 ' + src.occurrences + ' 次' : '')));
       }
       detailBody.appendChild(ul);
@@ -3744,58 +3764,158 @@ async function bootKb() {
     openDrawer();
   }
 
-  // importValues 走"预览 → 确认 → 写盘"。确认用的是 window.confirm：一个不可撤销的写动作
-  // 必须有一个明确的"是"，而不是点一下就直接写。
-  async function importValues() {
-    if (!dictEntry) {
-      setStatus(valueStatus, '先选一份字典再导入。', true);
-      return;
-    }
-    let preview;
-    try {
-      preview = await postJSON('/api/kb/dict/preview', { entry_id: dictEntry });
-    } catch (err) {
-      setStatus(valueStatus, '预览失败：' + err.message, true);
-      return;
-    }
-    if (preview.problem) {
-      setStatus(valueStatus, '这份文件不能导入：' + preview.problem, true);
-      return;
-    }
-    const lines = [
-      '文件：' + preview.path,
-      '编码：' + preview.encoding + '　换行：' + preview.line_terminator + (preview.bom_removed ? '（有 BOM，已去掉）' : ''),
-      '值：' + preview.values + ' 条　空行：' + preview.blank_lines + '　重复值：' + preview.duplicate_lines,
-      '',
-      '前几个值：',
-      preview.sample.slice(0, 8).map((v) => '  ' + v).join('\n'),
-      '',
-      '写入会替换这份字典在库里的全部值（重复次数会重算，实战命中与作者分保留）。继续？'
-    ];
-    if (preview.warning) lines.unshift('⚠ ' + preview.warning, '');
-    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-      if (!window.confirm(lines.join('\n'))) {
-        setStatus(valueStatus, '已取消，没有写入。', false);
+  // importValues 走"填表 → 先看一遍 → 确认导入"。
+  //
+  // 为什么是一张表而不是一步到位：归一化会改变字节（GBK→UTF-8、CRLF→LF），还可能把 2000 条
+  // 读成 40 条。"先看一遍"让作者在写库之前看到真实条数与前几个值。写库那一步带
+  // expected_values_sha256，预览与写盘之间文件被改过会被拒（不是"写最新的"）。
+  //
+  // 分类/标签在同一张表里：字典库没有条目，"这批值什么时候用"只能靠它们表达。导完再逐个值
+  // 手工打，几千个值是不可能的。
+  function openImportModal(trigger) {
+    if (document.getElementById('kb-import-modal')) return;
+    const file = el('input', 'input');
+    file.id = 'kb-import-file';
+    file.type = 'text';
+    file.autocomplete = 'off';
+    file.placeholder = 'dictionaries/top-common/values.txt';
+
+    const cats = el('input', 'input');
+    cats.id = 'kb-import-category';
+    cats.type = 'text';
+    cats.autocomplete = 'off';
+    cats.placeholder = '后台路径, Top100（逗号分隔，可留空）';
+
+    const tags = el('input', 'input');
+    tags.id = 'kb-import-tag';
+    tags.type = 'text';
+    tags.autocomplete = 'off';
+    tags.placeholder = '可爆破, 常见（逗号分隔，可留空）';
+
+    const previewBox = el('div', 'msg-note');
+    previewBox.id = 'kb-import-preview';
+
+    const field = (labelText, control) => {
+      const wrap = el('label', 'modal-field');
+      wrap.appendChild(el('span', 'modal-field-label', labelText));
+      wrap.appendChild(control);
+      return wrap;
+    };
+
+    // splitList 把"a, b，c"切成 ['a','b','c']。中文逗号也认：用户会按输入法给的样子写。
+    const splitList = (raw) => String(raw || '')
+      .split(/[,，、]/)
+      .map((x) => x.trim())
+      .filter((x) => x !== '');
+
+    let previewedHash = '';
+    let previewedFile = '';
+
+    const modal = createModal({
+      scrimId: 'kb-import-scrim', dialogId: 'kb-import-modal', titleId: 'kb-import-title',
+      title: '导入值文件',
+      cancelId: 'kb-import-cancel', primaryId: 'kb-import-do', errorId: 'kb-import-note',
+      primaryLabel: '确认导入', busyLabel: '导入中…',
+      primaryDisabled: () => file.value.trim() === '' || previewedHash === '',
+      initialFocus: file, returnFocus: trigger,
+      renderBody(body) {
+        body.appendChild(field('值文件（相对知识库目录）*', file));
+        body.appendChild(el('p', 'msg-note',
+          '例：dictionaries/top-common/values.txt。路径必须落在知识库目录里面。'));
+        body.appendChild(field('分类（逗号分隔，可留空）', cats));
+        body.appendChild(el('p', 'msg-note',
+          '这批值**属于什么**：后台路径 / 弱口令 / 参数名……分类是固定词表，新名字会被建进去。'));
+        body.appendChild(field('标签（逗号分隔，可留空）', tags));
+        body.appendChild(el('p', 'msg-note',
+          '这批值**怎么用**：可爆破 / 常见 / 敏感。分类回答"它是什么"，标签回答"什么时候拿它出来"。'));
+        body.appendChild(previewBox);
+      },
+      onPrimary: async ({ setBusy, setError, finish }) => {
+        const rel = file.value.trim();
+        if (rel === '') {
+          setError('先填值文件路径');
+          return;
+        }
+        if (previewedHash === '' || previewedFile !== rel) {
+          setError('先点「看一遍」（文件路径改过之后要重新看）');
+          return;
+        }
+        setBusy(true);
+        setError('');
+        let result;
+        try {
+          result = await postJSON('/api/kb/dict/import', {
+            file: rel,
+            expected_values_sha256: previewedHash,
+            categories: splitList(cats.value),
+            tags: splitList(tags.value)
+          });
+        } catch (err) {
+          setBusy(false);
+          setError(err.status === 409
+            ? '文件在预览之后被改过了，请重新「看一遍」'
+            : (err.serverError || err.message));
+          return;
+        }
+        const o = result.outcome || {};
+        valueOffset = 0;
+        await loadValues();
+        setStatus(valueStatus,
+          '导入完成：新增 ' + (o.inserted || 0) + '，删除 ' + (o.removed || 0) +
+          '，保留 ' + (o.kept || 0) + (o.no_op ? '（与库里一致，没有改动）' : '') + '。', false);
+        renderValueState();
+        finish();
+      },
+    });
+
+    // "看一遍"：纯读，不写库。它把预览结果写进弹窗，并把哈希记下来给"确认导入"用。
+    const check = el('button', 'btn', '先看一遍');
+    check.id = 'kb-import-check';
+    check.type = 'button';
+    const actions = modal.dialog.querySelector('.modal-actions');
+    if (actions) actions.insertBefore(check, actions.lastChild);
+
+    const setPreview = (text, isErr) => {
+      previewBox.textContent = text;
+      previewBox.classList.toggle('is-error', !!isErr);
+    };
+
+    check.addEventListener('click', async () => {
+      const rel = file.value.trim();
+      setPreview('读取中…', false);
+      previewedHash = '';
+      previewedFile = '';
+      let preview;
+      try {
+        preview = await postJSON('/api/kb/dict/preview', { file: rel });
+      } catch (err) {
+        setPreview('预览失败：' + (err.serverError || err.message), true);
+        modal.refreshPrimary();
         return;
       }
-    }
-    let result;
-    try {
-      result = await postJSON('/api/kb/dict/import', {
-        entry_id: dictEntry,
-        expected_values_sha256: preview.values_sha256
-      });
-    } catch (err) {
-      setStatus(valueStatus, '导入失败：' + err.message, true);
-      return;
-    }
-    const o = result.outcome || {};
-    valueOffset = 0;
-    await loadValues();
-    setStatus(valueStatus,
-      '导入完成：新增 ' + (o.inserted || 0) + '，删除 ' + (o.removed || 0) +
-      '，保留 ' + (o.kept || 0) + (o.no_op ? '（与库里一致，没有改动）' : '') + '。', false);
-    renderValueState();
+      if (preview.problem) {
+        setPreview('这个文件不能导入：' + preview.problem, true);
+        modal.refreshPrimary();
+        return;
+      }
+      previewedHash = preview.values_sha256;
+      previewedFile = rel;
+      const lines = [
+        '文件：' + preview.path,
+        '编码：' + preview.encoding + '　换行：' + preview.line_terminator +
+          (preview.bom_removed ? '（有 BOM，已去掉）' : ''),
+        '值：' + preview.values + ' 条　空行：' + preview.blank_lines +
+          '　重复值：' + preview.duplicate_lines,
+      ];
+      if (preview.warning) lines.unshift('⚠ ' + preview.warning, '');
+      if (preview.sample && preview.sample.length) {
+        lines.push('', '前几个值：');
+        for (const v of preview.sample.slice(0, 8)) lines.push('  ' + v);
+      }
+      setPreview(lines.join('\n'), false);
+      modal.refreshPrimary();
+    });
+    return modal;
   }
 
   if (isDict) {
@@ -3858,7 +3978,7 @@ async function bootKb() {
       });
     }
     const imp = $('kb-value-import');
-    if (imp) imp.addEventListener('click', importValues);
+    if (imp) imp.addEventListener('click', () => openImportModal(imp));
   }
   const narrow = () => (typeof window !== 'undefined' && window.matchMedia
     ? window.matchMedia('(max-width: 1180px)').matches
@@ -3916,16 +4036,35 @@ async function bootKb() {
     if (!target) return;
     clear(target);
     const errs = (summary && Array.isArray(summary.errors)) ? summary.errors : [];
-    if (!errs.length) return;
-    const box = el('div', 'notice is-error kb-problem');
-    box.appendChild(el('div', '', '有 ' + errs.length + ' 个条目文件读不动（不会显示在列表里）：'));
-    const ul = el('ul', 'kb-problem-list');
-    for (const e of errs.slice(0, 8)) {
-      ul.appendChild(el('li', '', String(e.path || '?') + ' —— ' + String(e.error || '没有给出原因')));
+    // Leftovers 与 Errors 分开画：一个"要修"（读不动），一个"可以删"（已经不读了）。
+    // 混在一起会让"我有 3 个坏文件"和"我有 3 个可以删的旧文件"长得一样，而该做的事正相反。
+    const left = (summary && Array.isArray(summary.leftovers)) ? summary.leftovers : [];
+    if (errs.length) {
+      const box = el('div', 'notice is-error kb-problem');
+      box.appendChild(el('div', '', '有 ' + errs.length + ' 个条目文件读不动（不会显示在列表里）：'));
+      const ul = el('ul', 'kb-problem-list');
+      for (const e of errs.slice(0, 8)) {
+        ul.appendChild(el('li', '', String(e.path || '?') + ' —— ' + String(e.error || '没有给出原因')));
+      }
+      if (errs.length > 8) ul.appendChild(el('li', '', '另有 ' + (errs.length - 8) + ' 个未显示'));
+      box.appendChild(ul);
+      target.appendChild(box);
     }
-    if (errs.length > 8) ul.appendChild(el('li', '', '另有 ' + (errs.length - 8) + ' 个未显示'));
-    box.appendChild(ul);
-    target.appendChild(box);
+    if (left.length) {
+      // 折叠成一行：这条提示是**升级后的一次性通知**，不是每次都该占三行的告示。
+      // 展开才列路径——默认摊开会把值表挤到视口以下，连底部状态行都看不全。
+      const box = el('details', 'notice kb-problem');
+      const sum = el('summary', '', '有 ' + left.length + ' 个文件不再被任何页面读取' +
+        '（字典库已改成一个值池，这些文件可以删）');
+      box.appendChild(sum);
+      const ul = el('ul', 'kb-problem-list');
+      for (const e of left.slice(0, 8)) {
+        ul.appendChild(el('li', '', String(e.path || '?') + ' —— ' + String(e.error || '已不再读取')));
+      }
+      if (left.length > 8) ul.appendChild(el('li', '', '另有 ' + (left.length - 8) + ' 个未显示'));
+      box.appendChild(ul);
+      target.appendChild(box);
+    }
   }
 
   // renderCards 是总览：六个书架各一张卡（名字、条数、这个库放什么、最近三条、进库）。
@@ -4008,6 +4147,26 @@ async function bootKb() {
 
   // renderSideSummary 画总览页的右栏：知识库在哪、什么时候扫的、六类各多少、有没有坏文件。
   // 这几条在书架页上分散在工具条与状态行里，总览页把它们收在一处。
+  // fillEmptyDrawer 按书架写右栏空态的那句话。首屏还没选中任何东西时就要正确：
+  // 字典书架上"选一条知识查看字段与正文"是一句错话（它没有条目）。
+  function fillEmptyDrawer() {
+    if (!detailBody) return;
+    clear(detailBody);
+    const empty = el('div', 'detail-empty');
+    const inner = el('div');
+    inner.appendChild(el('div', 'big', '◫'));
+    inner.appendChild(el('span', '', isDict
+      ? '点一个值，看它的权重、分类、来源与配套值。'
+      : '选一条知识查看字段与正文。'));
+    empty.appendChild(inner);
+    detailBody.appendChild(empty);
+    if (detailFoot) {
+      detailFoot.textContent = isDict
+        ? '值以 dictionary.db 为准（不是文件）。索引与条目文件都不影响它。'
+        : '知识以文件为准；这里显示的是文件里写了什么。';
+    }
+  }
+
   function renderSideSummary(sum) {
     const sideTitle = $('kb-side-title');
     if (sideTitle) sideTitle.textContent = '知识库状态';
@@ -4038,6 +4197,9 @@ async function bootKb() {
 
   function renderRows() {
     if (!rows) return;
+    // 字典书架没有条目表了（spec §17.5 J）：它的主视图是值表，由 renderValues 负责。
+    // 这里直接返回而不是画一张空表——一张空表会被读成"加载失败"。
+    if (isDict) return;
     clear(rows);
     const errs = (summary && Array.isArray(summary.errors)) ? summary.errors : [];
     const total = (summary && summary.counts && typeof summary.counts[shelf] === 'number')
@@ -4112,12 +4274,6 @@ async function bootKb() {
     }
     openDrawer();
     loadDetail(id).catch(() => {});
-    // 字典书架还有第二层：选中一份字典之后，它的值才有"上下文"。
-    if (isDict) {
-      dictEntry = id;
-      valueOffset = 0;
-      loadValues().catch(() => {});
-    }
   }
 
   // loadDetail 渲染右栏：名称/类别/状态 → 摘要 → 头里的全部字段 → 正文。
@@ -4240,7 +4396,9 @@ async function bootKb() {
     renderProblems(problems);
     renderRows();
 
-    if (status) {
+    // 字典书架没有条目（spec §17.5 J）：它的"共几条"是值池的大小，由 loadValues 的
+    // all_values 回答。这里不留条目数——一个恒为 0 的"共 0 条"会被读成"字典库是空的"。
+    if (status && !isDict) {
       const shelfTotal = (sum.counts && typeof sum.counts[shelf] === 'number') ? sum.counts[shelf] : 0;
       const parts = [];
       parts.push('显示 ' + items.length + ' / 共 ' + shelfTotal + ' 条（本库）');
@@ -4260,10 +4418,10 @@ async function bootKb() {
       if (items.some((it) => it.id === wanted)) selectEntry(wanted);
     }
 
-    // 字典书架默认选中第一份字典：一进来就是"某份字典的值"，而不是一个空面板让人猜怎么用。
-    // 只在用户还没选过的时候做（selected 为空），于是刷新不会把他的选择顶掉。
-    if (isDict && !selected && items.length) {
-      selectEntry(items[0].id);
+    // 字典书架一进来就是**值池**（不是"先选一份字典"）：直接拉第一页值。
+    if (isDict) {
+      fillEmptyDrawer();
+      await loadValues();
     }
 
     // 刷新后保持选中：还在就把详情重读一遍；不在了就清掉右栏，而不是显示一条已经不存在的知识。
@@ -4279,11 +4437,17 @@ async function bootKb() {
           const empty = el('div', 'detail-empty');
           const inner = el('div');
           inner.appendChild(el('div', 'big', '◫'));
-          inner.appendChild(el('span', '', '选一条知识查看字段与正文。'));
+          inner.appendChild(el('span', '', isDict
+            ? '点一个值，看它的权重、分类、来源与配套值。'
+            : '选一条知识查看字段与正文。'));
           empty.appendChild(inner);
           detailBody.appendChild(empty);
         }
-        if (detailFoot) detailFoot.textContent = '知识以文件为准；这里显示的是文件里写了什么。';
+        if (detailFoot) {
+          detailFoot.textContent = isDict
+            ? '值以 dictionary.db 为准（不是文件）。索引与条目文件都不影响它。'
+            : '知识以文件为准；这里显示的是文件里写了什么。';
+        }
       }
     }
   }
