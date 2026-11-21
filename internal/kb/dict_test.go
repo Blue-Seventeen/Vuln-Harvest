@@ -783,11 +783,12 @@ func TestUpdateValueValidatesInput(t *testing.T) {
 		t.Error("不存在的值没有被拒绝")
 	}
 	// 正常路径：分类与标签都落库，并且**整组替换**（第二次给一个，前一个要消失）。
-	two := []string{"弱口令", "Top100"}
+	// 分类是封闭词表（spec §17.5 R）：这里只能用那 8 个名字里的。
+	two := []string{"接口路径", "攻击载荷"}
 	if err := db.UpdateValue(ctx, ValueEdit{ValueID: id, Categories: &two}); err != nil {
 		t.Fatal(err)
 	}
-	one := []string{"弱口令"}
+	one := []string{"接口路径"}
 	if err := db.UpdateValue(ctx, ValueEdit{ValueID: id, Categories: &one}); err != nil {
 		t.Fatal(err)
 	}
@@ -795,8 +796,8 @@ func TestUpdateValueValidatesInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(v.Categories) != 1 || v.Categories[0] != "弱口令" {
-		t.Fatalf("分类 = %v，want 只剩「弱口令」（整组替换，不是累加）", v.Categories)
+	if len(v.Categories) != 1 || v.Categories[0] != "接口路径" {
+		t.Fatalf("分类 = %v，want 只剩「接口路径」（整组替换，不是累加）", v.Categories)
 	}
 }
 

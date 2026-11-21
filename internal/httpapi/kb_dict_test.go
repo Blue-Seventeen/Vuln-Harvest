@@ -47,9 +47,13 @@ func writeValuesFile(t *testing.T, kbRoot, rel, content string) {
 // categories/tags 可以为 nil（大多数用例不关心分类）。
 func importDict(t *testing.T, srv *Server, file string, categories, tags []string) map[string]any {
 	t.Helper()
-	// 预览只认 file：分类/标签是"写下去"的参数，预览不写盘，也就不该接受它们
-	// （接受会让调用方以为预览里能看到它们）。
-	rec := postJSON(t, srv, "/api/kb/dict/preview", map[string]any{"file": file})
+	// 预览也带分类：分类会**改变值**（接口路径类的值要去掉前导斜杠，spec §17.5 Q），
+	// 不带分类的预览显示的是"不会被入库的样子"。标签仍然只给导入——它不影响值。
+	previewBody := map[string]any{"file": file}
+	if categories != nil {
+		previewBody["categories"] = categories
+	}
+	rec := postJSON(t, srv, "/api/kb/dict/preview", previewBody)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("preview = %d %s", rec.Code, rec.Body.String())
 	}
@@ -129,13 +133,41 @@ func TestKbValuesAreVisibleAfterImport(t *testing.T) {
 	}
 }
 
+// TestKbImportRejectsUnknownCategory 钉住"分类是封闭词表"在接口层的两个面：
+// 状态码要对，错误信息要能照着改。
+//
+// 为什么状态码也是被钉的对象：校验失败曾经落到 default 分支返回 500，而 500 在页面上意味着
+// "服务器出错，重试一下"。用户会重试，然后同样失败。422 才说得对——这是数据的问题，改数据
+// 才有用，重试没有意义。
+func TestKbImportRejectsUnknownCategory(t *testing.T) {
+	srv, _, file := dictTestServer(t, "/admin\n")
+	rec := postJSON(t, srv, "/api/kb/dict/import",
+		map[string]any{"file": file, "categories": []string{"凭据·账号"}})
+	body := rec.Body.String()
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("状态码 = %d，want 422（分类不在词表里是数据问题，不是服务器出错）：%s", rec.Code, body)
+	}
+	// 错误信息必须列出合法取值，否则作者只能猜。
+	for _, want := range []string{"凭据·账号", "接口路径", "攻击载荷"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("错误信息里没有 %q：%s", want, body)
+		}
+	}
+	// 合法的分类要能通过 —— 否则"拒绝"可能只是把所有人都拒了。
+	rec = postJSON(t, srv, "/api/kb/dict/import",
+		map[string]any{"file": file, "categories": []string{"接口路径"}})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("合法分类被拒：%d %s", rec.Code, rec.Body.String())
+	}
+}
+
 // TestKbImportAppliesCategoriesAndTags 钉住"导入时就打分类/标签"。
 //
 // 这是 v4 的核心动作：字典库没有条目，所以"这组值什么时候用"只能靠导入时打上的分类与标签。
 // 少了它，倒进池的值就是一盘散沙——用户看得见值，但没法按用途筛出来。
 func TestKbImportAppliesCategoriesAndTags(t *testing.T) {
 	srv, _, file := dictTestServer(t, "/admin\n/login\n/backup\n")
-	importDict(t, srv, file, []string{"后台路径", "Top100"}, []string{"可爆破"})
+	importDict(t, srv, file, []string{"接口路径", "攻击载荷"}, []string{"可爆破"})
 
 	_, out := getKBJSON(t, srv, "/api/kb/values?file="+file+"&sort=value")
 	items := out["items"].([]any)
@@ -153,7 +185,7 @@ func TestKbImportAppliesCategoriesAndTags(t *testing.T) {
 	}
 
 	// 按分类筛：三个值都该在。
-	_, out = getKBJSON(t, srv, "/api/kb/values?category="+url.QueryEscape("后台路径"))
+	_, out = getKBJSON(t, srv, "/api/kb/values?category="+url.QueryEscape("接口路径"))
 	if int(out["total"].(float64)) != 3 {
 		t.Fatalf("按分类筛 = %v 条，want 3", out["total"])
 	}

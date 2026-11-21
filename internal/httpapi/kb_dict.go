@@ -82,13 +82,18 @@ type dictListResponse struct {
 	// Orphans 是池里没有任何来源的值的总条数（与筛选无关）。>0 时页面提示"有 N 条值不属于
 	// 任何文件"，并给清理入口——它们可能是删掉值文件留下的，也可能是手工加的，不能自动删。
 	Orphans int `json:"orphans"`
-	// CategoryOptions / TagOptions 是**全池**的词表，供筛选下拉用。
+	// CategoryOptions 是**封闭词表**（8 个，顺序即界面顺序），与池里有没有值无关。
+	//
+	// 它原来给的是"池里出现过的分类"。封闭词表之后那没有意义了：8 个分类是**已知**的，
+	// 一个还没有值的分类也该能被选出来（然后老实显示 0 条），而不是从下拉里消失、让人以为
+	// "这个分类不存在"。
+	CategoryOptions []string `json:"category_options"`
+	// TagOptions 仍是**全池**词表：标签是开放的，只有出现过的才值得列。
 	//
 	// 不从当前页的值里凑：一页 50 行只带得到它们自己的分类，用户想筛的分类大概率不在这一页，
 	// 于是那个下拉看起来"永远只有三个选项"，而库里其实有二十个。
-	CategoryOptions []string `json:"category_options"`
-	TagOptions      []string `json:"tag_options"`
-	Problem         string   `json:"problem,omitempty"`
+	TagOptions []string `json:"tag_options"`
+	Problem    string   `json:"problem,omitempty"`
 }
 
 // handleKbValues 返回 GET /api/kb/values?entry=&query=&category=&tag=&sort=&desc=&limit=&offset=
@@ -154,9 +159,8 @@ func (s *Server) handleKbValues(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	// 词表：小表查询，每次列表都带一份（页面据此填两个下拉）。
-	if cats, err := db.VocabList(r.Context(), "category"); err == nil {
-		out.CategoryOptions = nonNilStrings(cats)
-	}
+	// 分类是封闭词表：直接给那 8 个，不看池里有没有值。
+	out.CategoryOptions = append([]string{}, kb.DictionaryCategories...)
 	if tags, err := db.VocabList(r.Context(), "tag"); err == nil {
 		out.TagOptions = nonNilStrings(tags)
 	}

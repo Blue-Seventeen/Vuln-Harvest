@@ -176,12 +176,19 @@ func (s *Server) handleKbDictImport(w http.ResponseWriter, r *http.Request) {
 
 	res, err := kb.ApplyImport(r.Context(), db, rel, raw, in.ExpectedValuesSHA256, in.Categories, in.Tags)
 	if err != nil {
+		var invalid *kb.DictInvalidError
 		switch {
 		case strings.Contains(err.Error(), "changed between preview and import"):
 			writeErr(w, http.StatusConflict, err.Error())
 		case errors.Is(err, kb.ErrUndecodable),
 			errors.Is(err, kb.ErrNoValues),
-			errors.Is(err, kb.ErrTooLarge):
+			errors.Is(err, kb.ErrTooLarge),
+			// 分类不在封闭词表里 / 路径类的值去掉斜杠之后为空：都是"这份数据本身不能用"，
+			// 重试没用，改数据才有用。原先落到 default 的 500，页面会把它当成"服务器出错"
+			// 而给出"重试"的暗示——那是在骗人。
+			errors.Is(err, kb.ErrPathValueEmpty):
+			writeErr(w, http.StatusUnprocessableEntity, err.Error())
+		case errors.As(err, &invalid):
 			writeErr(w, http.StatusUnprocessableEntity, err.Error())
 		default:
 			writeErr(w, http.StatusInternalServerError, err.Error())

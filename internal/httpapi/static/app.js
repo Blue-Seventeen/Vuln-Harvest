@@ -3528,6 +3528,40 @@ async function bootKb() {
     fillValueVocab();
   }
 
+  // categoryPicker 渲染"从封闭词表里勾"的分类选择器。
+  //
+  // 为什么不是输入框：分类是封闭词表（8 个），自由输入只会产生两种结果——拼错被后端拒绝，
+  // 或者拼出一个近义词（`凭据·账号` 少个空格）被当成新词。前者是白跑一趟，后者正是封闭词表
+  // 要防的事。勾选让"可选项"和"合法项"变成同一件事。
+  //
+  // 标签不这样做：标签是开放的，输入即创建才对。
+  function categoryPicker(selected) {
+    const chosen = new Set(selected || []);
+    const wrap = el('div', 'cat-picker');
+    wrap.setAttribute('role', 'group');
+    wrap.setAttribute('aria-label', '分类（可多选）');
+    const boxes = [];
+    for (const name of (valuePage && valuePage.category_options) || []) {
+      const row = el('label', 'cat-pick');
+      const box = el('input', '');
+      box.type = 'checkbox';
+      box.value = name;
+      box.checked = chosen.has(name);
+      row.appendChild(box);
+      row.appendChild(el('span', '', name));
+      wrap.appendChild(row);
+      boxes.push(box);
+    }
+    return {
+      root: wrap,
+      values: () => boxes.filter((b) => b.checked).map((b) => b.value),
+      set: (list) => {
+        const want = new Set(list || []);
+        for (const b of boxes) b.checked = want.has(b.value);
+      },
+    };
+  }
+
   // fillValueVocab 把分类/标签的选项填进两个下拉。
   //
   // 选项来自**服务端的全池词表**，不是这一页的值：一页 50 行只带得到它们自己的分类，用户
@@ -3610,13 +3644,10 @@ async function bootKb() {
     commentRow.appendChild(commentInput);
     form.appendChild(commentRow);
 
-    const catRow = el('label', 'kb-edit-row');
+    const catRow = el('div', 'kb-edit-row');
     catRow.appendChild(el('span', 'kb-edit-label', '分类'));
-    const catInput = el('input', 'input');
-    catInput.type = 'text';
-    catInput.value = (data.categories || []).join('、');
-    catInput.placeholder = '用顿号或逗号分隔，如：弱口令、Top100';
-    catRow.appendChild(catInput);
+    const catInput = categoryPicker(data.categories);
+    catRow.appendChild(catInput.root);
     form.appendChild(catRow);
 
     const tagRow = el('label', 'kb-edit-row');
@@ -3645,7 +3676,7 @@ async function bootKb() {
       const body = {
         value_id: data.id,
         comment: commentInput.value,
-        categories: splitVocab(catInput.value),
+        categories: catInput.values(),
         tags: splitVocab(tagInput.value)
       };
       saveBtn.disabled = true;
@@ -3765,11 +3796,9 @@ async function bootKb() {
     file.autocomplete = 'off';
     file.placeholder = 'dictionaries/top-common/values.txt';
 
-    const cats = el('input', 'input');
-    cats.id = 'kb-import-category';
-    cats.type = 'text';
-    cats.autocomplete = 'off';
-    cats.placeholder = '后台路径, Top100（逗号分隔，可留空）';
+    // 分类用勾选（封闭词表 8 个），不再自由输入——见 categoryPicker 的注释。
+    const cats = categoryPicker(null);
+    cats.root.id = 'kb-import-category';
 
     const tags = el('input', 'input');
     tags.id = 'kb-import-tag';
@@ -3807,9 +3836,13 @@ async function bootKb() {
         body.appendChild(field('值文件（相对知识库目录）*', file));
         body.appendChild(el('p', 'msg-note',
           '例：dictionaries/top-common/values.txt。路径必须落在知识库目录里面。'));
-        body.appendChild(field('分类（逗号分隔，可留空）', cats));
+        const catField = el('div', 'modal-field');
+        catField.appendChild(el('span', 'modal-field-label', '分类（可多选，可留空）'));
+        catField.appendChild(cats.root);
+        body.appendChild(catField);
         body.appendChild(el('p', 'msg-note',
-          '这批值「属于什么」：后台路径 / 弱口令 / 参数名……分类是固定词表，新名字会被建进去。'));
+          '这批值「属于什么」：只能从这 8 个里选。分类是封闭词表——它回答"这是什么"，像类型系统；'
+          + '要表达"怎么用 / 有什么特别"，用标签。'));
         body.appendChild(field('标签（逗号分隔，可留空）', tags));
         body.appendChild(el('p', 'msg-note',
           '这批值「怎么用」：可爆破 / 常见 / 敏感。分类回答它是什么，标签回答什么时候拿它出来。'));
@@ -3832,7 +3865,7 @@ async function bootKb() {
           result = await postJSON('/api/kb/dict/import', {
             file: rel,
             expected_values_sha256: previewedHash,
-            categories: splitList(cats.value),
+            categories: cats.values(),
             tags: splitList(tags.value)
           });
         } catch (err) {
@@ -3875,7 +3908,7 @@ async function bootKb() {
         // 分类要一起发：归到路径类的那批值会被去掉前导斜杠，而**值本身变了**。
         // 不带分类的预览会显示一批不会被入库的样子，作者核对的就是错的东西。
         preview = await postJSON('/api/kb/dict/preview',
-          { file: rel, categories: splitList(cats.value) });
+          { file: rel, categories: cats.values() });
       } catch (err) {
         setPreview('预览失败：' + (err.serverError || err.message), true);
         modal.refreshPrimary();

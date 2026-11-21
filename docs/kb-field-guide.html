@@ -377,7 +377,10 @@
 
       <div class="field">
         <div class="fname">标签 <span class="key">tags</span> <span class="pill opt">可选</span></div>
-        <p class="what">自己起的分类词，方便以后筛选。不需要提前建表，随手写就行。</p>
+        <p class="what">从 <b>8 个固定分类</b>里勾，不能自由输入。分类回答「这个值是什么」，像类型系统；要表达「怎么用、有什么特别」，用标签。</p>
+<ul class="eg"><li><code>接口路径</code>　<code>接口参数</code>　<code>子域名</code>　<code>文件扩展名</code></li>
+<li><code>凭据 · 账号</code>　<code>凭据 · 密码</code>　<code>凭据 · 默认</code>　<code>攻击载荷</code></li></ul>
+<p class="what">为什么要封闭：开放分类会长出近义词（<code>网站路径</code> 与 <code>后台路径</code>、<code>弱口令</code> 与 <code>弱口令字典</code>），于是「筛选」不再可信——找路径类的值得记得勾两个下拉框。<code>凭据 · 默认</code> 单独一类，是因为它一个值里含账号与口令两个字段（<code>admin:admin</code>），丢进「凭据 · 密码」的话工具会把整串当一个密码去试，永远不中。</p>
         <p class="eg"><b>例：</b>“Java”“中间件”“未授权”“getshell”</p>
       </div>
 
@@ -505,8 +508,8 @@
       </div>
       <div class="field">
         <div class="fname">分类 / 标签 / 备注 <span class="key">categories / tags / comment</span> <span class="pill sub">值级</span></div>
-        <p class="what">给单个值加的更细的说明：它属于什么类、有什么标签、为什么收录它。分类和标签都是固定表里的词（不会出现“弱口令”和“弱口令字典”两个选项）。</p>
-        <p class="eg"><b>例：</b>分类 <code>弱口令</code>、标签 <code>后台路径</code>、备注“来自 2025 年某客户现场，命中过 3 次”。</p>
+        <p class="what">给单个值加的更细的说明：它属于什么类、有什么标签、为什么收录它。<b>分类是封闭词表</b>（8 个固定项）；<b>标签是开放的</b>，随打随建。</p>
+        <p class="eg"><b>例：</b>分类 <code>凭据 · 密码</code>、标签 <code>弱</code>、<code>后台路径</code>，备注「来自 2025 年某客户现场，命中过 3 次」。</p>
       </div>
       <div class="field">
         <div class="fname">关联值 <span class="key">associations</span> <span class="pill sub">值级</span></div>

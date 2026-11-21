@@ -4,7 +4,7 @@
 //
 //	① 只在前导位置去掉斜杠  → 写成 TrimPrefix(v, "/") 会把 //admin 变成 /admin，一次不够；
 //	                         写成 strings.ReplaceAll 会把 /a/b 的中间斜杠也吃掉，那是改 payload。
-//	② 只对路径类生效        → 漏一个判断，口令字典里的 /admin 也会被改（它可能真的是个口令）。
+//	② 只对路径类生效        → 漏一个判断，「凭据 · 密码」里的 /admin 也会被改（它可能真的是个口令）。
 //	③ 合并撞车时计数相加    → 若把 occurrences 覆盖成 1，"/admin 与 admin 各写一次"会被记成
 //	                          "只出现过一次"，来源表的数字从此对不上文件。
 //
@@ -50,7 +50,7 @@ func TestStripLeadingSlashes(t *testing.T) {
 }
 
 func TestIsPathCategory(t *testing.T) {
-	for _, name := range []string{"路径", " 路径 "} {
+	for _, name := range []string{"接口路径", " 接口路径 "} {
 		if !IsPathCategory(name) {
 			t.Errorf("%q 应该算路径类", name)
 		}
@@ -58,9 +58,9 @@ func TestIsPathCategory(t *testing.T) {
 	// `网站路径` 是旧词，已按"系统未发布、不留双线"删掉（用户 2026-11-21）。
 	// 它必须**不再**被认作路径类：留着它，就等于留着一条"同一个概念两个名字"的暗线，
 	// 而那条暗线正是当初 /admin 与 admin 分成两行的成因之一。
-	for _, name := range []string{"参数名", "口令", "攻击载荷", "漏洞路径", "网站路径", ""} {
+	for _, name := range []string{"接口参数", "凭据 · 密码", "攻击载荷", "漏洞路径", "网站路径", "路径", ""} {
 		if IsPathCategory(name) {
-			t.Errorf("%q 不该算路径类：范围放大之后，口令字典里的 /admin 也会被改", name)
+			t.Errorf("%q 不该算路径类：范围放大之后，「凭据 · 密码」里的 /admin 也会被改", name)
 		}
 	}
 }
@@ -191,14 +191,14 @@ func TestImportPathRuleEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	if p0.PathSlash.Applied {
-		t.Error("没给路径分类，规则却被 applied 了：口令字典里的 /admin 也会被改")
+		t.Error("没给路径分类，规则却被 applied 了：「凭据 · 密码」里的 /admin 也会被改")
 	}
 	if len(p0.Sample) == 0 || p0.Sample[0] != "/admin" {
 		t.Fatalf("不带分类的预览 sample = %v，want 原样的 /admin", p0.Sample)
 	}
 
 	// 预览：带路径分类时，显示的是**入库之后的样子**。
-	p1, err := PreviewImport(root, rel, []string{"路径"}, db)
+	p1, err := PreviewImport(root, rel, []string{"接口路径"}, db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +214,7 @@ func TestImportPathRuleEndToEnd(t *testing.T) {
 
 	// 导入：与预览一致。
 	res, err := ApplyImport(ctx, db, rel, mustReadFile(t, root, rel), p1.ValuesSHA256,
-		[]string{"路径"}, nil)
+		[]string{"接口路径"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,22 +240,22 @@ func TestImportPathRuleEndToEnd(t *testing.T) {
 		}
 	}
 
-	// 非路径分类**不该动值**：口令字典里 /admin 可能真的是一个口令。
+	// 非路径分类**不该动值**：密码字典里 /admin 可能真的是一个密码。
 	// （没有这一条时，"任何分类都当路径"这种写法在导入侧不会被抓到。）
 	relPw := "dictionaries/pw/values.txt"
 	writePathValuesFile(t, root, relPw, "/admin\n/secret\n")
-	pw, err := PreviewImport(root, relPw, []string{"口令"}, db)
+	pw, err := PreviewImport(root, relPw, []string{"凭据 · 密码"}, db)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if pw.PathSlash.Applied {
-		t.Fatal("分类是「口令」，规则却被 applied 了：口令字典里的前导斜杠是值本身")
+		t.Fatal("分类是「凭据 · 密码」，规则却被 applied 了：密码里的前导斜杠是值本身")
 	}
 	if pw.Sample[0] != "/admin" {
-		t.Fatalf("口令分类的预览 sample[0] = %q，want 原样的 /admin", pw.Sample[0])
+		t.Fatalf("密码分类的预览 sample[0] = %q，want 原样的 /admin", pw.Sample[0])
 	}
 	if _, err := ApplyImport(ctx, db, relPw, mustReadFile(t, root, relPw), pw.ValuesSHA256,
-		[]string{"口令"}, nil); err != nil {
+		[]string{"凭据 · 密码"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	page2, err := db.QueryValues(ctx, DefaultWeightRule(), DictFilter{Query: "secret"})
@@ -263,7 +263,7 @@ func TestImportPathRuleEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(page2.Items) != 1 || page2.Items[0].Value != "/secret" {
-		t.Fatalf("口令分类导入后 = %v，want 原样的 /secret（非路径类不该动值）", page2.Items)
+		t.Fatalf("密码分类导入后 = %v，want 原样的 /secret（非路径类不该动值）", page2.Items)
 	}
 
 	// 对账：哈希按**文件内容**算，导完之后仍然一致。
@@ -304,7 +304,7 @@ func TestUpdateValuePathRule(t *testing.T) {
 	}
 
 	// ① 归到路径类 → 值被改成 admin（不撞车）。
-	paths := []string{"路径"}
+	paths := []string{"接口路径"}
 	if err := db.UpdateValue(ctx, ValueEdit{ValueID: slashID, Categories: &paths}); err != nil {
 		t.Fatalf("UpdateValue: %v", err)
 	}
@@ -325,7 +325,7 @@ func TestUpdateValuePathRule(t *testing.T) {
 	if err := db.db.QueryRow(`SELECT id FROM dict_value WHERE value = '/secret'`).Scan(&otherID); err != nil {
 		t.Fatal(err)
 	}
-	pw := []string{"口令"}
+	pw := []string{"凭据 · 密码"}
 	if err := db.UpdateValue(ctx, ValueEdit{ValueID: otherID, Categories: &pw}); err != nil {
 		t.Fatal(err)
 	}

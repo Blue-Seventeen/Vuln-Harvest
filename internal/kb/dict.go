@@ -914,8 +914,17 @@ func (d *DictDB) ImportValues(ctx context.Context, importPath string, values []s
 // 分不清"导入加的"还是"手工加的"，而摘掉会破坏用户手写的判断。要减少就逐个值手工改。
 func (d *DictDB) ImportBatch(ctx context.Context, rec ImportRecord, values []string,
 	occurrences map[string]int, categories, tags []string) (ImportOutcome, error) {
+	// 分类是**封闭词表**（spec §17.5 R）：不在表里的名字直接拒绝。
+	//
+	// 校验放在最前面：一次导入会建词、建来源、写批次记录，全都已经在一个事务里，但"拒绝"
+	// 应该发生在读值、算差量之前——否则一个拼错的分类名会走完整条路才失败，而用户看到的是
+	// 一个"导入失败"而不是"你写的分类不存在"。
+	if err := ValidateCategories(categories); err != nil {
+		return ImportOutcome{}, err
+	}
 	rec.ValuesCount = len(values)
-	return d.importBatchWithVocab(ctx, rec, values, occurrences, categories, tags, true)
+	return d.importBatchWithVocab(ctx, rec, values, occurrences,
+		CanonicalCategories(categories), tags, true)
 }
 
 // importBatchWithVocab 是唯一的实现。ImportValues / ImportBatch 都是它的薄包装。
@@ -1346,6 +1355,11 @@ func (d *DictDB) UpdateValue(ctx context.Context, in ValueEdit) error {
 		}
 	}
 	if in.Categories != nil {
+		if err := ValidateCategories(*in.Categories); err != nil {
+			return err
+		}
+		canon := CanonicalCategories(*in.Categories)
+		in.Categories = &canon
 		// 路径规则（spec §17.5 Q）：把值归到路径类之后，它就不能再以前导斜杠开头。
 		//
 		// 只在 `Categories` 被设的时候检查：那时作者明确说了"这是一个接口路径"。改备注、改标签

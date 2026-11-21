@@ -423,16 +423,20 @@ async function seedDictionary(dir) {
     const specs = [
       {
         file: 'dictionaries/ui-audit-paths/values.txt',
-        categories: ['后台路径'],
+        // 分类是封闭词表（spec §17.5 R），只能用那 8 个名字。
+        // 这份带前导斜杠：导入时「接口路径」规则会把它们去掉，于是页面显示的是 admin 而不是
+        // /admin —— 门禁因此同时验到了"规则在导入时生效"。
+        categories: ['接口路径'],
         tags: ['可爆破'],
         // /admin 在这里写**两遍**：它只该被算作"本文件收录了它"一次。
         values: ['/admin', '/login', '/admin', '/backup', '/manage']
       },
       {
         file: 'dictionaries/ui-audit-shared/values.txt',
-        categories: ['Top100'],
+        // 与上一份共享 admin：单池之下它只有一行，收录 = 2。
+        categories: ['凭据 · 密码'],
         tags: ['常见'],
-        values: ['/admin', '/admin', '/other']
+        values: ['admin', '123456']
       }
     ];
     for (const spec of specs) {
@@ -1111,6 +1115,22 @@ async function seedDictionary(dir) {
           // 状态筛选是条目字段，字典库没有它，所以它也必须藏着。
           statusHidden: q('#kb-status').hidden,
           searchPlaceholder: q('#kb-search') ? q('#kb-search').placeholder : '',
+          // 分类必须是**勾选**而不是输入框（封闭词表，spec §17.5 R）。
+          // 一个自由输入的框会让拼错的分类名在下一次导入时才被拒绝，而"可选项"与"合法项"
+          // 是同一件事才是封闭词表的意义。这里直接把对话框打开数勾选框。
+          importCatBoxes: (function () {
+            const open = q('#kb-value-import');
+            if (!open) return -1;
+            open.click();                      // 先点，对话框此刻才被创建
+            const dlg = q('#kb-import-modal'); // 点完之后再取，否则永远是 null
+            if (!dlg) return -2;
+            const boxes = dlg.querySelectorAll('#kb-import-category input[type=checkbox]').length;
+            const text = dlg.querySelectorAll('#kb-import-category input[type=text]').length;
+            const cancel = dlg.querySelector('.modal-cancel') || dlg.querySelector('button');
+            if (cancel) cancel.click();
+            // 有文本框 = 还允许自由输入，直接判失败（-1），不管勾选框有几个。
+            return text > 0 ? -1 : boxes;
+          })(),
           valueRows: [...document.querySelectorAll('#kb-value-rows tr[data-value-id]')].map((tr) => ({
             id: Number(tr.getAttribute('data-value-id')),
             value: tr.children[0].textContent,
@@ -1146,7 +1166,13 @@ async function seedDictionary(dir) {
        * 这条守的是"数据模型改对了、界面看不出变化"——一个真实发生过的事故：模型换成单池、
        * 页面也加了收录列，但浏览器缓存着旧 JS，用户看到的就是"你说改了，我没看出变"。
        * 只比对"行数与接口一致"抓不到它：那一条在多池模型下同样成立。 */
-      const kbDictShared = kbDict && kbDict.valueRows.find((r) => r.value === '/admin');
+      /* 共享值现在是 `admin` 而不是 `/admin`：接口路径类的值在导入时被去掉了前导斜杠。
+       *
+       * 这条顺带守住一个复合事实：规则真的在**导入路径**上生效了（否则行里还是 /admin），
+       * 且单池真的把两份文件里的同一个词合成了一行（收录 = 2）。用 `/admin` 找会让这条检查
+       * 在规则失效时依然"找不到"而变红——但红的原因说不清是规则还是单池。所以两件事分开：
+       * 下面 kbSlashApiOk 单独验规则，这里只验单池。 */
+      const kbDictShared = kbDict && kbDict.valueRows.find((r) => r.value === 'admin');
       const kbDictPoolOk = !!kbDictShared && kbDictShared.sources === '2';
       /* 右栏空态在字典书架上必须说"点一个值"，不能说"选一条知识"——后者对字典库是错话
        * （它没有条目）。这句话在首屏就会显示，所以它会出现在每一张截图里。 */
@@ -1173,7 +1199,7 @@ async function seedDictionary(dir) {
        * 只测"带分类能去掉"不够：范围放大到所有分类（一个很自然的写错）会让口令字典被改，
        * 而那时"路径能去掉"这条还是绿的。所以两条都测。 */
       const slashPreview = await post('/api/kb/dict/preview',
-        { file: auditSlashFile, categories: ['路径'] });
+        { file: auditSlashFile, categories: ['接口路径'] });
       const slashPlain = await post('/api/kb/dict/preview', { file: auditSlashFile });
       const kbSlashApiOk = !!slashPreview && !!slashPlain
         && slashPreview.path_slash && slashPreview.path_slash.applied === true
@@ -1192,12 +1218,27 @@ async function seedDictionary(dir) {
           + Math.min((it.success_count || 0) * rule.success_per, rule.success_cap)));
         return Math.abs(w - it.weight) < 1e-9;
       })();
+      /* 分类是封闭词表：接口给的选项必须**恰好**是那 8 个、顺序就是界面顺序，与池里有没有
+       * 值无关。若哪天它退回"池里出现过的分类"，这条会红——那正是要防的回归：下拉里少一个
+       * 分类，用户会以为这个分类不存在。 */
+      const kbCatWanted = ['接口路径', '接口参数', '子域名', '文件扩展名',
+        '凭据 · 账号', '凭据 · 密码', '凭据 · 默认', '攻击载荷'];
+      const kbCatOptionsOk = Array.isArray(kbDictApi.category_options)
+        && kbDictApi.category_options.length === kbCatWanted.length
+        && kbDictApi.category_options.every((v, i) => v === kbCatWanted[i]);
+      /* 界面层：导入对话框里必须是 **8 个勾选框**，不能是文本框。
+       * 只验接口不够——接口对了但界面还让人自由输入，作者照样能敲出一个词表外的名字，
+       * 然后在点"确认导入"时才被拒。 */
+      const kbCatPickerOk = !!kbDict && kbDict.importCatBoxes === kbCatWanted.length;
+
       add('kb-dict', !!(kbDictRowsOk && kbDictCountOk && kbDictModeOk && kbDictSearchOk
+          && kbCatOptionsOk && kbCatPickerOk
           && kbDictPoolOk && kbDictDrawerOk && kbDictNoAuthorOk && kbDictWeightOk && kbSlashApiOk),
         kbDict ? { rows: kbDict.valueRows.length, api: kbDictApi.items.length,
           status: kbDict.valueStatus, listHidden: kbDict.listHidden,
           statusHidden: kbDict.statusHidden, search: kbDict.searchPlaceholder,
           drawer: kbDict.drawerEmpty.slice(0, 30), headers: kbDict.headers,
+          catBoxes: kbDict.importCatBoxes, catOptions: kbDictApi.category_options,
           firstWeight: kbDictApi.items[0] ? kbDictApi.items[0].weight : null,
           slash: slashPreview ? slashPreview.path_slash : null,
           sharedSources: kbDictShared ? kbDictShared.sources : null } : {});

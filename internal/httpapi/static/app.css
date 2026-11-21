@@ -2066,6 +2066,29 @@ body.modal-open {
  * `textContent` 里的 \n 在没有 white-space 声明时会被 HTML 折叠成一个空格——实测的表现是
  * 整整一段挤成一行、读不出哪句是哪个字段。只在预览这一块放开：`.msg-note` 别处是单句说明，
  * 那里保留默认的折叠行为才对。 */
+/* 分类勾选器：8 个固定项横向排，窄了自动换行。 */
+.cat-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 4px 0 2px;
+}
+
+.cat-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--ink-2);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.cat-pick input {
+  margin: 0;
+  accent-color: var(--accent, #4a9eff);
+}
+
 #kb-import-preview {
   white-space: pre-line;
   max-height: 260px;

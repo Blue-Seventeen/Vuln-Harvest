@@ -336,6 +336,14 @@ func (d *DictDB) vocabForValues(ctx context.Context, ids []int64) (map[int64][]s
 		WHERE vc.value_id IN (`+placeholders+`) ORDER BY c.name`, cats); err != nil {
 		return nil, nil, err
 	}
+	// 分类按**词表顺序**排，而不是 SQL 的按名字排（码位序）。
+	//
+	// 词表是有意排过的：先"找得到"（路径/参数/子域/扩展名），再"进得去"（三种凭据），最后
+	// "打得穿"（攻击载荷）。按码位排会把 `凭据 · 密码` 排在 `接口路径` 前面——读起来像按笔画
+	// 排的，而作者关心的是作业顺序。标签不排：它是开放词表，没有既定顺序，按名字排即可。
+	for id, list := range cats {
+		cats[id] = CanonicalCategories(list)
+	}
 	if err := collect(`SELECT vt.value_id, t.name FROM dict_value_tag vt
 		JOIN dict_tag t ON t.id = vt.tag_id
 		WHERE vt.value_id IN (`+placeholders+`) ORDER BY t.name`, tags); err != nil {
