@@ -4035,9 +4035,6 @@ async function bootKb() {
     if (!target) return;
     clear(target);
     const errs = (summary && Array.isArray(summary.errors)) ? summary.errors : [];
-    // Leftovers 与 Errors 分开画：一个"要修"（读不动），一个"可以删"（已经不读了）。
-    // 混在一起会让"我有 3 个坏文件"和"我有 3 个可以删的旧文件"长得一样，而该做的事正相反。
-    const left = (summary && Array.isArray(summary.leftovers)) ? summary.leftovers : [];
     if (errs.length) {
       const box = el('div', 'notice is-error kb-problem');
       box.appendChild(el('div', '', '有 ' + errs.length + ' 个条目文件读不动（不会显示在列表里）：'));
@@ -4046,21 +4043,6 @@ async function bootKb() {
         ul.appendChild(el('li', '', String(e.path || '?') + ' —— ' + String(e.error || '没有给出原因')));
       }
       if (errs.length > 8) ul.appendChild(el('li', '', '另有 ' + (errs.length - 8) + ' 个未显示'));
-      box.appendChild(ul);
-      target.appendChild(box);
-    }
-    if (left.length) {
-      // 折叠成一行：这条提示是**升级后的一次性通知**，不是每次都该占三行的告示。
-      // 展开才列路径——默认摊开会把值表挤到视口以下，连底部状态行都看不全。
-      const box = el('details', 'notice kb-problem');
-      const sum = el('summary', '', '有 ' + left.length + ' 个文件不再被任何页面读取' +
-        '（字典库已改成一个值池，这些文件可以删）');
-      box.appendChild(sum);
-      const ul = el('ul', 'kb-problem-list');
-      for (const e of left.slice(0, 8)) {
-        ul.appendChild(el('li', '', String(e.path || '?') + ' —— ' + String(e.error || '已不再读取')));
-      }
-      if (left.length > 8) ul.appendChild(el('li', '', '另有 ' + (left.length - 8) + ' 个未显示'));
       box.appendChild(ul);
       target.appendChild(box);
     }

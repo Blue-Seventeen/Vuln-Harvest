@@ -46,12 +46,6 @@ type ScanResult struct {
 	Entries []*Entry
 	// Errors 是读不动的文件，按路径排序。
 	Errors []ScanError
-	// Leftovers 是"存在但已经不起作用的文件"（目前只有字典库的旧条目文件）。
-	//
-	// 它和 Errors 分开：Errors 是"这里本该有东西，但读不动"（需要修），Leftovers 是"这里
-	// 有过东西，现在不再读"（可以删）。混在一起会让"我有 3 个坏文件"和"我有 3 个可以删的旧
-	// 文件"长得完全一样，而该做的事正相反。
-	Leftovers []ScanError
 	// Counts 是**通过校验**的条目按 kind 的计数；Errors 不算进去。
 	Counts map[string]int
 	// ScannedAt 是这次扫描的时刻。
@@ -108,21 +102,8 @@ func scanRoot(root string, maxEntries int) *ScanResult {
 			continue
 		}
 		if kind == "dictionary" {
-			// 字典库**不再有条目文件**（spec §17.5 J）：它的值是池里的行，靠分类与标签组织。
-			// 这一层目录如果还在，只说明用户是从旧版升上来的。
-			//
-			// 不静默忽略：把每个还留着的文件报出来，并说明它们已经不影响任何东西。一句话就能
-			// 讲清的事，让用户自己发现"我改了这些文件却什么都没发生"要好得多。
-			for _, de := range dirEntries {
-				if de.IsDir() || !strings.HasSuffix(de.Name(), ".md") {
-					continue
-				}
-				res.Leftovers = append(res.Leftovers, ScanError{
-					Path: "entries/dictionary/" + de.Name(),
-					Error: "字典库不再读条目文件：值存在 dictionary.db 里，靠分类与标签组织。" +
-						"这个文件已经不起作用，可以删掉。",
-				})
-			}
+			// 字典库**没有条目文件**（spec §17.5 J）：它的值是池里的行，靠分类与标签组织。
+			// 目录在不在都不影响任何东西，所以扫到也不读、不报。
 			continue
 		}
 		for _, de := range dirEntries {
@@ -240,12 +221,11 @@ func matches(e *Entry, loweredQuery string) bool {
 
 // Summary 把一次扫描压成页面/接口需要的计数事实。
 type Summary struct {
-	Root      string         `json:"root"`
-	Exists    bool           `json:"exists"`
-	Total     int            `json:"total"`
-	Counts    map[string]int `json:"counts"`
-	Errors    []ScanError    `json:"errors"`
-	Leftovers []ScanError    `json:"leftovers"`
+	Root   string         `json:"root"`
+	Exists bool           `json:"exists"`
+	Total  int            `json:"total"`
+	Counts map[string]int `json:"counts"`
+	Errors []ScanError    `json:"errors"`
 	// DictionaryValues 是字典库**值池**的大小（不是条目数——字典库没有条目）。
 	// 与 Counts["dictionary"]（恒为 0，因为不读条目文件）分开：一个恒为 0 的计数会被读成
 	// "字典库是空的"，而它其实可能有十几万个值。
@@ -267,17 +247,12 @@ func (r *ScanResult) Summarize() Summary {
 	if errs == nil {
 		errs = []ScanError{}
 	}
-	left := r.Leftovers
-	if left == nil {
-		left = []ScanError{}
-	}
 	return Summary{
 		Root:      r.Root,
 		Exists:    r.Exists,
 		Total:     len(r.Entries),
 		Counts:    counts,
 		Errors:    errs,
-		Leftovers: left,
 		ScannedAt: r.ScannedAt.Format(time.RFC3339),
 		Truncated: r.Truncated,
 		Max:       r.MaxEntries,

@@ -95,9 +95,6 @@ type kbListResponse struct {
 	Matched   int            `json:"matched"`
 	Truncated bool           `json:"truncated"`
 	Errors    []kb.ScanError `json:"errors"`
-	// Leftovers 是"存在但已不起作用"的文件（旧版字典条目）。与 Errors 分开：一个要修，
-	// 一个可以删，而它们在页面上长得一样。
-	Leftovers []kb.ScanError `json:"leftovers"`
 	ScannedAt string         `json:"scanned_at"`
 }
 
@@ -151,12 +148,9 @@ func (s *Server) handleKbEntries(w http.ResponseWriter, r *http.Request) {
 		items = append(items, item)
 	}
 
-	errs, left := res.Errors, res.Leftovers
+	errs := res.Errors
 	if errs == nil {
 		errs = []kb.ScanError{}
-	}
-	if left == nil {
-		left = []kb.ScanError{}
 	}
 	noStore(w)
 	writeJSON(w, kbListResponse{
@@ -165,7 +159,6 @@ func (s *Server) handleKbEntries(w http.ResponseWriter, r *http.Request) {
 		Matched:   len(items),
 		Truncated: res.Truncated,
 		Errors:    errs,
-		Leftovers: left,
 		ScannedAt: res.ScannedAt.Format("2006-01-02 15:04:05"),
 	})
 }

@@ -273,6 +273,45 @@ func TestScanRootReadsValidFilesAndReportsBrokenOnes(t *testing.T) {
 	}
 }
 
+// TestScanRootIgnoresDictionaryEntryDirectory 钉住"字典库没有条目层"（spec §17.5 J）。
+//
+// 字典库的值在 dictionary.db 里，不在文件里。那个目录下的 .md 既不是这一版的输入，也不再
+// 是"旧版遗留、请你删掉"的通知对象（用户 2026-11-21 明确要求去掉那条提示，文件也已删）。
+//
+// 守的是两件容易一起坏掉的事：
+//  1. 目录里躺着文件时，扫描**不报错**——否则每打开一次页面就有一条红字，而那些文件根本不
+//     影响任何东西；
+//  2. 那些文件**不计入条目数**——否则字典库会在左栏显示一个它根本没有的计数。
+//
+// 反向验证：去掉 scanRoot 里 `if kind == "dictionary" { continue }`，这些文件会被当条目解析，
+// 报出一堆"id 前缀与 kind 不一致"，这条测试立刻变红。
+func TestScanRootIgnoresDictionaryEntryDirectory(t *testing.T) {
+	root := t.TempDir()
+	// 一份**故意不合法**的 md：放进别的目录一定会被报成坏文件（没有头、没有 id）。
+	writeEntry(t, root, "entries/dictionary/old-thing.md", []byte("---json\n{}\n---\n# x\n"))
+	// 一份合法条目：用来证明扫描本身是工作的，不是整段停摆。
+	h := validHeader()
+	h["id"] = "vulnerability/keep-me"
+	writeEntry(t, root, "entries/vulnerability/keep-me.md",
+		entryFile(t, h, "正文"))
+
+	res := ScanRoot(root)
+	if len(res.Errors) != 0 {
+		t.Fatalf("字典目录下的文件被报成错误了：%v", res.Errors)
+	}
+	if res.Counts["dictionary"] != 0 {
+		t.Fatalf("字典库计数 = %d, want 0（字典库没有条目，值在库里）", res.Counts["dictionary"])
+	}
+	for _, e := range res.Entries {
+		if strings.HasPrefix(e.Path, "entries/dictionary/") {
+			t.Fatalf("字典目录下的文件被当条目读了：%s", e.Path)
+		}
+	}
+	if res.Counts["vulnerability"] != 1 {
+		t.Fatalf("其它书架的条目计数 = %d, want 1（扫描不该整段停摆）", res.Counts["vulnerability"])
+	}
+}
+
 func TestScanRootTruncationIsMarked(t *testing.T) {
 	root := t.TempDir()
 	for i := 0; i < 3; i++ {
