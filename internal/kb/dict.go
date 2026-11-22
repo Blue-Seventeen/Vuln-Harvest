@@ -1303,7 +1303,12 @@ func (e *DictInvalidError) Error() string { return e.Msg }
 const (
 	MaxVocabNameRunes = 40
 	MaxCommentRunes   = 500
-	MaxVocabPerValue  = 20
+	// MaxValueRunes 是手工新建一个值时的长度上限。
+	//
+	// 字典里的值最终是要塞进请求里的片段，200 字已经远超任何"肉眼可试"的取值；更长多半是
+	// 误粘贴了整行文本。导入那条路有自己的校验，这个只约束"手工建值"这一个入口。
+	MaxValueRunes    = 200
+	MaxVocabPerValue = 20
 )
 
 // ValueEdit 是一次值级编辑。指针为 nil 表示"这个字段不动"。
@@ -1451,6 +1456,48 @@ func (d *DictDB) replaceVocabLinks(ctx context.Context, linkTable, linkCol, voca
 }
 
 // AddAssociation 连一条 value → associated 的配套关系（已存在就只更新备注）。
+// ResolveOrCreateValue 按**值文本**找一个值；没有就新建。
+//
+// 为什么允许新建：关联的入口是"我想让它配 admin"。让人先去查出对方的 id 再回来填，
+// 等于把数据库主键推给用户当输入——id 是存储细节，文本才是人认识的标识。
+//
+// 代价必须说清：新建出来的值**没有任何来源文件**（hint_count = 0），在统计里就是一个孤儿值，
+// 权重只能靠命中挣。所以这里把 created 一起返回，让调用方把它讲明白，而不是悄悄建一条。
+func (d *DictDB) ResolveOrCreateValue(ctx context.Context, text string) (int64, bool, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return 0, false, &DictInvalidError{Msg: "要关联的值不能为空"}
+	}
+	if len([]rune(text)) > MaxValueRunes {
+		return 0, false, &DictInvalidError{Msg: fmt.Sprintf("值不能超过 %d 个字", MaxValueRunes)}
+	}
+
+	var id int64
+	err := d.db.QueryRowContext(ctx, `SELECT id FROM dict_value WHERE value = ?`, text).Scan(&id)
+	if err == nil {
+		return id, false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, false, fmt.Errorf("kb: look up value %q: %w", text, err)
+	}
+
+	// 先插再看：并发下两个请求可能同时判定"不存在"，靠 UNIQUE(value) 让其中一个落空，
+	// 然后统一回查拿 id。直接信 LastInsertId 会在冲突时拿到 0。
+	res, err := d.db.ExecContext(ctx,
+		`INSERT INTO dict_value (value) VALUES (?) ON CONFLICT(value) DO NOTHING`, text)
+	if err != nil {
+		return 0, false, fmt.Errorf("kb: create value %q: %w", text, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, false, fmt.Errorf("kb: create value %q: %w", text, err)
+	}
+	if err := d.db.QueryRowContext(ctx, `SELECT id FROM dict_value WHERE value = ?`, text).Scan(&id); err != nil {
+		return 0, false, fmt.Errorf("kb: read back value %q: %w", text, err)
+	}
+	return id, affected > 0, nil
+}
+
 func (d *DictDB) AddAssociation(ctx context.Context, valueID, associatedID int64, comment string) error {
 	if valueID == associatedID {
 		return &DictInvalidError{Msg: "一个值不能与它自己配对"}

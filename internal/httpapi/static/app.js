@@ -2521,7 +2521,7 @@ function renderAssetGraph(hosts) {
   //   link  邻居被拉向"恢复原边长"的力度（越大越像一整块平移）
   //   rest  把每个节点弱拴回 home 的力度（防止一次拖动把整张图拖散）
   //   damp  阻尼；settled 是"已经安定"的阈值，安定后才交给呼吸动画
-  const SPRING = { link: 0.09, rest: 0.012, damp: 0.78, settled: 0.35 };
+  const SPRING = { link: 0.05, rest: 0.03, damp: 0.78, settled: 0.35 };
 
   // 画布边界（与 layoutForce 里的留白同一套，标签不会被切）。
   const BX = 40;
@@ -5008,25 +5008,38 @@ async function bootKb() {
 
     // 连一个新关联：填**另一个值的 id**。用 id 而不是名字，是因为值可能重复出现在不同字典里，
     // 而"和哪个值配对"必须是确定的某一个。
+    // 新增关联：填**值本身**，不填 id。
+    //
+    // id 是存储细节——页面上只有一处看得到，而且重新导入之后会变。人记住的是 admin。
+    // 值不存在时后端会新建一条，而新建的值没有来源文件（统计里算孤儿值），
+    // 所以结果要说明白，不能让它悄悄多出一条。
     const linkRow = el('div', 'kb-edit-row');
-    linkRow.appendChild(el('span', 'kb-edit-label', '连一个值'));
+    linkRow.appendChild(el('span', 'kb-edit-label', '关联一个值'));
     const linkInput = el('input', 'input');
-    linkInput.type = 'number';
-    linkInput.min = '1';
-    linkInput.placeholder = '对方的值的 id';
+    linkInput.type = 'text';
+    linkInput.placeholder = '填值，例如 admin（没有就新建）';
     linkRow.appendChild(linkInput);
     const linkBtn = el('button', 'btn', '建立关联');
     linkBtn.type = 'button';
     linkBtn.addEventListener('click', async () => {
-      const otherId = Number(linkInput.value);
-      if (!Number.isInteger(otherId) || otherId <= 0) {
-        setStatus(valueStatus, '请填对方的值的 id（在值表里点一行，右栏标题会显示「值 #id」）。', true);
+      const other = String(linkInput.value || '').trim();
+      if (!other) {
+        setStatus(valueStatus, '填一个要关联的值，例如 admin', true);
+        return;
+      }
+      if (other === String(data.value)) {
+        setStatus(valueStatus, '不能和一个值自己关联', true);
         return;
       }
       linkBtn.disabled = true;
       try {
-        await postJSON('/api/kb/dict/association', { value_id: data.id, associated_id: otherId });
+        const res = await postJSON('/api/kb/dict/association', {
+          value_id: data.id, associated_value: other
+        });
         await loadValueDetail(data.id);
+        setStatus(valueStatus, res && res.created
+          ? '已新建「' + other + '」并关联。注意：新建的值没有来源文件，统计里会算作孤儿值。'
+          : '已关联到已有的「' + other + '」');
       } catch (err) {
         linkBtn.disabled = false;
         setStatus(valueStatus, '建立关联失败：' + err.message, true);

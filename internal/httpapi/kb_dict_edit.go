@@ -17,6 +17,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/kb"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/pipeline"
@@ -35,10 +36,15 @@ type dictValueEditInput struct {
 
 // dictAssocInput 是 POST /api/kb/dict/association 的请求体。
 type dictAssocInput struct {
-	ValueID      int64  `json:"value_id"`
-	AssociatedID int64  `json:"associated_id"`
-	Comment      string `json:"comment"`
-	Remove       bool   `json:"remove"` // true = 删掉这条关联
+	ValueID      int64 `json:"value_id"`
+	AssociatedID int64 `json:"associated_id"`
+	// AssociatedValue 是"按值文本关联"：给了它就不需要 id。
+	//
+	// 让用户填 id 是把存储细节推给他——id 只在页面上一个地方看得到，而且每次重新导入
+	// 都会变。文本才是人认识的标识。要的值不存在时**会新建一条**（见 kb.ResolveOrCreateValue）。
+	AssociatedValue string `json:"associated_value"`
+	Comment         string `json:"comment"`
+	Remove          bool   `json:"remove"` // true = 删掉这条关联
 }
 
 // handleKbDictValueEdit 改一个值的作者态字段。
@@ -101,8 +107,14 @@ func (s *Server) handleKbDictAssociation(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if in.ValueID <= 0 || in.AssociatedID <= 0 {
-		writeErr(w, http.StatusBadRequest, "value_id 与 associated_id 都必须是正整数")
+	if in.ValueID <= 0 {
+		writeErr(w, http.StatusBadRequest, "value_id 必须是正整数")
+		return
+	}
+	// 两种给法二选一：按 id（删除只能用它），或按值文本（新增走这条）。
+	byText := strings.TrimSpace(in.AssociatedValue) != ""
+	if in.AssociatedID <= 0 && (!byText || in.Remove) {
+		writeErr(w, http.StatusBadRequest, "要给出 associated_id，或给 associated_value（删除必须用 id）")
 		return
 	}
 	db, err := s.dictDB(r.Context())
@@ -122,6 +134,19 @@ func (s *Server) handleKbDictAssociation(w http.ResponseWriter, r *http.Request)
 			"value_id": in.ValueID, "associated_id": in.AssociatedID})
 		return
 	}
+	// 按文本关联：先查，没有就建。created 要回给页面——新建出来的值没有来源文件，
+	// 在统计里是一个孤儿值，这件事必须让人看见，不能悄悄建。
+	created := false
+	if byText && in.AssociatedID <= 0 {
+		id, wasCreated, rerr := db.ResolveOrCreateValue(r.Context(), in.AssociatedValue)
+		if rerr != nil {
+			writeDictWriteError(w, rerr)
+			return
+		}
+		in.AssociatedID = id
+		created = wasCreated
+	}
+
 	if err := db.AddAssociation(r.Context(), in.ValueID, in.AssociatedID, in.Comment); err != nil {
 		writeDictWriteError(w, err)
 		return
@@ -132,7 +157,12 @@ func (s *Server) handleKbDictAssociation(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	noStore(w)
-	writeJSON(w, map[string]any{"associations": assoc})
+	writeJSON(w, map[string]any{
+		"associations":     assoc,
+		"associated_id":    in.AssociatedID,
+		"associated_value": strings.TrimSpace(in.AssociatedValue),
+		"created":          created,
+	})
 }
 
 // writeDictWriteError 把存储层的错误翻成状态码。守着"哪种错该让用户改什么"这条线：
