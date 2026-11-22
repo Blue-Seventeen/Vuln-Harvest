@@ -4628,6 +4628,8 @@ async function bootKb() {
   // 'view' = 只看；'edit' = 连编辑表单一起出。查看与编辑共用一个弹窗，因为内容是同一份，
   // 分两套只会让字段名、格式、关联列表各写一遍然后慢慢跑偏。
   let wordDlgMode = 'view';
+  // 排序回执：只在"回到默认"这一步出现，下一次用户主动选排序时清掉。
+  let sortNotice = '';
   const titleNode = $('kb-title');
   const countNode = $('kb-count');
 
@@ -4754,6 +4756,17 @@ async function bootKb() {
 
   const SORT_LABEL = { weight: '权重', hint: '重复', success: '命中', value: '词条', index: '入库顺序' };
 
+  // 箭头的形状必须区分"默认"与"我选的"，否则第三下看起来没生效。
+  //
+  // 实测过的场景：按权重列点三下，第 2 下是显式逆序、第 3 下回到默认——而权重的默认方向
+  // 本来就是倒序。行序一模一样、箭头都是实心 ▼、aria-sort 都是 descending，**屏幕上唯一
+  // 变的是状态行中间一句"（默认）"**。用户合理地判断"第三下没实现"。
+  //
+  // 所以默认态用**空心**三角（△ ▽），用户选的用实心（▲ ▼）。这不是装饰：默认排序是
+  // "系统在按这一列排，但你没选它"，空心正好表达这个意思；而数据确实仍是按它排的，
+  // 所以不能像未排序列那样显示 ⇅（那是撒谎）。
+  const ARROW_GLYPH = { up: '▲', down: '▼', upDefault: '△', downDefault: '▽', off: '⇅' };
+
   function renderSortHeaders() {
     const ths = document.querySelectorAll('#kb-values-panel thead th.sortable');
     for (const th of ths) {
@@ -4762,11 +4775,23 @@ async function bootKb() {
       const key = btn.dataset.sort;
       const active = valueSortKey === key;
       const desc = effectiveDesc(key, valueDesc);
+      // 默认 = 用户没在这个键上做过选择（valueDesc 还是 null）。
+      const isDefault = active && (valueDesc === null || valueDesc === undefined);
       const arrow = btn.querySelector('.th-arrow');
-      // 未参与排序的列给一个淡淡的 ⇅：说明"这一列可以点"，而不是"这一列在排序"。
-      if (arrow) arrow.textContent = active ? (desc ? '▼' : '▲') : '⇅';
+      if (arrow) {
+        arrow.textContent = !active ? ARROW_GLYPH.off
+          : (isDefault
+            ? (desc ? ARROW_GLYPH.downDefault : ARROW_GLYPH.upDefault)
+            : (desc ? ARROW_GLYPH.down : ARROW_GLYPH.up));
+      }
+      btn.title = !active ? '点一下正序、两下逆序、三下回到默认排序'
+        : (isDefault ? '当前是默认排序；点一下改为正序'
+          : '点一下正序、两下逆序、三下回到默认排序');
+      // aria-sort 反映的是**数据真实的排序方向**，默认态也一样（数据确实按它倒着排），
+      // 所以这里不能让默认态退回 none。区分默认与否交给 is-default 这个类。
       th.setAttribute('aria-sort', active ? (desc ? 'descending' : 'ascending') : 'none');
-      th.classList.toggle('is-sorted', active);
+      th.classList.toggle('is-sorted', active && !isDefault);
+      th.classList.toggle('is-default', isDefault);
     }
     // 下拉框只表示"按哪一列"，方向交给箭头和「反序」。表头改列时同步过去，
     // 否则同一个状态被两个控件各说一套，迟早互相矛盾。
@@ -4789,7 +4814,11 @@ async function bootKb() {
       // 看起来像"没恢复"。
       valueSortKey = 'weight';
       valueDesc = null;
+      // 回执要写在状态行里而不是只改箭头：默认就是权重倒序时，行序与前一步完全相同，
+      // 光靠表格是看不出"刚发生了什么"的。
+      sortNotice = '刚回到默认排序（权重从高到低）';
     }
+    if (valueDesc !== null) sortNotice = '';
     valueOffset = 0;
     renderSortHeaders();
     loadValues();
@@ -5048,6 +5077,12 @@ async function bootKb() {
       parts.push('排序 ' + (SORT_LABEL[valueSortKey] || valueSortKey)
         + (effectiveDesc(valueSortKey, valueDesc) ? ' ↓' : ' ↑')
         + (valueDesc === null || valueDesc === undefined ? '（默认）' : ''));
+      // 回执只用一次就清掉。不清的话，它会在之后每一次刷新（换分类、翻页、记命中）
+      // 都挂在状态行里——那时早就不是"刚"了。
+      if (sortNotice) {
+        parts.push(sortNotice);
+        sortNotice = '';
+      }
       if (valueRule) {
         // 公式是「两项各有预算，n/(n+半程) 逐次递减」（2026-11-22 起）。旧版读的是
         // hit_per / hit_cap / success_per / success_cap，那四个键已经不存在——不改这几行，

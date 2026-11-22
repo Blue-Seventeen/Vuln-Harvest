@@ -124,7 +124,22 @@ function buildPages(projectId) {
     { key: 'models', path: '/models' },
     // 知识中心有两层：/kb 是总览（六张书架卡片 + 最近更新），/kb/<kind> 是某一个书架的列表。
     // 两种形状（网格 vs 表格 + 抽屉）都要量，所以书架单独占一条。
-    { key: 'kb', path: '/kb' },
+    // ready：这一页的内容是异步渲染的，量布局前必须等它画完。只给需要它的页面加，
+  // 不是所有页面都异步——给每一页都加一个"总是立刻为真"的 ready 只会增加噪音。
+  // ready：这一页的内容是异步渲染的，量布局前必须等它画完。只给需要它的页面加——
+  // 给每一页都塞一个恒真的 ready 只会增加噪音，而恒假的 ready 会直接把整轮门禁挂死。
+  // 写成普通函数而不是内联表达式串：之前写成模板串时正则里的反斜杠被吃了一层，
+  // 条件永远为假、15 秒超时、门禁以 exit=3 整体崩掉。
+  {
+    key: 'kb', path: '/kb',
+    ready: () => {
+      const grid = document.querySelector('#kb-cards');
+      const cnt = document.querySelector('#kb-count');
+      if (!grid || !cnt) return false;
+      return grid.querySelectorAll('.kb-card').length === 6
+        && /^共 \d+ 条$/.test((cnt.textContent || '').trim());
+    }
+  },
     { key: 'kb-shelf', path: '/kb/vulnerability' },
     { key: 'kb-dict', path: '/kb/dictionary' },
     // ---- 两层之外的说明页与两种 404
@@ -927,6 +942,22 @@ async function seedDictionary(dir) {
           if (args.verbose) log('[ui-audit] vertical ' + vp.width + ' ' + page.key);
           await cdp.send('Page.navigate', { url: base + page.path });
           await settle();
+          // 量之前等**页面把内容画完**，而不是量第一次落到的画面。
+          //
+          // kb 总览的卡片/最近更新由 bootKb 异步渲染（先 fetch summary、再 fetch entries）。
+          // settle 只等到网络闲与一帧，期间数据可能刚好还没画上去——那一瞬间主栏只有标题，
+          // 面板底边停在 86px，于是被量成「空了 1442px」。**这是量具的竞态，不是布局缺陷**：
+          // 实测同一份数据 5 次里 1 次偶发，且失败与通过两次的 realData 完全一致（共 2 条、6 张卡）。
+          // 门禁若因此报红，只会训练人忽略红灯。
+          if (page.ready) {
+            await waitFor(async () => {
+              const v = await cdp.evaluate('(' + page.ready.toString() + ')()');
+              return v === true ? v : null;
+            }, { label: 'vertical: ' + page.key + ' ready', timeoutMs: 15000 });
+          }
+          // 再等两帧，让上一步触发的重排落到最终位置（量的是最终布局，不是中间帧）。
+          await cdp.evaluate(`new Promise((r) => requestAnimationFrame(
+            () => requestAnimationFrame(r)))`);
           const got = await cdp.evaluate(measure);
           if (!got) throw new Error('vertical-fill measurement returned nothing on ' + page.key);
           // 隐藏的列（measure 里返回 null）不参与度量：字典库把全局抽屉收起来了，
@@ -1038,6 +1069,18 @@ async function seedDictionary(dir) {
        *   - 最近更新 6 行（或全库不足 6 条时等于条数），按更新时间倒序；
        *   - 总览页上没有列表、没有搜索框、没有详情抽屉（那是书架页的东西）。 */
       await visit('/kb');
+      // bootKb 是 async：先拉 /api/kb/summary 与 /api/kb/entries，再渲染。visit 只等到页面
+      // settle，于是偶尔读到初始的「共 — 条」与 0 张卡——**这是门禁自己的竞态，不是产品
+      // 缺陷**（实测连跑 7 次里 2 次；页面上就是数据没回来）。等它画出真数字再量，
+      // 否则这种红会训练人忽略红灯。
+      await waitFor(async () => {
+        const v = await cdp.evaluate(`(() => {
+          const n = document.querySelector('#kb-count');
+          return n ? n.textContent : '';
+        })()`);
+        const t = String(v || '').replace(/\s+/g, ' ').trim();
+        return /^共 \d+ 条$/.test(t) ? t : null;
+      }, { label: 'kb overview renders a real count', timeoutMs: 15000 });
       const kb = await cdp.evaluate(`(() => {
         const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
         const subs = [...document.querySelectorAll('.rail .sub-list a')].map((a) => ({
@@ -1136,6 +1179,20 @@ async function seedDictionary(dir) {
         }
         return true;
       })()`);
+
+      // 等值表的工具栏与表格都真的可见。页签装配里那次显隐纠正（normalizeMode）是异步链
+      // 的最后一环；只等「行出现」会偶尔读到它还没跑的那一帧——实测 5 次里 1 次，
+      // 表现为 mode=false（#kb-dict-bar 还是初始的 hidden=true），页面本身完全正确。
+      // 这种红属于量具竞态，会训练人忽略红灯。
+      await waitFor(async () => {
+        const v = await cdp.evaluate(`(() => {
+          const bar = document.querySelector('#kb-dict-bar');
+          const panel = document.querySelector('#kb-values-panel');
+          if (!bar || !panel) return false;
+          return !bar.hidden && !panel.hidden;
+        })()`);
+        return v === true ? v : null;
+      }, { label: 'kb dictionary toolbar visible', timeoutMs: 10000 });
 
       const kbDict = await cdp.evaluate(`(() => {
         const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
@@ -1278,15 +1335,21 @@ async function seedDictionary(dir) {
          const step = async (key) => {
            const b = cell(key);
            if (!b) return null;
+           // 等待「状态行真的变了」，而不是睡一个定长。定长 sleep 在负载高的机器上会读到旧状态，
+           // 把一条正确的实现判红——这种红比没有断言更坏，因为它训练人去忽略红灯。
+           const before = status();
            b.click();
-           for (let i = 0; i < 40; i++) { await sleep(60); if (nums().length > 1) break; }
-           await sleep(150);
+           for (let i = 0; i < 60; i++) {
+             await sleep(60);
+             if (status() !== before && nums().length > 1) break;
+           }
+           await sleep(80);
            return { arrow: arrow(key), aria: aria(key), key: sortKey(),
-                    ids: ids(), status: status() };
+                    weightArrow: arrow('weight'), ids: ids(), status: status() };
          };
          // 归位：不在默认状态就点回默认（最多三轮，免得被别的用例留下的状态卡住）。
          for (let i = 0; i < 3 && status().indexOf('（默认）') < 0; i++) await step('weight');
-         const base = { key: sortKey(), status: status(), ids: ids() };
+         const base = { key: sortKey(), weightArrow: arrow('weight'), status: status(), ids: ids() };
          const one = await step('success');   // 换列 + 正序
          const two = await step('success');   // 逆序
          const three = await step('success'); // 回默认（键也要回 weight）
@@ -1308,7 +1371,16 @@ async function seedDictionary(dir) {
          && kbDictSortCycle.three && kbDictSortCycle.three.key === 'weight'
          && kbDictSortCycle.three.status.indexOf('（默认）') >= 0
          && /排序 权重 ↓（默认）/.test(kbDictSortCycle.three.status)
-         && kbDictSortCycle.three.ids === kbDictSortCycle.base.ids;
+         && kbDictSortCycle.three.ids === kbDictSortCycle.base.ids
+  // 第三下必须**看得见**。默认是权重倒序时，行序与前一步完全相同、aria-sort 也相同，
+  // 屏幕上唯一能分辨的信号是箭头变成空心的、以及状态行里那句回执。
+  // 第三下之后：被点的「命中」列不再是排序列，箭头回到未排序的 ⇅；
+  // 承接排序的「权重」列进入默认态，箭头是空心的 ▽。两个都要看——
+  // 只看一个的话，"列复位了但默认态没标出来"和"默认态标了但列没复位"分不开。
+  && kbDictSortCycle.three.arrow === '⇅'
+  && kbDictSortCycle.three.weightArrow === '▽'
+  && kbDictSortCycle.base.weightArrow === '▽'
+  && kbDictSortCycle.three.status.indexOf('刚回到默认排序') >= 0;
       /* v6 删掉了「作者分」：原文 Fuzz Armory 没有这个字段。
        *
        * 三条一起守，因为"删了一列"很容易变成"删错了一列"：

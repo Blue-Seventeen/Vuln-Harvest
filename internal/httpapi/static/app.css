@@ -4360,3 +4360,8 @@ body[data-page="kb"] .kb-value-grid .th-arrow {
   opacity: .45;
 }
 body[data-page="kb"] .kb-value-grid th.is-sorted .th-arrow { opacity: 1; }
+
+/* 默认态：数据确实按它排，但这不是用户选的。压低颜色 + 空心三角（JS 那边换字形），
+   与"用户显式选的排序"区分开——否则第三下回到默认时，整张表看起来没有任何反应。 */
+body[data-page="kb"] .kb-value-grid th.is-default .th-sort { color: var(--ink-4); }
+body[data-page="kb"] .kb-value-grid th.is-default .th-arrow { opacity: .85; }
