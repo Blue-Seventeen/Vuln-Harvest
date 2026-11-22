@@ -3797,3 +3797,9 @@ body.modal-open {
   grid-auto-rows: minmax(140px, 1fr);
   align-content: stretch;
 }
+
+/* 四张卡走 2×2（mockup 的形状）。原先三列，删掉「权重最高的值」之后最后一行只剩一张，
+   右边的洞比原来那张卡更难看——2×2 让四张卡各占一格，没有空位。 */
+#kb-panel-stats .kb-stats-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}

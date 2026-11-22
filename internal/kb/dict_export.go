@@ -45,6 +45,7 @@ type ExportOptions struct {
 	// LineEnding 是 "lf" 或 "crlf"，空 = lf。
 	LineEnding string
 	// MaxValues 是本次最多取多少个值；0 → MaxExportValues（下载），预览自己传小值。
+	IDs []int64
 	MaxValues int
 }
 
@@ -104,6 +105,7 @@ func (d *DictDB) ExportDictionary(ctx context.Context, rule WeightRule, opt Expo
 			want = MaxDictPageSize
 		}
 		page, err := d.QueryValues(ctx, rule, DictFilter{
+			IDs:        opt.IDs,
 			Query:      opt.Query,
 			Categories: opt.Categories,
 			Tags:       opt.Tags,
@@ -133,6 +135,7 @@ func (d *DictDB) ExportDictionary(ctx context.Context, rule WeightRule, opt Expo
 	if len(collected) >= max {
 		// 到顶了，但可能还有更多：再问一次总数来判断 Truncated。
 		page, err := d.QueryValues(ctx, rule, DictFilter{
+			IDs: opt.IDs,
 			Query: opt.Query, Categories: opt.Categories, Tags: opt.Tags,
 			Sort: opt.Sort, Desc: opt.Desc, Limit: 1,
 		})

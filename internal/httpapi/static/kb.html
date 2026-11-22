@@ -18,6 +18,15 @@
   <div class="sec-h">
     <span class="n" id="kb-title">知识中心</span>
     <span class="cnt" id="kb-count">共 — 条</span>
+    <!-- 模块页签放在标题行里：它回答"我在字典库的哪一页"，与标题是同一层信息。
+         挤在工具栏上方会让人以为它属于「词条」那一页。 -->
+        <nav class="kb-tabs" id="kb-dict-tabs" hidden aria-label="字典库模块">
+          <button class="kb-tab is-on" type="button" data-dict-tab="stats">概览</button>
+          <button class="kb-tab" type="button" data-dict-tab="values">词条</button>
+          <button class="kb-tab" type="button" data-dict-tab="generate">生成</button>
+          <button class="kb-tab" type="button" data-dict-tab="variant">变型</button>
+          <button class="kb-tab" type="button" data-dict-tab="collect">收集</button>
+        </nav>
     <span class="l"></span>
     <input class="input" id="kb-search" type="search" placeholder="搜名称 / 摘要 / 标签 / 编号" autocomplete="off" aria-label="搜索知识">
   </div>
@@ -64,37 +73,7 @@
         <!-- 字典库的六个模块（手册「Fuzz Armory 程序功能」）。
              页签放在工具栏**之上**：工具栏属于「值」这一个模块，把它留在页签下面会让
              "我在哪一页"这件事在别处失去提示。 -->
-        <nav class="kb-tabs" id="kb-dict-tabs" hidden aria-label="字典库模块">
-          <button class="kb-tab is-on" type="button" data-dict-tab="values">值</button>
-          <button class="kb-tab" type="button" data-dict-tab="export">导出</button>
-          <button class="kb-tab" type="button" data-dict-tab="variant">变型</button>
-          <button class="kb-tab" type="button" data-dict-tab="generate">生成</button>
-          <button class="kb-tab" type="button" data-dict-tab="collect">收集</button>
-          <button class="kb-tab" type="button" data-dict-tab="stats">统计</button>
-        </nav>
 
-        <section id="kb-panel-export" class="kb-panel" hidden>
-          <div class="kb-panel-row">
-            <span class="kb-panel-label">按分类</span>
-            <div class="cat-picker" id="kb-export-cats"></div>
-          </div>
-          <div class="kb-panel-row">
-            <span class="kb-panel-label">按标签</span>
-            <div class="cat-picker" id="kb-export-tags"></div>
-          </div>
-          <div class="kb-panel-row">
-            <span class="kb-panel-label">换行</span>
-            <select class="input w-narrow" id="kb-export-eol">
-              <option value="lf">LF（Unix / ffuf / dirsearch）</option>
-              <option value="crlf">CRLF（Windows 工具）</option>
-            </select>
-            <button class="btn" id="kb-export-preview" type="button">先看一遍</button>
-            <button class="btn btn-primary" id="kb-export-download" type="button">下载值文件</button>
-            <button class="btn" id="kb-export-copy" type="button">复制内容</button>
-          </div>
-          <p class="msg-note" id="kb-export-summary">—</p>
-          <pre class="kb-pre" id="kb-export-body">—</pre>
-        </section>
 
         <section id="kb-panel-generate" class="kb-panel" hidden>
           <div class="kb-panel-row">
@@ -137,7 +116,7 @@
           </ul>
         </section>
 
-        <section id="kb-panel-stats" class="kb-panel" hidden>
+        <section id="kb-panel-stats" class="kb-panel page-fill" hidden>
           <div class="kb-panel-row">
             <button class="btn" id="kb-stats-reload" type="button">重新统计</button>
             <span class="msg-note" id="kb-stats-summary">—</span>
@@ -148,6 +127,7 @@
 <section id="kb-dict-bar" hidden>
   <div class="toolbar plain kb-bar">
     <label for="kb-value-search">搜值</label>
+    <label class="kb-all"><input type="checkbox" id="kb-value-all-bar"> 全选</label>
     <input class="input w-search" id="kb-value-search" type="search" placeholder="值 / 备注" autocomplete="off">
     <label for="kb-value-sort">排序</label>
     <select class="input" id="kb-value-sort">
@@ -166,6 +146,7 @@
     <span class="spacer"></span>
     <button class="btn" id="kb-value-prev" type="button">上一页</button>
     <button class="btn" id="kb-value-next" type="button">下一页</button>
+    <button class="btn" id="kb-value-export" type="button">导出</button>
     <button class="btn btn-primary" id="kb-value-import" type="button">导入值文件</button>
   </div>
   <div id="kb-value-state"></div>
@@ -199,6 +180,7 @@
     <table class="grid kb-value-grid">
       <thead>
         <tr>
+          <th class="ck"><input type="checkbox" id="kb-value-all" aria-label="全选当前页"></th>
           <th>值</th>
           <th class="num">权重</th>
           <th class="num" title="被几个值文件收录；同一文件里写多遍只算一次">重复</th>
@@ -208,12 +190,46 @@
         </tr>
       </thead>
       <tbody id="kb-value-rows">
-        <tr><td class="empty-cell" colspan="6">还没有值。点右上角「导入值文件」，选一个值文件导进来。</td></tr>
+        <tr><td class="empty-cell" colspan="7">还没有值。点右上角「导入值文件」，选一个值文件导进来。</td></tr>
       </tbody>
     </table>
   </div>
   <p class="statusline" id="kb-value-statusline">—</p>
 </section>
+
+<!-- 导出对话框：导出不是一个"模块"，是词条/生成页上的一个动作——导出的是**你眼前这批**。
+     所以它是一层覆盖，不是第六个页签。内容沿用原导出面板的 DOM 与 id，逻辑不必重写。 -->
+<div class="scrim" id="kb-export-scrim" hidden></div>
+<div class="kb-dlg" id="kb-export-dlg" hidden role="dialog" aria-label="导出值文件">
+  <div class="h">
+    <span>导出值文件</span>
+    <span class="r" id="kb-export-scope">—</span>
+    <button class="drawer-close" id="kb-export-close" type="button" aria-label="关闭">×</button>
+  </div>
+      <div class="kb-panel-row">
+        <span class="kb-panel-label">按分类</span>
+        <div class="cat-picker" id="kb-export-cats"></div>
+      </div>
+      <div class="kb-panel-row">
+        <span class="kb-panel-label">按标签</span>
+        <div class="cat-picker" id="kb-export-tags"></div>
+      </div>
+      <div class="kb-panel-row">
+        <span class="kb-panel-label">换行</span>
+        <select class="input w-narrow" id="kb-export-eol">
+          <option value="lf">LF（Unix / ffuf / dirsearch）</option>
+          <option value="crlf">CRLF（Windows 工具）</option>
+        </select>
+        <button class="btn" id="kb-export-preview" type="button">先看一遍</button>
+        <button class="btn btn-primary" id="kb-export-download" type="button">下载值文件</button>
+        <button class="btn" id="kb-export-copy" type="button">复制内容</button>
+      </div>
+      <p class="msg-note" id="kb-export-summary">—</p>
+      <pre class="kb-pre" id="kb-export-body">—</pre>
+  <div class="f">
+    <span class="msg-note">导出的文件能直接再导入回来。</span>
+  </div>
+</div>
 
 </main>
 <aside class="side detail-drawer" id="kb-drawer" aria-label="知识详情">

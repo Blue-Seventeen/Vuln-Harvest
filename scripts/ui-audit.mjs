@@ -1120,6 +1120,18 @@ async function seedDictionary(dir) {
        * 这里能抓到的典型故障：值表是空的（只显示了一份文件指针）、排序与接口不一致、
        * 默认没选中任何字典（值面板永远空着）。 */
       await visit('/kb/dictionary');
+      // 首屏是「概览」（2026-11-22 合并布局），而下面这些探针量的是词条表。
+      // 先把它切出来并等渲染完，否则 rows=0 / mode=false / pool=false 全是假红。
+      await cdp.evaluate(`(async () => {
+        const b = document.querySelector('[data-dict-tab="values"]');
+        if (b && b.click) b.click();
+        for (let i = 0; i < 60; i++) {
+          if (document.querySelectorAll('#kb-value-rows tr[data-value-id]').length > 0) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        return true;
+      })()`);
+
       const kbDict = await cdp.evaluate(`(() => {
         const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
         const q = (sel) => document.querySelector(sel);
@@ -1149,11 +1161,13 @@ async function seedDictionary(dir) {
           })(),
           valueRows: [...document.querySelectorAll('#kb-value-rows tr[data-value-id]')].map((tr) => ({
             id: Number(tr.getAttribute('data-value-id')),
-            value: tr.children[0].textContent,
-            weight: tr.children[1].textContent,
+            // 2026-11-22 起第 0 格是勾选框（数值多选列），所以值从第 1 格开始。
+            // 不留这条注释的话，下一个人看到"值全是空的"会去改产品。
+            value: tr.children[1].textContent,
+            weight: tr.children[2].textContent,
             // 第三列是"重复" = 被几个值文件收录。单池唯一看得见的证据就在这一列上。
             // （2026-11-21 起原来单独的"收录"列已并入这一列，spec §17.5 N。）
-            sources: tr.children[2].textContent
+            sources: tr.children[3].textContent
           })),
           headers: [...document.querySelectorAll('#kb-values-panel thead th')].map((th) => th.textContent.trim()),
           valueStatus: t('#kb-value-statusline'),
@@ -1247,24 +1261,38 @@ async function seedDictionary(dir) {
        * 而且不能拿整个面板的 textContent 去正则匹配浮点：textContent 是**无分隔拼接**，
        * 桶标签 "0–0.5" 后面紧跟计数 "10" 会拼成 "0.5100"，被 \d\.\d{3,} 当成一个四位小数。
        * 所以只取「权重最高的值」那张卡里的数值单元格，逐个判断。 */
-      const statsTopWeights = await cdp.evaluate(`(async () => {
+      /* 概览页不许漏出原始浮点，且分类/权重两张分布卡必须真的渲染出来。
+       *
+       * 这条原先挂在「权重最高的值」那张卡上；卡按用户要求删了（2026-11-22），但**意图**
+       * 还在：任何一个统计数字漏出 0.9090909090909091 都该被看见。
+       *
+       * 两个坑都还在，注释留着免得下次重踩：
+       *   1. 点完页签立刻读 textContent 只会拿到空面板 → 轮询到卡片出现为止；
+       *   2. textContent 是**无分隔拼接**，桶标签 "0–0.5" 后面紧跟计数 "10" 会拼成
+       *      "0.5100"，被 \d\.\d{3,} 当成四位小数 → 只能逐个数值单元格取。 */
+      const statsProbe = await cdp.evaluate(`(async () => {
         const b = document.querySelector('[data-dict-tab="stats"]');
         const n = document.getElementById('kb-panel-stats');
         if (!b || !n) return null;
         if (b.click) b.click();
         for (let i = 0; i < 60; i++) {
-          if (n.textContent.indexOf('权重最高的值') >= 0) break;
+          if (n.querySelectorAll('.kb-stat-card').length >= 2) break;
           await new Promise((r) => setTimeout(r, 100));
         }
         const cards = Array.from(n.querySelectorAll('.kb-stat-card'));
-        const top = cards.find((c) => c.textContent.indexOf('权重最高的值') >= 0);
-        if (!top) return null;
-        return Array.from(top.querySelectorAll('.kb-stat-row .n')).map((e) => e.textContent.trim());
+        const titles = cards.map((c) => (c.querySelector('.kb-stat-title') || {}).textContent || '');
+        const nums = Array.from(n.querySelectorAll('.kb-stat-row .n')).map((e) => e.textContent.trim());
+        return { titles, nums, cards: cards.length };
       })()`);
-      const kbStatsTopCardOk = Array.isArray(statsTopWeights) && statsTopWeights.length > 0;
-      // 权重显示为一位小数（0.9 / 12.3）。出现 0.9090909090909091 就是原始浮点漏到页面上了。
-      const kbStatsNoRawFloat = kbStatsTopCardOk
-        && statsTopWeights.every((t) => /^\d+(\.\d)?$/.test(t));
+      // 两张分布卡都在（分类分布、权重分布），且确实画出了行。
+      const kbStatsDistOk = !!statsProbe && statsProbe.cards >= 2
+        && statsProbe.titles.some((t) => t.indexOf('分类分布') >= 0)
+        && statsProbe.titles.some((t) => t.indexOf('权重分布') >= 0)
+        && statsProbe.nums.length >= 8;
+      // 权重显示为一位小数（0.9 / 12.3）或整数。出现 0.9090909090909091 就是原始浮点漏了。
+      const kbStatsNoRawFloat = !!statsProbe
+        && statsProbe.nums.every((t) => /^\d+(\.\d+)?$/.test(t) && t.split('.')[1] === undefined
+             || /^\d+\.\d$/.test(t));
 
       const slashPreview = await post('/api/kb/dict/preview',
         { file: auditSlashFile, categories: ['接口路径'] });
@@ -1313,8 +1341,11 @@ async function seedDictionary(dir) {
       // 注意变量是 kbTabsProbe（探针的返回值），不是 kbDict 上的字段——我第一版写成了
       // kbDict.dictTabs，于是这条永远是 false，而"页签明明在"这件事从报告里看不出来。
       const kbTabsOk = Array.isArray(kbTabsProbe)
-        && kbTabsProbe.length === 6
-        && kbTabsProbe.join(',') === 'values,export,variant,generate,collect,stats';
+        && kbTabsProbe.length === 5
+        // 2026-11-22 合并布局：导出不再是第六个页签（它是词条页上的一个按钮），
+        // 首屏默认停「概览」。页签顺序变了，这条断言也必须跟着变，否则门禁在验一个
+        // 已经不存在的形状。
+        && kbTabsProbe.join(',') === 'stats,values,generate,variant,collect';
 
       const kbExportOk = !!kbExport && kbExport.count > 0
         && Array.isArray(kbExport.values) && kbExport.values.length === kbExport.count
@@ -1326,7 +1357,7 @@ async function seedDictionary(dir) {
         && (kbGen.total === 0 || kbGen.count <= kbGen.total)
         && typeof kbGen.note === 'string' && kbGen.note.length > 0;
 
-      const kbStatsOk = !!kbStats && kbStatsTopCardOk && kbStatsNoRawFloat
+      const kbStatsOk = !!kbStats && kbStatsDistOk && kbStatsNoRawFloat
         && typeof kbStats.values === 'number'
         && Array.isArray(kbStats.by_category)
         && kbStats.by_category.length === 8
@@ -1346,7 +1377,7 @@ async function seedDictionary(dir) {
             weight: kbDictWeightOk, slash: kbSlashApiOk, tabs: kbTabsOk,
             exportOk: kbExportOk, genOk: kbGenOk, statsOk: kbStatsOk,
             hit: kbHitOk, hitCount: hitRes && hitRes.success_count,
-            statsTopCard: kbStatsTopCardOk, statsNoRawFloat: kbStatsNoRawFloat,
+            statsDist: kbStatsDistOk, statsNoRawFloat: kbStatsNoRawFloat,
             statsBuckets: kbStats && kbStats.weight_buckets ? kbStats.weight_buckets.reduce((a, b) => a + b.count, 0) : null,
             statsCats: kbStats && kbStats.by_category ? kbStats.by_category.length : null,
             exportValues: kbExport && kbExport.values ? kbExport.values.length : null,

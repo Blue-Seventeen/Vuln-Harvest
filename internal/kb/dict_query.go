@@ -85,6 +85,11 @@ type DictFilter struct {
 	Offset int
 	// OrphansOnly 只返回**没有任何来源**的值（单池下删掉一份字典之后会出现这种值）。
 	OrphansOnly bool
+	// IDs 只返回这几个 id（导出"勾选的那几条"用）。空 = 不按 id 筛。
+	//
+	// 与其它筛选条件是 AND：勾选之后仍然受分类/标签/搜索约束——否则"我只勾了三条"
+	// 会绕开用户眼前的筛选，导出一批他在列表上看不见的值。
+	IDs []int64
 }
 
 // DefaultDictPageSize / MaxDictPageSize 是分页边界。上限存在的理由不是性能，是"一次返回
@@ -170,6 +175,15 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 	weightArgs := WeightArgs(rule)
 	var whereArgs []any
 	where := []string{"1 = 1"}
+	if len(f.IDs) > 0 {
+		// 占位符逐个拼，不用 IN (?) 配数组——database/sql 不会展开切片。
+		marks := make([]string, len(f.IDs))
+		for i, id := range f.IDs {
+			marks[i] = "?"
+			whereArgs = append(whereArgs, id)
+		}
+		where = append(where, "v.id IN ("+strings.Join(marks, ", ")+")")
+	}
 	if f.ImportPath != "" {
 		where = append(where, `EXISTS (SELECT 1 FROM dict_value_source s
 			WHERE s.value_id = v.id AND s.import_path = ?)`)

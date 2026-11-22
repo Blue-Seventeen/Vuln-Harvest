@@ -10,6 +10,7 @@
 package httpapi
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -110,12 +111,18 @@ func (s *Server) handleKbDictExport(w http.ResponseWriter, r *http.Request) {
 	// weightRule 不会失败：读不到 kb.json 就用默认系数（见它的注释）。所以这里没有 error 分支。
 	rule, _ := s.weightRule()
 	q := r.URL.Query()
+	ids, idsErr := parseIDs(q.Get("ids"))
+	if idsErr != nil {
+		writeErr(w, http.StatusBadRequest, idsErr.Error())
+		return
+	}
 	opt := kb.ExportOptions{
 		Categories: splitCSV(q.Get("categories")),
 		Tags:       splitCSV(q.Get("tags")),
 		Query:      q.Get("q"),
 		Sort:       q.Get("sort"),
 		LineEnding: q.Get("line_ending"),
+		IDs:        ids,
 	}
 	if d := q.Get("desc"); d == "1" || d == "true" {
 		yes := true
@@ -162,12 +169,18 @@ func (s *Server) handleKbDictExportFile(w http.ResponseWriter, r *http.Request) 
 	// weightRule 不会失败：读不到 kb.json 就用默认系数（见它的注释）。所以这里没有 error 分支。
 	rule, _ := s.weightRule()
 	q := r.URL.Query()
+	ids, idsErr := parseIDs(q.Get("ids"))
+	if idsErr != nil {
+		writeErr(w, http.StatusBadRequest, idsErr.Error())
+		return
+	}
 	opt := kb.ExportOptions{
 		Categories: splitCSV(q.Get("categories")),
 		Tags:       splitCSV(q.Get("tags")),
 		Query:      q.Get("q"),
 		Sort:       q.Get("sort"),
 		LineEnding: q.Get("line_ending"),
+		IDs:        ids,
 	}
 	if d := q.Get("desc"); d == "1" || d == "true" {
 		yes := true
@@ -285,6 +298,41 @@ func (s *Server) handleKbDictGenerateMeta(w http.ResponseWriter, r *http.Request
 		Rules:    kb.SocialRuleNames,
 		Max:      kb.MaxGeneratedValues,
 	})
+}
+
+// parseIDs 解析 `ids=1,2,3`：导出"勾选的那几条"。
+//
+// 空串 → nil，表示不按 id 筛（导出当前筛选的全部）。
+//
+// **坏 id 直接报错，不跳过**。跳过之后剩下的可能为空，而"空 IDs"的含义是"不筛"——
+// 于是"我勾了三条"会静默变成"导出全部"，正好是最不该发生的那种失败。
+func parseIDs(raw string) ([]int64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]int64, 0, len(parts))
+	seen := make(map[int64]bool, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		id, err := strconv.ParseInt(p, 10, 64)
+		if err != nil || id <= 0 {
+			return nil, fmt.Errorf("ids 里的 %q 不是正整数", p)
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("ids 给了值但没有一个合法 id")
+	}
+	return out, nil
 }
 
 // splitCSV 把 "a,b" 切成 ["a","b"]，去空项。中文逗号也认。
