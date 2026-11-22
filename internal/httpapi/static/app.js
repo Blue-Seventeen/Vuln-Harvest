@@ -2272,11 +2272,28 @@ function svgEl(name, attrs) {
   return node;
 }
 
+// 正在跑的动画句柄。切换视图或重新渲染之前必须取消，否则 rAF 会一直跑在一棵已经被 clear()
+// 掉的 DOM 上——既浪费 CPU，又会往一个不可见的 svg 里写属性。
+let graphRAF = 0;
+let graphTimer = 0;
+
+function stopGraphAnimation() {
+  if (graphRAF) {
+    cancelAnimationFrame(graphRAF);
+    graphRAF = 0;
+  }
+  if (graphTimer) {
+    clearTimeout(graphTimer);
+    graphTimer = 0;
+  }
+}
+
 function renderAssetGraph(hosts) {
   const box = $('graph-body');
   if (!box) return;
+  stopGraphAnimation();
   clear(box);
-  // 记住这份数据：「重新布局」要把拖过的位置丢掉重算，而它需要同一份 hosts。
+  // 记住这份数据：「重新布局」要把拖过的位置与固定标记一起丢掉重算。
   box.__hosts = hosts;
 
   if (hosts.length === 0) {
@@ -2290,7 +2307,26 @@ function renderAssetGraph(hosts) {
   const idx = new Map();
   nodes.forEach((node, i) => idx.set(node.id, i));
   for (const l of links) { l.a = idx.get(l.from); l.b = idx.get(l.to); }
+
+  // 先离线把布局算好（700 次迭代，收敛质量有保证），再让节点从中心**缓动**过去——这就是
+  // 入场动画。不把力仿真搬到每帧里跑：alpha 随时间衰减会把布局冻结在半路上（实测：6 个簇
+  // 会歪在右下角，端点排成一条横线），那是动画好看但图变错。
   layoutForce(nodes, links, W, H);
+  const targets = nodes.map((n) => ({ x: n.x, y: n.y }));
+
+  // 起点：全部堆在中心附近（角度按序号均匀分布，**不用 random**）。
+  nodes.forEach((node, i) => {
+    const a = (i / nodes.length) * Math.PI * 2;
+    node.x = W / 2 + Math.cos(a) * 18;
+    node.y = H / 2 + Math.sin(a) * 18;
+    node.vx = 0;
+    node.vy = 0;
+    node.pinned = false;
+    // 半径按"这条东西的分量"分级：主机看请求数，端点看请求数与高危。
+    node.r = node.kind === 'host'
+      ? 12 + Math.min(8, Math.sqrt(node.weight || 1) * 2.2)
+      : 4 + Math.min(3.5, Math.sqrt(node.weight || 1) * 1.1) + (node.high > 0 ? 1.5 : 0);
+  });
 
   const nodeById = new Map();
   for (const node of nodes) nodeById.set(node.id, node);
@@ -2302,8 +2338,21 @@ function renderAssetGraph(hosts) {
   svg.appendChild(svgEl('title')).textContent =
     '资产网状图：' + hosts.length + ' 台主机、' + (nodes.length - hosts.length) + ' 个端点';
 
-  // 缩放与平移挂在 viewport 这一层上：节点坐标始终是"布局空间"的坐标，视图变换只在渲染时
-  // 套一层。两件事分开，拖动节点时才不需要反推自己有没有被缩放。
+  // 节点数量大的时候关掉发光：滤镜是逐个元素做高斯模糊，200 个节点上会明显掉帧。
+  const useGlow = nodes.length <= 120;
+  if (useGlow) {
+    const defs = svgEl('defs');
+    const filter = svgEl('filter', { id: 'ag-glow', x: '-70%', y: '-70%', width: '240%', height: '240%' });
+    const blur = svgEl('feGaussianBlur', { stdDeviation: '3.2', result: 'b' });
+    const merge = svgEl('feMerge');
+    merge.appendChild(svgEl('feMergeNode', { in: 'b' }));
+    merge.appendChild(svgEl('feMergeNode', { in: 'SourceGraphic' }));
+    filter.appendChild(blur);
+    filter.appendChild(merge);
+    defs.appendChild(filter);
+    svg.appendChild(defs);
+  }
+
   const viewport = svgEl('g', { class: 'ag-viewport' });
   const gEdges = svgEl('g', { class: 'ag-edges' });
   const gNodes = svgEl('g', { class: 'ag-nodes' });
@@ -2317,8 +2366,6 @@ function renderAssetGraph(hosts) {
       'translate(' + view.tx.toFixed(2) + ',' + view.ty.toFixed(2) + ') scale(' + view.k.toFixed(3) + ')');
   };
 
-  // 屏幕坐标 → 布局空间坐标。getScreenCTM 反映的是 svg 自身的 viewBox 缩放（不含 viewport
-  // 那一层），所以先得到 viewBox 坐标，再手工反解 translate/scale。
   const toLocal = (evt) => {
     const pt = svg.createSVGPoint();
     pt.x = evt.clientX;
@@ -2327,19 +2374,17 @@ function renderAssetGraph(hosts) {
     return { x: (p.x - view.tx) / view.k, y: (p.y - view.ty) / view.k };
   };
 
-  // 每个节点记住自己的边，hover 与拖动时只碰相关的那些。
   const epOfNode = new Map();
   for (const node of nodes) epOfNode.set(node.id, []);
 
   const edgeEls = [];
   for (const l of links) {
-    const a = nodes[l.a], b = nodes[l.b];
-    const line = svgEl('line', { x1: a.x, y1: a.y, x2: b.x, y2: b.y, class: 'ag-edge' });
-    line.dataset.key = a.id + '|' + b.id;
+    const line = svgEl('line', { class: 'ag-edge' });
+    line.dataset.key = nodes[l.a].id + '|' + nodes[l.b].id;
     gEdges.appendChild(line);
     edgeEls.push(line);
-    epOfNode.get(a.id).push(line);
-    epOfNode.get(b.id).push(line);
+    epOfNode.get(nodes[l.a].id).push(line);
+    epOfNode.get(nodes[l.b].id).push(line);
   }
 
   const nodeEls = [];
@@ -2347,28 +2392,10 @@ function renderAssetGraph(hosts) {
   const hostCount = hosts.length;
   const showLabels = (nodes.length - hostCount) <= 30;
 
-  // repaint 把一个节点的位置写回 DOM，同时更新与它相连的边——只移动圆而不动线，会得到一张
-  // "节点跑了、线还留在原地"的图。
-  const repaint = (node) => {
-    const g = nodeG.get(node.id);
-    if (g) g.setAttribute('transform', 'translate(' + node.x.toFixed(1) + ',' + node.y.toFixed(1) + ')');
-    for (const line of epOfNode.get(node.id) || []) {
-      const parts = line.dataset.key.split('|');
-      const a = nodeById.get(parts[0]);
-      const b = nodeById.get(parts[1]);
-      if (!a || !b) continue;
-      line.setAttribute('x1', a.x.toFixed(1));
-      line.setAttribute('y1', a.y.toFixed(1));
-      line.setAttribute('x2', b.x.toFixed(1));
-      line.setAttribute('y2', b.y.toFixed(1));
-    }
-  };
-
   for (const node of nodes) {
     const isHost = node.kind === 'host';
     const g = svgEl('g', {
-      class: 'ag-node ' + (isHost ? 'is-host' : 'is-ep') + (node.high > 0 ? ' has-high' : ''),
-      transform: 'translate(' + node.x.toFixed(1) + ',' + node.y.toFixed(1) + ')'
+      class: 'ag-node ' + (isHost ? 'is-host' : 'is-ep') + (node.high > 0 ? ' has-high' : '')
     });
     g.dataset.id = node.id;
     g.dataset.host = node.host;
@@ -2379,12 +2406,14 @@ function renderAssetGraph(hosts) {
       : node.method + ' ' + node.label + ' · ' + node.weight + ' 条请求' + (node.high ? ' · 高危 ' + node.high : '');
     g.appendChild(title);
 
-    g.appendChild(svgEl('circle', { r: isHost ? 14 : 5 }));
+    const circle = svgEl('circle', { r: node.r.toFixed(1) });
+    if (useGlow) circle.setAttribute('filter', 'url(#ag-glow)');
+    g.appendChild(circle);
 
     if (isHost || showLabels) {
       const label = isHost ? node.label : (node.path || '/');
       const text = svgEl('text', {
-        x: 0, y: isHost ? -20 : -10,
+        x: 0, y: -(node.r + 8),
         'text-anchor': 'middle',
         class: 'ag-label' + (isHost ? ' is-host' : '')
       });
@@ -2392,106 +2421,181 @@ function renderAssetGraph(hosts) {
       g.appendChild(text);
     }
 
-    // 点击跳到「请求记录」：主机看这台的请求，端点也跳主机（V1 的请求页只按 host 过滤，
-    // 假装能精确过滤到 path 会是一次骗人的跳转）。
-    //
-    // 拖动过的这一次点击必须被吞掉：拖完松手会触发 click，如果不判断，用户每拖一下就被
-    // 导航走一次，而这个动作看起来像"图坏了"。
-    const target = assetRequestLink(node.host, null);
-    let suppressClick = false;
-    g.addEventListener('click', () => {
-      if (suppressClick) { suppressClick = false; return; }
-      window.location.href = target;
-    });
-
-    g.addEventListener('mouseenter', () => {
-      const mine = epOfNode.get(node.id) || [];
-      const lit = new Set([node.id]);
-      for (const line of mine) {
-        const parts = line.dataset.key.split('|');
-        lit.add(parts[0]);
-        lit.add(parts[1]);
-      }
-      for (const elNode of nodeEls) {
-        elNode.classList.toggle('is-lit', lit.has(elNode.dataset.id));
-        elNode.classList.toggle('is-dim', !lit.has(elNode.dataset.id));
-      }
-      for (const line of edgeEls) {
-        const on = mine.indexOf(line) >= 0;
-        line.classList.toggle('is-lit', on);
-        line.classList.toggle('is-dim', !on);
-      }
-    });
-    g.addEventListener('mouseleave', () => {
-      for (const elNode of nodeEls) elNode.classList.remove('is-lit', 'is-dim');
-      for (const line of edgeEls) line.classList.remove('is-lit', 'is-dim');
-    });
-
-    // 拖动单个节点：用 pointer capture，move/up 直接发到这个 g 上，不需要在 document 上挂
-    // 全局监听（那样每渲染一次就多一份监听器，翻几次视图就泄漏一堆）。
-    let dragNode = null;
-    g.addEventListener('pointerdown', (evt) => {
-      if (evt.button !== 0) return;
-      evt.stopPropagation();
-      evt.preventDefault();
-      // setPointerCapture 在某些环境会抛（合成事件没有活跃指针）。拦下来而不是让它中断
-      // 后面的逻辑：拖不动是个小问题，拖动途中抛异常会留下半个状态。
-      try { g.setPointerCapture(evt.pointerId); } catch (e) { /* 没有指针可捕获时仍然允许拖 */ }
-      const p = toLocal(evt);
-      // 记下"按下点与节点中心的偏差"，否则节点会在按下的一瞬间跳到鼠标位置。
-      dragNode = { dx: node.x - p.x, dy: node.y - p.y, startX: evt.clientX, startY: evt.clientY, id: evt.pointerId };
-      suppressClick = false;
-    });
-    g.addEventListener('pointermove', (evt) => {
-      if (!dragNode || dragNode.id !== evt.pointerId) return;
-      if (Math.abs(evt.clientX - dragNode.startX) + Math.abs(evt.clientY - dragNode.startY) > 3) {
-        suppressClick = true;
-      }
-      const p = toLocal(evt);
-      node.x = graphClamp(p.x + dragNode.dx, 16, W - 16);
-      node.y = graphClamp(p.y + dragNode.dy, 16, H - 16);
-      repaint(node);
-    });
-    const endNodeDrag = (evt) => {
-      if (!dragNode || dragNode.id !== evt.pointerId) return;
-      try { g.releasePointerCapture(evt.pointerId); } catch (e) { /* 已经释放 */ }
-      dragNode = null;
-    };
-    g.addEventListener('pointerup', endNodeDrag);
-    g.addEventListener('pointercancel', endNodeDrag);
-
     nodeG.set(node.id, g);
     nodeEls.push(g);
     gNodes.appendChild(g);
   }
 
-  // 画布平移：在空白处按下拖动。缩放变化后平移量是屏幕像素，要按 viewBox 与屏幕的比例换算，
-  // 否则放大两倍之后拖一格会走两格。
+  // render 把当前坐标写回 DOM：每帧所有节点与所有边都要重画，否则只有数据在变、画面是静的。
+  const render = () => {
+    for (const line of edgeEls) {
+      const parts = line.dataset.key.split('|');
+      const a = nodeById.get(parts[0]);
+      const b = nodeById.get(parts[1]);
+      if (!a || !b) continue;
+      line.setAttribute('x1', a.x.toFixed(1));
+      line.setAttribute('y1', a.y.toFixed(1));
+      line.setAttribute('x2', b.x.toFixed(1));
+      line.setAttribute('y2', b.y.toFixed(1));
+    }
+    for (const node of nodes) {
+      const g = nodeG.get(node.id);
+      if (g) g.setAttribute('transform', 'translate(' + node.x.toFixed(1) + ',' + node.y.toFixed(1) + ')');
+    }
+  };
+
+  // 每帧把位置往目标推一点，指数缓动（0.09/帧，约 1.5 秒到位）。到位就停掉 rAF：
+  // 静止的图更易读，也不在后台烧 CPU；截图与回归也因此是确定的。
+  const tick = () => {
+    let far = 0;
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      if (node.pinned) continue; // 拖过的节点由用户决定位置，缓动不碰它
+      const t = targets[i];
+      node.x += (t.x - node.x) * 0.09;
+      node.y += (t.y - node.y) * 0.09;
+      const left = Math.abs(t.x - node.x) + Math.abs(t.y - node.y);
+      if (left > far) far = left;
+    }
+    render();
+    if (far > 0.5) {
+      graphRAF = requestAnimationFrame(tick);
+      return;
+    }
+    for (let i = 0; i < nodes.length; i++) {
+      if (nodes[i].pinned) continue;
+      nodes[i].x = targets[i].x;
+      nodes[i].y = targets[i].y;
+    }
+    render();
+    graphRAF = 0;
+  };
+
+  // ---- 交互：hover 高亮、单击锁定高亮、双击跳转、拖节点、拖画布、滚轮缩放
+  for (const node of nodes) {
+    const g = nodeG.get(node.id);
+    g.addEventListener('mouseenter', () => {
+      if (lockedId()) return;
+      highlightNeighbours(node.id);
+    });
+    g.addEventListener('mouseleave', () => {
+      if (lockedId()) return;
+      clearHighlight();
+    });
+
+    let suppressClick = false;
+    let pointerId = 0;
+    g.addEventListener('pointerdown', (evt) => {
+      if (evt.button !== 0) return;
+      evt.stopPropagation();
+      evt.preventDefault();
+      try { g.setPointerCapture(evt.pointerId); } catch (e) { /* 合成事件没有活跃指针 */ }
+      pointerId = evt.pointerId;
+      const p = toLocal(evt);
+      dragNode = { node, g, dx: node.x - p.x, dy: node.y - p.y, sx: evt.clientX, sy: evt.clientY };
+      node.pinned = true;
+      g.classList.add('is-pinned');
+      suppressClick = false;
+    });
+    g.addEventListener('pointermove', (evt) => {
+      if (!dragNode || dragNode.g !== g) return;
+      if (Math.abs(evt.clientX - dragNode.sx) + Math.abs(evt.clientY - dragNode.sy) > 3) {
+        suppressClick = true;
+      }
+      const p = toLocal(evt);
+      node.x = graphClamp(p.x + dragNode.dx, 16, W - 16);
+      node.y = graphClamp(p.y + dragNode.dy, 16, H - 16);
+      node.vx = 0;
+      node.vy = 0;
+      render();
+    });
+    const endDrag = (evt) => {
+      if (!dragNode || dragNode.g !== g) return;
+      try { g.releasePointerCapture(evt.pointerId); } catch (e) { /* 已释放 */ }
+      dragNode = null;
+    };
+    g.addEventListener('pointerup', endDrag);
+    g.addEventListener('pointercancel', endDrag);
+
+    // 单击 = 锁定高亮（像 Kimi 那版，用来"沿着这一串看下去"），双击 = 跳到请求记录。
+    // 拖动之后的那一次 click 必须吞掉，否则每拖一下就被导航走一次。
+    g.addEventListener('click', (evt) => {
+      if (suppressClick) { suppressClick = false; return; }
+      evt.stopPropagation();
+      toggleLock(node.id);
+    });
+    g.addEventListener('dblclick', (evt) => {
+      evt.stopPropagation();
+      window.location.href = assetRequestLink(node.host, null);
+    });
+  }
+
+  let lockedNode = null;
+  const lockedId = () => lockedNode;
+  function highlightNeighbours(id) {
+    const lit = new Set([id]);
+    for (const line of epOfNode.get(id) || []) {
+      const parts = line.dataset.key.split('|');
+      lit.add(parts[0]);
+      lit.add(parts[1]);
+    }
+    for (const g of nodeEls) {
+      g.classList.toggle('is-lit', lit.has(g.dataset.id));
+      g.classList.toggle('is-dim', !lit.has(g.dataset.id));
+    }
+    const mine = epOfNode.get(id) || [];
+    for (const line of edgeEls) {
+      const on = mine.indexOf(line) >= 0;
+      line.classList.toggle('is-lit', on);
+      line.classList.toggle('is-dim', !on);
+    }
+  }
+  function clearHighlight() {
+    for (const g of nodeEls) g.classList.remove('is-lit', 'is-dim');
+    for (const line of edgeEls) line.classList.remove('is-lit', 'is-dim');
+  }
+  function toggleLock(id) {
+    if (lockedNode === id) {
+      lockedNode = null;
+      clearHighlight();
+      return;
+    }
+    lockedNode = id;
+    highlightNeighbours(id);
+  }
+  // 点击空白处解除锁定。
+  svg.addEventListener('click', () => {
+    if (lockedNode) {
+      lockedNode = null;
+      clearHighlight();
+    }
+  });
+
+  // 画布平移
   let pan = null;
   svg.addEventListener('pointerdown', (evt) => {
     if (evt.button !== 0) return;
     const ctm = svg.getScreenCTM();
     const scale = ctm && ctm.a ? ctm.a : 1;
-    try { svg.setPointerCapture(evt.pointerId); } catch (e) { /* 同节点拖动：没有指针也不拦 */ }
-    pan = { id: evt.pointerId, startX: evt.clientX, startY: evt.clientY, tx0: view.tx, ty0: view.ty, scale };
+    try { svg.setPointerCapture(evt.pointerId); } catch (e) { /* 同上 */ }
+    pan = { id: evt.pointerId, sx: evt.clientX, sy: evt.clientY, tx0: view.tx, ty0: view.ty, scale };
     svg.classList.add('is-panning');
   });
   svg.addEventListener('pointermove', (evt) => {
     if (!pan || pan.id !== evt.pointerId) return;
-    view.tx = pan.tx0 + (evt.clientX - pan.startX) / pan.scale;
-    view.ty = pan.ty0 + (evt.clientY - pan.startY) / pan.scale;
+    view.tx = pan.tx0 + (evt.clientX - pan.sx) / pan.scale;
+    view.ty = pan.ty0 + (evt.clientY - pan.sy) / pan.scale;
     applyView();
   });
   const endPan = (evt) => {
     if (!pan || pan.id !== evt.pointerId) return;
-    try { svg.releasePointerCapture(evt.pointerId); } catch (e) { /* 已经释放 */ }
+    try { svg.releasePointerCapture(evt.pointerId); } catch (e) { /* 已释放 */ }
     pan = null;
     svg.classList.remove('is-panning');
   };
   svg.addEventListener('pointerup', endPan);
   svg.addEventListener('pointercancel', endPan);
 
-  // 滚轮缩放：以鼠标位置为不动点。缩到最小/最大时直接返回，避免 k 变成 0 或 ∞。
   svg.addEventListener('wheel', (evt) => {
     evt.preventDefault();
     const factor = evt.deltaY < 0 ? 1.12 : 1 / 1.12;
@@ -2511,8 +2615,6 @@ function renderAssetGraph(hosts) {
 
   box.appendChild(svg);
 
-  // 两个显式的出口：视图被拖歪之后要能回到原位；节点被拖乱之后要能重算布局。
-  // 不给这两个入口的图形界面，会让"我把它弄乱了"变成刷新页面。
   const tools = el('div', 'graph-tools');
   const resetView = el('button', 'btn', '重置视图');
   resetView.type = 'button';
@@ -2525,7 +2627,6 @@ function renderAssetGraph(hosts) {
   const relayout = el('button', 'btn', '重新布局');
   relayout.type = 'button';
   relayout.addEventListener('click', () => {
-    // 拖动改的是 nodes 里的 x/y，重新布局就是丢掉那些位置重新算一遍。
     renderAssetGraph(box.__hosts || []);
   });
   tools.appendChild(resetView);
@@ -2537,6 +2638,28 @@ function renderAssetGraph(hosts) {
       '端点太多：图上画了前 ' + GRAPH_FORCE.maxEndpoints + ' 个（按请求数排序），另有 '
       + dropped + ' 个未画。完整列表看明细表。'));
   }
+
+  render();
+  graphRAF = requestAnimationFrame(tick);
+  // 兜底：不管 rAF 有没有真的跑够帧数，1.8 秒后一律对齐到目标位置。
+  //
+  // 为什么需要这个：headless 的 --virtual-time-budget 会把时间快进，但**不会**按 60fps
+  // 真的派发那么多次 requestAnimationFrame，于是截图工具（以及 ui-audit 的门禁截图）
+  // 拿到的是"缓动跑到第 3 帧"的画面——所有节点挤在中心、标签叠成一团。真实浏览器里
+  // 这件事不会发生，但一个只有真机才正确的界面，等于在回归里永远看不出来它坏了。
+  graphTimer = setTimeout(() => {
+    graphTimer = 0;
+    for (let i = 0; i < nodes.length; i++) {
+      if (nodes[i].pinned) continue;
+      nodes[i].x = targets[i].x;
+      nodes[i].y = targets[i].y;
+    }
+    render();
+    if (graphRAF) {
+      cancelAnimationFrame(graphRAF);
+      graphRAF = 0;
+    }
+  }, 1800);
 }
 
 // ---- 视图 1：层级树（<details> 原生折叠，不写一套展开逻辑）
@@ -4349,6 +4472,20 @@ async function bootKb() {
       const vText = el('span', 'ellipsis', String(it.value));
       vText.title = String(it.value);
       vCell.appendChild(vText);
+      tr.dataset.valueId = String(it.id);
+      const ckCell = el('td', 'ck');
+      const ck = el('input', '');
+      ck.type = 'checkbox';
+      ck.checked = selectedValueIDs.has(it.id);
+      // 勾选不该顺带打开详情：点这一格的人是在选"要导出哪几条"。
+      ck.addEventListener('click', (ev) => ev.stopPropagation());
+      ck.addEventListener('change', () => {
+        if (ck.checked) selectedValueIDs.add(it.id);
+        else selectedValueIDs.delete(it.id);
+        syncSelectAll();
+      });
+      ckCell.appendChild(ck);
+      tr.appendChild(ckCell);
       tr.appendChild(vCell);
       tr.appendChild(el('td', 'num mono-cell', vWeightText(it.weight)));
       // 重复 = **被几个值文件收录**（同一文件里写多遍只算一次）。
@@ -5528,18 +5665,41 @@ document.addEventListener('DOMContentLoaded', boot);
 // `#kb-dict-bar` 与 `#kb-values-panel` 是"值"这一个模块的工具栏和表格。它们在 bootKb 的
 // 可见性循环里按 `isDict` 显示；但页签切到"导出"时必须把它们藏起来——否则页面上会同时
 // 出现导出面板和值表，人以为两个都在工作。所以页签在循环之后再纠正一次显隐。
+// selectedValueIDs 是词条页当前勾选的值。放在模块级而不是 bootKb 的闭包里：bootKb 每次
+// 进知识中心都会重跑，放在里面等于"换个页签勾选就没了"。
+const selectedValueIDs = new Set();
+
+// exportCollected 把勾选拼成 `ids=1,2,3`；没勾就是空串（= 导出当前筛选的全部）。
+function exportCollected() {
+  return Array.from(selectedValueIDs).join(',');
+}
+
+// syncSelectAll 让两个"全选"盒子反映当前页的真实状态（全勾 / 半勾 / 全不勾）。
+// 两个盒子（表头里一个、工具栏里一个）必须同步：它们控制同一件事。
+function syncSelectAll() {
+  const rows = document.querySelectorAll('#kb-value-rows input[type="checkbox"]');
+  let checked = 0;
+  for (const b of rows) if (b.checked) checked++;
+  for (const id of ['kb-value-all', 'kb-value-all-bar']) {
+    const box = document.getElementById(id);
+    if (!box) continue;
+    box.checked = rows.length > 0 && checked === rows.length;
+    box.indeterminate = checked > 0 && checked < rows.length;
+  }
+}
+
 function bootDictTools() {
   const tabs = document.getElementById('kb-dict-tabs');
   const bar = document.getElementById('kb-dict-bar');
   const valuePanel = document.getElementById('kb-values-panel');
   const panels = {
-    export: document.getElementById('kb-panel-export'),
     variant: document.getElementById('kb-panel-variant'),
     generate: document.getElementById('kb-panel-generate'),
     collect: document.getElementById('kb-panel-collect'),
     stats: document.getElementById('kb-panel-stats'),
   };
-  let current = 'values';
+  // 首屏给概览：它是唯一回答"这个库现在什么样"的一屏。
+  let current = 'stats';
   if (!tabs) return { applyTab() {} };
   // 这个外壳的 HTML 是静态的，bootKb 每次进知识中心都会重跑一遍。没有这道缓存，
   // 每进一次就给每个按钮多挂一个监听——导出会被点一次下载两份。
@@ -5608,6 +5768,10 @@ function bootDictTools() {
     const tags = checkedValues('export-tag');
     if (cats.length) q.set('categories', cats.join(','));
     if (tags.length) q.set('tags', tags.join(','));
+    // 勾了就只导勾的；没勾导当前筛选的全部。两者都受同一套分类/标签/搜索约束——
+    // "我只勾了三条"不该绕开用户眼前的筛选，导出一批他在列表上看不见的值。
+    const picked = exportCollected();
+    if (picked) q.set('ids', picked);
     q.set('line_ending', exportState.eol);
     if (preview) q.set('preview', '1');
     return q.toString();
@@ -5805,16 +5969,6 @@ function bootDictTools() {
   }
 
   // ---------------------------------------------------------------- 统计
-  // wText 把权重写成人能读的一位小数，规则与值表的 vWeightText 相同。
-  //
-  // 为什么要在这里重复一份：vWeightText 定义在另一个闭包里，统计页取不到它。直接引用会抛
-  // ReferenceError，而它发生在 renderStats 的循环里——症状不是报错，是"权重最高的值"整张卡
-  // 静默消失（我踩过一次，靠截图才发现）。宁可重复四行，也不要跨闭包抓。
-  function wText(w) {
-    const n = Number(w);
-    if (!Number.isFinite(n)) return '—';
-    return Number.isInteger(n) ? String(n) : n.toFixed(1);
-  }
 
   async function renderStats() {
     const grid = document.getElementById('kb-stats-grid');
@@ -5879,18 +6033,11 @@ function bootDictTools() {
     weights.appendChild(wRows);
     grid.appendChild(weights);
 
-    const top = el('div', 'kb-stat-card');
-    top.appendChild(el('div', 'kb-stat-title', '权重最高的值'));
-    const tRows = el('div', 'kb-stat-rows');
-    if (st.top_values.length === 0) tRows.appendChild(el('div', 'msg-note', '池里还没有值'));
-    for (const v of st.top_values) {
-      // 权重是渐近式算出来的，会是 0.9090909090909091 这种尾巴。值表那边走 vWeightText
-      // 取一位小数，这里原来直接把 float 塞进 String()，于是统计页显示一长串——旧公式给的是
-      // 整数（1、0.5）所以没暴露，换公式之后立刻现形。这里用同一套规则。
-      tRows.appendChild(statRow(String(v.value), wText(v.weight)));
-    }
-    top.appendChild(tRows);
-    grid.appendChild(top);
+    // 「权重最高的值」这张卡已删除（用户 2026-11-22）：前 N 名在「词条」页把排序切成
+    // "权重（算出来的）"就有，同一份信息在概览上再列一遍只占地方。概览回答"库长什么样"，
+    // 不回答"具体哪条最高"。它带来的一次真实事故留在 git 历史里：那张卡曾因一个跨闭包的
+    // ReferenceError 静默消失，靠截图才发现——少一张卡就少一个这种面。
+
   }
 
   function statRow(label, n, ratio) {
@@ -5947,6 +6094,33 @@ function bootDictTools() {
     });
   }
 
+  // ---------------------------------------------------------------- 导出对话框
+  //
+  // 导出不是第六个页签，而是词条页上的一个动作：导出的永远是"眼前这批"。所以它是一层
+  // 覆盖而不是一个页面——开着它的时候底下的表格还在，人能看到自己在导出什么。
+  function openExport() {
+    const dlg = document.getElementById('kb-export-dlg');
+    const scrim = document.getElementById('kb-export-scrim');
+    if (!dlg) return;
+    const scope = document.getElementById('kb-export-scope');
+    const picked = selectedValueIDs.size;
+    if (scope) {
+      scope.textContent = picked > 0
+        ? '范围：已勾选的 ' + picked + ' 条'
+        : '范围：当前筛选的全部';
+    }
+    dlg.hidden = false;
+    if (scrim) scrim.hidden = false;
+    runExportPreview();
+  }
+
+  function closeExport() {
+    const dlg = document.getElementById('kb-export-dlg');
+    const scrim = document.getElementById('kb-export-scrim');
+    if (dlg) dlg.hidden = true;
+    if (scrim) scrim.hidden = true;
+  }
+
   const eol = document.getElementById('kb-export-eol');
   if (eol) eol.addEventListener('change', () => { exportState.eol = eol.value; });
   const ep = document.getElementById('kb-export-preview');
@@ -5973,11 +6147,34 @@ function bootDictTools() {
     }));
   }
 
+  const exportOpenBtn = document.getElementById('kb-value-export');
+  if (exportOpenBtn) exportOpenBtn.addEventListener('click', openExport);
+  const exportCloseBtn = document.getElementById('kb-export-close');
+  if (exportCloseBtn) exportCloseBtn.addEventListener('click', closeExport);
+  const exportScrim = document.getElementById('kb-export-scrim');
+  if (exportScrim) exportScrim.addEventListener('click', closeExport);
+
+  // 两个全选盒子控制同一件事：**这一页**的勾选。全库导出走"一个都不勾"那条路。
+  for (const id of ['kb-value-all', 'kb-value-all-bar']) {
+    const box = document.getElementById(id);
+    if (!box) continue;
+    box.addEventListener('change', () => {
+      if (!box.checked) selectedValueIDs.clear();
+      for (const b of document.querySelectorAll('#kb-value-rows input[type="checkbox"]')) {
+        b.checked = box.checked;
+        const tr = b.closest('tr');
+        if (box.checked && tr && tr.dataset.valueId) selectedValueIDs.add(Number(tr.dataset.valueId));
+      }
+      syncSelectAll();
+    });
+  }
+
   const statsReload = document.getElementById('kb-stats-reload');
   if (statsReload) statsReload.addEventListener('click', () => { renderStats(); });
 
   applyTab();
-  dictToolsCache = { applyTab };
+  activate(current);
+  dictToolsCache = { applyTab, openExport };
   return dictToolsCache;
 }
 

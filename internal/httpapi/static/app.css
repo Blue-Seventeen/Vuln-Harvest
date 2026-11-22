@@ -2076,11 +2076,14 @@ body.modal-open {
   display: none !important;
 }
 
+/* 页签在标题行里（2026-11-22 合并布局）：不再需要下边框与上下外边距——它是一个
+   与标题同层的切换器，不是一张表格的表头。 */
 .kb-tabs {
   display: flex;
   gap: 2px;
-  margin: 2px 0 6px;
-  border-bottom: 1px solid var(--line);
+  margin: 0 0 0 10px;
+  border-bottom: none;
+  align-self: center;
 }
 
 .kb-tab {
@@ -3671,4 +3674,126 @@ body.modal-open {
 
 .graph-body {
   position: relative;
+}
+/* ---------- 网状图：动画与拖动状态 ---------- */
+/* 拖过的节点保持固定（用户把它放在那里了），用虚线外环说明"它不会再被力推走"。
+   「重新布局」会重建全部节点，这些标记随之消失。 */
+.ag-node.is-pinned circle {
+  stroke-dasharray: 3 2.4;
+}
+
+/* 动画中每帧都在改 transform，别让浏览器对节点做额外的过渡（会互相打架、变糊）。 */
+.ag-node {
+  transition: none;
+}
+
+/* 锁定的那个节点（单击选中）保持全亮，即使鼠标移开。 */
+.ag-node.is-locked circle {
+  stroke-width: 2.4;
+}
+
+/* ============================================================ 字典库合并布局
+   （2026-11-22：页签进标题行、词条多选列、导出对话框） */
+
+/* 多选列：只占复选框那么宽，且不抢走"值"那一列的视觉起点。 */
+.kb-value-grid th.ck,
+.kb-value-grid td.ck {
+  width: 26px;
+  padding-right: 0;
+  text-align: center;
+}
+.kb-value-grid td.ck input { cursor: pointer; }
+
+/* 全选：放在搜索框左边，与表头那个盒子同一个作用。 */
+.kb-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ink-3);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.kb-all input { cursor: pointer; }
+
+/* 导出对话框。导出是词条页上的一个动作，所以它是一层覆盖：底下表格还看得见，
+   人能看到自己在导出什么。 */
+.kb-dlg {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(720px, 92vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel-2);
+  border: 1px solid var(--line-2);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, .62);
+  z-index: 61;
+}
+/* 这条是必需的：.kb-dlg 自己声明了 display:flex，会盖掉浏览器对 [hidden] 的默认
+   display:none，对话框从此关不掉。（.kb-tabs 踩过同一个坑。） */
+.kb-dlg[hidden] { display: none !important; }
+
+.kb-dlg > .h {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 13px;
+}
+.kb-dlg > .h .r {
+  margin-left: auto;
+  color: var(--ink-4);
+  font-size: 12px;
+  font-family: var(--mono);
+}
+.kb-dlg > .c,
+.kb-dlg > .kb-panel-row,
+.kb-dlg > p,
+.kb-dlg > pre {
+  margin-left: 12px;
+  margin-right: 12px;
+}
+.kb-dlg > .kb-panel-row:first-of-type { margin-top: 10px; }
+.kb-dlg > .f {
+  padding: 9px 12px;
+  border-top: 1px solid var(--line);
+  color: var(--ink-4);
+  font-size: 12px;
+}
+/* 对话框里的预览区要能滚，否则两万条会把对话框撑出屏幕。 */
+.kb-dlg .kb-pre {
+  overflow: auto;
+  max-height: 34vh;
+  min-height: 90px;
+  margin-bottom: 10px;
+}
+
+/* 导出对话框打开时压暗背景。z-index 必须低于对话框。 */
+#kb-export-scrim {
+  display: block;
+  position: fixed;
+  inset: 0;
+  background: rgba(3, 6, 10, .62);
+  z-index: 60;
+}
+#kb-export-scrim[hidden] { display: none !important; }
+
+
+/* 概览要撑满：它内容本来就少（四张卡），不撑满会在高屏上留一大片空白——
+   用户第一眼看到的是"这页没做完"。卡片按行等高拉伸，空白变成卡片的呼吸。 */
+#kb-panel-stats.page-fill {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+#kb-panel-stats .kb-stats-grid {
+  flex: 1;
+  min-height: 0;
+  grid-auto-rows: minmax(140px, 1fr);
+  align-content: stretch;
 }
