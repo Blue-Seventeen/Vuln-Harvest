@@ -3806,7 +3806,9 @@ body.modal-open {
 
 
 /* ============================================================ 字典库 · 概览
-   照 mockups/kb-dictionary-v2.html 的 p-overview。全部选择器收在 [data-page="kb"]
+   形状按 2026-11-22 的界面定稿（概览：四格 KPI + 两张分布卡 + 队列表）。
+   那份样例 HTML 已按用户要求删除，且它从未进过 git（mockups/ 一直在 ignore 里），所以
+   没有可回查的副本——现在的唯一事实来源就是这份 CSS 与 kb.html。全部选择器收在 [data-page="kb"]
    之下：mockup 自己有一套 .panel/.card/.kpi，而 app.css 里也有同名类服务于别的页，
    不限定作用域会串页。 */
 #kb-panel-stats .kpis {
@@ -3933,7 +3935,7 @@ body.modal-open {
 
 
 /* ============================================================ 字典库 · 词条 / 生成 / 变型 / 收集
-   照 mockups/kb-dictionary-v2.html。全部收在 [data-page="kb"] 之下，避免和别的页的
+   形状按 2026-11-22 的界面定稿。全部收在 [data-page="kb"] 之下，避免和别的页的
    .card/.panel/.toolbar 串味。 */
 body[data-page="kb"] .kb-head { gap: 10px; }
 body[data-page="kb"] .kb-head .kb-tabs { margin: 0 0 0 10px; }
