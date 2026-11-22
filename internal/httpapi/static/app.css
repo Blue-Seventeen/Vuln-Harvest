@@ -4164,3 +4164,34 @@ body[data-page="kb"] .kb-head { gap: 18px; }
 #kb-panel-stats .st.wait { color: var(--ink-4); }
 #kb-panel-stats .st.skip { color: var(--ink-4); border-style: dashed; }
 #kb-panel-stats .queue-recon { margin: 0; padding: 9px 12px; border-top: none; }
+
+
+/* ============================================================ 词条 · 分类与标签
+   两列分开之后，各自用**带框的小标签**呈现（照导入队列里 .st 的形状）。
+   样式由名字哈希决定：同一个标签永远同一个外框，不同标签尽量不同。
+   6 种组合 = 3 个色系 × 实线/虚线，分类与标签再各用一套明度，扫一眼能分出两列。 */
+body[data-page="kb"] .kb-value-grid td.chip-cell { padding-top: 5px; padding-bottom: 5px; }
+body[data-page="kb"] .vchip {
+  display: inline-block;
+  font-size: 11px;
+  line-height: 1.6;
+  padding: 0 6px;
+  margin: 1px 5px 1px 0;
+  border: 1px solid var(--line-2);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+/* 分类：实线为主 */
+body[data-page="kb"] .vchip.cat.v0 { color: var(--teal);      border-color: var(--teal-dim); }
+body[data-page="kb"] .vchip.cat.v1 { color: var(--amber-2);   border-color: var(--amber-dim); }
+body[data-page="kb"] .vchip.cat.v2 { color: var(--ink-2);     border-color: var(--line-hot); }
+body[data-page="kb"] .vchip.cat.v3 { color: var(--teal);      border-color: var(--teal-dim);  border-style: dotted; }
+body[data-page="kb"] .vchip.cat.v4 { color: var(--amber);     border-color: var(--amber-dim); border-style: dashed; }
+body[data-page="kb"] .vchip.cat.v5 { color: var(--ink-2);     border-color: var(--line-hot); border-style: dotted; }
+/* 标签：混入点线，与分类区分开 */
+body[data-page="kb"] .vchip.tag.v0 { color: var(--teal);      border-color: var(--teal-dim);  border-style: dotted; }
+body[data-page="kb"] .vchip.tag.v1 { color: var(--amber-2);   border-color: var(--amber-dim); border-style: dotted; }
+body[data-page="kb"] .vchip.tag.v2 { color: var(--ink-2);     border-color: var(--line-hot); }
+body[data-page="kb"] .vchip.tag.v3 { color: var(--teal-mid);  border-color: var(--teal-dim); }
+body[data-page="kb"] .vchip.tag.v4 { color: var(--amber);     border-color: var(--amber-dim); border-style: dashed; }
+body[data-page="kb"] .vchip.tag.v5 { color: var(--ink-2);     border-color: var(--line-hot); border-style: dashed; }

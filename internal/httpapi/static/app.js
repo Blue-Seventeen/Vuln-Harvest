@@ -4581,10 +4581,11 @@ async function bootKb() {
       // 2026-11-21 起它取代了原来的"收录"列：两个数含义重叠，摆两列只会让人问"到底差在哪"。
       tr.appendChild(el('td', 'num mono-cell', String(it.hint_count)));
       tr.appendChild(el('td', 'num mono-cell', String(it.success_count)));
-      const meta = [];
-      for (const c of (it.categories || [])) meta.push(c);
-      for (const t of (it.tags || [])) meta.push('#' + t);
-      tr.appendChild(el('td', '', meta.length ? meta.join(' · ') : '—'));
+      // 分类与标签**分两列**。它们是两种东西：分类是 8 个词的封闭词表，回答"这是什么"；
+      // 标签是开放词表，回答"它有什么特点"。挤在一格里，读者分不清哪个是哪个，
+      // 也没法各算各的（筛选与统计都是分开的，展示却混着）。
+      tr.appendChild(chipCell(it.categories, 'cat'));
+      tr.appendChild(chipCell(it.tags, 'tag'));
       tr.appendChild(el('td', '', it.comment || '—'));
       const pick = () => loadValueDetail(it.id);
       tr.addEventListener('click', pick);
@@ -5784,6 +5785,36 @@ function syncSelectAll() {
       ? '导出 ' + selectedValueIDs.size + ' 条（已选）'
       : '导出';
   }
+}
+
+// chipVariant 由**名字**决定样式，不按出现顺序。
+//
+// 按顺序分配的话，同一个标签会因为这一页里别的标签多少而换颜色——颜色就不再是
+// "这是哪一类"的线索，只是噪声。用 FNV-1a 取模：同名永远同值，跨次刷新也一致。
+function chipVariant(name) {
+  let h = 2166136261;
+  const s = String(name);
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h % 6;
+}
+
+// chipCell 把一组分类或标签渲染成一格；空就给破折号，不留空格子。
+function chipCell(names, kind) {
+  const td = el('td', 'chip-cell');
+  const list = Array.isArray(names) ? names : [];
+  if (!list.length) {
+    td.appendChild(el('span', 'dull', '—'));
+    return td;
+  }
+  for (const n of list) {
+    const chip = el('span', 'vchip ' + kind + ' v' + chipVariant(n), String(n));
+    chip.title = (kind === 'cat' ? '分类：' : '标签：') + n;
+    td.appendChild(chip);
+  }
+  return td;
 }
 
 function bootDictTools() {
