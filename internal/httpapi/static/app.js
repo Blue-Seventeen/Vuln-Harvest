@@ -4663,6 +4663,15 @@ async function bootKb() {
       const vText = el('span', 'ellipsis', String(it.value));
       vText.title = String(it.value);
       vCell.appendChild(vText);
+      // 关联值：跟在词条后面的小元素。**有关联才画**——一个恒定的占位符会让"没关联"
+      // 和"关联是空的"看起来一样，那比不显示更糟。
+      if (it.top_association) {
+        const rel = el('span', 'assoc', String(it.top_association));
+        rel.title = it.association_count > 1
+          ? '关联值：' + it.top_association + '（共 ' + it.association_count + ' 个）'
+          : '关联值：' + it.top_association;
+        vCell.appendChild(rel);
+      }
       tr.dataset.valueId = String(it.id);
       const ckCell = el('td', 'ck');
       const ck = el('input', '');

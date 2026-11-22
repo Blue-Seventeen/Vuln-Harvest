@@ -61,6 +61,10 @@ type dictValueRow struct {
 	Weight       float64  `json:"weight"`
 	Categories   []string `json:"categories"`
 	Tags         []string `json:"tags"`
+	// AssociationCount / TopAssociation 是关联摘要（双向算）。有关联才出现，
+	// 没关联时被 omitempty 去掉——表格因此能"有关联才画那个小元素"。
+	AssociationCount int    `json:"association_count,omitempty"`
+	TopAssociation   string `json:"top_association,omitempty"`
 }
 
 // dictListResponse 是 GET /api/kb/values 的响应。
@@ -156,6 +160,11 @@ func (s *Server) handleKbValues(w http.ResponseWriter, r *http.Request) {
 			HintCount: it.HintCount, SuccessCount: it.SuccessCount,
 			Comment: it.Comment, Weight: it.Weight,
 			Categories: nonNil(it.Categories), Tags: nonNil(it.Tags),
+			// 这两行漏过一次：handler 把 kb.DictValue 重新映射成本地结构，
+			// 新加的字段不在这里补一遍就等于没加。后端测试全绿、页面却什么也没有，
+			// 就是这个原因。
+			AssociationCount: it.AssociationCount,
+			TopAssociation:   it.TopAssociation,
 		})
 	}
 	// 词表：小表查询，每次列表都带一份（页面据此填两个下拉）。

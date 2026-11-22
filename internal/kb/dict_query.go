@@ -39,6 +39,13 @@ type DictValue struct {
 	// "被几个文件收录"这个数就是 HintCount —— 2026-11-21 起两者是同一个东西（spec §17.5 N），
 	// 所以这里不再有单独的 source_count。两个数长得一样、名字不同，是纯粹的读错机会。
 	Sources []Source `json:"sources,omitempty"`
+	// AssociationCount / TopAssociation 是这一页里该值的关联摘要（**双向**算）：
+	// 有几个关联、最强的那一个叫什么。
+	//
+	// 为什么只给摘要不给完整列表：列表一页最多 500 行，逐行查关联是 N+1 次查询，而表格里
+	// 只需要回答"它有没有配套值、最该配哪个"。完整列表留在详情里，那里只有一行要查。
+	AssociationCount int    `json:"association_count,omitempty"`
+	TopAssociation   string `json:"top_association,omitempty"`
 }
 
 // Source 是"这个值被某份字典收录"这一事实。
@@ -321,6 +328,12 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 		}
 	}
 
+	// 关联摘要：**每页一次查询**，不是每行一次。50 行 × 每次一个 JOIN = 51 次往返，
+	// 而这只是一张可能上百行的表。
+	if err := d.attachAssociationSummaries(ctx, items); err != nil {
+		return nil, err
+	}
+
 	return &DictPage{Items: items, Total: total, AllValues: allValues,
 		Limit: limit, Offset: offset, Sort: f.Sort, Desc: desc, Orphans: orphans}, nil
 }
@@ -498,6 +511,60 @@ func (d *DictDB) AssociationsOf(ctx context.Context, valueID int64) ([]Associati
 		return nil, fmt.Errorf("kb: read associations of value %d: %w", valueID, err)
 	}
 	return out, nil
+}
+
+// attachAssociationSummaries 给一页值补上"关联几个、最强的是谁"。
+//
+// 一次查询算完：把这一页所有 id 的关联（双向）一次取出，再在 Go 里聚合。比"每行查一次"
+// 少几十倍往返；也没把两个相关子查询塞进 SELECT——那是为省一次往返把复杂度推进 SQL。
+func (d *DictDB) attachAssociationSummaries(ctx context.Context, vals []DictValue) error {
+	if len(vals) == 0 {
+		return nil
+	}
+	marks := make([]string, len(vals))
+	args := make([]any, 0, len(vals)*2)
+	index := make(map[int64]int, len(vals))
+	for i := range vals {
+		marks[i] = "?"
+		args = append(args, vals[i].ID)
+		index[vals[i].ID] = i
+	}
+	args = append(args, args...) // 两个 IN 各要一份
+
+	in := "(" + strings.Join(marks, ", ") + ")"
+	rows, err := d.db.QueryContext(ctx, `
+		SELECT a.value_id, a.associated_id, v1.value, v2.value
+		FROM dict_association a
+		JOIN dict_value v1 ON v1.id = a.value_id
+		JOIN dict_value v2 ON v2.id = a.associated_id
+		WHERE a.value_id IN `+in+` OR a.associated_id IN `+in+`
+		ORDER BY a.hint_count DESC, a.success_count DESC, a.associated_id`, args...)
+	if err != nil {
+		return fmt.Errorf("kb: read association summaries: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var valueID, assocID int64
+		var valueText, assocText string
+		if err := rows.Scan(&valueID, &assocID, &valueText, &assocText); err != nil {
+			return fmt.Errorf("kb: scan association summary: %w", err)
+		}
+		// 一条关联对**两端**都算数（表里只存一行，双向查）。每一端都要挑出"另一端"当配套。
+		if i, ok := index[valueID]; ok {
+			vals[i].AssociationCount++
+			if vals[i].TopAssociation == "" {
+				vals[i].TopAssociation = assocText
+			}
+		}
+		if i, ok := index[assocID]; ok {
+			vals[i].AssociationCount++
+			if vals[i].TopAssociation == "" {
+				vals[i].TopAssociation = valueText
+			}
+		}
+	}
+	return rows.Err()
 }
 
 // escapeLike 转义 LIKE 的通配符，让"搜索 admin"只匹配字面 admin。
