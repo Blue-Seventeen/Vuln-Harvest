@@ -32,6 +32,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/analyzer"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/kb"
@@ -86,6 +87,17 @@ type Server struct {
 	// 它回答"刚才谁被拦了"，计数在代理的 Stats 里；两者都不落盘——被拦的请求没有证据，
 	// 它不是数据，是事件。
 	scopeBlocks scopeBlockLog
+
+	// assets 是共用静态资源的服务层。指针留着，是为了让 SetDevStatic 能在 New 之后
+	// 把它切到开发模式（见 static_assets.go）。
+	assets *staticAssets
+
+	// devStatic 非空 = `vhk serve -dev-static <dir>` 的开发模式：页面与共用资源每次
+	// 请求从磁盘读，改 CSS/JS/HTML 只需刷新浏览器。
+	//
+	// 只用于开发。它让"正在运行的进程"读二进制之外的文件，于是"你看到的界面"与
+	// "这个二进制里嵌的界面"不再必然一致；CLI 层因此拒绝与非回环地址同时使用。
+	devStatic string
 }
 
 // ensureDictionarySchema 在**启动时**把字典库升到当前 schema（没有库就不管）。
@@ -125,6 +137,23 @@ func (s *Server) SetRuntime(dataDir, version string) {
 	// 放在第一次 GET 里做会让读取带上写副作用（tests 里的读侧守卫就是为这个立的）。
 	s.ensureDictionarySchema()
 }
+
+// SetDevStatic 切到开发模式：页面与共用资源每次请求从目录 dir 读。
+//
+// 与 SetRuntime 同样放在 New 之后调用（见那里的理由）。必须在开始服务之前调用：
+// 它改的是 handler 的读文件位置，服务之后改会让前一批请求与后一批看到不同来源。
+//
+// 目录本身由 CLI 层校验（存在、是目录、缺哪个文件）。这里只接受一个已经验过的路径。
+func (s *Server) SetDevStatic(dir string) {
+	s.devStatic = dir
+	s.assets.SetDevDir(filepath.Join(dir))
+}
+
+// StaticDevDir 报告开发模式目录（空 = 内嵌模式）。CLI 用它启动后打印一行"正在读磁盘"。
+func (s *Server) StaticDevDir() string { return s.devStatic }
+
+// DevStaticMissing 列出开发目录里缺少的静态文件（相对 static/ 的名字）。
+func (s *Server) DevStaticMissing() []string { return s.assets.checkDevDir(s.devStatic) }
 
 // New 装配路由。registry 是 `<data>/projects.db` 的句柄（见 store.Registry）；项目内的
 // 每一个数据端点都从它解析项目、再打开该项目的数据库。
@@ -203,7 +232,8 @@ func New(registry *store.Registry, reg *analyzer.Registry) *Server {
 	// FileServer 于是不发 Last-Modified / ETag / Cache-Control，浏览器会启发式缓存 app.js——
 	// 一次真实事故就是这么来的：HTML 已经是 8 列的值表，浏览器跑的还是 7 列的旧 JS，
 	// 于是"数据模型改对了，界面上看不出任何变化"。详见 static_assets.go。
-	mux.Handle("/static/", newStaticAssets(staticFS))
+	s.assets = newStaticAssets(staticFS)
+	mux.Handle("/static/", s.assets)
 	mux.HandleFunc("/", s.handlePage)
 	// 边界在**外层**：mux 自己合成的重定向/错误响应（301、307、400、404）也要过 guard，
 	// 只靠 handler 里的 allow(...) 拦不到它们（见 guard.go）。

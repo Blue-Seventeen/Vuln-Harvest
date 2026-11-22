@@ -30,9 +30,12 @@
 package httpapi
 
 import (
+	"fmt"
 	"html"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -163,17 +166,17 @@ func (s *Server) handlePage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if name, ok := globalPages[path]; ok {
-		writeEmbeddedPage(w, name)
+		s.writePage(w, name)
 		return
 	}
 	// 六个书架在 /kb/ 之下：/kb/dictionary 之类。走错的 /kb/<不认识的> 落到 HUD 404，
 	// 而不是悄悄退回总览——一个打错的地址不该看起来像"这个库是空的"。
 	if name, ok := kbPages[path]; ok {
-		writeEmbeddedPage(w, name)
+		s.writePage(w, name)
 		return
 	}
 	if name, ok := extraPages[path]; ok {
-		writeEmbeddedPage(w, name)
+		s.writePage(w, name)
 		return
 	}
 	if strings.HasPrefix(path, "/p/") {
@@ -187,7 +190,7 @@ func (s *Server) handlePage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "no such endpoint: "+path)
 		return
 	}
-	writeNotFoundPage(w, r)
+	s.writeNotFoundPage(w, r)
 }
 
 // handleProjectPage 处理 /p/{projectID}/{页面}：项目必须存在，页面必须在清单里。
@@ -208,7 +211,7 @@ func (s *Server) handleProjectPage(w http.ResponseWriter, r *http.Request, path 
 	}
 	projectID, err := strconv.ParseInt(idPart, 10, 64)
 	if err != nil || projectID <= 0 {
-		writeNotFoundPage(w, r)
+		s.writeNotFoundPage(w, r)
 		return
 	}
 	if leaf == "" {
@@ -226,13 +229,13 @@ func (s *Server) handleProjectPage(w http.ResponseWriter, r *http.Request, path 
 	}
 	name, ok := projectPages[leaf]
 	if !ok {
-		writeNotFoundPage(w, r)
+		s.writeNotFoundPage(w, r)
 		return
 	}
 	if !s.requireProject(w, r, projectID) {
 		return
 	}
-	writeEmbeddedPage(w, name)
+	s.writePage(w, name)
 }
 
 // requireProject 查一次项目是否存在；不存在时直接写出 HUD 404 并返回 false。
@@ -247,7 +250,7 @@ func (s *Server) requireProject(w http.ResponseWriter, r *http.Request, projectI
 		return false
 	}
 	if !exists {
-		writeNotFoundPage(w, r)
+		s.writeNotFoundPage(w, r)
 		return false
 	}
 	return true
@@ -262,11 +265,30 @@ func redirectToProjects(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/projects", http.StatusFound)
 }
 
-// writeEmbeddedPage 写出内嵌的那一页。
-func writeEmbeddedPage(w http.ResponseWriter, name string) {
+// pageBytes 取一页的字节。
+//
+// 默认读内嵌的那一份。`-dev-static` 打开时改为每次从磁盘读：于是改 HTML 只需要刷新
+// 浏览器，不必重新编译重启。这是开发模式的**全部**含义，发布路径完全不变。
+func (s *Server) pageBytes(name string) ([]byte, error) {
+	if s.devStatic != "" {
+		body, err := os.ReadFile(filepath.Join(s.devStatic, name))
+		if err != nil {
+			return nil, fmt.Errorf("dev static %s: %w", filepath.Join(s.devStatic, name), err)
+		}
+		return body, nil
+	}
 	body, err := staticFS.ReadFile("static/" + name)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "embedded page "+name+" unreadable: "+err.Error())
+		return nil, fmt.Errorf("embedded page %s unreadable: %w", name, err)
+	}
+	return body, nil
+}
+
+// writePage 写出内嵌的那一页。
+func (s *Server) writePage(w http.ResponseWriter, name string) {
+	body, err := s.pageBytes(name)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -280,8 +302,8 @@ func writeEmbeddedPage(w http.ResponseWriter, name string) {
 //
 // /404 不是 pageFiles 里的一条路由：它不是一个"页面"，而是所有未命中页面的响应。
 // 页面里的导航项是静态写死的兜底——即使 app.js 没跑起来，用户也能点回工作台。
-func writeNotFoundPage(w http.ResponseWriter, r *http.Request) {
-	body, err := staticFS.ReadFile("static/404.html")
+func (s *Server) writeNotFoundPage(w http.ResponseWriter, r *http.Request) {
+	body, err := s.pageBytes("404.html")
 	if err != nil {
 		// 兜底也必须是 HTML：让用户在地址栏里看到 JSON 正是这条要修的东西。
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

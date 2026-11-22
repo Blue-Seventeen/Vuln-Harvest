@@ -164,6 +164,8 @@ func runServe(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	addr := fs.String("addr", defaultAddr, "listen address (loopback only unless overridden)")
+	devStatic := fs.String("dev-static", "", "DEVELOPMENT ONLY: serve pages and shared assets from this directory on every request, so editing "+
+		"CSS/JS/HTML needs only a browser refresh instead of a rebuild. Refused together with a non-loopback -addr.")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -176,6 +178,12 @@ func runServe(args []string, stderr io.Writer) int {
 	}
 	// 非回环地址是允许的（操作者可能故意做端口转发），但绝不能悄悄发生：
 	// 先警告一行，然后照常服务。
+	// 开发模式 + 非回环地址 = 把"正在改的文件"暴露给网络，而且此时界面与二进制里嵌的
+	// 内容不再必然一致。本地开发不需要这个组合，所以直接拒绝，而不是警告。
+	if *devStatic != "" && !isLoopbackAddr(*addr) {
+		fmt.Fprintln(stderr, "serve: -dev-static requires a loopback -addr (it is a development aid, not a deployment mode)")
+		return 2
+	}
 	if !isLoopbackAddr(*addr) {
 		fmt.Fprintf(stderr, "warning: %s is not a loopback address and this server has no authentication: "+
 			"anyone who can reach that port can read every captured request and run analyzers\n", *addr)
@@ -203,6 +211,30 @@ func runServe(args []string, stderr io.Writer) int {
 	reg := analyzer.NewRegistry(analyzer.NewSecretAnalyzer())
 	handler := httpapi.New(registry, reg)
 	handler.SetRuntime(dataDir, version)
+	// 开发模式：页面与共用资源每次从磁盘读。校验在这里而不是 httpapi 里，因为这里能
+	// 在"启动失败"的位置给出一行可读的话，而不是让页面拿一百次 404。
+	if *devStatic != "" {
+		abs, err := filepath.Abs(*devStatic)
+		if err != nil {
+			fmt.Fprintf(stderr, "serve: -dev-static %s: %v\n", *devStatic, err)
+			return 1
+		}
+		info, err := os.Stat(abs)
+		if err != nil {
+			fmt.Fprintf(stderr, "serve: -dev-static %s: %v\n", abs, err)
+			return 1
+		}
+		if !info.IsDir() {
+			fmt.Fprintf(stderr, "serve: -dev-static %s: not a directory\n", abs)
+			return 1
+		}
+		handler.SetDevStatic(abs)
+		// 缺文件只警告不退出：缺 app.js 的目录仍然能服务页面，但操作者必须当场知道——
+		// 否则症状是"页面能开、按钮全没反应"，而那看起来像前端坏了。
+		if missing := handler.DevStaticMissing(); len(missing) > 0 {
+			fmt.Fprintf(stderr, "warning: -dev-static %s is missing: %s\n", abs, strings.Join(missing, ", "))
+		}
+	}
 
 	// 先 Listen、再打印：端口被占用属于启动失败，应当在打印之前就暴露出来，
 	// 而不是先打一个连不上的 URL 再去报错。
@@ -214,6 +246,9 @@ func runServe(args []string, stderr io.Writer) int {
 	srv := &http.Server{
 		Handler:           handler.Handler,
 		ReadHeaderTimeout: 10 * time.Second,
+	}
+	if dir := handler.StaticDevDir(); dir != "" {
+		fmt.Fprintf(stderr, "static: DEV MODE, reading from %s on every request (do not deploy this)\n", dir)
 	}
 	fmt.Fprintf(stderr, "data dir: %s\n", dataDir)
 	fmt.Fprintf(stderr, "registry: %s\n", registry.RegistryPath())

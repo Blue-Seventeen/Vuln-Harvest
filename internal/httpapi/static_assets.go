@@ -21,15 +21,29 @@ package httpapi
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io/fs"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
 
-// staticAssets 是内嵌静态资源的"路径 → 字节 + ETag"表，启动时一次算好。
+// staticAssets 是共用静态资源（app.css / app.js）的服务层。
+//
+// 两种模式：
+//
+//	内嵌（默认） 启动时把 embed.FS 读成一张"路径 → 字节 + ETag"表，之后只读内存。
+//	开发（-dev-static <dir>）  每次请求从磁盘读，文件名集合仍以内嵌那份为准。
+//
+// 开发模式的存在理由：`//go:embed` 把资源编进二进制，于是改一行 CSS 也要重新
+// 编译 + 重启。绝大多数界面改动（HTML/CSS/JS）都不需要碰 Go 代码，让它们每次从
+// 磁盘读，就只需要刷新浏览器。发布路径完全不变：不传这个参数时行为与以前一模一样。
 type staticAssets struct {
 	files map[string]staticFile
+	// dir 非空 = 开发模式：内容从磁盘读，files 只用来回答"这个名字存不存在"。
+	dir string
 }
 
 // staticFile 是一个静态文件的字节、它的 ETag 与显式 Content-Type。
@@ -85,6 +99,72 @@ func contentTypeOf(name string) string {
 	}
 }
 
+// load 取一个资源的字节与 ETag。
+//
+// 开发模式下每次请求都重读并重算 ETag——这正是"改了就一定看得到"的来源：ETag 变了，
+// 浏览器那次 If-None-Match 就对不上，于是拿到新字节。文件不存在时返回 false，让调用方
+// 回 404，而不是把它当成"空文件"（空文件会让页面看起来加载成功但没有样式）。
+//
+// 文件名集合**仍以内嵌那份为准**：开发模式只换内容来源，不换可见资源清单。这样
+// /static/ 仍是一张封闭的表，不存在目录穿越，也不存在"磁盘上多一个文件就多一个端点"。
+func (a *staticAssets) load(urlPath string) (staticFile, bool) {
+	known, ok := a.files[urlPath]
+	if !ok {
+		return staticFile{}, false
+	}
+	if a.dir == "" {
+		return known, true
+	}
+	name := strings.TrimPrefix(urlPath, "/static/")
+	body, err := os.ReadFile(filepath.Join(a.dir, name))
+	if err != nil {
+		return staticFile{}, false
+	}
+	sum := sha256.Sum256(body)
+	return staticFile{
+		body:        body,
+		etag:        `"` + hex.EncodeToString(sum[:8]) + `"`,
+		contentType: contentTypeOf(name),
+	}, true
+}
+
+// SetDevDir 切到开发模式。由 cmd/vhk 在 New 之后、开始服务之前调用一次。
+//
+// 目录必须在调用前验过（存在、含静态资源），否则这里只会在请求时不断回 404，
+// 而"页面没有样式"看起来像前端坏了。校验放在 CLI 层，因为那里能给出启动失败的
+// 一行话，而不是一百次 404。
+func (a *staticAssets) SetDevDir(dir string) {
+	a.dir = dir
+}
+
+// checkDevDir 确认目录里有这张表需要的每一个文件。
+//
+// 不是在启动时就断言"目录为真"：缺一个 app.js 的目录仍然可以服务其它资源，
+// 但操作者必须当场知道——否则症状是"页面能开、按钮全没反应"。
+// 缺文件时返回缺失清单，由 CLI 层决定是致命还是只是警告。
+func (a *staticAssets) checkDevDir(dir string) []string {
+	var missing []string
+	for urlPath := range a.files {
+		name := strings.TrimPrefix(urlPath, "/static/")
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			missing = append(missing, name)
+		}
+	}
+	return missing
+}
+
+// devStaticError 把一个"目录不可用"的原因写成一句话。
+func devStaticError(dir string) error {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("-dev-static %s: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("-dev-static %s: not a directory", dir)
+	}
+	return nil
+}
+
 // ServeHTTP 服务 /static/<name>。不在这张表里的路径就是 404——**不要**回落到某个默认文件：
 // 一个 404 明确说"没有这个资源"；回落到 app.js 会让缺失的样式/脚本看起来"加载成功但没效果"。
 //
@@ -95,7 +175,7 @@ func (a *staticAssets) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET only", http.StatusMethodNotAllowed)
 		return
 	}
-	f, ok := a.files[r.URL.Path]
+	f, ok := a.load(r.URL.Path)
 	if !ok {
 		http.NotFound(w, r)
 		return
