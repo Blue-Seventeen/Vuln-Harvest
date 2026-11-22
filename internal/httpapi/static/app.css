@@ -4110,7 +4110,15 @@ body[data-page="kb"] .kb-dlg #kb-export-summary { padding: 8px 0 0; color: var(-
    （本项目第三次踩同一个坑：.kb-tabs、.kb-dlg、现在这个。） */
 body[data-page="kb"] #kb-drawer[hidden] { display: none !important; }
 
-body[data-page="kb"] .body.kb-no-side { grid-template-columns: auto minmax(0, 1fr) !important; }
+/* 抽屉收起来之后，把列宽**写死**。
+   踩过的两个坑：先改 grid-template-columns 得到一条 345px 的左空带（列数猜错），
+   再改 flex 时那条规则没生效（截图与上一版字节完全相同）。写死 195px 是唯一确定的做法，
+   这个值取自抽屉收起之前的同一页。 */
+body[data-page="kb"] .body.kb-no-side {
+  display: grid !important;
+  grid-template-columns: 195px minmax(0, 1fr) !important;
+}
+body[data-page="kb"] .body.kb-no-side > .rail { width: 195px !important; }
 body[data-page="kb"] .body.kb-no-side > .side { display: none !important; }
 
 
