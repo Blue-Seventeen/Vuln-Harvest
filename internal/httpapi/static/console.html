@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>操作中枢 · Vuln-Harvest</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body data-page="console">
+<div class="shell">
+<header class="top" id="chrome"></header>
+<div class="body">
+<aside class="rail" id="rail" aria-label="主导航"></aside>
+<main class="main">
+<h1 class="sr-only">操作中枢</h1>
+
+<!-- 操作中枢是"干活"的地方：项目里所有能开启、能推进的动作都从这里进去。
+     它从概览页拆出来，是因为概览回答"这个项目现在是什么样"（只看结果），
+     而这里回答"我接下来能做什么"。两件事放在同一屏，会让用户把开关当成读数。 -->
+<section>
+  <div class="sec-h">
+    <span class="n">功能模块</span>
+    <span class="l"></span>
+    <span class="r" id="modules-note">—</span>
+  </div>
+  <p class="foot-note" title="这里的每一张卡都对应一个真的能开/能停的能力。没有实现的能力也会出现在这里，但标成「未实现」并且不给按钮。">能开的东西都在这儿；没做的会明说，不给按钮。</p>
+  <div class="mods">
+    <article class="mod corner" id="mod-collect">
+      <div class="mod-head">
+        <span class="mod-title">被动收集</span>
+        <span class="badge" id="mod-collect-state">读取中</span>
+      </div>
+      <div class="mod-body" id="mod-collect-body"><p class="msg-note">加载中…</p></div>
+    </article>
+    <article class="mod corner is-off" id="mod-active">
+      <div class="mod-head">
+        <span class="mod-title">主动探测</span>
+        <span class="badge badge-unknown">未实现</span>
+      </div>
+      <div class="mod-body">
+        <p class="msg-note">端口 / 指纹 / 目录探测属于主动发包面，还没做。它落地之前这里不会出现按钮——一个点了没反应的按钮比没有按钮更糟。</p>
+      </div>
+    </article>
+    <article class="mod corner is-off" id="mod-scope">
+      <div class="mod-head">
+        <span class="mod-title">目标范围</span>
+        <span class="badge badge-unknown">待接入</span>
+      </div>
+      <div class="mod-body">
+        <p class="msg-note">白名单 / 黑名单的编辑与拦截在「目标范围」页。这一格将来显示"当前是否在拦、拦了几次"。</p>
+      </div>
+    </article>
+  </div>
+</section>
+
+<section class="page-fill">
+  <div class="sec-h"><span class="n">怎么用</span><span class="l"></span></div>
+  <div class="mod corner">
+    <p class="mod-line">① 在上面开启「被动收集」，卡片会给你一个代理地址。</p>
+    <p class="mod-line">② 把这个地址填进 Yakit / Burp 的「上游代理」或「下游代理」，或者在浏览器/手机上直接把它当 HTTP 代理。</p>
+    <p class="mod-line">③ 关掉页面也不影响：采集跟着进程活。抓到的请求会出现在「请求记录」，带 <code>source=proxy</code>。</p>
+    <p class="mod-line">④ HTTPS 由本机证书接管。Yakit 实测不校验上游证书，所以不必装；浏览器与手机要装一次（卡片上有「一键安装」与「下载证书」）。</p>
+  </div>
+  <p class="statusline" id="list-status">就绪</p>
+</section>
+</main>
+<aside class="side" aria-label="上下文面板">
+  <section class="panel corner">
+    <div class="h">说明</div>
+    <div class="c">
+      <p class="msg-note">操作中枢只管"开/关"与"给地址"。结果看「项目概览」，证据看「请求记录」，结论看「漏洞发现」。</p>
+    </div>
+  </section>
+</aside>
+</div>
+<footer class="status" id="statusbar"></footer>
+</div>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

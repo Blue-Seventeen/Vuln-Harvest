@@ -234,13 +234,16 @@ func TestFindingsHasNoConfirmOrIgnoreButton(t *testing.T) {
 
 // TestHUDPageLabelsAreTheUsersFourCharacterNames 钉住导航标签逐字不改。
 //
-// 标签是用户定的：四个汉字，两层各四条/六条。改一个字都会让这一页在别人的书签/截图里
+// 标签是用户定的：四个汉字，两层各四条/七条。改一个字都会让这一页在别人的书签/截图里
 // 变成另一样东西，所以它是数据，不是文案。
+//
+// 2026-11-22 用户改了两处，这条守卫跟着改：项目内新增「操作中枢」（项目里所有操作都从
+// 那里推进），「资产侦察」改名「资产视图」（"侦察"指的是主动探测，而那一页只做已有资产的汇总）。
 func TestHUDPageLabelsAreTheUsersFourCharacterNames(t *testing.T) {
 	js := pageSources(t)["app.js"]
 	for _, label := range []string{
 		"项目管理", "插件管理", "模型管理", "知识中心",
-		"项目概览", "目标范围", "资产侦察", "请求记录", "漏洞发现", "报告导出",
+		"项目概览", "操作中枢", "目标范围", "资产视图", "请求记录", "漏洞发现", "报告导出",
 	} {
 		if !strings.Contains(js, "label: '"+label+"'") {
 			t.Errorf("app.js lost the nav label %q", label)

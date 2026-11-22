@@ -85,7 +85,7 @@ const KB_SHELVES = [
   ['skill', '技能库'], ['playbook', '流程库'], ['tool', '工具库']
 ];
 const kbShelfLabel = (id) => (KB_SHELVES.find((e) => e[0] === id) || ['', id])[1];
-const PROJECT_LABELS = ['项目概览', '目标范围', '资产侦察', '请求记录', '漏洞发现', '报告导出'];
+const PROJECT_LABELS = ['项目概览', '操作中枢', '目标范围', '资产视图', '请求记录', '漏洞发现', '报告导出'];
 /* 协议里的五个工具名，来自 internal/capability（spec §9 的顺序）。空态页的"我们实际有什么"
  * 必须显示这五个真名字；写错一个（例如把点写成下划线）就是一条 real-data 违规。 */
 const MCP_TOOL_NAMES = ['ingest.request', 'analyze.run', 'query.assets', 'query.findings', 'report.export'];
@@ -96,7 +96,7 @@ const GLOBAL_ONLY_WORDS = ['插件管理', '模型管理', '知识中心', '工�
 function buildPages(projectId) {
   const p = (leaf) => '/p/' + projectId + '/' + leaf;
   return [
-    // ---- 项目内六页：项目是 URL 的一部分
+    // ---- 项目内七页：项目是 URL 的一部分
     {
       key: 'requests',
       path: p('requests'),
@@ -107,6 +107,9 @@ function buildPages(projectId) {
     },
     { key: 'findings', path: p('findings') },
     { key: 'overview', path: p('overview') },
+    // 操作中枢：功能模块的开关都在这。它量的是"卡片里的按钮与说明是否对齐、对比度够不够"，
+    // 而不是"代理能不能抓包"（那是 Go 测试与手工验收的事）。
+    { key: 'console', path: p('console') },
     { key: 'recon', path: p('recon') },
     { key: 'scope', path: p('scope') },
     { key: 'report', path: p('report') },
@@ -2166,6 +2169,7 @@ async function seedDictionary(dir) {
         { key: 'models', path: '/models', layer: 'global' },
         { key: 'kb', path: '/kb', layer: 'global' },
         { key: 'p/overview', path: '/p/' + projectId + '/overview', layer: 'project' },
+        { key: 'p/console', path: '/p/' + projectId + '/console', layer: 'project' },
         { key: 'p/scope', path: '/p/' + projectId + '/scope', layer: 'project' },
         { key: 'p/recon', path: '/p/' + projectId + '/recon', layer: 'project' },
         { key: 'p/requests', path: projectRequests, layer: 'project' },

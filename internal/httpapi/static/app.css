@@ -592,7 +592,10 @@ a {
 .main > section.page-fill > .tablewrap.fill,
 .main > section.page-fill > .matrix,
 .main > section.page-fill > .msg,
-.main > section.page-fill > .empty-panel {
+.main > section.page-fill > .empty-panel,
+/* 操作中枢的「怎么用」也是一块带边框的面板，同样要撑到底：上面三张卡只占半屏，
+   底下留一大片空会被门禁判成"没填满"（实测 2560×1528 时最低面板离底 1085px）。 */
+.main > section.page-fill > .mod {
   flex: 1 1 auto;
   min-height: 0;
 }

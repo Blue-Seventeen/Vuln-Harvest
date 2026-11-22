@@ -73,6 +73,9 @@ var kbPages = map[string]string{
 // 那样一个拼错的 URL 会去读一个不存在的内嵌文件，把 404 变成一次 500。
 var projectPages = map[string]string{
 	"overview": "overview.html",
+	// 操作中枢：项目里所有能开启、能推进的动作都从这里进去（与概览分家，
+	// 概览只回答"现在是什么样"）。
+	"console":  "console.html",
 	"scope":    "scope.html",
 	"recon":    "recon.html",
 	"requests": "requests.html",

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>资产侦察 · Vuln-Harvest</title>
+<title>资产视图 · Vuln-Harvest</title>
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body data-page="recon">
@@ -12,11 +12,11 @@
 <div class="body">
 <aside class="rail" id="rail" aria-label="主导航"></aside>
 <main class="main">
-<h1 class="sr-only">资产侦察</h1>
+<h1 class="sr-only">资产视图</h1>
 
 <section class="page-fill">
   <div class="sec-h"><span class="n">主机清单</span><span class="l"></span><span class="r">按 host_key 聚合</span></div>
-  <p class="foot-note" title="端点 / 参数 / 端口 / 指纹层级没有表，也没有从请求推导它们的代码；资产只按 host 聚合。">端点 / 参数 / 端口层级未实现。</p>
+  <p class="foot-note" title="端点 / 参数 / 端口 / 指纹层级没有表，也没有从请求推导它们的代码；资产只按 host 聚合。">端点 / 参数 / 端口层级未实现。主动探测（端口 / 指纹 / 目录）在「操作中枢」。</p>
   <div class="tablewrap fill">
     <table class="grid">
       <thead>

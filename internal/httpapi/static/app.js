@@ -41,8 +41,13 @@ const GLOBAL_PAGES = [
 ];
 const PROJECT_PAGES = [
   { path: '/overview', label: '项目概览', icon: 'overview', scope: 'project' },
+  // 操作中枢放在概览之后：概览回答"现在是什么样"，它回答"接下来能做什么"。
+  // 项目里所有能开启、能推进的动作都从这里进去（开关、地址、证书）。
+  { path: '/console', label: '操作中枢', icon: 'console', scope: 'project' },
   { path: '/scope', label: '目标范围', icon: 'scope', scope: 'project' },
-  { path: '/recon', label: '资产侦察', icon: 'recon', count: 'hosts', scope: 'project' },
+  // 「资产侦察」改名「资产视图」：这一页只做已有资产的汇总与多视图切换，
+  // "侦察"这个词指向主动探测，那是操作中枢里的事。
+  { path: '/recon', label: '资产视图', icon: 'recon', count: 'hosts', scope: 'project' },
   { path: '/requests', label: '请求记录', icon: 'requests', count: 'requests', scope: 'project' },
   { path: '/findings', label: '漏洞发现', icon: 'findings', count: 'findings', scope: 'project' },
   { path: '/report', label: '报告导出', icon: 'report', scope: 'project' }
@@ -82,6 +87,8 @@ const ICONS = {
   models: ['M8 2.3 13.5 5 8 7.7 2.5 5z', 'M2.8 8 8 10.6 13.2 8', 'M2.8 11 8 13.6 13.2 11'],
   kb: ['M2.5 3.3h4.1L8 4.5v8.3l-1.4-1.2H2.5z', 'M13.5 3.3H9.4L8 4.5v8.3l1.4-1.2h4.1z'],
   overview: ['M2.6 12.4a5.4 5.4 0 0 1 10.8 0', 'M8 11.4 10.6 8.3', 'M7.3 10.7h1.4v1.4H7.3z'],
+  // 操作中枢：一个终端窗口（框 + 提示符 + 一行输出）。不用滑块是因为 plugins 已经占了那个意象。
+  console: ['M2.5 3.2h11v9.6h-11z', 'M5 6.2 6.8 8 5 9.8', 'M8.4 9.8h3'],
   scope: ['M8 2.8a5.2 5.2 0 1 0 0 10.4A5.2 5.2 0 0 0 8 2.8z', 'M7.2 7.2h1.6v1.6H7.2z', 'M8 1.4v1.6', 'M8 13v1.6', 'M1.4 8h1.6', 'M13 8h1.6'],
   recon: ['M8 2.6a5.4 5.4 0 1 0 0 10.8A5.4 5.4 0 0 0 8 2.6z', 'M8 5.7a2.3 2.3 0 1 0 0 4.6 2.3 2.3 0 0 0 0-4.6z', 'M8 8l3.6-3.6'],
   requests: ['M2.5 4.5h11', 'M2.5 8h11', 'M2.5 11.5h6.4'],
@@ -1187,9 +1194,6 @@ async function bootOverview() {
     if (findingsTruncated) line += '；发现列表被上限截断，高危数字来自已加载的 ' + findings.length + ' 条';
     setStatus(status, line, false);
   }
-
-  // 功能模块单独一个失败域：采集状态读不到，不该让上面的统计也变成"加载失败"。
-  void bootCollect();
 }
 
 function padRun(run) {
@@ -1522,15 +1526,17 @@ function renderMatrix(analyzers, hosts, findings, hostError) {
   body.appendChild(ext);
 }
 
-// ---------------------------------------------------------------- 功能模块
-// bootCollect 渲染概览页的「被动收集」卡片：状态、地址、计数、证书。
+// ---------------------------------------------------------------- 操作中枢
+// bootConsole 渲染「操作中枢」页：各功能模块的开关、地址、计数与证书。
 //
-// 单独一个请求、单独一个失败域：采集状态读不到时上面的统计照常显示。把两件事塞进同一次
-// 加载，会让"代理没开"看起来像"概览坏了"。
-async function bootCollect() {
+// 它与项目概览分开是刻意的：概览回答"现在是什么样"（只看结果），这里回答"接下来能做什么"。
+// 采集状态读不到时只有这一页失败，概览照常显示——反过来也一样，代理没开不该看起来像
+// "概览坏了"。
+async function bootConsole() {
   const body = $('mod-collect-body');
   const badge = $('mod-collect-state');
   if (!body || !badge) return;
+  const status = $('list-status');
   let st;
   try {
     st = await getJSON('/api/collect/status');
@@ -1541,9 +1547,15 @@ async function bootCollect() {
     badge.className = 'badge badge-unknown';
     const note = $('modules-note');
     if (note) note.textContent = '功能模块状态未知';
+    if (status) setStatus(status, '被动收集状态读取失败：' + err.message, true);
     return;
   }
   renderCollect(body, badge, st);
+  if (status) {
+    setStatus(status, st.running === true
+      ? '被动收集中：' + (st.listen || '') + ' · 已抓 ' + ((st.stats || {}).seen || 0) + ' 条'
+      : '被动收集未开启', false);
+  }
 }
 
 // currentProjectId 从地址里读项目号。地址是"我在哪个项目"的唯一来源（与导航同一条规矩）。
@@ -1642,7 +1654,7 @@ async function collectAction(btn, url, payload) {
   btn.textContent = '处理中…';
   try {
     await postJSON(url, payload || {});
-    await bootCollect();
+    await bootConsole();
   } catch (err) {
     btn.disabled = false;
     btn.textContent = old;
@@ -4677,6 +4689,7 @@ const PAGES = {
   findings: bootFindings,
   recon: bootRecon,
   overview: bootOverview,
+  console: bootConsole,
   report: bootReport,
   projects: bootProjects,
   plugins: bootPlugins,
