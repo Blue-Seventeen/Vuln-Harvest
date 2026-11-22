@@ -84,6 +84,15 @@ var kbDictWriters = map[string]bool{
 	"EnsureTags":        true,
 }
 
+// pipelineWriters 是**管线**上的写入口。目前只有一个：Ingest（解析 + 落库 + 去重合并）。
+//
+// 被动收集的入库就是调它（collect_write.go 的 collectSink.Capture）。少了这一条，
+// 那个文件里"真的在写请求记录"的调用会被判成"没有写"，于是反向守卫静默失效——
+// 而那正是这条守卫最不该失效的地方：它守的是"只有一条写路径"。
+var pipelineWriters = map[string]bool{
+	"Ingest": true,
+}
+
 // scanForWrites 解析一段 Go 源码，返回所有"会写数据库"的迹象（人类可读的描述）。
 // 解析失败是测试失败（不是"没有迹象"）：扫不动一个文件不等于这个文件是干净的。
 func scanForWrites(t *testing.T, name, src string) []string {
@@ -123,6 +132,10 @@ func scanForWrites(t *testing.T, name, src string) []string {
 			// 会被判成"没有写"。
 			if kbDictWriters[v.Sel.Name] && selectorChainNames(v.X)["db"] {
 				hits = append(hits, fset.Position(v.Pos()).String()+" calls db."+v.Sel.Name)
+			}
+			// pipeline.Xxx(...)：管线上的写入口（目前只有 Ingest）。判据同形——X 是标识符 pipeline。
+			if x, ok := v.X.(*ast.Ident); ok && x.Name == "pipeline" && pipelineWriters[v.Sel.Name] {
+				hits = append(hits, fset.Position(v.Pos()).String()+" uses pipeline."+v.Sel.Name)
 			}
 		case *ast.BasicLit:
 			if v.Kind == token.STRING && sqlWriteRe.MatchString(v.Value) {
@@ -210,6 +223,13 @@ var readSideFiles = map[string][]string{
 		"func (s *Server) handleKbDictGenerate",
 		"kb.Generate",
 	},
+	// collect.go 是被动收集的读侧（状态 / 证书下载）。写侧拆在 collect_write.go，
+	// 理由与 projectcreate.go 相同：一个文件里同时放 GET 与写端点，守卫只能对整份文件弃权。
+	"collect.go": {
+		"func (s *Server) handleCollectStatus",
+		"func (s *Server) handleCollectCAFile",
+		"collect.DetectCert",
+	},
 }
 
 // 反向守卫：写侧文件**必须**真的在写（否则"读侧干净"这句话可能只是因为它什么都没做）。
@@ -242,6 +262,15 @@ var writeSideFiles = map[string][]string{
 		"func (s *Server) handleKbDictAssociation",
 		"db.UpdateValue",
 		"db.AddAssociation",
+	},
+	// 被动收集的写侧。锚点必须证明它真的在写：开关本身不写库，真正落库的是 collectSink
+	// 调 pipeline.Ingest —— 少了那个锚点，这个文件可以被改成"开关能开、但什么都不入库"
+	// 而守卫仍是绿的。
+	"collect_write.go": {
+		"func (s *Server) handleCollectStart",
+		"func (s *Server) handleCollectStop",
+		"func (s *Server) handleCollectCAInstall",
+		"pipeline.Ingest",
 	},
 }
 

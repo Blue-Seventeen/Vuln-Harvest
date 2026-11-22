@@ -75,6 +75,12 @@ type Server struct {
 	// `no such table: dict_value_view`，页面上那句错误对用户毫无意义，而且他没有任何动作能
 	// 触发升级。启动时升级一次，与 projects.db 的处理方式一致。
 	kbDictErr string
+
+	// collect 是被动收集的进程级状态（见 collect.go）。同一时刻最多一个监听器。
+	//
+	// 它跟着进程活，不跟着页面活：用户关掉浏览器之后代理仍要继续抓——那正是"被动收集"
+	// 与"点一下导入"的区别。
+	collect collectState
 }
 
 // ensureDictionarySchema 在**启动时**把字典库升到当前 schema（没有库就不管）。
@@ -159,6 +165,14 @@ func New(registry *store.Registry, reg *analyzer.Registry) *Server {
 	mux.HandleFunc("/api/kb/dict/export/file", s.handleKbDictExportFile)
 	mux.HandleFunc("/api/kb/dict/generate", s.handleKbDictGenerate)
 	mux.HandleFunc("/api/kb/dict/generate/meta", s.handleKbDictGenerateMeta)
+	// 被动收集：一个状态、两个开关、三个证书动作（见 collect.go）。
+	// 采集本身挂在 Server 上，不挂在这个 mux 的请求生命周期上——关掉浏览器它还要继续抓。
+	mux.HandleFunc("/api/collect/status", s.handleCollectStatus)
+	mux.HandleFunc("/api/collect/start", s.handleCollectStart)
+	mux.HandleFunc("/api/collect/stop", s.handleCollectStop)
+	mux.HandleFunc("/api/collect/ca.crt", s.handleCollectCAFile)
+	mux.HandleFunc("/api/collect/ca/install", s.handleCollectCAInstall)
+	mux.HandleFunc("/api/collect/ca/uninstall", s.handleCollectCAUninstall)
 	// 报告预览：渲染后的 HTML + 下载入口 + MCP 连接信息。/api/report.md 仍然是那份可下载的
 	// Markdown 本身，两者读的是同一个 run 与同一个 renderer。
 	mux.HandleFunc("/api/report", s.handleReportPreview)

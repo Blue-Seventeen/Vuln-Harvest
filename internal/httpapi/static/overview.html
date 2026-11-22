@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -54,6 +54,32 @@
         <div class="sub" id="tile-critical-sub">加载中…</div>
       </div>
     </div>
+  </div>
+</section>
+
+<!-- 功能模块：这一层回答"这个项目现在能开什么、开了之后怎么用"。
+     在这一块出现之前，概览页只有只读展示，用户点进项目找不到任何能开启的东西
+     （2026-11-22 的反馈原话："不知道在哪里可以启用功能模块"）。
+     每一张卡都必须说清三件事：是否已就绪、开启后给你什么、没做的为什么不显示按钮。 -->
+<section id="modules">
+  <div class="sec-h"><span class="n">功能模块</span><span class="l"></span><span class="r" id="modules-note">—</span></div>
+  <div class="mods">
+    <article class="mod corner" id="mod-collect">
+      <div class="mod-head">
+        <span class="mod-title">被动收集</span>
+        <span class="badge" id="mod-collect-state">读取中</span>
+      </div>
+      <div class="mod-body" id="mod-collect-body"><p class="msg-note">加载中…</p></div>
+    </article>
+    <article class="mod corner is-off" id="mod-active">
+      <div class="mod-head">
+        <span class="mod-title">主动探测</span>
+        <span class="badge badge-unknown">未实现</span>
+      </div>
+      <div class="mod-body">
+        <p class="msg-note">主动发包面（端口 / 指纹 / PoC）还没做。它落地之前这里不会出现按钮——一个点了没反应的按钮比没有按钮更糟。</p>
+      </div>
+    </article>
   </div>
 </section>
 

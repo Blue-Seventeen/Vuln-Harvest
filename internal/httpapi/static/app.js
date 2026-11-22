@@ -1187,6 +1187,9 @@ async function bootOverview() {
     if (findingsTruncated) line += '；发现列表被上限截断，高危数字来自已加载的 ' + findings.length + ' 条';
     setStatus(status, line, false);
   }
+
+  // 功能模块单独一个失败域：采集状态读不到，不该让上面的统计也变成"加载失败"。
+  void bootCollect();
 }
 
 function padRun(run) {
@@ -1517,6 +1520,135 @@ function renderMatrix(analyzers, hosts, findings, hostError) {
   extSt.appendChild(el('span', 'tag bad', '未接入'));
   ext.appendChild(extSt);
   body.appendChild(ext);
+}
+
+// ---------------------------------------------------------------- 功能模块
+// bootCollect 渲染概览页的「被动收集」卡片：状态、地址、计数、证书。
+//
+// 单独一个请求、单独一个失败域：采集状态读不到时上面的统计照常显示。把两件事塞进同一次
+// 加载，会让"代理没开"看起来像"概览坏了"。
+async function bootCollect() {
+  const body = $('mod-collect-body');
+  const badge = $('mod-collect-state');
+  if (!body || !badge) return;
+  let st;
+  try {
+    st = await getJSON('/api/collect/status');
+  } catch (err) {
+    clear(body);
+    body.appendChild(el('p', 'msg-note is-error', '读不到被动收集状态：' + err.message));
+    badge.textContent = '未知';
+    badge.className = 'badge badge-unknown';
+    const note = $('modules-note');
+    if (note) note.textContent = '功能模块状态未知';
+    return;
+  }
+  renderCollect(body, badge, st);
+}
+
+// currentProjectId 从地址里读项目号。地址是"我在哪个项目"的唯一来源（与导航同一条规矩）。
+function currentProjectId() {
+  const m = /^\/p\/(\d+)(\/|$)/.exec(here());
+  return m ? Number(m[1]) : 0;
+}
+
+function renderCollect(body, badge, st) {
+  clear(body);
+  const running = st.running === true;
+  badge.textContent = running ? '运行中' : '已停止';
+  badge.className = running ? 'badge badge-low' : 'badge badge-unknown';
+  const note = $('modules-note');
+  if (note) note.textContent = running ? ('正在抓：' + (st.listen || '')) : '未开启';
+
+  // ① 地址与开关
+  const bar = el('div', 'mod-bar');
+  if (running) {
+    bar.appendChild(el('span', 'mod-k', '代理地址'));
+    bar.appendChild(el('code', 'mod-addr', st.listen || '—'));
+    bar.appendChild(el('span', 'mod-k', '项目'));
+    bar.appendChild(el('span', 'mod-v', st.project_name || ('#' + st.project_id)));
+    const stop = el('button', 'btn', '停止');
+    stop.type = 'button';
+    stop.addEventListener('click', () => collectAction(stop, '/api/collect/stop', {}));
+    bar.appendChild(stop);
+  } else {
+    bar.appendChild(el('span', 'mod-k', '监听'));
+    bar.appendChild(el('span', 'mod-v', '未启动（默认 127.0.0.1:8090）'));
+    const pid = currentProjectId();
+    const start = el('button', 'btn btn-primary', '开启被动收集');
+    start.type = 'button';
+    // 地址里没有项目号就不让开：代理必须绑一个项目，否则抓到的请求没有归属。
+    start.disabled = pid === 0;
+    if (pid === 0) start.title = '这段地址里没有项目号，先回到 /p/{id}/overview 再开';
+    start.addEventListener('click', () => collectAction(start, '/api/collect/start', {
+      project_id: pid, addr: '127.0.0.1:8090', lan: false
+    }));
+    bar.appendChild(start);
+  }
+  body.appendChild(bar);
+
+  if (running) {
+    body.appendChild(el('p', 'mod-line',
+      '把 Yakit / Burp 的「上游代理」或「下游代理」填成上面这个地址；也可以在浏览器或手机上直接把它当 HTTP 代理用。HTTPS 由本机证书接管（目标证书我们不校验——渗透目标的自签与过期是常态）。'));
+  }
+
+  // ② 计数
+  const s = st.stats || {};
+  const parts = ['已抓 ' + (s.seen || 0) + ' 条', '入库 ' + (s.stored || 0) + ' 条'];
+  if (s.failed) parts.push('失败 ' + s.failed + ' 次');
+  if (s.truncated) parts.push('超长截断 ' + s.truncated + ' 条');
+  if (s.last_at) parts.push('最近 ' + String(s.last_at).replace('T', ' ').slice(0, 19));
+  body.appendChild(el('p', 'mod-line', parts.join(' · ')));
+  if (s.last_error) body.appendChild(el('p', 'msg-note is-error', '最近一次错误：' + s.last_error));
+
+  // ③ 证书
+  const ca = st.ca || {};
+  const cert = el('div', 'mod-cert');
+  cert.appendChild(el('span', 'mod-k', '根证书'));
+  cert.appendChild(el('span', 'mod-v',
+    ca.install_state === 'installed' ? '已安装'
+      : ca.install_state === 'missing' ? '未安装' : '状态未知'));
+  if (ca.fingerprint_sha1) cert.appendChild(el('span', 'mod-fp', ca.fingerprint_sha1));
+  body.appendChild(cert);
+  if (ca.why) body.appendChild(el('p', 'mod-line', ca.why));
+
+  const actions = el('div', 'mod-bar');
+  if (ca.present) {
+    const dl = el('a', 'btn', '下载证书');
+    dl.href = '/api/collect/ca.crt';
+    dl.setAttribute('download', 'vhk-ca.crt');
+    actions.appendChild(dl);
+    if (ca.install_state === 'installed') {
+      const del = el('button', 'btn', '一键卸载');
+      del.type = 'button';
+      del.addEventListener('click', () => collectAction(del, '/api/collect/ca/uninstall', {}));
+      actions.appendChild(del);
+    } else {
+      const ins = el('button', 'btn', '一键安装');
+      ins.type = 'button';
+      ins.addEventListener('click', () => collectAction(ins, '/api/collect/ca/install', {}));
+      actions.appendChild(ins);
+    }
+  }
+  body.appendChild(actions);
+
+  body.appendChild(el('p', 'mod-line',
+    '只绑本机回环：这个端口没有鉴权，能连上的人就能看见你抓到的全部流量。安装证书会往 Windows 的「当前用户 → 受信任的根证书颁发机构」写一条；卸载按指纹精确删，只删我们这一张。'));
+}
+
+async function collectAction(btn, url, payload) {
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '处理中…';
+  try {
+    await postJSON(url, payload || {});
+    await bootCollect();
+  } catch (err) {
+    btn.disabled = false;
+    btn.textContent = old;
+    const body = $('mod-collect-body');
+    if (body) body.appendChild(el('p', 'msg-note is-error', err.message));
+  }
 }
 
 function renderOverviewSide(analyzers, findings, findTotal, scope) {
