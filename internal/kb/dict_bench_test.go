@@ -117,9 +117,10 @@ func TestDictWeightAtScaleNumbers(t *testing.T) {
 	}
 	start := nowMillis()
 	if _, err := db.db.Exec(`
-		UPDATE dict_value SET calculated_weight = MIN(100.0, MAX(0.0,
-			MIN((SELECT COUNT(*) FROM dict_value_source s WHERE s.value_id = dict_value.id) * ?1, ?2)
-			+ MIN(success_count * ?3, ?4)))`, rule.HitPer, rule.HitCap, rule.SuccessPer, rule.SuccessCap); err != nil {
+		UPDATE dict_value SET calculated_weight = MIN(99.99999999999999, MAX(0.0,
+			10.0 * (SELECT COUNT(*) FROM dict_value_source s WHERE s.value_id = dict_value.id)
+				/ ((SELECT COUNT(*) FROM dict_value_source s WHERE s.value_id = dict_value.id) + ?1)
+			+ 90.0 * success_count / (success_count + ?2)))`, WeightArgs(rule)...); err != nil {
 		t.Fatalf("materialize: %v", err)
 	}
 	materializeMs := nowMillis() - start
@@ -229,9 +230,9 @@ func TestDictWeightWhereTheTimeGoes(t *testing.T) {
 	}
 	timeit("③ 视图 + 表达式（v2 的做法，已废弃）", `
 		SELECT id, value,
-		       MIN(100.0, MAX(0.0, MIN(hint_count * ?1, ?2) + MIN(success_count * ?3, ?4)))
+		       `+WeightSQL+`
 		FROM dict_value_view ORDER BY 3 DESC, value ASC LIMIT 50`,
-		rule.HitPer, rule.HitCap, rule.SuccessPer, rule.SuccessCap)
+		WeightArgs(rule)...)
 
 	// ④ 把 hint_count 物化成值表上的真列，再按表达式排：算术还在，聚合没了。
 	if _, err := db.db.Exec(`ALTER TABLE dict_value ADD COLUMN hint_count_cached INTEGER NOT NULL DEFAULT 0`); err != nil {
@@ -245,9 +246,9 @@ func TestDictWeightWhereTheTimeGoes(t *testing.T) {
 	t.Logf("%-46s %d ms", "（把 hint_count 物化一次）", nowMillis()-start)
 	timeit("④ 物化 hint_count + 表达式排序（现状）", `
 		SELECT id, value,
-		       MIN(100.0, MAX(0.0, MIN(hint_count_cached * ?1, ?2) + MIN(success_count * ?3, ?4)))
+		       `+WeightSQL+`
 		FROM dict_value ORDER BY 3 DESC, value ASC LIMIT 50`,
-		rule.HitPer, rule.HitCap, rule.SuccessPer, rule.SuccessCap)
+		WeightArgs(rule)...)
 }
 
 // TestDictQueryValuesAtScale 量**修完查询层浪费之后**的真实手感：一页值要多久。
@@ -296,12 +297,15 @@ func TestDictPageCostBreakdown(t *testing.T) {
 	db := buildBenchmarkPool(t)
 	ctx := context.Background()
 	const times = 3
+	rule := DefaultWeightRule()
 
-	timeMs := func(label, q string) {
+	// 带绑定参数：③④ 两条要跑权重表达式，需要 WeightArgs(rule)。写成 ...any 是因为
+	// 同一个 helper 也被那两条不带参数的查询用着。
+	timeMs := func(label, q string, args ...any) {
 		var got []int64
 		for i := 0; i < times; i++ {
 			start := nowMillis()
-			rows, err := db.db.QueryContext(ctx, q)
+			rows, err := db.db.QueryContext(ctx, q, args...)
 			if err != nil {
 				t.Fatalf("%s: %v", label, err)
 			}
@@ -318,11 +322,11 @@ func TestDictPageCostBreakdown(t *testing.T) {
 		SELECT COUNT(*) FROM dict_value v
 		WHERE NOT EXISTS (SELECT 1 FROM dict_value_source s WHERE s.value_id = v.id)`)
 	timeMs("③ 主查询：按值排 50 行（含权重表达式）", `
-		SELECT id, value, MIN(100.0, MAX(0.0, MIN(hint_count*0.5,10) + MIN(success_count*3,60))) AS w
-		FROM dict_value ORDER BY value ASC, id ASC LIMIT 50`)
+		SELECT id, value, `+WeightSQL+` AS w
+		FROM dict_value ORDER BY value ASC, id ASC LIMIT 50`, WeightArgs(rule)...)
 	timeMs("④ 主查询：按权重排 50 行", `
-		SELECT id, value, MIN(100.0, MAX(0.0, MIN(hint_count*0.5,10) + MIN(success_count*3,60))) AS w
-		FROM dict_value ORDER BY w DESC, value ASC, id ASC LIMIT 50`)
+		SELECT id, value, `+WeightSQL+` AS w
+		FROM dict_value ORDER BY w DESC, value ASC, id ASC LIMIT 50`, WeightArgs(rule)...)
 	timeMs("⑤ 主查询：不做任何排序，只取 50 行", `
 		SELECT id, value FROM dict_value LIMIT 50`)
 }

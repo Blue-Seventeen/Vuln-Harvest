@@ -193,52 +193,30 @@ CREATE TABLE IF NOT EXISTS dict_association (
 );
 `
 
-// WeightRule 是权重的计算规则（spec §3.3）。它从 kb.json 读，有默认值；改系数不改历史计数。
+// WeightRule 是权重的计算规则（spec §3.3）。它从 kb.json 读，有默认值；改常数不改历史计数。
 //
-// 原始文档只说"值权重 = hint_count * 系数 + success_count * 系数"，没给系数。把系数写死成
-// 常量等于编一个数；写进配置则是可调的数据，改的时候不用迁移数据库。
+// 公式本体在 weight.go（WeightSQL / Weight），这里只放两个可调的常数。为什么常数放配置而
+// 不是写死：它是可辩论的业务判断，不是物理常数；写成文件则改的时候不用迁移数据库，改动本身
+// 还能进 git。
+//
+// 2026-11-22 起公式从"系数×次数 + 硬上限"改成渐近式（理由见 weight.go），RuleVersion 升到 2。
+// 旧的四个键（hit_per / hit_cap / success_per / success_cap）不再读取：系统尚未发布，不留双线
+// ——一份旧 kb.json 里的这四个键会被 json 静默忽略，两个新键取默认值，行为与"没配过"一致。
 type WeightRule struct {
 	RuleVersion int     `json:"rule_version"`
-	HitPer      float64 `json:"hit_per"`
-	HitCap      float64 `json:"hit_cap"`
-	SuccessPer  float64 `json:"success_per"`
-	SuccessCap  float64 `json:"success_cap"`
+	HintHalf    float64 `json:"hint_half"`
+	SuccessHalf float64 `json:"success_half"`
 }
 
-// DefaultWeightRule 是缺省系数：hint 每次 +0.5 分（最多 +10），success 每次 +3 分（最多 +60）。
+// DefaultWeightRule 是缺省常数：拿到一半预算所需的次数，两项都是 20 次。
 //
-// 理由是实战命中比"字典里重复出现"强得多——一个只被多份字典重复收录、从没打中过的值不该排在
-// 前面。系数可调，所以这个判断本身就是数据。
+//	hint=20    → 5.0 分（预算 10 的一半）
+//	success=20 → 45.0 分（预算 90 的一半）
+//
+// 20 这个数的判据是"几次命中该占掉一半分"：20 次实战命中是强而不罕见的信号，再多就该
+// 由别的信息（时间衰减、命中率）来区分，而不是继续加分。
 func DefaultWeightRule() WeightRule {
-	return WeightRule{RuleVersion: 1, HitPer: 0.5, HitCap: 10, SuccessPer: 3, SuccessCap: 60}
-}
-
-// CalculatedWeight 算一个值的权重：
-//
-//	clamp(0, 100, author + min(hint*HitPer, HitCap) + min(success*SuccessPer, SuccessCap))
-//
-// 返回值保留一位小数：整数会让"1 次命中"和"0 次命中"在页面上完全一样（0.5 分被截成 0）。
-func (r WeightRule) CalculatedWeight(author, hint, success int) float64 {
-	r = r.WithDefaults()
-	w := float64(author)
-	if add := float64(hint) * r.HitPer; add > r.HitCap {
-		w += r.HitCap
-	} else {
-		w += add
-	}
-	if add := float64(success) * r.SuccessPer; add > r.SuccessCap {
-		w += r.SuccessCap
-	} else {
-		w += add
-	}
-	if w < 0 {
-		w = 0
-	}
-	if w > 100 {
-		w = 100
-	}
-	// 一位小数，避免 0.30000000000000004 这种浮点尾巴跑进页面与 JSON。
-	return float64(int64(w*10+0.5)) / 10
+	return WeightRule{RuleVersion: 2, HintHalf: 20, SuccessHalf: 20}
 }
 
 // DictDB 是 dictionary.db 的句柄。零值不可用；用 OpenDictDB 打开。

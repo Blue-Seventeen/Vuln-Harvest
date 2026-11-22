@@ -61,24 +61,21 @@ func LoadConfig(kbRoot string) (*Config, error) {
 
 // WithDefaults 补上没有写的系数，返回一份"每个字段都有意义值"的规则。
 //
-// 零值在这里的含义是"没配"，不是"配成 0"：一个人真的想把 hint 系数设成 0，那与"没配"的
-// 效果一样（都是不贡献分数），所以用零值表示"没配"不会丢掉表达能力。
+// 零值在这里的含义是"没配"，不是"配成 0"：一个"半程常数"取 0 会让 n/(n+0) 恒等于 1，
+// 也就是无论多少次都直接拿满预算——那是没有意义的配置，不是一个可选的值。所以零值和负数
+// 都按"没配"处理，回落到默认。这样无论 kb.json 里写了什么，都不可能算出 Inf 或 NaN。
+//
+// RuleVersion 是**输出**而不是输入：它说的是"这一份构建算的是哪条公式"。所以不论文件里
+// 写的是几，一律钉到当前实现。曾经只在取零时才补默认，于是一份写着 rule_version: 1 的旧
+// kb.json 会让界面声称"权重规则 v1"、实际跑的却是 v2 的曲线——数字和标签对不上。
 func (r WeightRule) WithDefaults() WeightRule {
 	def := DefaultWeightRule()
-	if r.RuleVersion == 0 {
-		r.RuleVersion = def.RuleVersion
+	r.RuleVersion = def.RuleVersion
+	if r.HintHalf <= 0 {
+		r.HintHalf = def.HintHalf
 	}
-	if r.HitPer == 0 {
-		r.HitPer = def.HitPer
-	}
-	if r.HitCap == 0 {
-		r.HitCap = def.HitCap
-	}
-	if r.SuccessPer == 0 {
-		r.SuccessPer = def.SuccessPer
-	}
-	if r.SuccessCap == 0 {
-		r.SuccessCap = def.SuccessCap
+	if r.SuccessHalf <= 0 {
+		r.SuccessHalf = def.SuccessHalf
 	}
 	return r
 }

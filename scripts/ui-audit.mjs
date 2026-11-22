@@ -1221,6 +1221,37 @@ async function seedDictionary(dir) {
       const kbGen = await post('/api/kb/dict/generate',
         { kind: 'brute', brute: { charset: 'digits', min_len: 1, max_len: 2 } });
       const kbStats = await getJson('/api/kb/dict/stats');
+      /* 统计面板的两条渲染断言。它们守的是**截图才发现过的那类 bug**：
+       *   ① 权重是渐近式算出来的（0.9090909090909091），直接塞进 String() 会让统计页
+       *      显示一长串尾巴；值表那边有位小数格式化，统计页曾经漏了。
+       *   ② 更严重的是漏了格式化之后我用了一个**不在作用域内**的函数，renderStats 抛
+       *      ReferenceError、静默中断——症状是"权重最高的值"整张卡消失，页面不报错。
+       * 两条都只看渲染结果，不看接口数据：接口是对的，坏的是画出来的东西。 */
+      /* 点击之后必须**等渲染完成**：renderStats 是 async 的（先 fetch /api/kb/dict/stats），
+       * 点完立刻读 textContent 只会拿到空面板——那会变成一条永远红的假检查（我第一版就是
+       * 这样，绿的时候也报红）。这里轮询到出现标题为止，最多等 6 秒。
+       *
+       * 而且不能拿整个面板的 textContent 去正则匹配浮点：textContent 是**无分隔拼接**，
+       * 桶标签 "0–0.5" 后面紧跟计数 "10" 会拼成 "0.5100"，被 \d\.\d{3,} 当成一个四位小数。
+       * 所以只取「权重最高的值」那张卡里的数值单元格，逐个判断。 */
+      const statsTopWeights = await cdp.evaluate(`(async () => {
+        const b = document.querySelector('[data-dict-tab="stats"]');
+        const n = document.getElementById('kb-panel-stats');
+        if (!b || !n) return null;
+        if (b.click) b.click();
+        for (let i = 0; i < 60; i++) {
+          if (n.textContent.indexOf('权重最高的值') >= 0) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        const cards = Array.from(n.querySelectorAll('.kb-stat-card'));
+        const top = cards.find((c) => c.textContent.indexOf('权重最高的值') >= 0);
+        if (!top) return null;
+        return Array.from(top.querySelectorAll('.kb-stat-row .n')).map((e) => e.textContent.trim());
+      })()`);
+      const kbStatsTopCardOk = Array.isArray(statsTopWeights) && statsTopWeights.length > 0;
+      // 权重显示为一位小数（0.9 / 12.3）。出现 0.9090909090909091 就是原始浮点漏到页面上了。
+      const kbStatsNoRawFloat = kbStatsTopCardOk
+        && statsTopWeights.every((t) => /^\d+(\.\d)?$/.test(t));
 
       const slashPreview = await post('/api/kb/dict/preview',
         { file: auditSlashFile, categories: ['接口路径'] });
@@ -1237,9 +1268,14 @@ async function seedDictionary(dir) {
       const kbDictWeightOk = !!kbDictApi.items.length && (() => {
         const it = kbDictApi.items[0];
         const rule = kbDictApi.weight_rule || {};
-        // 与 internal/kb 的公式同构：min(重复*0.5,10) + min(命中*3,60)，夹在 0–100。
-        const w = Math.min(100, Math.max(0, Math.min((it.hint_count || 0) * rule.hit_per, rule.hit_cap)
-          + Math.min((it.success_count || 0) * rule.success_per, rule.success_cap)));
+        /* 与 internal/kb 的公式同构：两项各有预算，n/(n+半程) 逐次递减，恒在 [0,100)。
+         * 2026-11-22 从「系数×次数 + 硬上限」换成这个——硬上限会让数据一多就把有价值的
+         * 值压到同一条线上，按权重排序等于没排。半程常数从接口的 weight_rule 里取，不写死，
+         * 否则改了 kb.json 之后门禁会假红或假绿。 */
+        const half = (v) => (typeof v === 'number' && v > 0 ? v : 20);
+        const h = Math.max(0, it.hint_count || 0);
+        const sc = Math.max(0, it.success_count || 0);
+        const w = 10 * h / (h + half(rule.hint_half)) + 90 * sc / (sc + half(rule.success_half));
         return Math.abs(w - it.weight) < 1e-9;
       })();
       /* 分类是封闭词表：接口给的选项必须**恰好**是那 8 个、顺序就是界面顺序，与池里有没有
@@ -1277,7 +1313,8 @@ async function seedDictionary(dir) {
         && (kbGen.total === 0 || kbGen.count <= kbGen.total)
         && typeof kbGen.note === 'string' && kbGen.note.length > 0;
 
-      const kbStatsOk = !!kbStats && typeof kbStats.values === 'number'
+      const kbStatsOk = !!kbStats && kbStatsTopCardOk && kbStatsNoRawFloat
+        && typeof kbStats.values === 'number'
         && Array.isArray(kbStats.by_category)
         && kbStats.by_category.length === 8
         && Array.isArray(kbStats.weight_buckets)
@@ -1295,6 +1332,7 @@ async function seedDictionary(dir) {
             pool: kbDictPoolOk, drawer: kbDictDrawerOk, noAuthor: kbDictNoAuthorOk,
             weight: kbDictWeightOk, slash: kbSlashApiOk, tabs: kbTabsOk,
             exportOk: kbExportOk, genOk: kbGenOk, statsOk: kbStatsOk,
+            statsTopCard: kbStatsTopCardOk, statsNoRawFloat: kbStatsNoRawFloat,
             statsBuckets: kbStats && kbStats.weight_buckets ? kbStats.weight_buckets.reduce((a, b) => a + b.count, 0) : null,
             statsCats: kbStats && kbStats.by_category ? kbStats.by_category.length : null,
             exportValues: kbExport && kbExport.values ? kbExport.values.length : null,

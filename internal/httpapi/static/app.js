@@ -3932,9 +3932,12 @@ async function bootKb() {
         parts.push('另有 ' + valuePage.orphans + ' 条值不属于任何值文件');
       }
       if (valueRule) {
+        // 公式是「两项各有预算，n/(n+半程) 逐次递减」（2026-11-22 起）。旧版读的是
+        // hit_per / hit_cap / success_per / success_cap，那四个键已经不存在——不改这几行，
+        // 页面上会印出「权重规则 vundefined：重复 ×undefined 上限 undefined」。
         parts.push('权重规则 v' + valueRule.rule_version +
-          '：重复 ×' + valueRule.hit_per + ' 上限 ' + valueRule.hit_cap +
-          '，命中 ×' + valueRule.success_per + ' 上限 ' + valueRule.success_cap);
+          '：收录封顶 10 分（半程 ' + (valueRule.hint_half || 20) + ' 份）' +
+          ' · 命中 90 分（半程 ' + (valueRule.success_half || 20) + ' 次）');
       }
       valueStatus.textContent = parts.join(' · ');
     }
@@ -4071,9 +4074,9 @@ async function bootKb() {
       ['分类', (data.categories || []).length ? data.categories.join('、') : '—'],
       ['标签', (data.tags || []).length ? data.tags.join('、') : '—'],
       ['备注', data.comment || '—'],
-      ['权重规则', 'v' + (rule.rule_version || 1) + '：重复 ×' + (rule.hit_per || 0) +
-        '（上限 ' + (rule.hit_cap || 0) + '），命中 ×' + (rule.success_per || 0) +
-        '（上限 ' + (rule.success_cap || 0) + '）']
+      ['权重规则', 'v' + (rule.rule_version || 2) +
+        '：收录 10 分封顶（半程 ' + (rule.hint_half || 20) + ' 份）' +
+        '，命中 90 分（半程 ' + (rule.success_half || 20) + ' 次）']
     ]));
 
     // 编辑区：这三个字段原先只有表、没有写入口，页面上永远是空。现在能改。
@@ -5326,6 +5329,17 @@ function bootDictTools() {
   }
 
   // ---------------------------------------------------------------- 统计
+  // wText 把权重写成人能读的一位小数，规则与值表的 vWeightText 相同。
+  //
+  // 为什么要在这里重复一份：vWeightText 定义在另一个闭包里，统计页取不到它。直接引用会抛
+  // ReferenceError，而它发生在 renderStats 的循环里——症状不是报错，是"权重最高的值"整张卡
+  // 静默消失（我踩过一次，靠截图才发现）。宁可重复四行，也不要跨闭包抓。
+  function wText(w) {
+    const n = Number(w);
+    if (!Number.isFinite(n)) return '—';
+    return Number.isInteger(n) ? String(n) : n.toFixed(1);
+  }
+
   async function renderStats() {
     const grid = document.getElementById('kb-stats-grid');
     const summary = document.getElementById('kb-stats-summary');
@@ -5394,7 +5408,10 @@ function bootDictTools() {
     const tRows = el('div', 'kb-stat-rows');
     if (st.top_values.length === 0) tRows.appendChild(el('div', 'msg-note', '池里还没有值'));
     for (const v of st.top_values) {
-      tRows.appendChild(statRow(String(v.value), v.weight));
+      // 权重是渐近式算出来的，会是 0.9090909090909091 这种尾巴。值表那边走 vWeightText
+      // 取一位小数，这里原来直接把 float 塞进 String()，于是统计页显示一长串——旧公式给的是
+      // 整数（1、0.5）所以没暴露，换公式之后立刻现形。这里用同一套规则。
+      tRows.appendChild(statRow(String(v.value), wText(v.weight)));
     }
     top.appendChild(tRows);
     grid.appendChild(top);

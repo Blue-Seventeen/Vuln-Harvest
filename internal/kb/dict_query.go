@@ -153,19 +153,18 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 		}
 	}
 
-	// 权重表达式：两次标量 min（不是聚合）、一次 clamp。参数顺序必须与问号一致。
-	//
-	// 只有两个输入，与原文一致（v6 起没有"作者分"）：重复次数、实战命中次数。
-	const weightExpr = `MIN(100.0, MAX(0.0, MIN(hint_count * ?1, ?2) + MIN(success_count * ?3, ?4)))`
+	// 权重表达式来自 weight.go 的单一实现（公式、浮点除法、clamp 的理由都写在那里）。
+	// 只有两个输入（v6 起没有"作者分"）：被几份值文件收录、实战命中几次。
+	const weightExpr = WeightSQL
 
 	// v 直接是 dict_value：hint_count 已经是物化列（spec §3.2，schema v3），
 	// 所以这里不再有视图，也不再每次查询做一次全来源的 GROUP BY。
 	//
-	// **两套参数分开**：权重表达式的 ?1..?4 只出现在主查询的 SELECT 列表里，COUNT 查询没有
-	// 那四个占位符。曾经把一套参数同时喂给两条 SQL，于是 COUNT 的第一个 `?`（import_path）
-	// 被绑成了 hit_per（0.5）——筛选永远匹配不到，页面上"共 0 条"而列表里明明有行。
+	// **两套参数分开**：权重表达式的 ?1 ?2 只出现在主查询的 SELECT 列表里，COUNT 查询没有
+	// 那两个占位符。曾经把一套参数同时喂给两条 SQL，于是 COUNT 的第一个 `?`（import_path）
+	// 被绑成了系数（0.5）——筛选永远匹配不到，页面上"共 0 条"而列表里明明有行。
 	// 这个 bug 只在"计数与明细不是同一条 SQL"时才出现，测出来的方式是 total 与 len(items) 不一致。
-	weightArgs := []any{rule.HitPer, rule.HitCap, rule.SuccessPer, rule.SuccessCap}
+	weightArgs := WeightArgs(rule)
 	var whereArgs []any
 	where := []string{"1 = 1"}
 	if f.ImportPath != "" {
@@ -383,10 +382,12 @@ func (d *DictDB) GetValue(ctx context.Context, rule WeightRule, id int64) (*Dict
 		rule = DefaultWeightRule()
 	}
 	var v DictValue
+	// 占位符编号跟着参数个数走：权重用掉 ?1 ?2，所以 id 是 ?3（旧公式用 ?1..?4，id 是 ?5）。
+	// 漏改这一处不会报错——会把 id 绑到系数上、把系数绑到 id 上，然后返回一行错误的数据。
+	args := append(WeightArgs(rule), id)
 	err := d.db.QueryRowContext(ctx, `SELECT id, value, hint_count, success_count, comment,
-		MIN(100.0, MAX(0.0, MIN(hint_count * ?1, ?2) + MIN(success_count * ?3, ?4))) AS weight
-		FROM dict_value WHERE id = ?5`,
-		rule.HitPer, rule.HitCap, rule.SuccessPer, rule.SuccessCap, id).
+		`+WeightSQL+` AS weight
+		FROM dict_value WHERE id = ?3`, args...).
 		Scan(&v.ID, &v.Value, &v.HintCount, &v.SuccessCount, &v.Comment, &v.Weight)
 	if err != nil {
 		if err == sql.ErrNoRows {

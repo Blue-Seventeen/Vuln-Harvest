@@ -168,10 +168,16 @@ func (d *DictDB) Stats(ctx context.Context, rule WeightRule) (*DictStats, error)
 		return nil, fmt.Errorf("kb: stats tags: %w", err)
 	}
 
-	// ④ 权重分布。区间与页面的权重上限（100）对齐，左闭右开，最后一个区间闭。
+	// ④ 权重分布。左闭右开，最后一个区间闭。
 	//
-	// 为什么不直接用 SQL 的 CASE 分组：权重表达式带四个占位参数，塞进子查询再分组会让参数
-	// 编号与分组字段纠缠；在 Go 里分桶只是几行，且区间定义与页面文案在同一个地方。
+	// 为什么不直接用 SQL 的 CASE 分组：权重表达式带占位参数，塞进子查询再分组会让参数编号与
+	// 分组字段纠缠；在 Go 里分桶只是几行，且区间定义与页面文案在同一个地方。
+	//
+	// **区间为什么改成 0–0.5 / 0.5–1 / 1–2 / 2–4 / 4–10 / 10–100**：旧区间（0–1/1–5/5–25/
+	// 25–50/50–100）是按"满分 100"设计的，但库里没有命中数据时（success 恒为 0）全池最高分
+	// 只有 10 分左右，后两个桶结构性恒为 0——永远空着的桶不是信息，是装饰。新区间在同一个
+	// 库上只剩 1 个空桶，且 0–0.5 这个桶有明确含义：正是"只被 1 份文件收录、从没命中"
+	// （hint=1 → 0.476）。10–100 是"有真实战果"的桶，空着是合理的。
 	weights, err := d.allWeights(ctx, rule)
 	if err != nil {
 		return nil, err
@@ -180,11 +186,12 @@ func (d *DictDB) Stats(ctx context.Context, rule WeightRule) (*DictStats, error)
 		lo, hi float64
 		label  string
 	}{
-		{0, 1, "0–1"},
-		{1, 5, "1–5"},
-		{5, 25, "5–25"},
-		{25, 50, "25–50"},
-		{50, 101, "50–100"},
+		{0, 0.5, "0–0.5"},
+		{0.5, 1, "0.5–1"},
+		{1, 2, "1–2"},
+		{2, 4, "2–4"},
+		{4, 10, "4–10"},
+		{10, 100, "10–100"},
 	}
 	for _, e := range edges {
 		n := 0
@@ -207,9 +214,8 @@ func (d *DictDB) Stats(ctx context.Context, rule WeightRule) (*DictStats, error)
 
 // allWeights 读出全池的权重。只取一列，不做别的。
 func (d *DictDB) allWeights(ctx context.Context, rule WeightRule) ([]float64, error) {
-	const weightExpr = `MIN(100.0, MAX(0.0, MIN(hint_count * ?1, ?2) + MIN(success_count * ?3, ?4)))`
-	rows, err := d.db.QueryContext(ctx, `SELECT `+weightExpr+` FROM dict_value`,
-		rule.HitPer, rule.HitCap, rule.SuccessPer, rule.SuccessCap)
+	rows, err := d.db.QueryContext(ctx, `SELECT `+WeightSQL+` FROM dict_value`,
+		WeightArgs(rule)...)
 	if err != nil {
 		return nil, fmt.Errorf("kb: stats weights: %w", err)
 	}

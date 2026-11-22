@@ -13,6 +13,7 @@ package kb
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -355,9 +356,9 @@ func TestMigrateV5ToV6DropsAuthorWeightKeepingItAsComment(t *testing.T) {
 	}
 
 	// ③ 权重只由两个计数得出，不再是"作者分 + ..."。
-	//    tagged: 作者分本来 80，现在只剩 重复 2 × 0.5 = 1。
-	if w := tagged.Weight; w != 1.0 {
-		t.Errorf("tagged 的权重 = %v，want 1（作者分不再计入；只剩 重复 2 × 0.5）", w)
+	//    tagged: 作者分本来 80，现在只剩"被 2 份文件收录"那一项 = 10·2/(2+20)。
+	if w, want := tagged.Weight, 10.0*2/22; math.Abs(w-want) > 1e-9 {
+		t.Errorf("tagged 的权重 = %v，want %v（作者分不再计入；只剩收录 2 份）", w, want)
 	}
 	assertHintCountsConsistent(t, db)
 }
