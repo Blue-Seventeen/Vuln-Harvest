@@ -1309,34 +1309,39 @@ async function seedDictionary(dir) {
        * 的默认就是倒序），那是**语义**差别，只能靠状态行分辨。 */
        /* 表头排序的三态循环。**必须在别的列上验，不能只在权重列上验**。
         *
-        * 这条的第一版错误很值得记下来：它只在权重列上点三下。权重恰好是默认排序列，
-        * 于是"第三下把列也复位"这个行为在它身上永远看不出差别——我把"第三下不复位排序列"
-        * 注入进去，它照样 PASS。换到「命中」列上点，差别才暴露：不复位的话第三下之后
-        * 仍然按命中排，而状态行已经写着"默认"。
+        * 第一版只在权重列上点三下——权重恰好是默认排序列，于是"第三下把列也复位"这个行为
+        * 在它身上永远看不出差别，注入它的删除照样 PASS。换到「命中」列才暴露。
         *
-        * 所以这里：① 在命中列上开始；② 每隔一步都同时读数值方向、箭头、aria-sort、
-        *   下拉框里的键名、以及状态行。任何一个单独都证明不了循环是对的。 */
+        * 判据也不是"值严格有序"：种子里 5 条值的命中数全是 0，升序降序排出来一样，
+        * 正确的实现会被判红。改成比对三态之间的 id 序列。
+        *
+        * 颜色也要验，而且必须**同一列两态相比**。曾经拿 base 与 two 比，而 two 点的是
+        * 命中列、那时权重仍是默认态——等于自己跟自己比，"默认态改成与选中态同色"的注入
+        * 因此抓不到。
+        */
        const kbDictSortCycle = await cdp.evaluate(`(async () => {
          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-         const cell = (key) => document.querySelector('.th-sort[data-sort="' + key + '"]');
+         const cell = (k) => document.querySelector('.th-sort[data-sort="' + k + '"]');
          const nums = () => [...document.querySelectorAll('#kb-value-rows tr[data-value-id]')]
            .map((tr) => Number(tr.children[2].textContent.trim()));
-         const arrow = (key) => { const a = cell(key) && cell(key).querySelector('.th-arrow'); return a ? a.textContent : ''; };
-         const aria = (key) => { const th = cell(key) && cell(key).closest('th'); return th ? th.getAttribute('aria-sort') : ''; };
-         const sortKey = () => (document.getElementById('kb-value-sort') || {}).value || '';
-         const status = () => (document.getElementById('kb-value-statusline') || {}).textContent || '';
-         // 判据不是"严格有序"，而是**顺序真的换了**。
-         //
-         // 种子里 5 条值的命中数全是 0，按命中列升序降序排出来一模一样——用"严格有序"
-         // 当判据，一条正确的实现会被判红（实测过）。这里比对三个状态下的 id 序列：
-         // 第一下必须与默认不同，第三下必须回到默认那张。
          const ids = () => [...document.querySelectorAll('#kb-value-rows tr[data-value-id]')]
            .map((tr) => tr.getAttribute('data-value-id')).join(',');
-         const step = async (key) => {
-           const b = cell(key);
+         const arrow = (k) => { const b = cell(k); const a = b && b.querySelector('.th-arrow'); return a ? a.textContent : ''; };
+         const aria = (k) => { const th = cell(k) && cell(k).closest('th'); return th ? th.getAttribute('aria-sort') : ''; };
+         const sortKey = () => (document.getElementById('kb-value-sort') || {}).value || '';
+         const status = () => (document.getElementById('kb-value-statusline') || {}).textContent || '';
+         const wInfo = () => {
+           const th = cell('weight') && cell('weight').closest('th');
+           const b = th && th.querySelector('.th-sort');
+           return {
+             isDefault: !!(th && th.classList.contains('is-default')),
+             isSorted: !!(th && th.classList.contains('is-sorted')),
+             color: b ? getComputedStyle(b).color : ''
+           };
+         };
+         const step = async (k) => {
+           const b = cell(k);
            if (!b) return null;
-           // 等待「状态行真的变了」，而不是睡一个定长。定长 sleep 在负载高的机器上会读到旧状态，
-           // 把一条正确的实现判红——这种红比没有断言更坏，因为它训练人去忽略红灯。
            const before = status();
            b.click();
            for (let i = 0; i < 60; i++) {
@@ -1344,43 +1349,54 @@ async function seedDictionary(dir) {
              if (status() !== before && nums().length > 1) break;
            }
            await sleep(80);
-           return { arrow: arrow(key), aria: aria(key), key: sortKey(),
-                    weightArrow: arrow('weight'), ids: ids(), status: status() };
+           return { arrow: arrow(k), aria: aria(k), key: sortKey(),
+                    weightArrow: arrow('weight'), weight: wInfo(),
+                    ids: ids(), status: status() };
          };
-         // 归位：不在默认状态就点回默认（最多三轮，免得被别的用例留下的状态卡住）。
+         // 归位：不在默认状态就点回默认（最多三轮）。
          for (let i = 0; i < 3 && status().indexOf('（默认）') < 0; i++) await step('weight');
-         const base = { key: sortKey(), weightArrow: arrow('weight'), status: status(), ids: ids() };
-         const one = await step('success');   // 换列 + 正序
-         const two = await step('success');   // 逆序
-         const three = await step('success'); // 回默认（键也要回 weight）
+         const baseIds = ids();
+         const base = { key: sortKey(), weightArrow: arrow('weight'), weight: wInfo(),
+                        status: status(), ids: baseIds };
+         // 同一列（权重）两态的颜色：证明"默认"与"用户选的"在屏幕上不同。
+         await step('weight');            // 默认 -> 正序（用户选的）
+         const chosen = { weight: wInfo() };
+         await step('weight');            // 正序 -> 逆序（仍是用户选的）
+         await step('weight');            // 逆序 -> 回默认
+         const back = { weight: wInfo(), key: sortKey() };
+         const one = await step('success');    // 换列 + 正序
+         const two = await step('success');    // 逆序
+         const three = await step('success');  // 回默认（键也要回 weight）
          return { cells: { weight: !!cell('weight'), hint: !!cell('hint'), success: !!cell('success') },
-                  base, one, two, three };
+                  base, chosen, back, one, two, three };
        })()`);
        const kbDictSortOk = !!kbDictSortCycle
          && kbDictSortCycle.cells.weight && kbDictSortCycle.cells.hint && kbDictSortCycle.cells.success
          && kbDictSortCycle.base.key === 'weight'
-         // 第一下：切到命中列 + 正序。三个面必须同时变——键、箭头、aria-sort、状态行。
+         // 第一下：切到命中列 + 正序
          && kbDictSortCycle.one && kbDictSortCycle.one.key === 'success'
          && kbDictSortCycle.one.arrow === '▲' && kbDictSortCycle.one.aria === 'ascending'
          && kbDictSortCycle.one.status.indexOf('排序 命中 ↑') >= 0
-         // 第二下：同列逆序，箭头翻转。
+         // 第二下：同列逆序，箭头翻转
          && kbDictSortCycle.two && kbDictSortCycle.two.key === 'success'
          && kbDictSortCycle.two.arrow === '▼' && kbDictSortCycle.two.aria === 'descending'
-         // 第三下：键与方向都回默认，状态行自己说明，**并且序列回到默认那张**——
-         // 只改标签不改数据是这类交互最典型的假实现。
+         // 第三下：键与方向都回默认，状态行自己说明，序列回到最初那张
          && kbDictSortCycle.three && kbDictSortCycle.three.key === 'weight'
          && kbDictSortCycle.three.status.indexOf('（默认）') >= 0
          && /排序 权重 ↓（默认）/.test(kbDictSortCycle.three.status)
          && kbDictSortCycle.three.ids === kbDictSortCycle.base.ids
-  // 第三下必须**看得见**。默认是权重倒序时，行序与前一步完全相同、aria-sort 也相同，
-  // 屏幕上唯一能分辨的信号是箭头变成空心的、以及状态行里那句回执。
-  // 第三下之后：被点的「命中」列不再是排序列，箭头回到未排序的 ⇅；
-  // 承接排序的「权重」列进入默认态，箭头是空心的 ▽。两个都要看——
-  // 只看一个的话，"列复位了但默认态没标出来"和"默认态标了但列没复位"分不开。
-  && kbDictSortCycle.three.arrow === '⇅'
-  && kbDictSortCycle.three.weightArrow === '▽'
-  && kbDictSortCycle.base.weightArrow === '▽'
-  && kbDictSortCycle.three.status.indexOf('刚回到默认排序') >= 0;
+         // 第三下必须看得见：被点的列回 ⇅，权重列承接默认态且是实心 ▼（数据确实按它排）
+         && kbDictSortCycle.three.arrow === '⇅'
+         && kbDictSortCycle.three.weightArrow === '▼'
+         && kbDictSortCycle.base.weightArrow === '▼'
+         // 默认态与用户选择态互斥、且颜色不同——否则第三下在屏幕上没变化
+         && kbDictSortCycle.base.weight.isDefault === true
+         && kbDictSortCycle.base.weight.isSorted === false
+         && kbDictSortCycle.chosen.weight.isDefault === false
+         && kbDictSortCycle.chosen.weight.isSorted === true
+         && kbDictSortCycle.back.weight.isDefault === true
+         && kbDictSortCycle.back.key === 'weight'
+         && kbDictSortCycle.chosen.weight.color !== kbDictSortCycle.back.weight.color;
       /* v6 删掉了「作者分」：原文 Fuzz Armory 没有这个字段。
        *
        * 三条一起守，因为"删了一列"很容易变成"删错了一列"：

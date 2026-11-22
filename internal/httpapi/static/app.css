@@ -4361,7 +4361,11 @@ body[data-page="kb"] .kb-value-grid .th-arrow {
 }
 body[data-page="kb"] .kb-value-grid th.is-sorted .th-arrow { opacity: 1; }
 
-/* 默认态：数据确实按它排，但这不是用户选的。压低颜色 + 空心三角（JS 那边换字形），
-   与"用户显式选的排序"区分开——否则第三下回到默认时，整张表看起来没有任何反应。 */
-body[data-page="kb"] .kb-value-grid th.is-default .th-sort { color: var(--ink-4); }
-body[data-page="kb"] .kb-value-grid th.is-default .th-arrow { opacity: .85; }
+/* 默认态：数据确实按它排，但这不是用户选的。
+   用 ink-2 而不是 ink-4——之前套了最暗的那档，结果"正在排序的列"比"没排序的列"(ink-3)
+   还淡，看起来像禁用。三者现在有明确层级：
+     teal  = 你选的排序（最显眼）
+     ink-2 = 默认排序（在排序、但你没选）
+     ink-3 = 未参与排序（可点，最淡） */
+body[data-page="kb"] .kb-value-grid th.is-default .th-sort { color: var(--ink-2); }
+body[data-page="kb"] .kb-value-grid th.is-default .th-arrow { opacity: .8; }

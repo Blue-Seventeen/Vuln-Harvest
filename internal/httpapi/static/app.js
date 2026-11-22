@@ -4756,16 +4756,18 @@ async function bootKb() {
 
   const SORT_LABEL = { weight: '权重', hint: '重复', success: '命中', value: '词条', index: '入库顺序' };
 
-  // 箭头的形状必须区分"默认"与"我选的"，否则第三下看起来没生效。
+  // 一条规则：**三角形 = 这一列正在排序，⇅ = 这一列没参与排序**。
   //
-  // 实测过的场景：按权重列点三下，第 2 下是显式逆序、第 3 下回到默认——而权重的默认方向
-  // 本来就是倒序。行序一模一样、箭头都是实心 ▼、aria-sort 都是 descending，**屏幕上唯一
-  // 变的是状态行中间一句"（默认）"**。用户合理地判断"第三下没实现"。
+  // 曾经为了区分"默认"和"用户选的"，给默认态用了空心三角（△ ▽）。实测发现两处毛病：
+  //   ① 9px 下的空心三角几乎是个小点，和 ⇅ 不像同一套控件——用户直接问"为什么权重那个
+  //      跟别的不一样"；
+  //   ② 更要命的是颜色：默认态套了 --ink-4（最暗），而不排序的列是 --ink-3，
+  //      于是"正在排序的列"比"没排序的列"还淡，看起来像禁用。
   //
-  // 所以默认态用**空心**三角（△ ▽），用户选的用实心（▲ ▼）。这不是装饰：默认排序是
-  // "系统在按这一列排，但你没选它"，空心正好表达这个意思；而数据确实仍是按它排的，
-  // 所以不能像未排序列那样显示 ⇅（那是撒谎）。
-  const ARROW_GLYPH = { up: '▲', down: '▼', upDefault: '△', downDefault: '▽', off: '⇅' };
+  // 现在字形只表达"在不在排序"，"是不是你选的"交给颜色：用户选的用 teal，默认态用
+  // ink-2（比未排序的 ink-3 更亮）。第三下仍然看得出来——箭头从 teal 变回灰，加上状态行
+  // 那句"刚回到默认排序"。
+  const ARROW_GLYPH = { up: '▲', down: '▼', off: '⇅' };
 
   function renderSortHeaders() {
     const ths = document.querySelectorAll('#kb-values-panel thead th.sortable');
@@ -4779,10 +4781,11 @@ async function bootKb() {
       const isDefault = active && (valueDesc === null || valueDesc === undefined);
       const arrow = btn.querySelector('.th-arrow');
       if (arrow) {
-        arrow.textContent = !active ? ARROW_GLYPH.off
-          : (isDefault
-            ? (desc ? ARROW_GLYPH.downDefault : ARROW_GLYPH.upDefault)
-            : (desc ? ARROW_GLYPH.down : ARROW_GLYPH.up));
+        // 方向照实画：默认态的数据**确实**是按它排的，所以默认态也用实心三角，
+        // 不能退回 ⇅（那是说"这一列没在排序"，与事实相反）。
+        arrow.textContent = active
+          ? (desc ? ARROW_GLYPH.down : ARROW_GLYPH.up)
+          : ARROW_GLYPH.off;
       }
       btn.title = !active ? '点一下正序、两下逆序、三下回到默认排序'
         : (isDefault ? '当前是默认排序；点一下改为正序'
