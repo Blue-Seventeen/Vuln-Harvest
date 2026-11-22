@@ -2183,7 +2183,15 @@ function layoutForce(nodes, links, W, H) {
   //   主机标签画在 y=-(r+8)，r 最大 20，所以文字基线最高到 -28px，字高约 10px，
   //   顶端需要 38px。PAD_TOP=30 时最上面那台主机的名字会被画布上沿切掉（实测：
   //   httpbin.org 只剩半截）。同理底部要留够节点半径 + 光晕。
-  const PAD_X = 70;
+  // 水平留白按最长的主机名算：标签是 text-anchor:middle 画在节点中心，只给 70px 时
+  // static.acme.example 这种长名字会被 viewBox 切掉。7px/字符 是 .ag-label（等宽 11px）
+  // 实测宽度，取一半再加余量。运行时的仿真边界用的是同一个公式（见 renderAssetGraph
+  // 里的 BX），两处必须一致：不一致会在边界附近出现一道看不见的墙。
+  let longestHost = 0;
+  for (const node of nodes) {
+    if (node.kind === 'host') longestHost = Math.max(longestHost, String(node.label || '').length);
+  }
+  const PAD_X = Math.max(70, Math.round(longestHost * 7 * 0.5) + 18);
   const PAD_TOP = 46;
   const PAD_BOTTOM = 40;
 
@@ -2448,20 +2456,29 @@ function renderAssetGraph(hosts) {
   }
 
   // render 把当前坐标写回 DOM：每帧所有节点与所有边都要重画，否则只有数据在变、画面是静的。
+  // 渲染位置 = 仿真位置 + 呼吸偏移。
+  //
+  // 呼吸只改 bx/by（渲染偏移），绝不写回 node.x/node.y：那两个是仿真的状态变量，
+  // 写进去等于让动画污染物理，下一次求解会把这个偏移当成真实位置继续推。
+  // 边也要加同样的偏移，否则呼吸时节点会和连线脱开。
   const render = () => {
     for (const line of edgeEls) {
       const parts = line.dataset.key.split('|');
       const a = nodeById.get(parts[0]);
       const b = nodeById.get(parts[1]);
       if (!a || !b) continue;
-      line.setAttribute('x1', a.x.toFixed(1));
-      line.setAttribute('y1', a.y.toFixed(1));
-      line.setAttribute('x2', b.x.toFixed(1));
-      line.setAttribute('y2', b.y.toFixed(1));
+      line.setAttribute('x1', (a.x + (a.bx || 0)).toFixed(1));
+      line.setAttribute('y1', (a.y + (a.by || 0)).toFixed(1));
+      line.setAttribute('x2', (b.x + (b.bx || 0)).toFixed(1));
+      line.setAttribute('y2', (b.y + (b.by || 0)).toFixed(1));
     }
     for (const node of nodes) {
       const g = nodeG.get(node.id);
-      if (g) g.setAttribute('transform', 'translate(' + node.x.toFixed(1) + ',' + node.y.toFixed(1) + ')');
+      if (g) {
+        g.setAttribute('transform', 'translate('
+          + (node.x + (node.bx || 0)).toFixed(1) + ','
+          + (node.y + (node.by || 0)).toFixed(1) + ')');
+      }
     }
   };
 
@@ -2524,8 +2541,18 @@ function renderAssetGraph(hosts) {
     decay: 0.55,         // 速度阻尼，与离线布局里的 0.55 是同一个数
   };
 
-  // 画布边界（与 layoutForce 里那套留白一致，标签不会被切）。
-  const BX = 40;
+  // 画布边界。这里**不能**照抄 layoutForce 里的 PAD_X：那个常数只保证"节点"不被切，
+  // 而主机标签是以节点为中心、text-anchor: middle 画的，static.acme.example 这种
+  // 长名字大约 120px 宽，节点离右边 40px 时名字就被 viewBox 切掉一半
+  // （实测：第 4 版做完力仿真后，static.acme.example 显示成 static.acme.exam）。
+  //
+  // 所以按**最长的那个主机名**算留白：半个字宽 + 一点余量。字符宽度没有测量，
+  // 用等宽字体的经验值 7px/字符（APP 里 .ag-label 是 var(--mono) 11px，实测接近）。
+  let longestHost = 0;
+  for (const node of nodes) {
+    if (node.kind === 'host') longestHost = Math.max(longestHost, node.label.length);
+  }
+  const BX = Math.max(70, Math.round(longestHost * 7 * 0.5) + 18);  // 下限与 layoutForce 的 PAD_X 一致
   const BY_TOP = 46;
   const BY_BOTTOM = 40;
 
