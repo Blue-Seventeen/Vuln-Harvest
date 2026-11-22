@@ -2463,6 +2463,12 @@ function renderAssetGraph(hosts) {
   const originAt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
   let phase = 'enter';
 
+  // 拖动中的节点。这个声明**必须**在交互绑定之前：本文件是 'use strict'，少了它
+  // pointerdown 里那句 `dragNode = {...}` 会抛 ReferenceError，紧接着的
+  // `node.pinned = true` 就不执行，于是呼吸动画每帧把节点拉回目标位置——症状是
+  // "画布能拖、节点拖不动"。（这不是假设：2026-11-22 就是这么坏过一次。）
+  let dragNode = null;
+
   const settleAll = () => {
     for (let i = 0; i < nodes.length; i++) {
       if (nodes[i].pinned) continue;
@@ -4365,10 +4371,15 @@ async function bootKb() {
   const drawer = $('kb-drawer');
   const scrim = $('kb-drawer-scrim');
   const closeBtn = $('kb-drawer-close');
-  const detailBody = $('kb-detail-body');
-  const detailHead = $('kb-detail-head');
-  const detailId = $('kb-detail-id');
-  const detailFoot = $('kb-detail-foot');
+  // 字典库的详情是主栏右侧的一列，不是全局抽屉：抽屉会盖住值表，而点一个词条时最想
+  // 同时看到的正是它周围那几条。其余书架仍然用抽屉（那里详情很长，需要整栏）。
+  // 只换"落点"，渲染代码一行不改——它在两个容器里长得一样。
+  const wordBody = $('kb-word-detail-body');
+  const useWordPane = isDict && !!wordBody;
+  const detailBody = useWordPane ? wordBody : $('kb-detail-body');
+  const detailHead = useWordPane ? $('kb-word-detail-head') : $('kb-detail-head');
+  const detailId = useWordPane ? $('kb-word-detail-id') : $('kb-detail-id');
+  const detailFoot = useWordPane ? $('kb-word-detail-foot') : $('kb-detail-foot');
   const titleNode = $('kb-title');
   const countNode = $('kb-count');
 
@@ -4395,7 +4406,10 @@ async function bootKb() {
     [$('kb-dict-bar'), isDict],
     [$('kb-values-panel'), isDict],
     // 六个模块的页签也只属于字典书架（手册「Fuzz Armory 程序功能」）。
-    [$('kb-dict-tabs'), isDict]
+    [$('kb-dict-tabs'), isDict],
+    // 字典库的详情在主栏里，全局抽屉要收起——否则右边缘留一条空栏，还会和词条详情
+    // 同时出现两个"详情"。
+    [$('kb-drawer'), !isDict]
   ]) {
     if (node) node.hidden = !show;
   }
@@ -4403,6 +4417,17 @@ async function bootKb() {
   // 藏起来，否则页面上同时出现导出面板和值表，人会以为两个都在工作。
   const dictTools = isDict ? bootDictTools() : null;
   if (dictTools) dictTools.applyTab();
+  // 抽屉收起之后要**连那一列一起收**：光 display:none 只让元素不画，grid 的列轨道还在，
+  // 右边缘会留一条 360px 的空白。
+  const bodyCols = document.querySelector('.body');
+  if (bodyCols) bodyCols.classList.toggle('kb-no-side', isDict);
+  // 内联样式是最后一道保险：.side.detail-drawer 自己的 display 会盖掉 [hidden]，
+  // CSS 选择器还可能被更高优先级的东西压住。这一行让它无条件不画。
+  const drawerAside = document.getElementById('kb-drawer');
+  if (drawerAside) drawerAside.style.display = isDict ? 'none' : '';
+
+  const importTop = $('kb-value-import-top');
+  if (importTop) importTop.hidden = !isDict;
   if (search) search.hidden = !isShelf;
   // 字典书架把"风险"表头换成"值数"（内容列在 renderRows 里同步换）。
   const riskHead = $('kb-th-risk');
@@ -4543,6 +4568,8 @@ async function bootKb() {
     if (valueStatus) {
       const total = (valuePage && typeof valuePage.total === 'number') ? valuePage.total : items.length;
       const all = (valuePage && typeof valuePage.all_values === 'number') ? valuePage.all_values : items.length;
+      const tabCount = document.getElementById('kb-tab-count');
+      if (tabCount) tabCount.textContent = String(all);
       const limit = (valuePage && valuePage.limit) || items.length;
       const offset = (valuePage && valuePage.offset) || 0;
       const parts = ['显示 ' + items.length + ' 条（第 ' + (offset + 1) + '–' + (offset + items.length) + '）'];
@@ -5110,7 +5137,7 @@ async function bootKb() {
         }
       });
     }
-    const imp = $('kb-value-import');
+    const imp = ($('kb-value-import') || $('kb-value-import-top'));
     if (imp) imp.addEventListener('click', () => openImportModal(imp));
   }
   const narrow = () => (typeof window !== 'undefined' && window.matchMedia
@@ -5721,6 +5748,13 @@ function syncSelectAll() {
     box.checked = rows.length > 0 && checked === rows.length;
     box.indeterminate = checked > 0 && checked < rows.length;
   }
+  // 导出按钮自己说清范围：勾了几条就写几条。否则人点开对话框才知道导的是哪一批。
+  const expBtn = document.getElementById('kb-value-export');
+  if (expBtn) {
+    expBtn.textContent = selectedValueIDs.size > 0
+      ? '导出 ' + selectedValueIDs.size + ' 条（已选）'
+      : '导出';
+  }
 }
 
 function bootDictTools() {
@@ -6235,6 +6269,9 @@ function bootDictTools() {
 
   const exportOpenBtn = document.getElementById('kb-value-export');
   if (exportOpenBtn) exportOpenBtn.addEventListener('click', openExport);
+  // 生成页也走同一个对话框：导出是一个动作，范围不同而已。
+  const genExportBtn = document.getElementById('kb-gen-export');
+  if (genExportBtn) genExportBtn.addEventListener('click', openExport);
   const exportCloseBtn = document.getElementById('kb-export-close');
   if (exportCloseBtn) exportCloseBtn.addEventListener('click', closeExport);
   const exportScrim = document.getElementById('kb-export-scrim');

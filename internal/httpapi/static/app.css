@@ -3920,3 +3920,185 @@ body.modal-open {
   #kb-panel-stats .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #kb-panel-stats .cols { grid-template-columns: minmax(0, 1fr); }
 }
+
+
+/* ============================================================ 字典库 · 词条 / 生成 / 变型 / 收集
+   照 mockups/kb-dictionary-v2.html。全部收在 [data-page="kb"] 之下，避免和别的页的
+   .card/.panel/.toolbar 串味。 */
+body[data-page="kb"] .kb-head { gap: 10px; }
+body[data-page="kb"] .kb-head .kb-tabs { margin: 0 0 0 10px; }
+body[data-page="kb"] .kb-tab .pin {
+  margin-left: 6px; color: var(--ink-4); font-family: var(--mono); font-size: 11px;
+}
+body[data-page="kb"] .kb-tab.dim { color: var(--ink-4); }
+body[data-page="kb"] .kb-tab .soon {
+  margin-left: 5px; border: 1px solid var(--line-2); color: var(--ink-4);
+  font-size: 11px; padding: 0 4px;
+}
+body[data-page="kb"] .kb-head .btn.icon { padding: 4px 8px; line-height: 1; }
+
+/* 词条工具栏 */
+body[data-page="kb"] .kb-wordbar { gap: 8px; flex-wrap: wrap; }
+body[data-page="kb"] .kb-wordbar .l { flex: 1; }
+
+/* 词条区：表格 + 右列详情 */
+body[data-page="kb"] .kb-words.with-detail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 12px;
+  min-height: 0;
+  flex: 1;
+}
+body[data-page="kb"] .kb-words > .card {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+body[data-page="kb"] .kb-words > .detail {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+body[data-page="kb"] .kb-words > .detail > h3 {
+  margin: 0;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-2);
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+body[data-page="kb"] .kb-words > .detail > h3 .dull { color: var(--ink-4); font-size: 11px; }
+body[data-page="kb"] .kb-words > .detail .detail-scroll { flex: 1; min-height: 0; overflow: auto; padding: 10px 12px; }
+body[data-page="kb"] .kb-words > .detail .detail-foot {
+  border-top: 1px solid var(--line); padding: 8px 12px; color: var(--ink-4); font-size: 11.5px;
+}
+body[data-page="kb"] .kb-value-grid td.ck { width: 26px; }
+body[data-page="kb"] .kb-value-grid { width: 100%; }
+
+/* 生成 / 变型 / 收集：左侧一列（表单 + 卡），右侧一张大卡 */
+body[data-page="kb"] .kbd-gen { flex: 1; min-height: 0; display: flex; }
+body[data-page="kb"] .kbd-gen .cols {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  gap: 12px;
+  width: 100%;
+  min-height: 0;
+}
+body[data-page="kb"] .kbd-gen .stack { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+body[data-page="kb"] .kbd-gen .card {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+body[data-page="kb"] .kbd-gen .card > h2 {
+  margin: 0; padding: 8px 12px; border-bottom: 1px solid var(--line);
+  font-size: 12px; font-weight: 500; color: var(--ink-2);
+  display: flex; align-items: baseline; gap: 8px;
+}
+body[data-page="kb"] .kbd-gen .card > h2 span { color: var(--ink-4); font-size: 11px; font-weight: 400; }
+body[data-page="kb"] .kbd-gen .card > .pad { padding: 10px 12px; overflow: auto; }
+body[data-page="kb"] .kbd-gen .card.grow { min-height: 0; }
+body[data-page="kb"] .kbd-gen .card.grow .kb-pre { flex: 1; min-height: 0; overflow: auto; margin: 0; }
+body[data-page="kb"] .kbd-gen .card > table { width: 100%; border-collapse: collapse; }
+body[data-page="kb"] .kbd-gen .card > table th,
+body[data-page="kb"] .kbd-gen .card > table td {
+  border-bottom: 1px solid var(--line); padding: 6px 12px; text-align: left;
+  font-size: 12px; color: var(--ink-2);
+}
+body[data-page="kb"] .kbd-gen .card > table th { color: var(--ink-4); font-weight: 400; font-size: 11px; }
+
+/* 表单 */
+body[data-page="kb"] .kbd-gen .form {
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+body[data-page="kb"] .kbd-gen .form .row {
+  display: flex; align-items: center; gap: 10px;
+  padding: 9px 12px; border-bottom: 1px solid var(--line);
+}
+body[data-page="kb"] .kbd-gen .form .row .lbl {
+  width: 82px; flex: none; color: var(--ink-3); font-size: 12px;
+}
+body[data-page="kb"] .kbd-gen .form .picks { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+body[data-page="kb"] .kbd-gen .form .foot {
+  display: flex; align-items: center; gap: 8px; padding: 10px 12px;
+}
+body[data-page="kb"] .kbd-gen .form .pad { padding: 9px 12px; }
+body[data-page="kb"] .kbd-gen .form-note {
+  border-top: 1px solid var(--line); color: var(--ink-4); font-size: 11.5px; line-height: 1.7;
+}
+body[data-page="kb"] .kbd-gen .rowline {
+  border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 10px;
+  color: var(--ink-4); font-size: 11.5px;
+}
+body[data-page="kb"] .kbd-gen .kv { margin: 0; padding: 10px 12px; display: grid; grid-template-columns: 92px 1fr; gap: 6px 10px; }
+body[data-page="kb"] .kbd-gen .kv dt { color: var(--ink-4); font-size: 11.5px; }
+body[data-page="kb"] .kbd-gen .kv dd { margin: 0; color: var(--ink-2); font-size: 12px; }
+
+/* 「还没接线」的那一列 */
+body[data-page="kb"] .kbd-gen .notyet {
+  border: 1px solid var(--line); background: var(--panel); padding: 0 14px 14px;
+  overflow: auto; min-height: 0;
+}
+body[data-page="kb"] .kbd-gen .notyet .note {
+  margin: 0 -14px 12px; padding: 9px 14px; border-bottom: 1px solid var(--amber-dim);
+  color: var(--amber-2); background: rgba(227, 163, 63, .05); font-size: 11.5px;
+}
+body[data-page="kb"] .kbd-gen .notyet h2 {
+  margin: 4px 0 8px; font-size: 13px; font-weight: 500; color: var(--ink);
+}
+body[data-page="kb"] .kbd-gen .notyet p { margin: 0 0 10px; color: var(--ink-3); font-size: 12px; line-height: 1.8; }
+body[data-page="kb"] .kbd-gen .notyet ol { margin: 0 0 10px; padding-left: 20px; color: var(--ink-3); font-size: 12px; line-height: 1.8; }
+body[data-page="kb"] .kbd-gen .notyet li { margin-bottom: 7px; }
+body[data-page="kb"] .kbd-gen .notyet b { color: var(--ink-2); font-weight: 500; }
+
+/* 导出对话框：kv + 预览框 + 底部按钮 */
+body[data-page="kb"] .kb-dlg > h2 {
+  margin: 0; padding: 9px 12px; border-bottom: 1px solid var(--line);
+  font-size: 12px; font-weight: 500; color: var(--ink-2);
+  display: flex; align-items: baseline; gap: 10px;
+}
+body[data-page="kb"] .kb-dlg > h2 .dull { margin-left: auto; color: var(--ink-4); font-size: 11px; }
+body[data-page="kb"] .kb-dlg .dlg-body { padding: 10px 12px; overflow: auto; min-height: 0; }
+body[data-page="kb"] .kb-dlg .kv { margin: 0; display: grid; grid-template-columns: 70px 1fr; gap: 8px 10px; align-items: start; }
+body[data-page="kb"] .kb-dlg .kv dt { color: var(--ink-4); font-size: 11.5px; padding-top: 3px; }
+body[data-page="kb"] .kb-dlg .kv dd { margin: 0; color: var(--ink-2); font-size: 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+body[data-page="kb"] .kb-dlg .kv dd b { color: var(--ink-2); font-family: var(--mono); font-weight: 400; }
+body[data-page="kb"] .kb-dlg .cat-picker { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+body[data-page="kb"] .kb-dlg .previewbox { margin-top: 12px; border: 1px solid var(--line); }
+body[data-page="kb"] .kb-dlg .previewbox h4 {
+  margin: 0; padding: 7px 10px; border-bottom: 1px solid var(--line);
+  font-size: 11.5px; font-weight: 400; color: var(--ink-3);
+  display: flex; align-items: baseline; gap: 8px;
+}
+body[data-page="kb"] .kb-dlg .previewbox h4 span { color: var(--ink-4); font-size: 11px; }
+body[data-page="kb"] .kb-dlg .previewbox .kb-pre { margin: 0; max-height: 32vh; overflow: auto; border: none; }
+body[data-page="kb"] .kb-dlg > .dlg-foot {
+  display: flex; align-items: center; gap: 8px; padding: 9px 12px; border-top: 1px solid var(--line);
+}
+body[data-page="kb"] .kb-dlg > .dlg-foot .dull { color: var(--ink-4); font-size: 11.5px; flex: 1; }
+body[data-page="kb"] .kb-dlg #kb-export-summary { padding: 8px 0 0; color: var(--ink-4); font-size: 11.5px; }
+
+@media (max-width: 1200px) {
+  body[data-page="kb"] .kb-words.with-detail { grid-template-columns: minmax(0, 1fr); }
+  body[data-page="kb"] .kbd-gen .cols { grid-template-columns: minmax(0, 1fr); }
+}
+
+
+/* .side.detail-drawer 自己声明了 display，会盖掉浏览器对 [hidden] 的 display:none，
+   于是字典库上"收起的抽屉"仍然占着一整列的宽度，右边缘留一大片空白。
+   （本项目第三次踩同一个坑：.kb-tabs、.kb-dlg、现在这个。） */
+body[data-page="kb"] #kb-drawer[hidden] { display: none !important; }
+
+body[data-page="kb"] .body.kb-no-side { grid-template-columns: auto minmax(0, 1fr) !important; }
+body[data-page="kb"] .body.kb-no-side > .side { display: none !important; }

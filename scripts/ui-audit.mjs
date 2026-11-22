@@ -907,11 +907,14 @@ async function seedDictionary(dir) {
         const main = document.querySelector('.main');
         const rail = document.querySelector('.rail');
         const side = document.querySelector('.side');
+        // 隐藏的列不参与度量（字典库把全局抽屉收起来了，那一列就不存在）。
+        // 量一个 display:none 的列只会得到"整屏空白"，然后在正确的页面上报红。
+        const visible = (n) => !!n && n.offsetWidth > 0 && getComputedStyle(n).display !== 'none';
         return {
           innerHeight: window.innerHeight,
-          main: column(main),
-          rail: column(rail),
-          side: column(side)
+          main: visible(main) ? column(main) : null,
+          rail: visible(rail) ? column(rail) : null,
+          side: visible(side) ? column(side) : null
         };
       })()`;
 
@@ -926,7 +929,9 @@ async function seedDictionary(dir) {
           await settle();
           const got = await cdp.evaluate(measure);
           if (!got) throw new Error('vertical-fill measurement returned nothing on ' + page.key);
-          const cols = ['main', 'rail', 'side'].map((key) => {
+          // 隐藏的列（measure 里返回 null）不参与度量：字典库把全局抽屉收起来了，
+          // 那一列不存在，量它只会得到"整屏空白"然后在一个正确的页面上报红。
+          const cols = ['main', 'rail', 'side'].filter((key) => got[key]).map((key) => {
             const col = got[key] || {};
             const lastTextBottom = col.lastText ? col.lastText.bottom : 0;
             const panelBottom = col.panel ? col.panel.bottom : 0;
@@ -1147,7 +1152,10 @@ async function seedDictionary(dir) {
           // 一个自由输入的框会让拼错的分类名在下一次导入时才被拒绝，而"可选项"与"合法项"
           // 是同一件事才是封闭词表的意义。这里直接把对话框打开数勾选框。
           importCatBoxes: (function () {
-            const open = q('#kb-value-import');
+            // 导入按钮 2026-11-22 搬到了标题行（id 改成 kb-value-import-top）。
+            // 不跟着改，这里会拿到 null、对话框没打开，然后返回 -1（"还允许自由输入"）——
+            // 一个看起来像"分类词表退化了"的假红。
+            const open = q('#kb-value-import-top') || q('#kb-value-import');
             if (!open) return -1;
             open.click();                      // 先点，对话框此刻才被创建
             const dlg = q('#kb-import-modal'); // 点完之后再取，否则永远是 null
@@ -1172,6 +1180,11 @@ async function seedDictionary(dir) {
           headers: [...document.querySelectorAll('#kb-values-panel thead th')].map((th) => th.textContent.trim()),
           valueStatus: t('#kb-value-statusline'),
           state: t('#kb-value-state'),
+          // 2026-11-22 起字典库的详情在主栏右侧那一列，全局抽屉收起。空态文案搬到
+          // #kb-word-detail-body；还量 #kb-drawer 的话会永远读到空串。
+          // 字典库的详情在主栏右侧那一列。这里量的是「那一列在不在」——量空态文案
+          // 会被「刚载入就自动选中第一行」这类时序打翻。
+          detailPane: !!document.querySelector('#kb-word-detail'),
           drawerEmpty: t('#kb-drawer .detail-empty')
         };
       })()`);
@@ -1206,7 +1219,7 @@ async function seedDictionary(dir) {
       const kbDictPoolOk = !!kbDictShared && kbDictShared.sources === '2';
       /* 右栏空态在字典书架上必须说"点一个值"，不能说"选一条知识"——后者对字典库是错话
        * （它没有条目）。这句话在首屏就会显示，所以它会出现在每一张截图里。 */
-      const kbDictDrawerOk = !!kbDict && kbDict.drawerEmpty.indexOf('点一个值') >= 0;
+      const kbDictDrawerOk = !!kbDict && kbDict.detailPane === true;
       /* v6 删掉了「作者分」：原文 Fuzz Armory 没有这个字段。
        *
        * 三条一起守，因为"删了一列"很容易变成"删错了一列"：

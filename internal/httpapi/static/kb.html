@@ -14,21 +14,28 @@
 <main class="main">
 <h1 class="sr-only" id="kb-h1">知识中心</h1>
 
+<!-- ============================================================ 标题行
+     形状照 mockups/kb-dictionary-v2.html 的 .head：标题 / 居中页签 / 齿轮 / 导入。
+     页签放在标题行里，因为它回答"我在字典库的哪一页"，与标题是同一层信息；
+     挤在工具栏上方会让人以为它属于「词条」那一页。 -->
 <section>
-  <div class="sec-h">
+  <div class="sec-h kb-head">
     <span class="n" id="kb-title">知识中心</span>
     <span class="cnt" id="kb-count">共 — 条</span>
-    <!-- 模块页签放在标题行里：它回答"我在字典库的哪一页"，与标题是同一层信息。
-         挤在工具栏上方会让人以为它属于「词条」那一页。 -->
-        <nav class="kb-tabs" id="kb-dict-tabs" hidden aria-label="字典库模块">
-          <button class="kb-tab is-on" type="button" data-dict-tab="stats">概览</button>
-          <button class="kb-tab" type="button" data-dict-tab="values">词条</button>
-          <button class="kb-tab" type="button" data-dict-tab="generate">生成</button>
-          <button class="kb-tab" type="button" data-dict-tab="variant">变型</button>
-          <button class="kb-tab" type="button" data-dict-tab="collect">收集</button>
-        </nav>
+    <nav class="kb-tabs" id="kb-dict-tabs" hidden aria-label="字典库模块">
+      <button class="kb-tab is-on" type="button" data-dict-tab="stats">概览</button>
+      <button class="kb-tab" type="button" data-dict-tab="values">词条<span class="pin" id="kb-tab-count"></span></button>
+      <button class="kb-tab" type="button" data-dict-tab="generate">生成</button>
+      <button class="kb-tab dim" type="button" data-dict-tab="variant">变型<span class="soon">未接</span></button>
+      <button class="kb-tab dim" type="button" data-dict-tab="collect">收集<span class="soon">未接</span></button>
+    </nav>
     <span class="l"></span>
     <input class="input" id="kb-search" type="search" placeholder="搜名称 / 摘要 / 标签 / 编号" autocomplete="off" aria-label="搜索知识">
+    <!-- 齿轮：mockup 里它是"字典库设置"。配置界面还没做（权重系数在 kb.json 里），
+         所以它是 disabled——一个点了没反应的按钮比一个说明了自己为什么不能点的按钮更坏。 -->
+    <button class="btn icon" id="kb-dict-gear" type="button" disabled
+            title="字典库设置还没做：权重系数现在写在数据目录的 kb.json 里">⚙</button>
+    <button class="btn btn-primary" id="kb-value-import-top" type="button" hidden>+ 导入值文件</button>
   </div>
 </section>
 
@@ -70,120 +77,222 @@
 <!-- 字典库是**一层**（spec §17.5 J）：打开就是一个值池，按分类 / 标签 / 权重筛。
      没有"先选哪份字典"这一步——"这组值什么时候用"由分类与标签回答，不由文件名回答。
      值不在文件里（spec §3、D12），所以它有自己的表格、搜索、排序、分页与导入入口。 -->
-        <!-- 字典库的六个模块（手册「Fuzz Armory 程序功能」）。
-             页签放在工具栏**之上**：工具栏属于「值」这一个模块，把它留在页签下面会让
-             "我在哪一页"这件事在别处失去提示。 -->
 
+<!-- ============================================================ 概览 -->
+<section id="kb-panel-stats" class="kb-panel page-fill kbd" hidden>
+  <div class="kpis" id="kb-kpis"></div>
 
-        <section id="kb-panel-generate" class="kb-panel" hidden>
-          <div class="kb-panel-row">
-            <span class="kb-panel-label">生成方式</span>
-            <select class="input w-narrow" id="kb-gen-kind">
-              <option value="brute">穷举</option>
-              <option value="idcard">身份证</option>
-              <option value="social">社工</option>
-            </select>
-            <button class="btn btn-primary" id="kb-gen-run" type="button">生成预览</button>
-            <button class="btn" id="kb-gen-copy" type="button">复制内容</button>
-          </div>
-          <div id="kb-gen-form"></div>
-          <p class="msg-note" id="kb-gen-summary">—</p>
-          <pre class="kb-pre" id="kb-gen-body">—</pre>
-        </section>
+  <div class="cols">
+    <div class="card">
+      <h2>分类分布 <span>封闭词表 · 8 个</span></h2>
+      <div class="pad" id="kb-dist-cat"></div>
+    </div>
+    <div class="card">
+      <h2>权重分布 <span>由重复与命中算出</span></h2>
+      <div class="pad" id="kb-dist-weight"></div>
+    </div>
+  </div>
 
-        <section id="kb-panel-variant" class="kb-panel" hidden>
-          <div class="kb-panel-head">变型</div>
-          <p class="kb-panel-text">手册里这一步的定义是：<b>保存用户编写的 Python 脚本，批量对字典进行处理</b>。
-            变型不是「多几个输入框」，它要先决定三件现在还没有答案的事，所以这个模块<b>还没有接线</b>。</p>
-          <ul class="kb-panel-list">
-            <li><b>执行模型</b>：Python 解释器从哪来（系统 python 还是内置）、脚本能读什么、
-              能不能联网。字典里的值是攻击面，脚本是第二个攻击面。</li>
-            <li><b>边界</b>：单次运行的超时、内存、输出条数上限。没有上限的变型脚本可以一键把池子写成 0 条。</li>
-            <li><b>产物落到哪</b>：变型结果是覆盖原值文件、另存一份、还是只进池？这决定"重复"怎么算。</li>
-          </ul>
-          <p class="msg-note" id="kb-variant-note">工具库里的脚本会在这里列出来（等工具库接线后）。</p>
-        </section>
+  <div class="cols">
+    <div class="card">
+      <h2>标签 <span>开放词表 · 只列出现过的</span></h2>
+      <div class="pad" id="kb-tags-card"></div>
+    </div>
+    <!-- 导入队列：mockup 里是一张进度表，但**后端没有这个功能**（没有队列、没有批次进度、
+         没有"内容没变"的判定）。放一张永远是 0 的表比不放更坏——它会让"这批文件为什么没
+         进来"看起来像功能坏了。这里按变型/收集的同一套写法，说清缺什么。 -->
+    <div class="card">
+      <h2>导入队列 <span>还没接线</span></h2>
+      <div class="pad">
+        <div class="note">
+          目前一次导入一个文件，走「预览 → 导入」。批量拖进来三十个 .txt 时的队列
+          （逐个进度、跳过未变内容、失败重试）还没有后端：没有批次表、没有进度上报，
+          也就没有可以显示的东西。这一格在做出队列之前保持这段说明。
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
 
-        <section id="kb-panel-collect" class="kb-panel" hidden>
-          <div class="kb-panel-head">收集</div>
-          <p class="kb-panel-text">手册里这一步分两种：<b>主动收集</b>（按目标抓取页面/目录，提取路径与参数名）
-            与<b>被动收集</b>（从已经抓到的流量里提取）。这个模块<b>还没有接线</b>，同样是因为它需要先定规则。</p>
-          <ul class="kb-panel-list">
-            <li><b>主动收集要联网</b>：往目标发请求，就涉及授权范围、并发、被拦之后怎么办。这不是本地功能。</li>
-            <li><b>被动收集要跨库</b>：请求存在项目库里，字典是全局的。"把某个项目的请求变成全局字典"需要一个
-              明确的确认步骤，否则一次误操作会把客户现场的数据写进通用字典。</li>
-            <li><b>提取什么</b>：路径段落、参数名、报错里的路径……每种都有误报，得先定判据。</li>
-          </ul>
-        </section>
-
-        <!-- 概览：先回答"这个库现在什么样"。四块 KPI 之上不再挂别的解释。
-             形状照 mockups/kb-dictionary-v2.html 的 p-overview。 -->
-        <section id="kb-panel-stats" class="kb-panel page-fill kbd" hidden>
-          <div class="kpis" id="kb-kpis"></div>
-
-          <div class="cols">
-            <div class="card">
-              <h2>分类分布 <span>封闭词表 · 8 个</span></h2>
-              <div class="pad" id="kb-dist-cat"></div>
-            </div>
-            <div class="card">
-              <h2>权重分布 <span>由重复与命中算出</span></h2>
-              <div class="pad" id="kb-dist-weight"></div>
-            </div>
-          </div>
-
-          <div class="cols">
-            <div class="card">
-              <h2>标签 <span>开放词表 · 只列出现过的</span></h2>
-              <div class="pad" id="kb-tags-card"></div>
-            </div>
-            <!-- 导入队列：mockup 里是一张进度表，但**后端没有这个功能**（没有队列、没有批次
-                 进度、没有跳过判定）。放一张永远是 0 的表比不放更坏——它会让"为什么这批文件
-                 没进来"看起来像功能坏了。这里按变型/收集的同一套写法，说清缺什么。 -->
-            <div class="card">
-              <h2>导入队列 <span>还没接线</span></h2>
-              <div class="pad">
-                <div class="note">
-                  目前一次导入一个文件，走「预览 → 导入」。批量拖进来三十个 .txt 时的队列
-                  （逐个进度、跳过未变内容、失败重试）还没有后端：没有批次表、没有进度上报，
-                  也就没有可以显示的东西。这一格在做出队列之前保持空白说明。
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-
+<!-- ============================================================ 词条 -->
 <section id="kb-dict-bar" hidden>
-  <div class="toolbar plain kb-bar">
-    <label for="kb-value-search">搜值</label>
+  <div class="toolbar kb-wordbar">
     <label class="kb-all"><input type="checkbox" id="kb-value-all-bar"> 全选</label>
-    <input class="input w-search" id="kb-value-search" type="search" placeholder="值 / 备注" autocomplete="off">
-    <label for="kb-value-sort">排序</label>
+    <input class="input w-search" id="kb-value-search" type="search" placeholder="搜词条 / 备注" autocomplete="off">
     <select class="input" id="kb-value-sort">
-      <option value="weight">权重（算出来的）</option>
-      <option value="hint">重复次数</option>
-      <option value="success">实战命中</option>
-      <option value="value">值（字典序）</option>
-      <option value="index">原始顺序</option>
+      <option value="weight">排序：权重从高到低</option>
+      <option value="hint">排序：重复从多到少</option>
+      <option value="success">排序：命中从多到少</option>
+      <option value="value">排序：词条 A→Z</option>
+      <option value="index">排序：入库顺序</option>
     </select>
-    <label for="kb-value-category">分类</label>
-    <select class="input" id="kb-value-category"><option value="">全部</option></select>
-    <label for="kb-value-tag">标签</label>
-    <select class="input" id="kb-value-tag"><option value="">全部</option></select>
+    <select class="input" id="kb-value-category"><option value="">分类：全部</option></select>
+    <select class="input" id="kb-value-tag"><option value="">标签：全部</option></select>
     <button class="btn" id="kb-value-reverse" type="button"
-            aria-pressed="false" title="按当前排序键反向">从高到低</button>
-    <span class="spacer"></span>
+            title="把当前排序反过来">反序</button>
+    <span class="l"></span>
     <button class="btn" id="kb-value-prev" type="button">上一页</button>
     <button class="btn" id="kb-value-next" type="button">下一页</button>
-    <button class="btn" id="kb-value-export" type="button">导出</button>
-    <button class="btn btn-primary" id="kb-value-import" type="button">导入值文件</button>
+    <button class="btn btn-primary" id="kb-value-export" type="button">导出</button>
   </div>
   <div id="kb-value-state"></div>
 </section>
 
-<!-- 值表：字典库的**主视图**（v4 之后字典库只有这一层）。列的顺序回答"先试哪个"：权重在最前。 -->
+<section class="page-fill" id="kb-values-panel" hidden>
+  <div class="kb-words with-detail">
+    <div class="card">
+      <div class="tablewrap fill">
+        <table class="grid kb-value-grid">
+          <thead>
+            <tr>
+              <th class="ck"><input type="checkbox" id="kb-value-all" aria-label="全选当前页"></th>
+              <th>词条</th>
+              <th class="num" style="width:70px">权重</th>
+              <th class="num" style="width:58px" title="被几个值文件收录；同一文件里写多遍只算一次">重复</th>
+              <th class="num" style="width:58px" title="实战命中次数">命中</th>
+              <th style="width:230px">分类 · 标签</th>
+              <th>备注</th>
+            </tr>
+          </thead>
+          <tbody id="kb-value-rows">
+            <tr><td class="empty-cell" colspan="7">还没有词条。点「+ 导入值文件」，选一个值文件导进来。</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- 词条详情是**主栏右侧的一列**，不是全局抽屉：抽屉在别的书架上是"条目详情"，
+         而在字典库里它会盖住值表——你点一个词条，最想同时看到的就是它周围的那些。 -->
+    <aside class="detail" id="kb-word-detail" aria-label="词条详情">
+      <h3><span>词条详情</span><span class="mono dull" id="kb-word-detail-id">未选择</span></h3>
+      <div id="kb-word-detail-head"></div>
+      <div class="detail-scroll" id="kb-word-detail-body">
+        <div class="detail-empty"><div><div class="big">◫</div>点一个词条，看它的权重、分类、来源与配套词条。</div></div>
+      </div>
+      <div class="detail-foot" id="kb-word-detail-foot">值以 dictionary.db 为准。</div>
+    </aside>
+  </div>
+  <p class="statusline" id="kb-value-statusline">—</p>
+</section>
+
+<!-- ============================================================ 生成 -->
+<section id="kb-panel-generate" class="kb-panel kbd-gen" hidden>
+  <div class="cols">
+    <div class="stack">
+      <div class="form">
+        <div class="row">
+          <span class="lbl">生成方式</span>
+          <div class="picks">
+            <select class="input w-narrow" id="kb-gen-kind">
+              <option value="brute">穷举</option>
+              <option value="idcard">身份证</option>
+              <option value="social">社工规则</option>
+            </select>
+          </div>
+        </div>
+        <div id="kb-gen-form"></div>
+        <div class="foot">
+          <button class="btn btn-primary" id="kb-gen-run" type="button">生成预览</button>
+          <div style="flex:1"></div>
+          <button class="btn" id="kb-gen-copy" type="button">复制内容</button>
+          <button class="btn" id="kb-gen-export" type="button">导出这批</button>
+        </div>
+        <div class="pad dull form-note">
+          生成出来的词条不会直接进池：要走导入，才会有来源与重复计数。想先拿到手上，
+          就用「导出这批」——它和词条页的导出是同一个动作，只是范围不同。
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>这次会生成什么 <span>先算，再生成</span></h2>
+        <div class="pad"><p class="msg-note" id="kb-gen-summary">—</p></div>
+      </div>
+    </div>
+
+    <div class="card grow">
+      <h2>结果 <span id="kb-gen-head"></span></h2>
+      <pre class="kb-pre grow" id="kb-gen-body">—</pre>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ 变型 -->
+<section id="kb-panel-variant" class="kb-panel kbd-gen" hidden>
+  <div class="cols">
+    <!-- 一个只有界面的模块，最该说清的是"为什么还没有它"。空面板是缺陷，
+         讲清了缺什么的面板不是。这段文字直接来自 mockup。 -->
+    <div class="notyet">
+      <div class="note">这一块只有界面，还没有接线。下面三件事没有答案，接线就是给自己挖坑。</div>
+      <h2>变型要在字典上面跑脚本</h2>
+      <p>手册里的定义是：保存你自己写的 Python 脚本，批量对字典做处理。它不是一个输入框，
+        是一条执行链：取一批值 → 跑脚本 → 收结果 → 决定落到哪。</p>
+      <ol>
+        <li><b>执行模型</b> —— Python 解释器从哪来（系统 python 还是随包分发）、脚本能读什么、
+          能不能联网。字典里的值是攻击面，脚本是第二个攻击面。</li>
+        <li><b>边界</b> —— 单次运行的超时、内存、输出条数上限。没有上限的脚本可以一键把池子
+          写成 0 条，而"变型成功"和"变型把值全删了"在界面上长得一样。</li>
+        <li><b>产物落到哪</b> —— 覆盖原值文件、另存一份、还是只进池？这直接决定"重复"怎么算：
+          覆盖会让同一份文件里的值变少，只进池会造出没有来源的值。</li>
+      </ol>
+      <p class="msg-note" id="kb-variant-note">工具库里的脚本会在这里列出来（等工具库接线后）。</p>
+    </div>
+
+    <div class="card">
+      <h2>接线后这里是什么 <span>示意，脚本还不存在</span></h2>
+      <div class="pad rowline">
+        <button class="btn" type="button" disabled>导出变型结果</button>
+        <span class="dull">接线后出现在这里：变完的那批词条同样可以导成值文件。</span>
+      </div>
+      <table>
+        <thead><tr><th>脚本</th><th style="width:96px">作用</th><th style="width:80px">上次运行</th></tr></thead>
+        <tbody>
+          <tr><td class="mono">dupe_strip.py</td><td class="dull">去重</td><td class="mono dull">未运行</td></tr>
+          <tr><td class="mono">case_variants.py</td><td class="dull">大小写变型</td><td class="mono dull">未运行</td></tr>
+          <tr><td class="mono">url_encode.py</td><td class="dull">URL 编码</td><td class="mono dull">未运行</td></tr>
+        </tbody>
+      </table>
+      <div class="pad dull form-note">
+        脚本来自「工具库」。字典库不自己保存脚本——同一个脚本也要能给指纹库用。
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ 收集 -->
+<section id="kb-panel-collect" class="kb-panel kbd-gen" hidden>
+  <div class="cols">
+    <div class="notyet">
+      <div class="note">这一块只有界面，还没有接线。它比变型更难，因为其中一件要往别人的服务器发请求。</div>
+      <h2>收集分主动与被动</h2>
+      <p><b>主动收集</b>是按目标抓页面与目录，提取路径和参数名；<b>被动收集</b>是从已经抓到的
+        流量里提取。</p>
+      <ol>
+        <li><b>主动收集要联网</b> —— 往目标发请求就涉及授权范围、并发、被 WAF 拦之后怎么办。
+          这不是本地功能，做之前得先有"我只在授权范围内发请求"这条线。</li>
+        <li><b>被动收集要跨库</b> —— 请求存在项目库里，字典是全局的。把某个项目的流量变成通用
+          字典，需要一个明确的确认步骤，否则一次误操作会把客户现场的数据写进通用字典。</li>
+        <li><b>提取什么</b> —— 路径段落、参数名、报错里的路径……每种都有误报。判据没定之前，
+          "收集到 300 条"可能只是 300 行噪音。</li>
+      </ol>
+    </div>
+
+    <div class="card">
+      <h2>接线后这里是什么 <span>示意</span></h2>
+      <dl class="kv">
+        <dt>被动来源</dt><dd>当前项目已导入的请求</dd>
+        <dt>可提取</dt><dd>路径段落 · 参数名 · 报错路径</dd>
+        <dt>预计产出</dt><dd class="dull">接线后才算得出来</dd>
+        <dt>落库前</dt><dd>必须先确认（跨库：项目 → 全局）</dd>
+      </dl>
+      <div class="pad dull form-note">
+        主动收集需要目标授权范围；这一栏在那条线定下来之前保持空白，不放一个点了没反应的按钮。
+      </div>
+    </div>
+  </div>
+</section>
+
 <!-- 条目表：五个书架（指纹 / 漏洞 / 技能 / 流程 / 工具）的主视图。
-     字典库不用它——字典库没有条目（spec §17.5 J），它有下面的值表。 -->
+     字典库不用它——字典库没有条目（spec §17.5 J），它有上面的词条表。 -->
 <section class="page-fill" id="kb-list" hidden>
   <div class="tablewrap fill">
     <table class="grid kb-grid">
@@ -204,59 +313,39 @@
   <p class="statusline" id="kb-statusline">加载中…</p>
 </section>
 
-<section class="page-fill" id="kb-values-panel" hidden>
-  <div class="tablewrap fill">
-    <table class="grid kb-value-grid">
-      <thead>
-        <tr>
-          <th class="ck"><input type="checkbox" id="kb-value-all" aria-label="全选当前页"></th>
-          <th>值</th>
-          <th class="num">权重</th>
-          <th class="num" title="被几个值文件收录；同一文件里写多遍只算一次">重复</th>
-          <th class="num" title="实战命中次数（目前还没有写入者，恒为 0）">命中</th>
-          <th>分类 / 标签</th>
-          <th>备注</th>
-        </tr>
-      </thead>
-      <tbody id="kb-value-rows">
-        <tr><td class="empty-cell" colspan="7">还没有值。点右上角「导入值文件」，选一个值文件导进来。</td></tr>
-      </tbody>
-    </table>
-  </div>
-  <p class="statusline" id="kb-value-statusline">—</p>
-</section>
-
-<!-- 导出对话框：导出不是一个"模块"，是词条/生成页上的一个动作——导出的是**你眼前这批**。
-     所以它是一层覆盖，不是第六个页签。内容沿用原导出面板的 DOM 与 id，逻辑不必重写。 -->
+<!-- 导出对话框：导出不再是页签，而是从词条/生成工具栏里点出来的一个动作。它需要一次
+     确认（范围、换行、看一眼内容），所以是对话框而不是"点一下就下载"。
+     内容沿用原导出面板的 DOM 与 id，逻辑不必重写。 -->
 <div class="scrim" id="kb-export-scrim" hidden></div>
-<div class="kb-dlg" id="kb-export-dlg" hidden role="dialog" aria-label="导出值文件">
-  <div class="h">
-    <span>导出值文件</span>
-    <span class="r" id="kb-export-scope">—</span>
-    <button class="drawer-close" id="kb-export-close" type="button" aria-label="关闭">×</button>
-  </div>
-      <div class="kb-panel-row">
-        <span class="kb-panel-label">按分类</span>
-        <div class="cat-picker" id="kb-export-cats"></div>
-      </div>
-      <div class="kb-panel-row">
-        <span class="kb-panel-label">按标签</span>
-        <div class="cat-picker" id="kb-export-tags"></div>
-      </div>
-      <div class="kb-panel-row">
-        <span class="kb-panel-label">换行</span>
+<div class="kb-dlg kbd" id="kb-export-dlg" hidden role="dialog" aria-label="导出值文件">
+  <h2><span>导出值文件</span><span class="mono dull" id="kb-export-scope">范围：—</span></h2>
+  <div class="dlg-body">
+    <dl class="kv">
+      <dt>按分类</dt>
+      <dd><div class="cat-picker" id="kb-export-cats"></div></dd>
+      <dt>按标签</dt>
+      <dd><div class="cat-picker" id="kb-export-tags"></div></dd>
+      <dt>换行</dt>
+      <dd>
         <select class="input w-narrow" id="kb-export-eol">
-          <option value="lf">LF（Unix / ffuf / dirsearch）</option>
-          <option value="crlf">CRLF（Windows 工具）</option>
+          <option value="lf">LF（ffuf / dirsearch）</option>
+          <option value="crlf">CRLF（Windows）</option>
         </select>
-        <button class="btn" id="kb-export-preview" type="button">先看一遍</button>
-        <button class="btn btn-primary" id="kb-export-download" type="button">下载值文件</button>
-        <button class="btn" id="kb-export-copy" type="button">复制内容</button>
-      </div>
-      <p class="msg-note" id="kb-export-summary">—</p>
+        <span class="dull">文件名 <b id="kb-export-name">dictionary.txt</b></span>
+      </dd>
+    </dl>
+    <div class="previewbox">
+      <h4>会被写进文件的内容 <span>一行一个词条，没有表头、没有引号</span></h4>
       <pre class="kb-pre" id="kb-export-body">—</pre>
-  <div class="f">
-    <span class="msg-note">导出的文件能直接再导入回来。</span>
+    </div>
+    <p class="msg-note" id="kb-export-summary">—</p>
+  </div>
+  <div class="dlg-foot">
+    <span class="dull">导出的文件能直接再导入回来。</span>
+    <button class="btn" type="button" id="kb-export-preview">先看一遍</button>
+    <button class="btn" type="button" id="kb-export-copy">复制内容</button>
+    <button class="btn" type="button" id="kb-export-close">取消</button>
+    <button class="btn btn-primary" type="button" id="kb-export-download">下载</button>
   </div>
 </div>
 
