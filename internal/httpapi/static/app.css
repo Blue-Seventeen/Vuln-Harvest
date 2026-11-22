@@ -42,6 +42,11 @@
   --ink-2: #9fb2c2;
   --ink-3: #7c93a5;
   --ink-4: #718899;
+  /* --dim 是上面四档的"次级文字"别名，值与 ink-3 相同（对比度 5.7:1）。
+     它被 9 处引用过，但**一直没定义**：CSS 里未定义变量会让 color 退化成继承，
+     看着还算正常，直到有人把它用在 SVG 的 fill 上——fill 退化成初始值（黑），
+     网状图端点的标签就成了黑底黑字。补在这里，一处修掉全部 9 处。 */
+  --dim: #7c93a5;
 
   /* 网格纹理：46px 一格，极淡，只给"屏幕"质感，不干扰阅读。 */
   --grid: rgba(96, 150, 180, .075);
@@ -3597,9 +3602,11 @@ body.modal-open {
 }
 
 .ag-label {
-  fill: var(--dim);
+  fill: var(--ink-2);
   font-family: var(--mono);
-  font-size: 9px;
+  /* 11px 是项目自己的可读下限（ui-audit 的 minFontSize 也是 11）。9px 在深底上
+     即使颜色对了也难认，端点标签只在悬停/点亮时出现，放大到 11px 不会长期占地方。 */
+  font-size: 11px;
   pointer-events: none;
   user-select: none;
 }
@@ -3629,11 +3636,14 @@ body.modal-open {
   opacity: 1;
 }
 
-/* 文字压在网格背景上要能读：先描一圈底色再填字。 */
+/* 文字压在网格背景与连线上要能读：先描一圈底色再填字。
+   描边宽度必须跟字号匹配——9px 的字配 2.4px 描边，深色描边会把字吃掉，
+   放大后看到的是一团黑块（不是"字太小"，是描边盖住了笔画）。
+   现在 11px 的字配 1.6px，只起"把字和网格分开"的作用。 */
 .ag-label {
   paint-order: stroke;
-  stroke: rgba(8, 12, 18, .85);
-  stroke-width: 2.4px;
+  stroke: rgba(7, 11, 17, .9);
+  stroke-width: 1.6px;
   stroke-linejoin: round;
 }
 /* ---------- 网状图：拖拽、平移、缩放的指针反馈 ---------- */
