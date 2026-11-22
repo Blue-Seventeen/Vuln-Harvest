@@ -14,20 +14,81 @@
 <main class="main">
 <h1 class="sr-only">目标范围</h1>
 
+<!-- 目标范围回答"这个项目被允许碰什么"。它是**会执行**的策略，不是一张说明：
+     白名单外的目标在代理转发前就被拦下（403），也不许进请求记录。 -->
+<div class="toolbar plain">
+  <span class="mod-k" id="scope-allow-mode">—</span>
+  <span class="spacer"></span>
+  <button class="btn" id="scope-reload" type="button">放弃改动</button>
+  <button class="btn btn-primary" id="scope-save" type="button">保存</button>
+</div>
+
+<div id="scope-warnings"></div>
+
 <section>
-  <div class="sec-h"><span class="n">scope 条目</span><span class="l"></span><span class="r">原样列出</span></div>
+  <div class="sec-h"><span class="n">项目目标</span><span class="l"></span><span class="r">这个项目要拿到什么</span></div>
   <div class="panel corner">
-    <div class="h">条目列表</div>
-    <div class="c" id="scope-entries">加载中…</div>
+    <div class="c">
+      <textarea class="input scope-objective" id="scope-objective" rows="2"
+                placeholder="例：拿到 API 的越权访问证据 / 找到一个可利用的 0day / 拿到域控"></textarea>
+      <p class="mod-line">它会出现在这一页，也决定"这个项目算不算做完"。空着也能用，只是没人知道终点在哪。</p>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="sec-h"><span class="n">白名单</span><span class="l"></span><span class="r" id="scope-allow-count">—</span></div>
+  <div class="panel corner rule-panel">
+    <div class="c">
+      <label class="cat-pick"><input type="checkbox" id="scope-allow-all"><span>白名单为空时，放行所有目标</span></label>
+      <p class="mod-line">关掉它，空白名单就变成「全部拒绝」——只有写进白名单的目标才允许碰。</p>
+    </div>
+    <!-- 表格不放在 .c 里：.c 有 11px 内边距，表格会被内缩一圈，而门禁要求表格左边缘与其它内容
+         落在同一条 x 上（实测差 12px 就被判成 alignment 违规）。 -->
+    <div class="tablewrap">
+      <table class="grid">
+        <thead>
+          <tr><th>种类</th><th>值</th><th>理由</th><th class="num">操作</th></tr>
+        </thead>
+        <tbody id="scope-allow-rows"><tr><td class="empty-cell" colspan="4">加载中…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="c">
+      <div class="mod-bar">
+        <button class="btn" id="scope-allow-add" type="button">＋ 添加一条</button>
+        <span class="mod-k">host 精确主机 / suffix 域名后缀 / cidr IP 段；IPv6 写 2001:db8::/32；端口不参与匹配</span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="sec-h"><span class="n">黑名单</span><span class="l"></span><span class="r" id="scope-deny-count">—</span></div>
+  <div class="panel corner rule-panel">
+    <div class="c">
+      <p class="mod-line">黑名单永远优先：即使白名单为空（＝放行一切），写在这里的目标照样被拦。</p>
+    </div>
+    <div class="tablewrap">
+      <table class="grid">
+        <thead>
+          <tr><th>种类</th><th>值</th><th>理由</th><th class="num">操作</th></tr>
+        </thead>
+        <tbody id="scope-deny-rows"><tr><td class="empty-cell" colspan="4">加载中…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="c">
+      <div class="mod-bar">
+        <button class="btn" id="scope-deny-add" type="button">＋ 添加一条</button>
+        <span class="mod-k">典型用法：把 .gov / .edu 这类误打会出事的域放进这里</span>
+      </div>
+    </div>
   </div>
 </section>
 
 <section class="page-fill">
-  <div class="sec-h"><span class="n">scope_json</span><span class="l"></span><span class="r">原文</span></div>
-  <p class="foot-note" title="写入接口（PUT /api/scope）、范围模型与 scope.check 未实现；本页只读，不放不会保存的按钮。">写入接口与范围模型未实现。</p>
+  <div class="sec-h"><span class="n">被拦记录</span><span class="l"></span><span class="r" id="scope-block-total">—</span></div>
   <div class="panel fill corner">
-    <div class="h">原文</div>
-    <div class="c scroll"><pre class="msg" id="scope-json">加载中…</pre></div>
+    <div class="c scroll" id="scope-blocks"><div class="msg-note">加载中…</div></div>
   </div>
 </section>
 
@@ -35,11 +96,17 @@
 </main>
 <aside class="side" aria-label="上下文面板">
   <div class="panel corner">
-    <div class="h">键的来源</div>
+    <div class="h">怎么判</div>
     <div class="c">
-      <div class="tool"><span class="nm">targets</span><span class="st warn">原样</span></div>
-      <div class="tool"><span class="nm">其余键</span><span class="st warn">原样</span></div>
+      <p class="msg-note">顺序是死的：黑名单 → 空白名单的开关 → 白名单。换一下顺序，「先允许全部再点名禁止」就不成立。</p>
+      <p class="msg-note">被拦 = 不发出去 + 回 403 + 不进请求记录。它只出现在下面的记录里，因为"没抓到的请求"不是证据。</p>
+      <p class="msg-note">保存后对「下一条」请求生效，包括正在跑的被动收集。</p>
+      <p class="msg-note" title="范围判定只看目标主机名，不做 DNS 解析：一个域名即使解析到 CIDR 段内的地址，也不会被 CIDR 规则放行。反过来也不做反向解析。">限制：CIDR 只匹配 IP 字面量，不解析域名。</p>
     </div>
+  </div>
+  <div class="panel corner">
+    <div class="h">原文</div>
+    <div class="c scroll"><pre class="msg" id="scope-json">—</pre></div>
   </div>
 </aside>
 </div>

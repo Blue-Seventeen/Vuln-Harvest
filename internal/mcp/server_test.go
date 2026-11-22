@@ -642,11 +642,13 @@ func TestPackageCannotWriteToStdoutOrOpenPorts(t *testing.T) {
 	//   - store 从 6 个文件变成 9 个：project.go 是项目维度（pipeline.Ingest 经由它解析
 	//     "这条请求属于哪个项目"），registry.go / registry_project.go 是多库布局的解析层
 	//     （项目库路径、默认项目、影子行）。三者都在一次工具调用里被执行到。
+	//   - store 到 10 个（2026-11-22）：scope_json.go 是目标范围的保存口，而范围闸门在
+	//     pipeline.Ingest 内部——也就是说每一次 ingest.request 都会执行到那一列。
 	// 一个文件的 fmt.Println 会让每个客户端的帧流错位，而守卫是绿的——所以这份下限必须跟着走。
-	const wantFiles = 23
+	const wantFiles = 24
 	if scanned != wantFiles {
 		t.Fatalf("scanned %d production files across %d packages, want %d: the guard must cover the "+
-			"whole reachable set (mcp 2 + store 9 + report 2 + httpreq 4 + pipeline 3 + analyzer 2 + capability 1)",
+			"whole reachable set (mcp 2 + store 10 + report 2 + httpreq 4 + pipeline 3 + analyzer 2 + capability 1)",
 			scanned, len(scannedPackages), wantFiles)
 	}
 }

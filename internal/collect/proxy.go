@@ -78,12 +78,28 @@ type Sink interface {
 	Capture(ctx context.Context, c Capture) error
 }
 
+// Gate 决定"这条请求允不允许发出去"。nil = 全放行。
+//
+// 它是目标范围的**第一个**执行点：请求还没出门就被挡住。第二个执行点在 pipeline.Ingest
+// （粘贴导入与 MCP 也会撞上），两处共用 internal/scope 那一份策略。
+//
+// 为什么必须在发出去之前：进了 Ingest 再拦，请求已经打到目标上了——"屏蔽"就成了事后记录，
+// 而用户要的是"打不出去"。
+type Gate interface {
+	// Check 返回 nil 表示允许。返回的错误会原样出现在给客户端的 403 里，
+	// 所以要写成一句人能读的话（"不在白名单内：..."）。
+	Check(host string) error
+}
+
 // Stats 是给界面看的计数。全部原子操作：代理是多 goroutine 的，且这些数只增不减。
 type Stats struct {
 	Seen      atomic.Int64
 	Stored    atomic.Int64
 	Failed    atomic.Int64
 	Truncated atomic.Int64
+	// Blocked 是被目标范围挡下来的请求数。它与 Failed 分开：拦截是**按策略正常工作**，
+	// 不是故障；把两者混在一起会让"出错了"这个数字在开了范围之后一直涨。
+	Blocked   atomic.Int64
 	lastMu    sync.Mutex
 	lastError string
 	lastAt    time.Time
@@ -95,6 +111,7 @@ type Snapshot struct {
 	Stored    int64  `json:"stored"`
 	Failed    int64  `json:"failed"`
 	Truncated int64  `json:"truncated"`
+	Blocked   int64  `json:"blocked"`
 	LastError string `json:"last_error"`
 	LastAt    string `json:"last_at"`
 }
@@ -107,6 +124,7 @@ func (s *Stats) snapshot() Snapshot {
 		Stored:    s.Stored.Load(),
 		Failed:    s.Failed.Load(),
 		Truncated: s.Truncated.Load(),
+		Blocked:   s.Blocked.Load(),
 		LastError: s.lastError,
 	}
 	if !s.lastAt.IsZero() {
@@ -131,6 +149,8 @@ type Config struct {
 	Addr      string // 空 → DefaultAddr
 	ProjectID int64
 	LAN       bool // true 时绑 0.0.0.0（有风险，界面必须警告）
+	// Gate 是目标范围的执行点；nil = 不拦（没配置范围的项目）。
+	Gate Gate
 }
 
 // Proxy 是一个正在跑的被动代理。同一时刻只允许有一个（spec P4）。
@@ -427,6 +447,16 @@ func (p *Proxy) doRequest(ctx context.Context, client io.Writer, req *http.Reque
 	if err != nil {
 		p.stats.noteError(fmt.Errorf("dump request: %w", err))
 		return false
+	}
+
+	// 目标范围：不在范围内就**不发出去**。这一步必须在 dial 之前——发出去之后再拦，
+	// "屏蔽"就只是事后记录。
+	if p.cfg.Gate != nil {
+		if gateErr := p.cfg.Gate.Check(target); gateErr != nil {
+			p.stats.Blocked.Add(1)
+			writeProxyError(client, http.StatusForbidden, "blocked by target scope: "+gateErr.Error())
+			return false
+		}
 	}
 
 	upstreamRaw, err := net.DialTimeout("tcp", target, dialTimeout)

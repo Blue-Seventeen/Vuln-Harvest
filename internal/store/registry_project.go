@@ -596,7 +596,17 @@ func replaceLocalProjectRow(db *sql.DB, id int64, name, notes, status, createdAt
 //
 // 它同时是"一个注册表行存在、项目库里却没有 project 行"的修复路径（那种库会让
 // run_project_must_exist_insert 拒绝每一次写入）。注册表是权威：名字/备注/状态以注册表
-// 为准；scope_json 是历史列，统一写 '{}'，不再承载授权信息。
+// 为准。
+//
+// # scope_json 不在这里同步
+//
+// 2026-11-22 起 scope_json 装的是**目标范围策略**（白名单/黑名单/项目目标），它属于项目库、
+// 不属于注册表——注册表那一侧根本没有这一列。这条 UPDATE 以前写成 `scope_json='{}'`，
+// 那时它是"不承载信息的历史列"；语义换了之后同一行代码变成了**每次启动清空用户的策略**
+// （实测：保存一份白名单、重启服务、策略回到 `{}`）。
+//
+// 所以现在只在**新建**行时给默认值 '{}'，已有行一个字节都不动。改这一列的语义时，先 grep
+// 所有写它的地方——这条就是漏掉的那一处。
 func ensureLocalProjectRow(db *sql.DB, rec ProjectRecord) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -616,7 +626,7 @@ func ensureLocalProjectRow(db *sql.DB, rec ProjectRecord) error {
 	if err != nil {
 		return fmt.Errorf("look up project %d: %w", rec.ID, err)
 	}
-	if _, err := tx.Exec(`UPDATE project SET name=?, status=?, scope_json='{}', created_at=?, notes=? WHERE id=?`,
+	if _, err := tx.Exec(`UPDATE project SET name=?, status=?, created_at=?, notes=? WHERE id=?`,
 		rec.Name, rec.Status, rec.CreatedAt, rec.Notes, rec.ID); err != nil {
 		return fmt.Errorf("update project %d: %w", rec.ID, err)
 	}

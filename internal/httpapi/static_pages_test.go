@@ -383,11 +383,13 @@ func TestProjectPageLinksCarryTheProjectPrefix(t *testing.T) {
 // project_layer_test.go 里的用例钉。
 // kb.html 也从这份名单里**移出**了：知识中心现在是真功能（六类书架 + 列表 + 筛选 + 详情），
 // 它的内容要求由 kb_page_test.go 里的用例钉。
+// scope.html 同样**移出**（2026-11-22）：目标范围现在是一份会执行的策略——白/黑名单逐条编辑
+// （含 IPv6）、"空白名单是否放行"的开关、以及代理转发前与入库前的两处拦截。它的一行限制
+// 说明（CIDR 不解析域名）仍留在页面上，但那条不再由本守卫钉。
 var honestPages = map[string]string{
 	"plugins.html":  "外部适配器未实现",
 	"models.html":   "内置推理未实现",
 	"overview.html": "多批次趋势与主动探测面未实现",
-	"scope.html":    "写入接口与范围模型未实现",
 }
 
 // TestHonestPagesSayWhatIsMissingInline 钉住新皮肤下的空态表达：

@@ -81,6 +81,11 @@ type Server struct {
 	// 它跟着进程活，不跟着页面活：用户关掉浏览器之后代理仍要继续抓——那正是"被动收集"
 	// 与"点一下导入"的区别。
 	collect collectState
+
+	// scopeBlocks 是被目标范围挡下来的请求（进程级，内存，只留最近几条）。
+	// 它回答"刚才谁被拦了"，计数在代理的 Stats 里；两者都不落盘——被拦的请求没有证据，
+	// 它不是数据，是事件。
+	scopeBlocks scopeBlockLog
 }
 
 // ensureDictionarySchema 在**启动时**把字典库升到当前 schema（没有库就不管）。
@@ -173,6 +178,15 @@ func New(registry *store.Registry, reg *analyzer.Registry) *Server {
 	mux.HandleFunc("/api/collect/ca.crt", s.handleCollectCAFile)
 	mux.HandleFunc("/api/collect/ca/install", s.handleCollectCAInstall)
 	mux.HandleFunc("/api/collect/ca/uninstall", s.handleCollectCAUninstall)
+	// 目标范围：读（含被拦记录）与保存同一路径、按方法分派。它不在范围条那条
+	// /api/scope 上——那条回答"当前是哪一批"，这条回答"被允许碰什么"。
+	mux.HandleFunc("/api/scope/policy", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			s.handleScopePolicySave(w, r)
+			return
+		}
+		s.handleScopePolicyGet(w, r)
+	})
 	// 报告预览：渲染后的 HTML + 下载入口 + MCP 连接信息。/api/report.md 仍然是那份可下载的
 	// Markdown 本身，两者读的是同一个 run 与同一个 renderer。
 	mux.HandleFunc("/api/report", s.handleReportPreview)
@@ -270,10 +284,15 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 	res, err := pipeline.Ingest(db, in)
 	if err != nil {
 		switch {
-		// 输入读不懂是 400，点名了一个不存在的项目是 404，其余（库写不进去）是 500。
-		// 这个分派只有一份，判据是 typed error，不是字符串匹配。
+		// 输入读不懂是 400，点名了一个不存在的项目是 404，目标越界是 403，
+		// 其余（库写不进去）是 500。这个分派只有一份，判据是 typed error，不是字符串匹配。
+		//
+		// 403 单独一条是必须的：越界是**用户的策略在正常工作**，而 500 会让他去查一个
+		// 好端端的库（实测就撞到过：加了白名单之后导入返回 500，看起来像服务端坏了）。
 		case pipeline.IsBadInput(err):
 			writeErr(w, http.StatusBadRequest, err.Error())
+		case pipeline.IsOutOfScope(err):
+			writeErr(w, http.StatusForbidden, err.Error())
 		case errors.Is(err, store.ErrProjectNotFound):
 			writeErr(w, http.StatusNotFound, err.Error())
 		default:

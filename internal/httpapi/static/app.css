@@ -3303,3 +3303,24 @@ body.modal-open {
   gap: 8px;
 }
 
+/* ---------- 目标范围：项目目标的那一栏 ---------- */
+/* textarea 默认宽度按行内元素算，在 flex 列里不会自动铺满；宽度交给 CSS 而不是内联样式。
+   规则表里的"值"列复用已有的 .mono-cell（主机名、IP 段都要逐字符读）。 */
+.scope-objective {
+  width: 100%;
+  min-height: 46px;
+  resize: vertical;
+  font-family: inherit;
+  line-height: 1.6;
+}
+
+/* 白/黑名单的表格是 .panel 的直接子元素，而 .panel 有 1px 边框：content 区从 215px 开始，
+   其它内容在 214px，门禁的容差是 0.5px（实测差 1px 就报 alignment）。
+   负 margin 把表格拉回内容左边缘，视觉上表格线正好压在 panel 线内侧。
+   限定在 .rule-panel 上，不动其它页里 .panel > .tablewrap 的既有对齐。 */
+.panel.rule-panel > .tablewrap {
+  margin-left: -1px;
+  margin-right: -1px;
+}
+
+

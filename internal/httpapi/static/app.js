@@ -1749,61 +1749,245 @@ function renderOverviewSide(analyzers, findings, findTotal, scope) {
 }
 
 // ---------------------------------------------------------------- 页面：目标范围
+// ---------------------------------------------------------------- 页面：目标范围
+// 目标范围回答"这个项目被允许碰什么"。白/黑名单逐条编辑，保存后**立刻**生效：代理转发前
+// 与入库前各有一处执行点，两处共用同一份策略（internal/scope）。
+
+// scopeDraft 是页面上的草稿。改动先落在这里，按「保存」才写库——
+// 边改边存会把"我想试一下这条规则"变成一次立刻作用在真实流量上的操作。
+let scopeDraft = null;
+let scopeKinds = ['host', 'suffix', 'cidr'];
+
 async function bootScope() {
   const status = $('list-status');
   setStatus(status, '加载中…', false);
-  let data;
+  let resp;
   try {
-    data = await getJSON('/api/scope' + apiQuery());
+    resp = await getJSON('/api/scope/policy' + apiQuery());
   } catch (err) {
-    setStatus(status, '范围数据加载失败：' + err.message, true);
+    setStatus(status, '目标范围读取失败：' + err.message, true);
     return;
   }
-  renderScopePage(data);
-  setStatus(status, '项目 #' + data.current_project + ' · ' + data.batches.length + ' 个批次', false);
+  scopeKinds = (Array.isArray(resp.kinds) && resp.kinds.length > 0) ? resp.kinds : scopeKinds;
+  const p = resp.policy || {};
+  const toRule = (r) => ({
+    kind: r.kind || 'host',
+    value: r.value || '',
+    raw: r.raw || r.value || '',
+    reason: r.reason || ''
+  });
+  scopeDraft = {
+    allow_all_when_empty: p.allow_all_when_empty !== false,
+    objective: p.objective || '',
+    allow: (p.allow || []).map(toRule),
+    deny: (p.deny || []).map(toRule)
+  };
+  renderScopeForm(resp);
+  setStatus(status, describeScope(resp), false);
 }
 
-function renderScopePage(data) {
-  setText('scope-json', data.scope_json === '' ? '（空字符串）' : data.scope_json);
+function describeScope(resp) {
+  const p = (resp && resp.policy) || {};
+  const allow = (p.allow || []).length;
+  const deny = (p.deny || []).length;
+  let line = '白名单 ' + allow + ' 条 · 黑名单 ' + deny + ' 条';
+  if (allow === 0) line += p.allow_all_when_empty === false ? ' · 空白名单＝全部拒绝' : ' · 空白名单＝全部放行';
+  const blocks = (resp && resp.blocks) || {};
+  if (blocks.total) line += ' · 已拦截 ' + blocks.total + ' 次';
+  if (resp && resp.warnings && resp.warnings.length) line += ' · ' + resp.warnings.length + ' 条提示';
+  return line;
+}
 
-  const box = $('scope-entries');
+function renderScopeForm(resp) {
+  const objective = $('scope-objective');
+  if (objective) {
+    objective.value = scopeDraft.objective;
+    objective.oninput = () => { scopeDraft.objective = objective.value; };
+  }
+  const allowAll = $('scope-allow-all');
+  if (allowAll) {
+    allowAll.checked = scopeDraft.allow_all_when_empty;
+    allowAll.onchange = () => {
+      scopeDraft.allow_all_when_empty = allowAll.checked;
+      updateScopeCounts();
+    };
+  }
+  if ($('scope-allow-add')) $('scope-allow-add').onclick = () => addScopeRule('allow');
+  if ($('scope-deny-add')) $('scope-deny-add').onclick = () => addScopeRule('deny');
+  if ($('scope-save')) $('scope-save').onclick = () => saveScopePolicy();
+  if ($('scope-reload')) $('scope-reload').onclick = () => void bootScope();
+
+  // 原文与被拦记录只在读入时渲染一次（它们不是草稿的一部分）。
+  setText('scope-json', (resp && resp.raw) ? resp.raw : '（空）');
+  renderScopeBlocks((resp && resp.blocks) || { total: 0, recent: [] });
+  renderScopeWarnings((resp && resp.warnings) || []);
+  renderScopeRules();
+}
+
+function renderScopeWarnings(warnings) {
+  const box = $('scope-warnings');
   if (!box) return;
   clear(box);
-  let parsed = null;
-  let parseError = '';
-  try {
-    parsed = JSON.parse(data.scope_json === '' ? '{}' : data.scope_json);
-  } catch (err) {
-    parseError = err.message;
-  }
-  if (parseError) {
-    box.appendChild(el('div', 'notice is-error', 'scope_json 不是合法 JSON：' + parseError + '。页面照常打开，scope_json 原文仍按字节显示。'));
-    return;
-  }
-  if (!parsed || Object.keys(parsed).length === 0) {
-    box.appendChild(el('div', 'notice is-quiet', 'scope_json 还是空的（{}）：这一页没有条目可列。不是列表为空，而是还没有任何代码写过这个字段。'));
-    return;
-  }
-  const note = el('p', 'msg-note', '条目来自 project.scope_json；其余键原样列出。');
+  if (!warnings.length) return;
+  const note = el('p', 'msg-note is-error', '库里的 scope_json 有需要你知道的地方：');
   box.appendChild(note);
-  for (const key of Object.keys(parsed)) {
-    const value = parsed[key];
+  for (const w of warnings) box.appendChild(el('p', 'mod-line', '· ' + w));
+}
+
+function renderScopeRules() {
+  renderScopeTable('scope-allow-rows', 'allow');
+  renderScopeTable('scope-deny-rows', 'deny');
+  updateScopeCounts();
+}
+
+function updateScopeCounts() {
+  const allow = scopeDraft ? scopeDraft.allow.length : 0;
+  const deny = scopeDraft ? scopeDraft.deny.length : 0;
+  setText('scope-allow-count', allow + ' 条');
+  setText('scope-deny-count', deny + ' 条');
+  const note = $('scope-allow-mode');
+  if (note) {
+    const all = scopeDraft && scopeDraft.allow_all_when_empty;
+    setText('scope-allow-mode', all
+      ? '空白名单时：放行所有目标'
+      : '空白名单时：全部拒绝（只允许白名单内的目标）');
+    note.className = all ? 'msg-note' : 'msg-note is-error';
+  }
+}
+
+function renderScopeTable(tbodyID, listName) {
+  const tbody = $(tbodyID);
+  if (!tbody) return;
+  clear(tbody);
+  const list = scopeDraft ? scopeDraft[listName] : [];
+  if (list.length === 0) {
+    const tr = el('tr');
+    const td = el('td', 'empty-cell', listName === 'allow' ? '还没有白名单规则' : '还没有黑名单规则');
+    td.colSpan = 4;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  list.forEach((rule, i) => tbody.appendChild(scopeRuleRow(listName, rule, i)));
+}
+
+function scopeRuleRow(listName, rule, index) {
+  const tr = el('tr');
+
+  const tdKind = el('td');
+  const sel = el('select', 'input');
+  for (const k of scopeKinds) {
+    const opt = el('option', '', k);
+    opt.value = k;
+    if (k === rule.kind) opt.selected = true;
+    sel.appendChild(opt);
+  }
+  sel.addEventListener('change', () => {
+    rule.kind = sel.value;
+    // 占位符跟着种类走：cidr 的写法与 host 完全不同，给错例子等于让人写错。
+    const input = tr.querySelector('input');
+    if (input) input.placeholder = scopePlaceholder(rule.kind);
+  });
+  tdKind.appendChild(sel);
+  tr.appendChild(tdKind);
+
+  const tdVal = el('td');
+  const input = el('input', 'input mono-cell');
+  input.value = rule.raw || rule.value;
+  input.placeholder = scopePlaceholder(rule.kind);
+  input.addEventListener('input', () => {
+    rule.value = input.value;
+    rule.raw = input.value;
+  });
+  tdVal.appendChild(input);
+  tr.appendChild(tdVal);
+
+  const tdWhy = el('td');
+  const why = el('input', 'input');
+  why.value = rule.reason || '';
+  why.placeholder = '为什么允许它（可以空）';
+  why.addEventListener('input', () => { rule.reason = why.value; });
+  tdWhy.appendChild(why);
+  tr.appendChild(tdWhy);
+
+  const tdDel = el('td', 'num');
+  const del = el('button', 'btn btn-link is-danger', '删除');
+  del.type = 'button';
+  del.addEventListener('click', () => {
+    scopeDraft[listName].splice(index, 1);
+    // 索引会变，整表重画；不重画的话下一次删除会删错行。
+    renderScopeRules();
+  });
+  tdDel.appendChild(del);
+  tr.appendChild(tdDel);
+  return tr;
+}
+
+function scopePlaceholder(kind) {
+  if (kind === 'cidr') return '10.0.0.0/24 或 2001:db8::/32';
+  if (kind === 'suffix') return '.acme.example 或 *.acme.example';
+  return 'app.acme.example 或 10.0.0.5';
+}
+
+function addScopeRule(listName) {
+  scopeDraft[listName].push({ kind: 'host', value: '', raw: '', reason: '' });
+  renderScopeRules();
+  // 新行落在末尾：把焦点给它，省掉"再去找一下刚加的那一行"。
+  const tbody = $(listName === 'allow' ? 'scope-allow-rows' : 'scope-deny-rows');
+  if (tbody) {
+    const inputs = tbody.querySelectorAll('input.mono-cell');
+    if (inputs.length) inputs[inputs.length - 1].focus();
+  }
+}
+
+function renderScopeBlocks(blocks) {
+  setText('scope-block-total', (blocks.total || 0) + ' 次');
+  const box = $('scope-blocks');
+  if (!box) return;
+  clear(box);
+  const recent = blocks.recent || [];
+  if (recent.length === 0) {
+    box.appendChild(el('p', 'msg-note', '还没有请求被拦下来。被拦的请求不发出去，也不进请求记录——它们只在这里出现。'));
+    return;
+  }
+  for (const b of recent) {
     const row = el('div', 'tool');
-    row.appendChild(el('span', 'nm', key));
-    if (Array.isArray(value)) {
-      row.appendChild(el('span', 'vv', value.length + ' 项'));
-      row.appendChild(el('span', 'st warn', '原样'));
-      box.appendChild(row);
-      for (const item of value) {
-        const sub = el('div', 'tool');
-        sub.appendChild(el('span', 'nm', '· ' + String(item)));
-        box.appendChild(sub);
-      }
-    } else {
-      row.appendChild(el('span', 'vv', String(value)));
-      row.appendChild(el('span', 'st warn', '原样'));
-      box.appendChild(row);
+    row.appendChild(el('span', 'nm', (b.at || '').replace('T', ' ').slice(0, 19)));
+    row.appendChild(el('span', 'vv', b.host || '—'));
+    row.appendChild(el('span', 'st warn', b.why || ''));
+    box.appendChild(row);
+  }
+}
+
+async function saveScopePolicy() {
+  const btn = $('scope-save');
+  const status = $('list-status');
+  if (!scopeDraft) return;
+  // 空白行不提交：用户点了「添加一条」又没填，不该因此整个保存失败。
+  const clean = (list) => list
+    .filter((r) => String(r.value || '').trim() !== '')
+    .map((r) => ({ kind: r.kind, value: String(r.value).trim(), raw: String(r.raw || r.value).trim(), reason: String(r.reason || '').trim() }));
+  const payload = {
+    project_id: currentProjectId(),
+    policy: {
+      allow: clean(scopeDraft.allow),
+      deny: clean(scopeDraft.deny),
+      allow_all_when_empty: scopeDraft.allow_all_when_empty,
+      objective: String(scopeDraft.objective || '').trim()
     }
+  };
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = '保存中…';
+  try {
+    await postJSON('/api/scope/policy' + apiQuery(), payload);
+    await bootScope();
+    setStatus(status, '已保存。新规则对下一条请求生效（包括正在跑的被动收集）。', false);
+  } catch (err) {
+    setStatus(status, '保存失败：' + err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
   }
 }
 

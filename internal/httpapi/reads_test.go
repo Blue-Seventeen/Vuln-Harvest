@@ -41,6 +41,8 @@ var storeWriters = map[string]bool{
 	"InsertOrMergeIntoProjectRun": true,
 	"PurgeScope":                  true,
 	"Migrate":                     true,
+	// 目标范围的保存入口：读侧文件调用它 = 一个 GET 会改用户的配置（scope_json）。
+	"SaveProjectScopeJSON": true,
 }
 
 // registryWriters 是**注册表**上的写方法（多库布局之后，写侧不再只经 store.Xxx 函数，
@@ -230,6 +232,14 @@ var readSideFiles = map[string][]string{
 		"func (s *Server) handleCollectCAFile",
 		"collect.DetectCert",
 	},
+	// scope_policy.go 是目标范围的读侧**与执行点**（projectGate）。它不写任何东西：
+	// 判定只读 scope_json 与内存里的被拦记录。保存拆在 scope_policy_write.go。
+	"scope_policy.go": {
+		"func (s *Server) handleScopePolicyGet",
+		"func (g projectGate) Check",
+		"scope.Match",
+		"store.LoadProjectScopeJSON",
+	},
 }
 
 // 反向守卫：写侧文件**必须**真的在写（否则"读侧干净"这句话可能只是因为它什么都没做）。
@@ -271,6 +281,13 @@ var writeSideFiles = map[string][]string{
 		"func (s *Server) handleCollectStop",
 		"func (s *Server) handleCollectCAInstall",
 		"pipeline.Ingest",
+	},
+	// 目标范围的写侧。锚点必须证明它真的在写：`store.SaveProjectScopeJSON` 是那次 UPDATE，
+	// 少了它，这个文件可以被改成"页面说保存成功、库里什么都没变"而守卫仍是绿的。
+	"scope_policy_write.go": {
+		"func (s *Server) handleScopePolicySave",
+		"store.SaveProjectScopeJSON",
+		"http.StatusUnprocessableEntity",
 	},
 }
 

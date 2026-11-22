@@ -68,6 +68,9 @@ func (s *Server) handleCollectStart(w http.ResponseWriter, r *http.Request) {
 		Addr:      in.Addr,
 		ProjectID: pid,
 		LAN:       in.LAN,
+		// 目标范围的第一个执行点：不在范围内的请求**发不出去**。
+		// 第二个执行点在 pipeline.Ingest（粘贴导入与 MCP 也走那条），两处共用同一份策略。
+		Gate: projectGate{s: s, projectID: pid},
 	}, ca, collectSink{s: s, projectID: pid})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())

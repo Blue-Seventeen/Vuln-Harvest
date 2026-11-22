@@ -420,12 +420,15 @@ type ProjectRow struct {
 // 项目库，而不是某一个 *sql.DB 的 project 表。ProjectRow 这个形状留在这里，因为它是范围条
 // 的响应形状。
 
-// LoadProjectScopeJSON 读项目库里历史 scope_json 的**原文**，供目标范围页显示。
+// LoadProjectScopeJSON 读项目库里的 scope_json **原文**。
 //
-// 它不解释任何键，也不写授权信息：项目授权到期的概念已经移除，新项目的这一列恒为 '{}'；
-// 旧库里的值只作为不透明原文回显，不再参与任何判断。列本身保留是为了不改 schema_v2 的
-// 物理形状（见 schema_v2.sql）。调用方应传入已经按项目作用域打开的 db（HTTP 层持有项目
-// 读写租约），这样不会为了读一格再去拿同一把锁。
+// 2026-11-22 起这一列装的是**目标范围策略**（`internal/scope` 定义它的形状）：白名单、
+// 黑名单、空白名单时是否放行、以及项目目标。在此之前它是一列不参与任何判断的历史数据
+// （`{"authorized_until":...}`），所以旧库里的值现在会被 scope.Parse 当成"没有配置范围"
+// 并给出 warning——那正是升级时该发生的事。
+//
+// 它仍然只读原文、不解释键：解释在 internal/scope。调用方应传入已经按项目作用域打开的 db
+// （HTTP 层持有项目读写租约），这样不会为了读一格再去拿同一把锁。
 func LoadProjectScopeJSON(db *sql.DB, projectID int64) (string, error) {
 	var raw string
 	if err := db.QueryRow(`SELECT scope_json FROM project WHERE id=?`, projectID).Scan(&raw); err != nil {

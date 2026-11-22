@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/httpreq"
+	"github.com/Blue-Seventeen/vuln-harvest/internal/scope"
 	"github.com/Blue-Seventeen/vuln-harvest/internal/store"
 )
 
@@ -79,6 +80,38 @@ type IngestInput struct {
 	RespHeadersB64 *string `json:"resp_headers_b64"`
 	RespBody       *string `json:"resp_body"`
 	RespBodyB64    *string `json:"resp_body_b64"`
+}
+
+// ErrOutOfScope 标记"这条请求的目标不在项目的目标范围里"。
+//
+// 与 ErrBadInput 分开：输入是对的，是这个目标不允许碰。HTTP 上它是 403 而不是 400——
+// 400 会让用户去检查自己粘贴的报文，而问题在目标范围页。
+var ErrOutOfScope = errors.New("the target is outside this project's scope")
+
+// IsOutOfScope 报告 err 是不是"目标越界"。判据同样是 errors.Is。
+func IsOutOfScope(err error) bool { return errors.Is(err, ErrOutOfScope) }
+
+// enforceScope 用项目当前的策略判断这个主机能不能进来。
+//
+// 它每次都从库里读策略，而不是缓存：范围是"刚刚改过就该立刻生效"的东西，而一次
+// `SELECT scope_json` 在本机 SQLite 上是微秒级。缓存会带来一个很难解释的现象——用户
+// 加了黑名单、页面显示已保存、但接下来几分钟里流量还在进。
+func enforceScope(db *sql.DB, projectID int64, host string) error {
+	raw, err := store.LoadProjectScopeJSON(db, projectID)
+	if err != nil {
+		return fmt.Errorf("ingest: %w", err)
+	}
+	policy, _, err := scope.Parse([]byte(raw))
+	if err != nil {
+		// 读不懂的策略**不放行**：把"配置坏了"当成"没有配置"就等于在用户不知情的时候
+		// 关掉了范围限制。错误里带上原因，让他能去修。
+		return fmt.Errorf("ingest: %w", err)
+	}
+	d := scope.Match(policy, host)
+	if d.Allowed {
+		return nil
+	}
+	return fmt.Errorf("%w: %s：%s", ErrOutOfScope, host, d.Why)
 }
 
 // IngestResult 是一次导入的结果，也是两个 transport 的响应形状本身（带 json 标签，HTTP 直接
@@ -171,6 +204,14 @@ func Ingest(db *sql.DB, in IngestInput) (IngestResult, error) {
 	if projectID == 0 {
 		return IngestResult{}, errors.New("ingest: no project exists to write into (run `vhk serve` " +
 			"once to create the default project, or create one via POST /api/projects)")
+	}
+	// 目标范围：不在范围内的目标**不许入库**。
+	//
+	// 这是第二个执行点（第一个在被动收集的代理里，转发前就拦掉）。两处都要有，因为入口不止
+	// 一个：粘贴导入、MCP、代理都会走到这里，而代理那条路上"已经发出去了"的请求也需要被挡住
+	// 记录——不然范围页显示的"已拦截"与实际数据会各说各话。
+	if err := enforceScope(db, projectID, rec.HostKey); err != nil {
+		return IngestResult{}, err
 	}
 	id, runID, merged, err := store.InsertOrMergeIntoProjectRun(db, projectID, "", source, rec, store.RawRefInline)
 	if err != nil {
