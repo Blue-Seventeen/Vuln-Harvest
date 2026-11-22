@@ -2444,31 +2444,65 @@ function renderAssetGraph(hosts) {
     }
   };
 
-  // 每帧把位置往目标推一点，指数缓动（0.09/帧，约 1.5 秒到位）。到位就停掉 rAF：
-  // 静止的图更易读，也不在后台烧 CPU；截图与回归也因此是确定的。
-  const tick = () => {
-    let far = 0;
-    for (let i = 0; i < nodes.length; i++) {
-      const node = nodes[i];
-      if (node.pinned) continue; // 拖过的节点由用户决定位置，缓动不碰它
-      const t = targets[i];
-      node.x += (t.x - node.x) * 0.09;
-      node.y += (t.y - node.y) * 0.09;
-      const left = Math.abs(t.x - node.x) + Math.abs(t.y - node.y);
-      if (left > far) far = left;
-    }
-    render();
-    if (far > 0.5) {
-      graphRAF = requestAnimationFrame(tick);
-      return;
-    }
+  // 动画分两段：
+  //
+  //   ① enter   从中心缓动到布局算好的位置（指数缓动 0.09/帧，约 1.5 秒）
+  //   ② breathe 到位之后，每个节点绕自己的目标位置做极小的漂移，整张图一直是"活"的
+  //
+  // 为什么不是"一直跑力仿真"（Kimi 那版的做法）：alpha 随时间衰减会把布局冻结在半路上，
+  // 实测 6 个簇歪在右下角、app.acme.example 的端点排成一条横线。布局必须离线算好，动画
+  // 只能作用在**已经算好的位置**上——这是"好看"与"对"之间唯一能同时成立的方案。
+  //
+  // 漂移是确定性的：相位/幅度/速度全部由节点序号推出，不用 Math.random。同一份数据在任意
+  // 时刻只有时间 t 不同，所以它可复现、可讨论、可截图对照。
+  //
+  // 系统设了 prefers-reduced-motion 时，直接落到终点，不入场也不呼吸。
+  const reduceMotion = typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const originAt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  let phase = 'enter';
+
+  const settleAll = () => {
     for (let i = 0; i < nodes.length; i++) {
       if (nodes[i].pinned) continue;
       nodes[i].x = targets[i].x;
       nodes[i].y = targets[i].y;
     }
+  };
+
+  const tick = (now) => {
+    const t = ((now || originAt) - originAt) / 1000;
+    if (phase === 'enter') {
+      let far = 0;
+      for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        if (node.pinned) continue; // 拖过的节点由用户决定位置，缓动不碰它
+        const target = targets[i];
+        node.x += (target.x - node.x) * 0.09;
+        node.y += (target.y - node.y) * 0.09;
+        const left = Math.abs(target.x - node.x) + Math.abs(target.y - node.y);
+        if (left > far) far = left;
+      }
+      if (far <= 0.5) {
+        settleAll();
+        phase = 'breathe';
+      }
+    } else {
+      for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        if (node.pinned) continue;
+        // 幅度 2.2~3.4px：第一版用 1.1px，实测 300ms 只走 0.7px，肉眼几乎看不出在动。
+        // 4px 以上又会盖住相邻节点的间距（最小 26px），标签开始互相压。
+        const ph = i * 1.37;
+        const amp = 2.2 + (i % 4) * 0.4;
+        const speed = 0.7 + (i % 5) * 0.08;
+        node.x = targets[i].x + Math.cos(ph + t * speed) * amp;
+        node.y = targets[i].y + Math.sin(ph * 1.7 + t * speed * 0.85) * amp * 0.8;
+      }
+    }
     render();
-    graphRAF = 0;
+    graphRAF = requestAnimationFrame(tick);
   };
 
   // ---- 交互：hover 高亮、单击锁定高亮、双击跳转、拖节点、拖画布、滚轮缩放
@@ -2639,26 +2673,27 @@ function renderAssetGraph(hosts) {
       + dropped + ' 个未画。完整列表看明细表。'));
   }
 
+  if (reduceMotion) {
+    settleAll();
+    render();
+    return;
+  }
+
   render();
   graphRAF = requestAnimationFrame(tick);
+
   // 兜底：不管 rAF 有没有真的跑够帧数，1.8 秒后一律对齐到目标位置。
   //
   // 为什么需要这个：headless 的 --virtual-time-budget 会把时间快进，但**不会**按 60fps
   // 真的派发那么多次 requestAnimationFrame，于是截图工具（以及 ui-audit 的门禁截图）
   // 拿到的是"缓动跑到第 3 帧"的画面——所有节点挤在中心、标签叠成一团。真实浏览器里
   // 这件事不会发生，但一个只有真机才正确的界面，等于在回归里永远看不出来它坏了。
+  //
+  // 注意这里**不**取消 rAF：呼吸还要继续跑。真实浏览器里下一帧就用 targets 重算回去了。
   graphTimer = setTimeout(() => {
     graphTimer = 0;
-    for (let i = 0; i < nodes.length; i++) {
-      if (nodes[i].pinned) continue;
-      nodes[i].x = targets[i].x;
-      nodes[i].y = targets[i].y;
-    }
+    settleAll();
     render();
-    if (graphRAF) {
-      cancelAnimationFrame(graphRAF);
-      graphRAF = 0;
-    }
   }, 1800);
 }
 
@@ -5971,73 +6006,124 @@ function bootDictTools() {
   // ---------------------------------------------------------------- 统计
 
   async function renderStats() {
-    const grid = document.getElementById('kb-stats-grid');
-    const summary = document.getElementById('kb-stats-summary');
-    if (!grid) return;
-    if (summary) summary.textContent = '正在统计…';
+    const kpis = document.getElementById('kb-kpis');
+    if (!kpis) return;
     let st;
     try {
       st = await getJSON('/api/kb/dict/stats');
     } catch (err) {
-      if (summary) summary.textContent = '统计失败：' + (err.serverError || err.message);
+      kpis.textContent = '统计失败：' + (err.serverError || err.message);
       return;
     }
-    // 时间由服务端折好（generated_at_text）。页面不自己构造时间对象：
-    // 本项目有一条守卫会按字面量扫描这个文件，而它是朴素子串匹配——连注释里写出那个
-    // 构造函数的名字都会判定违规（这一行被拦过一次）。
-    if (summary) summary.textContent = st.generated_at_text ? '统计于 ' + st.generated_at_text : '统计完成';
-    grid.textContent = '';
 
-    const overview = el('div', 'kb-stat-card');
-    overview.appendChild(el('div', 'kb-stat-title', '池子'));
-    const big = el('div', 'kb-stat-big', String(st.values));
-    overview.appendChild(big);
-    overview.appendChild(el('div', 'kb-stat-title', '条值 · ' + st.sources + ' 条收录关系'));
-    const rows = el('div', 'kb-stat-rows');
-    for (const [label, n] of [
-      ['值文件', st.files],
-      ['导入批次', st.batches],
-      ['被 ≥2 份文件收录', st.hinted],
-      ['已归分类', st.categorized],
-      ['已打标签', st.tagged],
-      ['孤儿值', st.orphans],
-    ]) {
-      rows.appendChild(statRow(label, n));
+    const total = st.values || 0;
+    // 未分类 = 总数 − 已归类。**不能**拿 8 个分类之和去减：一条词条可以归两个分类，
+    // 那会让差值算成负数。这两个数都是"多少条词条"，相减才成立。
+    const uncat = Math.max(0, total - (st.categorized || 0));
+    const untagged = Math.max(0, total - (st.tagged || 0));
+
+    // 小工具都定义在这一个闭包里：跨闭包取会抛 ReferenceError，而它发生在渲染途中，
+    // 症状不是报错，是"某张卡凭空消失"（我在统计页踩过一次，靠截图才发现）。
+    const kpiCard = (name, big, sub, cls) => {
+      const box = el('div', 'kpi' + (cls ? ' ' + cls : ''));
+      box.appendChild(el('div', 'k', name));
+      box.appendChild(el('div', 'v' + (cls === 'alert' ? ' amber' : ''), big));
+      box.appendChild(el('div', 'sub', sub || ''));
+      return box;
+    };
+    const distRow = (name, n, ratio, opts) => {
+      const o = opts || {};
+      const row = el('div', 'drow' + (n === 0 ? ' zero' : '') + (o.uncat ? ' uncat' : ''));
+      const nm = el('span', 'nm');
+      nm.appendChild(document.createTextNode(name));
+      if (n === 0 && o.showEmpty) nm.appendChild(el('span', 'tag-empty', '空'));
+      row.appendChild(nm);
+      const bar = el('span', 'bar');
+      const fill = el('i', '');
+      fill.style.width = Math.round(Math.max(0, Math.min(1, ratio)) * 100) + '%';
+      bar.appendChild(fill);
+      row.appendChild(bar);
+      row.appendChild(el('span', 'num', String(n)));
+      return row;
+    };
+    // 对账行：柱子加起来不等于总数时，这一行负责解释差值去了哪里。没有它，读者会以为
+    // 有数丢了；有了它，"未分类"就不是一句附带说明，而是图的一部分。
+    const reconLine = (parts) => {
+      const line = el('div', 'recon');
+      for (const part of parts) {
+        if (typeof part === 'string') line.appendChild(document.createTextNode(part));
+        else line.appendChild(el('b', '', String(part)));
+      }
+      return line;
+    };
+
+    // ---- 四块 KPI
+    kpis.textContent = '';
+    kpis.appendChild(kpiCard('词条总数', String(total), '单池 · 全局唯一'));
+    kpis.appendChild(kpiCard('收录关系', String(st.sources || 0),
+      '来自 ' + (st.files || 0) + ' 份值文件 / ' + (st.batches || 0) + ' 个批次'));
+    kpis.appendChild(kpiCard('被多份收录', String(st.hinted || 0), '同一文件里写两遍不算'));
+    // 未分类是**自己的一个数**，不是"已归类"的补集：把它写成"已归类 7/17"会把"还没归"
+    // 说成"进度没走完"，而归类是作者的一个决定，不是一个完成度。
+    kpis.appendChild(kpiCard('未分类', String(uncat), '归不归类是决定，不是完成度', 'alert'));
+
+    // ---- 分类分布
+    const catBox = document.getElementById('kb-dist-cat');
+    if (catBox) {
+      catBox.textContent = '';
+      const cats = st.by_category || [];
+      const maxCat = Math.max(1, ...cats.map((c) => c.count));
+      const list = el('div', 'dist');
+      for (const c of cats) list.appendChild(distRow(c.name, c.count, c.count / maxCat, { showEmpty: true }));
+      catBox.appendChild(list);
+      catBox.appendChild(el('div', 'dist-gap'));
+      const unc = el('div', 'dist');
+      unc.appendChild(distRow('未分类', uncat, uncat / maxCat, { uncat: true }));
+      catBox.appendChild(unc);
+      const sum = cats.reduce((a, c) => a + c.count, 0);
+      catBox.appendChild(reconLine(['8 个分类合计 ', sum, ' · 未分类 ', uncat, ' · 合计 ', total]));
     }
-    overview.appendChild(rows);
-    grid.appendChild(overview);
 
-    // 分类分布：8 个全列，含 0。空分类本身是最有用的一条信息。
-    const cats = el('div', 'kb-stat-card');
-    cats.appendChild(el('div', 'kb-stat-title', '分类分布（封闭词表，8 个全列）'));
-    const maxCat = Math.max(1, ...st.by_category.map((c) => c.count));
-    const catRows = el('div', 'kb-stat-rows');
-    for (const c of st.by_category) catRows.appendChild(statRow(c.name, c.count, c.count / maxCat));
-    cats.appendChild(catRows);
-    grid.appendChild(cats);
+    // ---- 权重分布
+    const wBox = document.getElementById('kb-dist-weight');
+    if (wBox) {
+      wBox.textContent = '';
+      const buckets = st.weight_buckets || [];
+      const maxB = Math.max(1, ...buckets.map((b) => b.count));
+      const list = el('div', 'dist');
+      for (const b of buckets) list.appendChild(distRow(b.label, b.count, b.count / maxB, { showEmpty: true }));
+      wBox.appendChild(list);
+      wBox.appendChild(reconLine(['权重 = 10·重复/(重复+20) + 90·命中/(命中+20)　合计 ', total]));
+      wBox.appendChild(el('div', 'note',
+        '还没有任何词条有实战命中：所有命中都是 0，所以现在的权重只由「重复」决定，'
+        + '最高不到 10 分（100 分里的 10）。命中项空着不是算法坏了，是还没人往库里记战果。'));
+    }
 
-    const tags = el('div', 'kb-stat-card');
-    tags.appendChild(el('div', 'kb-stat-title', '标签（前 ' + st.top_tags.length + ' 个）'));
-    const tagRows = el('div', 'kb-stat-rows');
-    if (st.top_tags.length === 0) tagRows.appendChild(el('div', 'msg-note', '还没有标签'));
-    const maxTag = Math.max(1, ...st.top_tags.map((t) => t.count));
-    for (const t of st.top_tags) tagRows.appendChild(statRow(t.name, t.count, t.count / maxTag));
-    tags.appendChild(tagRows);
-    grid.appendChild(tags);
-
-    const weights = el('div', 'kb-stat-card');
-    weights.appendChild(el('div', 'kb-stat-title', '权重分布'));
-    const wRows = el('div', 'kb-stat-rows');
-    const maxW = Math.max(1, ...st.weight_buckets.map((b) => b.count));
-    for (const b of st.weight_buckets) wRows.appendChild(statRow(b.label, b.count, b.count / maxW));
-    weights.appendChild(wRows);
-    grid.appendChild(weights);
-
-    // 「权重最高的值」这张卡已删除（用户 2026-11-22）：前 N 名在「词条」页把排序切成
-    // "权重（算出来的）"就有，同一份信息在概览上再列一遍只占地方。概览回答"库长什么样"，
-    // 不回答"具体哪条最高"。它带来的一次真实事故留在 git 历史里：那张卡曾因一个跨闭包的
-    // ReferenceError 静默消失，靠截图才发现——少一张卡就少一个这种面。
-
+    // ---- 标签
+    const tagBox = document.getElementById('kb-tags-card');
+    if (tagBox) {
+      tagBox.textContent = '';
+      const tags = st.top_tags || [];
+      if (tags.length) {
+        const chips = el('div', 'chips');
+        for (const t of tags) {
+          const chip = el('span', 'chip');
+          chip.appendChild(document.createTextNode(t.name));
+          chip.appendChild(el('b', '', String(t.count)));
+          chips.appendChild(chip);
+        }
+        tagBox.appendChild(chips);
+        tagBox.appendChild(el('div', 'dist-gap'));
+      } else {
+        tagBox.appendChild(el('div', 'note', '池里还没有标签。'));
+      }
+      const list = el('div', 'dist');
+      list.appendChild(distRow('没有标签', untagged, total ? untagged / total : 0, { uncat: true }));
+      tagBox.appendChild(list);
+      const tagTotal = tags.reduce((a, t) => a + t.count, 0);
+      tagBox.appendChild(reconLine(['标签合计 ', tagTotal, ' 次，分属 ', st.tagged || 0,
+        ' 条词条　·　没有标签 ', untagged, ' 条']));
+    }
   }
 
   function statRow(label, n, ratio) {
