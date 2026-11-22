@@ -1991,102 +1991,214 @@ async function saveScopePolicy() {
   }
 }
 
-// ---------------------------------------------------------------- 页面：资产侦察
+// ---------------------------------------------------------------- 页面：资产视图
+// 资产视图只做汇总：把已经抓到的请求按 主机 → 端点 → 参数 归拢，用三种形式看。
+// 三个视图读**同一份** /api/assets（切换只改 ?view=），所以一个视图里的数字与另一个里
+// 必然一致——它们不各自去算。
+const ASSET_VIEWS = ['tree', 'cards', 'table'];
+
+function assetView() {
+  const v = queryParam('view');
+  return ASSET_VIEWS.indexOf(v) >= 0 ? v : 'tree';
+}
+
 async function bootRecon() {
-  const rows = $('rows');
   const status = $('list-status');
+  const view = assetView();
   setStatus(status, '加载中…', false);
-  const nav = await loadNavData();
-  if (nav.hosts.error) {
-    clear(rows);
-    emptyRow(rows, 5, '主机清单加载失败', nav.hosts.error);
-    setStatus(status, '主机清单加载失败：' + nav.hosts.error, true);
-    return;
+
+  // 页签：当前那个标 on；链接带上已选的 view，其它查询参数（run）由 apiQuery 负责。
+  for (const tab of document.querySelectorAll('.view-tab')) {
+    const on = tab.getAttribute('data-view') === view;
+    tab.classList.toggle('is-on', on);
+    if (on) tab.setAttribute('aria-current', 'page');
+    else tab.removeAttribute('aria-current');
   }
-  if (!Array.isArray(nav.hosts.items)) {
-    clear(rows);
-    setStatus(status, '主机清单加载失败：响应里没有 items 数组', true);
-    return;
-  }
-  const hosts = nav.hosts.items;
-  const findingsKnown = !nav.findings.error && Array.isArray(nav.findings.items);
-  const findings = findingsKnown ? nav.findings.items : [];
-  const totalReq = nav.hosts.total;
-  const highByHost = {};
-  for (const f of findings) {
-    const k = severityKey(f.severity);
-    if (k === 'critical' || k === 'high') highByHost[f.host_key] = (highByHost[f.host_key] || 0) + 1;
+  for (const name of ASSET_VIEWS) {
+    const box = $('view-' + name);
+    if (box) box.hidden = name !== view;
   }
 
-  clear(rows);
-  if (hosts.length === 0) {
-    emptyRow(rows, 5, '这个批次里还没有主机',
-      '主机是从请求记录里推导出来的：先导入请求，这里才会有行。');
+  let tree;
+  try {
+    tree = await getJSON('/api/assets' + apiQuery());
+  } catch (err) {
+    setStatus(status, '资产数据加载失败：' + err.message, true);
+    const body = view === 'tree' ? $('tree-body') : null;
+    if (body) {
+      clear(body);
+      body.appendChild(el('p', 'msg-note is-error', '资产数据加载失败：' + err.message));
+    }
+    return;
   }
-  let maxReq = 1;
-  for (const h of hosts) if (h.requests > maxReq) maxReq = h.requests;
+
+  const hosts = Array.isArray(tree.hosts) ? tree.hosts : [];
+  renderAssetLevels(tree);
+  setText('assets-summary', '主机 ' + tree.hosts_n + ' · 端点 ' + tree.endpoints_n
+    + ' · 参数 ' + tree.params_n + ' · 高危 ' + tree.high_n);
+
+  if (view === 'tree') renderAssetTree(hosts);
+  else if (view === 'cards') renderAssetCards(hosts);
+  else renderAssetTable(hosts);
+
+  setStatus(status, hosts.length === 0
+    ? '这个项目里还没有任何请求：资产是从请求记录推导出来的，先抓或导入一条。'
+    : '共 ' + tree.hosts_n + ' 台主机 / ' + tree.endpoints_n + ' 个端点 / '
+      + tree.params_n + ' 个参数 / ' + tree.requests_n + ' 条请求', false);
+}
+
+// renderAssetLevels 画右栏的层级链：哪几层是真的、哪几层没有。
+//
+// 它是这一页的核心说明，不是装饰：用户要弄清"包含与被包含"，就必须知道这条链走到哪一层
+// 断了。把没做的层画成空行会让人以为"探过但为空"。
+function renderAssetLevels(tree) {
+  const box = $('asset-levels');
+  if (!box) return;
+  clear(box);
+  const rows = [
+    ['主机', String(tree.hosts_n) + ' 台', 'ok', '由 host_key 聚合'],
+    ['端点', String(tree.endpoints_n) + ' 个', 'ok', 'method + 协议 + 路径 + 状态'],
+    ['参数', String(tree.params_n) + ' 个', 'ok', '来自 query_keys，只有键名'],
+    ['IP / 端口', '未推导', 'warn', '需要主动探测（操作中枢）'],
+    ['指纹 / WAF', '未识别', 'warn', '需要主动发包'],
+    ['根域名 / 组织', '未配置', 'warn', '还没有归属模型']
+  ];
+  for (const item of rows) {
+    const row = el('div', 'tool');
+    row.appendChild(el('span', 'nm', item[0]));
+    row.appendChild(el('span', 'vv', item[1]));
+    const badge = el('span', 'st ' + item[2], item[2] === 'ok' ? '有' : '缺');
+    badge.title = item[3];
+    row.appendChild(badge);
+    box.appendChild(row);
+  }
+}
+
+function assetEndpointLabel(ep) {
+  return ep.scheme + '://' + ep.path;
+}
+
+function assetEndpointMeta(ep) {
+  const bits = [ep.method, '状态 ' + (ep.status === 0 ? '—' : ep.status), ep.requests + ' 条'];
+  if (ep.high > 0) bits.push('高危 ' + ep.high);
+  return bits.join(' · ');
+}
+
+function assetRequestLink(hostKey, ep) {
   const run = queryParam('run');
+  return projectPath('/requests') + '?host=' + encodeURIComponent(hostKey)
+    + (run ? '&run=' + encodeURIComponent(run) : '');
+}
+
+// ---- 视图 1：层级树（<details> 原生折叠，不写一套展开逻辑）
+function renderAssetTree(hosts) {
+  const box = $('tree-body');
+  if (!box) return;
+  clear(box);
+  if (hosts.length === 0) {
+    box.appendChild(el('p', 'msg-note', '还没有主机。抓或导入一条请求之后，这里会出现主机 → 端点 → 参数。'));
+    return;
+  }
   for (const h of hosts) {
-    const tr = el('tr');
-    tr.appendChild(el('td', 'host', h.host_key));
-    tr.appendChild(el('td', 'num', h.requests));
-    const highCell = el('td', 'num', findingsKnown ? (highByHost[h.host_key] || 0) : '—');
-    if (!findingsKnown) highCell.title = '发现列表加载失败：这一格不知道，不是 0';
-    tr.appendChild(highCell);
-    const barCell = el('td');
-    const bar = el('div', 'bar');
-    const fill = el('i');
-    fill.style.width = Math.max(4, Math.round((h.requests / maxReq) * 100)) + '%';
-    bar.appendChild(fill);
-    barCell.appendChild(bar);
-    tr.appendChild(barCell);
-    const actions = el('td');
+    const det = el('details', 'asset-host');
+    const sum = el('summary', 'asset-host-sum');
+    sum.appendChild(el('span', 'asset-h', h.host_key));
+    sum.appendChild(el('span', 'asset-meta', h.endpoints.length + ' 端点 · '
+      + h.requests + ' 条 · ' + h.schemes.join(' / ')
+      + (h.high > 0 ? ' · 高危 ' + h.high : '')));
+    det.appendChild(sum);
+    for (const ep of h.endpoints) {
+      const row = el('div', 'asset-ep');
+      row.appendChild(el('span', 'asset-ep-key mono-cell', assetEndpointLabel(ep)));
+      row.appendChild(el('span', 'asset-ep-meta', assetEndpointMeta(ep)));
+      if (ep.param_keys.length) {
+        row.appendChild(el('span', 'asset-params', '参数 ' + ep.param_keys.join(', ')));
+      }
+      const link = el('a', 'btn-link', '看请求');
+      link.href = assetRequestLink(h.host_key, ep);
+      row.appendChild(link);
+      det.appendChild(row);
+    }
+    box.appendChild(det);
+  }
+}
+
+// ---- 视图 2：站点卡片（一台主机一张卡，像书签栏）
+function renderAssetCards(hosts) {
+  const box = $('cards-body');
+  if (!box) return;
+  clear(box);
+  if (hosts.length === 0) {
+    box.appendChild(el('p', 'msg-note', '还没有主机。'));
+    return;
+  }
+  for (const h of hosts) {
+    const card = el('article', 'asset-card corner');
+    const head = el('div', 'asset-card-head');
+    head.appendChild(el('span', 'asset-h', h.host_key));
+    if (h.high > 0) head.appendChild(el('span', 'badge badge-high', '高危 ' + h.high));
+    card.appendChild(head);
+    const meta = el('p', 'asset-card-meta',
+      h.schemes.join(' / ') + ' · 状态 ' + (h.statuses.length ? h.statuses.join(', ') : '—'));
+    card.appendChild(meta);
+    const list = el('div', 'asset-card-eps');
+    // 卡片上只放前 5 个端点：一台上百个端点的机器会把卡片撑成一整屏，
+    // 而"有哪些端点"这个问题明细表与树都能完整回答。
+    for (const ep of h.endpoints.slice(0, 5)) {
+      const row = el('div', 'asset-card-ep');
+      row.appendChild(el('span', 'asset-card-method', ep.method));
+      row.appendChild(el('span', 'asset-card-path mono-cell', ep.path));
+      row.appendChild(el('span', 'asset-card-status', ep.status === 0 ? '—' : String(ep.status)));
+      list.appendChild(row);
+    }
+    if (h.endpoints.length > 5) {
+      list.appendChild(el('p', 'msg-note', '还有 ' + (h.endpoints.length - 5) + ' 个端点，看明细表或层级树。'));
+    }
+    card.appendChild(list);
+    const foot = el('div', 'asset-card-foot');
+    foot.appendChild(el('span', 'mod-k', h.requests + ' 条请求'));
     const link = el('a', 'btn-link', '看这台的请求');
-    // 项目内页的链接必须带 /p/{id} 前缀：少了它这一跳会落到旧的 /requests，而旧的 /requests
-    // 现在是 302 到项目管理（看起来像"点主机跳回首页"）。
-    link.href = projectPath('/requests') + '?host=' + encodeURIComponent(h.host_key)
-      + (run ? '&run=' + encodeURIComponent(run) : '');
+    link.href = assetRequestLink(h.host_key, null);
+    foot.appendChild(link);
+    card.appendChild(foot);
+    box.appendChild(card);
+  }
+}
+
+// ---- 视图 3：明细表（一个端点一行，可排序靠列头是将来时，这里先给全量）
+function renderAssetTable(hosts) {
+  const tbody = $('table-body');
+  if (!tbody) return;
+  clear(tbody);
+  const rows = [];
+  for (const h of hosts) {
+    for (const ep of h.endpoints) rows.push({ host: h.host_key, ep });
+  }
+  if (rows.length === 0) {
+    emptyRow(tbody, 9, '还没有端点', '端点是从请求记录推导出来的：先抓或导入一条请求。');
+    return;
+  }
+  for (const item of rows) {
+    const h = item.host;
+    const ep = item.ep;
+    const tr = el('tr');
+    tr.appendChild(el('td', 'host', h));
+    tr.appendChild(el('td', 'nowrap', ep.method));
+    tr.appendChild(el('td', 'nowrap', ep.scheme));
+    const pathCell = el('td', 'mono-cell nowrap', ep.path);
+    tr.appendChild(pathCell);
+    tr.appendChild(el('td', 'num', ep.status === 0 ? '—' : String(ep.status)));
+    tr.appendChild(el('td', 'num', String(ep.requests)));
+    const highCell = el('td', 'num', ep.high > 0 ? String(ep.high) : '');
+    if (ep.high > 0) highCell.className = 'num is-high';
+    tr.appendChild(highCell);
+    tr.appendChild(el('td', 'nowrap', ep.param_keys.length ? ep.param_keys.join(', ') : '—'));
+    const actions = el('td', 'num');
+    const link = el('a', 'btn-link', '看请求');
+    link.href = assetRequestLink(h, ep);
     actions.appendChild(link);
     tr.appendChild(actions);
-    rows.appendChild(tr);
-  }
-  setStatus(status, nav.hosts.run_id === 0
-    ? '这个项目里还没有任何批次。'
-    : '共 ' + hosts.length + ' 台主机 / ' + totalReq + ' 条请求（批次 ' + nav.hosts.run_id + '）'
-      + (findingsKnown ? '' : '；高危列加载失败，显示 — 而不是 0'), false);
-
-  // 右栏：主机分布 + 资产层级。
-  const dist = $('host-dist');
-  if (dist) {
-    clear(dist);
-    if (hosts.length === 0) {
-      dist.appendChild(el('div', 'notice is-quiet', '没有主机可列。'));
-    } else {
-      for (const h of hosts) {
-        const row = el('div', 'tool');
-        row.appendChild(el('span', 'led ok'));
-        row.appendChild(el('span', 'nm', h.host_key));
-        row.appendChild(el('span', 'vv', h.requests + ' 条'));
-        dist.appendChild(row);
-      }
-    }
-  }
-  const levels = $('asset-levels');
-  if (levels) {
-    clear(levels);
-    const rows2 = [
-      ['主机 host', '有（按 host_key 聚合）', 'ok'],
-      ['端点 endpoint', '没有表', 'warn'],
-      ['参数 param', '只有 query_keys 原列', 'warn'],
-      ['端口 / 指纹', '未实现（不主动发包）', 'warn']
-    ];
-    for (const item of rows2) {
-      const row = el('div', 'tool');
-      row.appendChild(el('span', 'nm', item[0]));
-      row.appendChild(el('span', 'vv', item[1]));
-      row.appendChild(el('span', 'st ' + item[2], item[2] === 'ok' ? '有' : '缺'));
-      levels.appendChild(row);
-    }
+    tbody.appendChild(tr);
   }
 }
 

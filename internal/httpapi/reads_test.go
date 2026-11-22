@@ -240,6 +240,11 @@ var readSideFiles = map[string][]string{
 		"scope.Match",
 		"store.LoadProjectScopeJSON",
 	},
+	// assets.go 是资产视图的读端点：两条聚合查询，没有写。
+	"assets.go": {
+		"func (s *Server) handleAssets",
+		"store.LoadAssetTree",
+	},
 }
 
 // 反向守卫：写侧文件**必须**真的在写（否则"读侧干净"这句话可能只是因为它什么都没做）。

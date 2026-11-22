@@ -110,7 +110,11 @@ function buildPages(projectId) {
     // 操作中枢：功能模块的开关都在这。它量的是"卡片里的按钮与说明是否对齐、对比度够不够"，
     // 而不是"代理能不能抓包"（那是 Go 测试与手工验收的事）。
     { key: 'console', path: p('console') },
+    // 资产视图有三个形态，共用一份 /api/assets：树、卡片墙、明细表各自有不同的对齐与填充
+    // 要求（卡片是 grid、表是 table、树是 details），所以三种都要量。
     { key: 'recon', path: p('recon') },
+    { key: 'recon-cards', path: p('recon') + '?view=cards' },
+    { key: 'recon-table', path: p('recon') + '?view=table' },
     { key: 'scope', path: p('scope') },
     { key: 'report', path: p('report') },
     // ---- 全局四页：不属于任何项目

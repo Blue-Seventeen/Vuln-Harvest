@@ -644,11 +644,13 @@ func TestPackageCannotWriteToStdoutOrOpenPorts(t *testing.T) {
 	//     （项目库路径、默认项目、影子行）。三者都在一次工具调用里被执行到。
 	//   - store 到 10 个（2026-11-22）：scope_json.go 是目标范围的保存口，而范围闸门在
 	//     pipeline.Ingest 内部——也就是说每一次 ingest.request 都会执行到那一列。
+	//   - store 到 11 个：assets.go 是资产视图的聚合读模型（两条 GROUP BY）。它不在 ingest
+	//     路径上，但它在 store 包的可达集合里，下限必须跟着走。
 	// 一个文件的 fmt.Println 会让每个客户端的帧流错位，而守卫是绿的——所以这份下限必须跟着走。
-	const wantFiles = 24
+	const wantFiles = 25
 	if scanned != wantFiles {
 		t.Fatalf("scanned %d production files across %d packages, want %d: the guard must cover the "+
-			"whole reachable set (mcp 2 + store 10 + report 2 + httpreq 4 + pipeline 3 + analyzer 2 + capability 1)",
+			"whole reachable set (mcp 2 + store 11 + report 2 + httpreq 4 + pipeline 3 + analyzer 2 + capability 1)",
 			scanned, len(scannedPackages), wantFiles)
 	}
 }

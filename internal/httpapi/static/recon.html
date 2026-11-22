@@ -14,28 +14,63 @@
 <main class="main">
 <h1 class="sr-only">资产视图</h1>
 
-<section class="page-fill">
-  <div class="sec-h"><span class="n">主机清单</span><span class="l"></span><span class="r">按 host_key 聚合</span></div>
-  <p class="foot-note" title="端点 / 参数 / 端口 / 指纹层级没有表，也没有从请求推导它们的代码；资产只按 host 聚合。">端点 / 参数 / 端口层级未实现。主动探测（端口 / 指纹 / 目录）在「操作中枢」。</p>
+<!-- 资产视图只做汇总：把已经抓到的请求按 主机 → 端点 → 参数 归拢起来，用三种形式看。
+     它不主动探测（端口 / 目录 / 指纹属于「操作中枢」）。三个视图读同一份 /api/assets，
+     切换只改 ?view=，所以一个视图里的数字与另一个视图里必然一致。 -->
+<div class="toolbar plain">
+  <nav class="view-tabs" id="view-tabs" aria-label="视图">
+    <a class="view-tab" data-view="tree" href="?view=tree">层级树</a>
+    <a class="view-tab" data-view="cards" href="?view=cards">站点卡片</a>
+    <a class="view-tab" data-view="table" href="?view=table">明细表</a>
+  </nav>
+  <span class="spacer"></span>
+  <span class="mod-k" id="assets-summary">加载中…</span>
+</div>
+
+<section class="page-fill" id="view-tree">
+  <div class="sec-h"><span class="n">主机 → 端点 → 参数</span><span class="l"></span><span class="r">点主机展开</span></div>
+  <div class="panel fill corner">
+    <div class="c scroll" id="tree-body"><div class="msg-note">加载中…</div></div>
+  </div>
+</section>
+
+<section class="page-fill" id="view-cards" hidden>
+  <div class="sec-h"><span class="n">站点卡片</span><span class="l"></span><span class="r">一台主机一张</span></div>
+  <!-- 卡片墙包在 panel 里，和树视图一样：主机少的时候（两三台）如果只让卡片本身是"最低的
+       面板"，页面下半截会是空的，门禁会判成没填满。边框落到栏底，卡片在内部滚动。 -->
+  <div class="panel fill corner">
+    <div class="c scroll cards" id="cards-body"></div>
+  </div>
+</section>
+
+<section class="page-fill" id="view-table" hidden>
+  <div class="sec-h"><span class="n">明细表</span><span class="l"></span><span class="r">一个端点一行</span></div>
   <div class="tablewrap fill">
     <table class="grid">
       <thead>
-        <tr><th>主机</th><th>请求数</th><th>高危</th><th>占比</th><th>操作</th></tr>
+        <tr>
+          <th>主机</th><th>方法</th><th>协议</th><th>路径</th><th class="num">状态</th>
+          <th class="num">请求</th><th class="num">高危</th><th>参数</th><th class="num">操作</th>
+        </tr>
       </thead>
-      <tbody id="rows"></tbody>
+      <tbody id="table-body"></tbody>
     </table>
   </div>
-  <p class="statusline" id="list-status">加载中…</p>
 </section>
+
+<p class="statusline" id="list-status">加载中…</p>
 </main>
 <aside class="side" aria-label="上下文面板">
   <div class="panel corner">
-    <div class="h">主机分布</div>
-    <div class="c" id="host-dist"><div class="msg-note">加载中…</div></div>
+    <div class="h">层级链</div>
+    <div class="c" id="asset-levels"><div class="msg-note">加载中…</div></div>
   </div>
   <div class="panel corner">
-    <div class="h">资产层级</div>
-    <div class="c" id="asset-levels"><div class="msg-note">加载中…</div></div>
+    <div class="h">这一层是怎么来的</div>
+    <div class="c">
+      <p class="msg-note">主机、端点、参数都从「已抓到的请求」推导，不做任何解析或扫描。</p>
+      <p class="msg-note">没画出来的层级就是没有：IP、端口、指纹、根域名都还没探过，画成空格会让人以为探过但为空。</p>
+    </div>
   </div>
 </aside>
 </div>

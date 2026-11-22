@@ -187,6 +187,8 @@ func New(registry *store.Registry, reg *analyzer.Registry) *Server {
 		}
 		s.handleScopePolicyGet(w, r)
 	})
+	// 资产视图：主机 → 端点 → 参数，三个视图共用这一份响应。
+	mux.HandleFunc("/api/assets", s.handleAssets)
 	// 报告预览：渲染后的 HTML + 下载入口 + MCP 连接信息。/api/report.md 仍然是那份可下载的
 	// Markdown 本身，两者读的是同一个 run 与同一个 renderer。
 	mux.HandleFunc("/api/report", s.handleReportPreview)
