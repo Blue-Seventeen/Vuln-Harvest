@@ -308,7 +308,7 @@ func TestTablesRenderCompleteKeyColumns(t *testing.T) {
 //
 // 页面是客户端渲染的，所以"渲染结果里有完整路径"不能只看 CSS：这里用真实服务造一条
 // /v1/admin/secrets 的请求并跑出结论，确认 /api/requests 与 /api/findings 的 JSON 里
-// 都是完整字符串。DOM 冒烟（.superpowers/sdd/tmp/dom_smoke.js）再断言渲染后的 #rows 文本
+// 都是完整字符串。DOM 冒烟脚本（一次性，未入库）再断言渲染后的 #rows 文本
 // 里出现同一串——两层合起来才是"表格里真的看得见完整路径"。
 func TestTablesCarryTheFullPathFromTheAPI(t *testing.T) {
 	srv, _ := newTestServer(t)

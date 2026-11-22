@@ -20,3 +20,10 @@ Desktop.ini
 *.db
 *.db-wal
 *.db-shm
+
+# ── 内部资料 / 设计样稿（不进公开仓库）────────────────
+# mockups/：界面设计样稿与截图，属内部讨论材料。
+# doc/ 下的原始手册与第三方资料：版权归属与内部信息都未澄清前不发布。
+mockups/
+doc/Hack3rX Fuzz Armory — 字典管理工具/
+.superpowers/

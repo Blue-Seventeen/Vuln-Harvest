@@ -43,10 +43,13 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $exe = Join-Path $root 'vhk.exe'
-$dataDir = Join-Path $root '.superpowers\sdd\tmp\data'
+# 演示数据放仓库下的 data/（.gitignore 已忽略），可用 VHK_DEMO_DATA 覆盖。
+# 这里不写内部工作目录：本脚本会随仓库公开。
+$dataDir = $env:VHK_DEMO_DATA
+if (-not $dataDir) { $dataDir = Join-Path $root 'data' }
 $staticDir = Join-Path $root 'internal\httpapi\static'
-$pidFile = Join-Path $root '.superpowers\sdd\tmp\demo.pid'
-$logFile = Join-Path $root '.superpowers\sdd\tmp\demo.log'
+$pidFile = Join-Path $env:TEMP 'vhk-demo.pid'
+$logFile = Join-Path $env:TEMP 'vhk-demo.log'
 $url = "http://127.0.0.1:$Port/"
 
 function Get-DemoPid {
