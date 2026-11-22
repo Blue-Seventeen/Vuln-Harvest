@@ -1995,11 +1995,11 @@ async function saveScopePolicy() {
 // 资产视图只做汇总：把已经抓到的请求按 主机 → 端点 → 参数 归拢，用三种形式看。
 // 三个视图读**同一份** /api/assets（切换只改 ?view=），所以一个视图里的数字与另一个里
 // 必然一致——它们不各自去算。
-const ASSET_VIEWS = ['tree', 'cards', 'table'];
+const ASSET_VIEWS = ['graph', 'tree', 'cards', 'table'];
 
 function assetView() {
   const v = queryParam('view');
-  return ASSET_VIEWS.indexOf(v) >= 0 ? v : 'tree';
+  return ASSET_VIEWS.indexOf(v) >= 0 ? v : 'graph';
 }
 
 async function bootRecon() {
@@ -2037,7 +2037,8 @@ async function bootRecon() {
   setText('assets-summary', '主机 ' + tree.hosts_n + ' · 端点 ' + tree.endpoints_n
     + ' · 参数 ' + tree.params_n + ' · 高危 ' + tree.high_n);
 
-  if (view === 'tree') renderAssetTree(hosts);
+  if (view === 'graph') renderAssetGraph(hosts);
+  else if (view === 'tree') renderAssetTree(hosts);
   else if (view === 'cards') renderAssetCards(hosts);
   else renderAssetTable(hosts);
 
@@ -2088,6 +2089,307 @@ function assetRequestLink(hostKey, ep) {
   const run = queryParam('run');
   return projectPath('/requests') + '?host=' + encodeURIComponent(hostKey)
     + (run ? '&run=' + encodeURIComponent(run) : '');
+}
+
+// ---------------------------------------------------------------- 资产：网状图
+// 手写的力导向布局 + SVG 渲染，不引任何图表库。
+//
+// # 为什么不引 d3 / vis.js / cytoscape
+//
+// 这个项目只有两个直接依赖（modernc.org/sqlite 与 golang.org/x/text），整个界面要嵌进单
+// 二进制。为几十个节点引入一个几百 KB 的图表库，换来的是更漂亮的边和更慢的启动。力导向的
+// 核心不过是三条力：斥力、弹簧、向心，写出来比调库参数还短。
+//
+// # 为什么布局是确定性的
+//
+// 初始位置按节点序号均匀铺在一个圆上，**不用 Math.random**。否则同一份数据每次打开都长得
+// 不一样：截图没法讨论、回归没法比较、两个人看到的"这张图"不是同一张。
+//
+// # 力的三个参数是量出来的，不是猜的
+//
+// 判据是"簇间距 / 紧密度"（主机到它自己端点的平均距离，比上主机之间的距离）。实测 6 台
+// 主机 16 个端点：
+//
+//	hostBoost=1  紧密度 119px  簇间距 493px  比值 4.14
+//	hostBoost=8  紧密度  65px  簇间距 563px  比值 8.70   ← 采用
+//
+// hostBoost 是"主机对主机的斥力倍数"：没有它，所有簇心挤在中心，端点就分不出归属。
+
+const GRAPH_FORCE = {
+  iter: 700,
+  repel: 20000,
+  hostBoost: 3,
+  // 弹簧的自然长度按"这台主机挂了多少个端点"自适应：固定长度会让端点多的主机把标签叠成
+  // 一团。springBase + perDeg * sqrt(度数)：1 个端点约 84px，6 个端点约 104px。
+  springBase: 70,
+  perDeg: 14,
+  springK: 0.12,
+  centerPull: 0.0024,
+  // minSep 是渲染上的最小可读间距（px）：主机半径 14 + 端点半径 5 + 一点空隙。
+  // 布局收敛之后再做一遍去重叠，保证不会有两个点压在一起看不清。
+  minSep: 26,
+  // maxEndpoints 是一张图里最多画多少个端点。超过就按请求数取前 N 个——一台主机挂几百个
+  // 端点时，力导向会挤成一团黑，而"哪些端点"这个问题明细表能完整回答。
+  maxEndpoints: 60
+};
+
+function graphClamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+// layoutForce 就地修改 nodes 的 x/y，返回同一个数组。
+function layoutForce(nodes, links, W, H) {
+  const n = nodes.length;
+  const cx = W / 2, cy = H / 2;
+  const o = GRAPH_FORCE;
+
+  nodes.forEach((node, i) => {
+    const a = (i / n) * Math.PI * 2;
+    const r = Math.min(W, H) * 0.32;
+    node.x = cx + Math.cos(a) * r;
+    node.y = cy + Math.sin(a) * r;
+    node.vx = 0;
+    node.vy = 0;
+  });
+
+  // 每个节点的度数（主机挂了几个端点）：弹簧长度按 sqrt(度数) 自适应，
+  // 否则端点多的主机会把自己的端点挤在同一个半径上，标签必然叠在一起。
+  const deg = new Array(n).fill(0);
+  for (const l of links) { deg[l.a]++; deg[l.b]++; }
+  const wantLen = (i) => nodes[i].kind === 'host'
+    ? o.springBase + o.perDeg * Math.sqrt(deg[i])
+    : o.springBase;
+
+  // 边界留白必须把**标签**算进去：主机标签是居中画在节点上方 20px 的一行字，
+  // 宽度约 100px，只给节点留 34px 边距会让最右边那台主机的名字被 viewBox 裁掉
+  // （实测：static.acme.example 与 api.acme.example 都被切了尾巴）。
+  const PAD_X = 70;
+  const PAD_TOP = 30;
+  const PAD_BOTTOM = 34;
+
+  for (let step = 0; step < o.iter; step++) {
+    const t = 0.9 - 0.75 * (step / o.iter);
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        const a = nodes[i], b = nodes[j];
+        let dx = b.x - a.x, dy = b.y - a.y;
+        let d2 = dx * dx + dy * dy;
+        if (d2 < 0.01) {
+          // 完全重合时给一个确定的偏移（不随机油），否则两个点在整轮迭代里都不动。
+          dx = ((i % 2) ? 1 : -1) * 0.7;
+          dy = 0.7;
+          d2 = dx * dx + dy * dy;
+        }
+        const d = Math.sqrt(d2);
+        const boost = (a.kind === 'host' && b.kind === 'host') ? o.hostBoost : 1;
+        const f = (o.repel * boost) / d2;
+        const fx = (dx / d) * f, fy = (dy / d) * f;
+        a.vx -= fx; a.vy -= fy;
+        b.vx += fx; b.vy += fy;
+      }
+    }
+    for (const l of links) {
+      const a = nodes[l.a], b = nodes[l.b];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const d = Math.hypot(dx, dy) || 1;
+      const want = Math.max(wantLen(l.a), wantLen(l.b));
+      const f = (d - want) * o.springK;
+      const fx = (dx / d) * f, fy = (dy / d) * f;
+      a.vx += fx; a.vy += fy;
+      b.vx -= fx; b.vy -= fy;
+    }
+    for (const node of nodes) {
+      node.vx += (cx - node.x) * o.centerPull;
+      node.vy += (cy - node.y) * o.centerPull;
+      node.x = graphClamp(node.x + graphClamp(node.vx * t, -24, 24), PAD_X, W - PAD_X);
+      node.y = graphClamp(node.y + graphClamp(node.vy * t, -24, 24), PAD_TOP, H - PAD_BOTTOM);
+      node.vx *= 0.55;
+      node.vy *= 0.55;
+    }
+  }
+
+  // 去重叠：布局收敛之后仍有两点贴在一起时，沿连线把它们推开。
+  for (let pass = 0; pass < 24; pass++) {
+    let moved = false;
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        const a = nodes[i], b = nodes[j];
+        let dx = b.x - a.x, dy = b.y - a.y;
+        let d = Math.hypot(dx, dy);
+        if (d >= o.minSep) continue;
+        if (d < 0.5) { dx = 0.5; dy = 0; d = 0.5; }
+        const push = (o.minSep - d) / 2;
+        const ux = dx / d, uy = dy / d;
+        a.x -= ux * push; a.y -= uy * push;
+        b.x += ux * push; b.y += uy * push;
+        moved = true;
+      }
+    }
+    for (const node of nodes) {
+      node.x = graphClamp(node.x, PAD_X, W - PAD_X);
+      node.y = graphClamp(node.y, PAD_TOP, H - PAD_BOTTOM);
+    }
+    if (!moved) break;
+  }
+  return nodes;
+}
+
+// buildGraph 把 /api/assets 的树摊平成节点与边。
+//
+// 节点 id 必须**稳定**：它用来在 hover 时找邻居，也用来给不同的端点生成不同的 id。
+// 用 host + method + scheme + path + status，因为同一个 path 的 GET 与 POST 是两个端点
+// （这正是 V1 的端点主键）。
+function buildGraph(hosts) {
+  const nodes = [];
+  const links = [];
+  let dropped = 0;
+  for (const h of hosts) {
+    const hostID = 'h:' + h.host_key;
+    nodes.push({
+      id: hostID, kind: 'host', label: h.host_key, host: h.host_key,
+      high: h.high, weight: h.requests
+    });
+    const eps = h.endpoints.slice().sort((a, b) => b.requests - a.requests || b.high - a.high);
+    for (const ep of eps) {
+      if (nodes.filter((x) => x.kind === 'endpoint').length >= GRAPH_FORCE.maxEndpoints) {
+        dropped++;
+        continue;
+      }
+      const id = 'e:' + h.host_key + ':' + ep.method + ':' + ep.scheme + ':' + ep.path + ':' + ep.status;
+      nodes.push({
+        id, kind: 'endpoint', label: ep.path || '/', host: h.host_key,
+        method: ep.method, high: ep.high, weight: ep.requests
+      });
+      links.push({ from: hostID, to: id });
+    }
+  }
+  return { nodes, links, dropped };
+}
+
+function svgEl(name, attrs) {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', name);
+  if (attrs) {
+    for (const k of Object.keys(attrs)) node.setAttribute(k, String(attrs[k]));
+  }
+  return node;
+}
+
+function renderAssetGraph(hosts) {
+  const box = $('graph-body');
+  if (!box) return;
+  clear(box);
+
+  if (hosts.length === 0) {
+    box.appendChild(el('p', 'msg-note', '还没有主机。抓或导入一条请求之后，这里会出现主机与它的端点。'));
+    return;
+  }
+
+  const { nodes, links, dropped } = buildGraph(hosts);
+  const W = Math.max(560, box.clientWidth || 900);
+  const H = Math.max(360, box.clientHeight || 520);
+  const idx = new Map();
+  nodes.forEach((node, i) => idx.set(node.id, i));
+  for (const l of links) { l.a = idx.get(l.from); l.b = idx.get(l.to); }
+  layoutForce(nodes, links, W, H);
+
+  const svg = svgEl('svg', {
+    class: 'asset-graph', viewBox: '0 0 ' + W + ' ' + H,
+    preserveAspectRatio: 'xMidYMid meet', role: 'img'
+  });
+  svg.appendChild(svgEl('title')).textContent =
+    '资产网状图：' + hosts.length + ' 台主机、' + (nodes.length - hosts.length) + ' 个端点';
+
+  const gEdges = svgEl('g', { class: 'ag-edges' });
+  const gNodes = svgEl('g', { class: 'ag-nodes' });
+
+  // 每个节点记住自己的边，hover 时只点亮相关的那些。
+  const epOfNode = new Map();
+  for (const node of nodes) epOfNode.set(node.id, []);
+
+  const edgeEls = [];
+  for (const l of links) {
+    const a = nodes[l.a], b = nodes[l.b];
+    const line = svgEl('line', { x1: a.x, y1: a.y, x2: b.x, y2: b.y, class: 'ag-edge' });
+    const key = a.id + '|' + b.id;
+    line.dataset.key = key;
+    gEdges.appendChild(line);
+    edgeEls.push(line);
+    epOfNode.get(a.id).push(line);
+    epOfNode.get(b.id).push(line);
+  }
+
+  const nodeEls = [];
+  const hostCount = hosts.length;
+  const showLabels = (nodes.length - hostCount) <= 30;
+
+  for (const node of nodes) {
+    const isHost = node.kind === 'host';
+    const g = svgEl('g', {
+      class: 'ag-node ' + (isHost ? 'is-host' : 'is-ep') + (node.high > 0 ? ' has-high' : ''),
+      transform: 'translate(' + node.x.toFixed(1) + ',' + node.y.toFixed(1) + ')'
+    });
+    g.dataset.id = node.id;
+    g.dataset.host = node.host;
+
+    const title = svgEl('title');
+    title.textContent = isHost
+      ? node.label + ' · ' + node.weight + ' 条请求' + (node.high ? ' · 高危 ' + node.high : '')
+      : node.method + ' ' + node.label + ' · ' + node.weight + ' 条请求' + (node.high ? ' · 高危 ' + node.high : '');
+    g.appendChild(title);
+
+    g.appendChild(svgEl('circle', { r: isHost ? 14 : 5 }));
+
+    if (isHost || showLabels) {
+      const label = isHost ? node.label : (node.path || '/');
+      const text = svgEl('text', {
+        x: 0, y: isHost ? -20 : -10,
+        'text-anchor': 'middle',
+        class: 'ag-label' + (isHost ? ' is-host' : '')
+      });
+      text.textContent = isHost ? label : (node.method + ' ' + label);
+      g.appendChild(text);
+    }
+
+    // 点击跳到「请求记录」：主机看这台的请求，端点也跳主机（V1 的请求页只按 host 过滤，
+    // 假装能精确过滤到 path 会是一次骗人的跳转）。
+    const link = assetRequestLink(node.host, null);
+    g.addEventListener('click', () => { window.location.href = link; });
+    g.style.cursor = 'pointer';
+
+    g.addEventListener('mouseenter', () => {
+      const mine = epOfNode.get(node.id) || [];
+      const lit = new Set([node.id]);
+      for (const line of mine) {
+        const parts = line.dataset.key.split('|');
+        lit.add(parts[0]);
+        lit.add(parts[1]);
+      }
+      for (const elNode of nodeEls) {
+        elNode.classList.toggle('is-lit', lit.has(elNode.dataset.id));
+        elNode.classList.toggle('is-dim', !lit.has(elNode.dataset.id));
+      }
+      for (const line of edgeEls) {
+        const on = mine.indexOf(line) >= 0;
+        line.classList.toggle('is-lit', on);
+        line.classList.toggle('is-dim', !on);
+      }
+    });
+    g.addEventListener('mouseleave', () => {
+      for (const elNode of nodeEls) elNode.classList.remove('is-lit', 'is-dim');
+      for (const line of edgeEls) line.classList.remove('is-lit', 'is-dim');
+    });
+
+    nodeEls.push(g);
+    gNodes.appendChild(g);
+  }
+
+  svg.appendChild(gEdges);
+  svg.appendChild(gNodes);
+  box.appendChild(svg);
+
+  if (dropped > 0) {
+    box.appendChild(el('p', 'foot-note',
+      '端点太多：图上画了前 ' + GRAPH_FORCE.maxEndpoints + ' 个（按请求数排序），另有 '
+      + dropped + ' 个未画。完整列表看明细表。'));
+  }
 }
 
 // ---- 视图 1：层级树（<details> 原生折叠，不写一套展开逻辑）

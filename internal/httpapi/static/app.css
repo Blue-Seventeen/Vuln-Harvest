@@ -3512,3 +3512,124 @@ body.modal-open {
 .grid td.is-high {
   color: var(--amber);
 }
+
+/* ---------- 资产视图：网状图 ---------- */
+/* 容器只负责给出一块确定的画布尺寸（.panel.fill 里的 flex 子项），SVG 用 viewBox 按比例
+   缩放到这块区域里。节点坐标由 app.js 的力导向算出，CSS 不参与布局计算——两处都算会让
+   "为什么图在这个窗口下是歪的"变成一个查不出来的问题。 */
+.c.graph-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  padding: 4px;
+}
+
+.asset-graph {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  background:
+    radial-gradient(circle at 50% 45%, rgba(23, 42, 56, .35), transparent 62%);
+}
+
+.ag-edge {
+  stroke: rgba(90, 120, 140, .28);
+  stroke-width: 1;
+}
+
+.ag-edge.is-lit {
+  stroke: var(--teal);
+  stroke-width: 1.6;
+}
+
+.ag-edge.is-dim {
+  stroke: rgba(90, 120, 140, .08);
+}
+
+.ag-node circle {
+  fill: var(--panel);
+  stroke: var(--line-2);
+  stroke-width: 1.2;
+  transition: fill .12s linear, stroke .12s linear;
+}
+
+.ag-node.is-host circle {
+  fill: rgba(23, 42, 56, .95);
+  stroke: var(--teal);
+  stroke-width: 1.8;
+}
+
+.ag-node.is-ep circle {
+  stroke: rgba(120, 150, 170, .75);
+}
+
+/* 有高危的端点用琥珀描边 + 实心：颜色在这个界面里一直是"这条东西需要你看一眼"。 */
+.ag-node.has-high circle {
+  fill: rgba(255, 176, 32, .22);
+  stroke: var(--amber);
+  stroke-width: 1.8;
+}
+
+.ag-node:hover circle,
+.ag-node.is-lit circle {
+  fill: rgba(56, 199, 189, .28);
+  stroke: var(--teal);
+  stroke-width: 2;
+}
+
+.ag-node.has-high:hover circle,
+.ag-node.has-high.is-lit circle {
+  fill: rgba(255, 176, 32, .4);
+  stroke: var(--amber);
+}
+
+.ag-node.is-dim circle {
+  opacity: .28;
+}
+
+.ag-node.is-dim .ag-label {
+  opacity: .2;
+}
+
+.ag-label {
+  fill: var(--dim);
+  font-family: var(--mono);
+  font-size: 9px;
+  pointer-events: none;
+  user-select: none;
+}
+
+.ag-label.is-host {
+  fill: var(--ink);
+  font-size: 11px;
+}
+
+/* 图上那句"端点太多只画了前 N 个"贴在画布下方，不挤占节点区域。 */
+.graph-body > .foot-note {
+  position: absolute;
+  left: 14px;
+  bottom: 6px;
+  pointer-events: none;
+}
+/* 端点标签默认不显示：16 个端点时它们会互相压住（相邻节点 69~110px，而
+   `GET /api/users/1` 这样的标签本身就有 85px 宽）。悬停该节点或它所属的主机时再显示——
+   标签是"我要看这个"的答案，不是背景装饰。 */
+.ag-node.is-ep .ag-label {
+  opacity: 0;
+  transition: opacity .12s linear;
+}
+
+.ag-node.is-ep:hover .ag-label,
+.ag-node.is-ep.is-lit .ag-label {
+  opacity: 1;
+}
+
+/* 文字压在网格背景上要能读：先描一圈底色再填字。 */
+.ag-label {
+  paint-order: stroke;
+  stroke: rgba(8, 12, 18, .85);
+  stroke-width: 2.4px;
+  stroke-linejoin: round;
+}
