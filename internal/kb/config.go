@@ -77,5 +77,10 @@ func (r WeightRule) WithDefaults() WeightRule {
 	if r.SuccessHalf <= 0 {
 		r.SuccessHalf = def.SuccessHalf
 	}
+	// 半衰期必须 > 0：等于 0 会让衰减指数除零（Inf/NaN），负数会让"越久越值钱"。
+	// 这类值在 JSON 里是完全合法的数字，所以只能在用之前纠正。
+	if r.DecayHalfLifeDays <= 0 {
+		r.DecayHalfLifeDays = def.DecayHalfLifeDays
+	}
 	return r
 }

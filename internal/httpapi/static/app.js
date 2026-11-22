@@ -4738,13 +4738,33 @@ async function bootKb() {
         // 页面上会印出「权重规则 vundefined：重复 ×undefined 上限 undefined」。
         parts.push('权重规则 v' + valueRule.rule_version +
           '：收录封顶 10 分（半程 ' + (valueRule.hint_half || 20) + ' 份）' +
-          ' · 命中 90 分（半程 ' + (valueRule.success_half || 20) + ' 次）');
+          ' · 命中 90 分（半程 ' + (valueRule.success_half || 20) + ' 次）' +
+          ' · 命中项半衰期 ' + (valueRule.decay_half_life_days || 180) + ' 天');
       }
       valueStatus.textContent = parts.join(' · ');
     }
   }
 
   // loadValues 拉一页值。dictEntry 为空时就是"看整个池"——这正是字典书架的默认视图。
+  // hitAgeText 把 last_hit_at 说成人话，并算出衰减系数。
+  //
+  // 两件事分开给：天数解释"多久"，系数解释"掉了多少分"。只给天数，用户得自己心算 180 天
+  // 半衰；只给系数，又看不出这是昨天还是去年。
+  //
+  // 按 UTC 解析（库里存的是 UTC），用本地时区显示。
+  function hitAgeText(lastHitAt, rule) {
+    if (!lastHitAt) return '从未记录命中（衰减不参与）';
+    const t = Date.parse(lastHitAt);
+    if (Number.isNaN(t)) return lastHitAt + '（时间格式无法解析，按未命中处理）';
+    const days = Math.max(0, (Date.now() - t) / 86400000);
+    const half = (rule && rule.decay_half_life_days) || 180;
+    const decay = Math.pow(0.5, days / half);
+    const when = days < 1
+      ? Math.round(days * 24) + ' 小时前'
+      : (days < 60 ? Math.round(days) + ' 天前' : (days / 30).toFixed(1) + ' 个月前');
+    return when + '（衰减系数 ' + decay.toFixed(3) + '）';
+  }
+
   async function loadValues() {
     const p = new URLSearchParams();
     if (dictEntry) p.set('file', dictEntry);
@@ -4871,13 +4891,16 @@ async function bootKb() {
       ['算出来的权重', vWeightText(data.weight)],
       ['字典里重复', String(data.hint_count) + ' 次'],
       ['实战命中', String(data.success_count) + ' 次'],
+      // 衰减必须是可见的：只显示次数，用户会以为"打中过就永远是那个分"。
+      ['最后命中', hitAgeText(data.last_hit_at, rule)],
       ['被几个值文件收录', String(data.hint_count)],
       ['分类', (data.categories || []).length ? data.categories.join('、') : '—'],
       ['标签', (data.tags || []).length ? data.tags.join('、') : '—'],
       ['备注', data.comment || '—'],
-      ['权重规则', 'v' + (rule.rule_version || 2) +
+      ['权重规则', 'v' + (rule.rule_version || 3) +
         '：收录 10 分封顶（半程 ' + (rule.hint_half || 20) + ' 份）' +
-        '，命中 90 分（半程 ' + (rule.success_half || 20) + ' 次）']
+        '，命中 90 分（半程 ' + (rule.success_half || 20) + ' 次）' +
+        '，命中项半衰期 ' + (rule.decay_half_life_days || 180) + ' 天']
     ]));
 
     // 记录一次实战命中。这是权重里那 90 分**唯一的来源**：在它之前 success_count 在产品里

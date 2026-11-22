@@ -430,7 +430,7 @@ func TestWeightRule(t *testing.T) {
 		{2, 6, 10.0*2/22 + 90.0*6/26},
 	}
 	for _, c := range cases {
-		if got := rule.Weight(c.hint, c.success); math.Abs(got-c.want) > 1e-12 {
+		if got := rule.Weight(c.hint, c.success, "", kbtestNow); math.Abs(got-c.want) > 1e-12 {
 			t.Errorf("weight(hint=%d, success=%d) = %v, want %v", c.hint, c.success, got, c.want)
 		}
 	}
@@ -438,47 +438,47 @@ func TestWeightRule(t *testing.T) {
 	// 硬要求一：收录那一项**永远拿不满 10 分**。旧公式用硬上限，hint≥20 的值全部精确等于
 	// 10.000——那是"按权重排序等于没排"的来源。渐近式永远碰不到 10，所以永远不会并列。
 	for _, h := range []int{20, 100, 1000, 100000, 1000000000} {
-		if w := rule.Weight(h, 0); w >= 10 {
+		if w := rule.Weight(h, 0, "", kbtestNow); w >= 10 {
 			t.Errorf("hint=%d 单独贡献了 %v 分，必须 < 10", h, w)
 		}
 	}
 	// 硬要求二：命中那项拿不满 90，总分永远 < 100（页面刻度条与分桶合计都依赖它）。
 	for _, sc := range []int{20, 100, 1000, 100000, 1000000000} {
-		if w := rule.Weight(0, sc); w >= 90 {
+		if w := rule.Weight(0, sc, "", kbtestNow); w >= 90 {
 			t.Errorf("success=%d 单独贡献了 %v 分，必须 < 90", sc, w)
 		}
 	}
-	if w := rule.Weight(1000000000, 1000000000); w >= 100 || w < 0 {
+	if w := rule.Weight(1000000000, 1000000000, "", kbtestNow); w >= 100 || w < 0 {
 		t.Errorf("极限输入下权重 = %v，必须落在 [0,100)", w)
 	}
 
 	// 严格单调：加一次必然涨一点。涨不动就意味着排序里出现无法解释的先后。
 	for _, h := range []int{0, 19, 20, 999, 100000} {
-		if prev, next := rule.Weight(h, 0), rule.Weight(h+1, 0); !(next > prev) {
+		if prev, next := rule.Weight(h, 0, "", kbtestNow), rule.Weight(h+1, 0, "", kbtestNow); !(next > prev) {
 			t.Errorf("hint %d→%d 没有严格变大：%v → %v", h, h+1, prev, next)
 		}
-		if prev, next := rule.Weight(0, h), rule.Weight(0, h+1); !(next > prev) {
+		if prev, next := rule.Weight(0, h, "", kbtestNow), rule.Weight(0, h+1, "", kbtestNow); !(next > prev) {
 			t.Errorf("success %d→%d 没有严格变大：%v → %v", h, h+1, prev, next)
 		}
 	}
 
 	// 产品意图：字典高度同源，"被多少份文件收录"衡量的是复制传播，不是有效性。
 	// 所以 1 次实战命中就该值 15 份收录，3 次命中该压过任何收录数。
-	if got, want := rule.Weight(0, 1), rule.Weight(15, 0); math.Abs(got-want) > 1e-9 {
+	if got, want := rule.Weight(0, 1, "", kbtestNow), rule.Weight(15, 0, "", kbtestNow); math.Abs(got-want) > 1e-9 {
 		t.Errorf("1 次命中 = %v 分，15 份收录 = %v 分，两者应当相等", got, want)
 	}
-	if over := rule.Weight(200, 0); over >= rule.Weight(1, 3) {
+	if over := rule.Weight(200, 0, "", kbtestNow); over >= rule.Weight(1, 3, "", kbtestNow) {
 		t.Errorf("被 200 份收录（%v 分）压过了 1 份收录 + 3 次命中（%v 分）：收录不该赢",
-			over, rule.Weight(1, 3))
+			over, rule.Weight(1, 3, "", kbtestNow))
 	}
 
 	// 负数按 0（SQL 侧列上有 CHECK，这里防的是调用方传错）。
-	if w := rule.Weight(-5, -5); w != 0 {
+	if w := rule.Weight(-5, -5, "", kbtestNow); w != 0 {
 		t.Errorf("负数输入权重 = %v，want 0", w)
 	}
 	// 半程常数被配成 0 或负数时回落到默认，绝不能算出 Inf/NaN（那会让整列排序失效）。
 	broken := WeightRule{HintHalf: -1, SuccessHalf: 0}.WithDefaults()
-	if w := broken.Weight(10, 10); math.IsInf(w, 0) || math.IsNaN(w) || w < 0 || w >= 100 {
+	if w := broken.Weight(10, 10, "", kbtestNow); math.IsInf(w, 0) || math.IsNaN(w) || w < 0 || w >= 100 {
 		t.Errorf("坏配置下权重 = %v", w)
 	}
 }

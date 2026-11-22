@@ -65,6 +65,11 @@ type dictValueRow struct {
 	// 没关联时被 omitempty 去掉——表格因此能"有关联才画那个小元素"。
 	AssociationCount int    `json:"association_count,omitempty"`
 	TopAssociation   string `json:"top_association,omitempty"`
+	// LastHitAt 只在详情里填：列表用不到，但页面要拿它算时间衰减。
+	//
+	// 这个字段**又是**在这一层被漏掉的——和关联摘要那次同一个原因。所以 detail 的映射
+	// 现在有测试盯着（见 kb_dict_decay_test.go），不是靠人记。
+	LastHitAt string `json:"last_hit_at,omitempty"`
 }
 
 // dictListResponse 是 GET /api/kb/values 的响应。
@@ -288,6 +293,9 @@ func (s *Server) handleKbValue(w http.ResponseWriter, r *http.Request) {
 			HintCount: v.HintCount, SuccessCount: v.SuccessCount,
 			Comment: v.Comment, Weight: v.Weight,
 			Categories: nonNil(v.Categories), Tags: nonNil(v.Tags),
+			// 少了这一行，页面的"最后命中"永远是"从未记录命中"——而权重其实已经衰减了，
+			// 用户看到的是"分数莫名其妙低了"。重新映射结构体的字段必须逐个点名。
+			LastHitAt: v.LastHitAt,
 		},
 		Associations: assoc, WeightRule: rule, Sources: nonNilSources(v.Sources),
 	})

@@ -67,5 +67,6 @@ func (d *DictDB) RecordHit(ctx context.Context, rule WeightRule, id int64, delta
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("kb: commit record hit: %w", err)
 	}
-	return d.GetValue(ctx, rule, id)
+	// 用命中自己的时刻算权重，而不是 time.Now()：刚写进去的战果不该立刻背上几秒的衰减。
+	return d.GetValueAt(ctx, rule, id, now)
 }

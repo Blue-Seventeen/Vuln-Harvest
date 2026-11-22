@@ -214,6 +214,11 @@ type WeightRule struct {
 	RuleVersion int     `json:"rule_version"`
 	HintHalf    float64 `json:"hint_half"`
 	SuccessHalf float64 `json:"success_half"`
+	// DecayHalfLifeDays 是时间衰减的半衰期（天）：命中项的分数每过这么多天掉一半。
+	//
+	// 2026-11-22 引入，RuleVersion 随之升到 3。它和上面两个常数同类——可辩论的业务判断，
+	// 所以放 kb.json 而不是写死在代码里。
+	DecayHalfLifeDays float64 `json:"decay_half_life_days"`
 }
 
 // DefaultWeightRule 是缺省常数：拿到一半预算所需的次数，两项都是 20 次。
@@ -224,7 +229,7 @@ type WeightRule struct {
 // 20 这个数的判据是"几次命中该占掉一半分"：20 次实战命中是强而不罕见的信号，再多就该
 // 由别的信息（时间衰减、命中率）来区分，而不是继续加分。
 func DefaultWeightRule() WeightRule {
-	return WeightRule{RuleVersion: 2, HintHalf: 20, SuccessHalf: 20}
+	return WeightRule{RuleVersion: 3, HintHalf: 20, SuccessHalf: 20, DecayHalfLifeDays: 180}
 }
 
 // DictDB 是 dictionary.db 的句柄。零值不可用；用 OpenDictDB 打开。

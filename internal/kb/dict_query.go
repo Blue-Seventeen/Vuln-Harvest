@@ -13,6 +13,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // DictValue 是列表里的一行值。
@@ -408,16 +409,28 @@ func (d *DictDB) vocabForValues(ctx context.Context, ids []int64) (map[int64][]s
 
 // GetValue 按 id 读一个值（含分类/标签/来源/关联）。
 func (d *DictDB) GetValue(ctx context.Context, rule WeightRule, id int64) (*DictValue, error) {
+	return d.GetValueAt(ctx, rule, id, time.Now())
+}
+
+// GetValueAt 是 GetValue 的"参考时刻由调用方给定"版。
+//
+// 为什么需要它：RecordHit 把命中时刻写进 last_hit_at，紧接着要返回新权重。如果那里用
+// time.Now() 算，权重就是从"调用时刻"衰减的，而命中的语义时刻是它自己写的那个时间戳——
+// 两者差几秒，刚记下的战果就已经掉了一点点分，测试也只能写成"大概等于"。同一条命中，
+// 写入时刻与算分时刻必须是同一个。
+func (d *DictDB) GetValueAt(ctx context.Context, rule WeightRule, id int64, now time.Time) (*DictValue, error) {
 	if rule == (WeightRule{}) {
 		rule = DefaultWeightRule()
 	}
 	var v DictValue
-	// 占位符编号跟着参数个数走：权重用掉 ?1 ?2，所以 id 是 ?3（旧公式用 ?1..?4，id 是 ?5）。
+	// 占位符编号跟着参数个数走：权重用掉 ?1..?4，所以 id 是 ?5。
+	// 这个编号**不能手懒**——漏改一处，参数就会错位，报错信息看着像类型问题，实际是 id 被
+	// 当成衰减半衰期绑进去了。
 	// 漏改这一处不会报错——会把 id 绑到系数上、把系数绑到 id 上，然后返回一行错误的数据。
-	args := append(WeightArgs(rule), id)
+	args := append(WeightArgsAt(rule, now), id)
 	err := d.db.QueryRowContext(ctx, `SELECT id, value, hint_count, success_count, comment,
 		last_hit_at, `+WeightSQL+` AS weight
-		FROM dict_value WHERE id = ?3`, args...).
+		FROM dict_value WHERE id = ?5`, args...).
 		Scan(&v.ID, &v.Value, &v.HintCount, &v.SuccessCount, &v.Comment, &v.LastHitAt, &v.Weight)
 	if err != nil {
 		if err == sql.ErrNoRows {

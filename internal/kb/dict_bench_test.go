@@ -223,7 +223,7 @@ func TestDictWeightWhereTheTimeGoes(t *testing.T) {
 	// 只为把"当年为什么物化"这个对比留住——量的是一个**已经不存在的实现**，别把它读成现状。
 	if _, err := db.db.Exec(`
 		CREATE TEMP VIEW dict_value_view AS
-		SELECT v.id, v.value, v.success_count,
+		SELECT v.id, v.value, v.success_count, v.last_hit_at,
 		       COALESCE((SELECT COUNT(*) FROM dict_value_source s WHERE s.value_id = v.id), 0) AS hint_count
 		FROM dict_value v`); err != nil {
 		t.Fatal(err)
