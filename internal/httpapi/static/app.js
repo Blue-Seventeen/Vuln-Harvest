@@ -2664,6 +2664,11 @@ function renderAssetGraph(hosts) {
     }
   };
 
+  // 呼吸的淡入系数 0..1。用户报的"停下之后整个界面抖了一下"就是它：
+  // 原来 resting 一旦成立，bx/by 立刻从 0 跳到 cos()*amp（最大约 4px），22 个节点在同一
+  // 帧里一起瞬移——看起来就是整张图抖一下。逐帧逼近目标值就没有这个台阶。
+  let breatheOn = 0;
+
   const tick = (now) => {
     const t = ((now || originAt) - originAt) / 1000;
     if (phase === 'enter') {
@@ -2689,6 +2694,9 @@ function renderAssetGraph(hosts) {
 
       // 真的静止之后才让呼吸接管：正在求解时再叠加呼吸，"我拖到哪"就不可预测了。
       const resting = !dragNode && !moving;
+      // 淡入淡出：0.055/帧 约 0.9 秒到 95%。比"瞬间开"重要得多——瞬时开启是可见的跳动，
+      // 而呼吸本身只有 2~3px，本来根本不该被看见。
+      breatheOn += ((resting ? 1 : 0) - breatheOn) * 0.055;
       for (let i = 0; i < nodes.length; i++) {
         const node = nodes[i];
         if (dragNode && dragNode.node === node) { node.bx = 0; node.by = 0; continue; }
@@ -2697,7 +2705,7 @@ function renderAssetGraph(hosts) {
           // 4px 以上会盖住相邻节点的间距（最小 26px），标签开始互相压。
           // 呼吸是**渲染偏移**（bx/by），不写回 node.x/y——写回去就污染了仿真状态。
           const ph = i * 1.37;
-          const amp = 2.2 + (i % 4) * 0.4;
+          const amp = (2.2 + (i % 4) * 0.4) * breatheOn;
           const speed = 0.7 + (i % 5) * 0.08;
           node.bx = Math.cos(ph + t * speed) * amp;
           node.by = Math.sin(ph * 1.7 + t * speed * 0.85) * amp * 0.8;
@@ -2731,12 +2739,26 @@ function renderAssetGraph(hosts) {
       evt.preventDefault();
       try { g.setPointerCapture(evt.pointerId); } catch (e) { /* 合成事件没有活跃指针 */ }
       pointerId = evt.pointerId;
+      // 取消 1.8 秒兜底。它本来是给 headless 截图用的（rAF 不按 60fps 派发时把节点
+      // 直接对齐到布局位置），但如果用户加载后 1.8 秒内就开拖，它会在拖动中途把
+      // 整张图拍回初始布局——一次彻底的跳动。有人动手了就用不着它了。
+      if (graphTimer) {
+        clearTimeout(graphTimer);
+        graphTimer = 0;
+      }
       // 碰一下就跳过入场动画：用户已经要动手了，不该还等着它自己散开。
       if (phase === 'enter') {
         snapToTargets();
         phase = 'breathe';
       }
       const p = toLocal(evt);
+      // 把当前的呼吸偏移折进真实位置，再清掉。否则抓取瞬间会跳最多 4px：
+      // 指针在渲染位置（x + bx）上，而 node.x 不含 bx，抓取偏移就错了。
+      node.x += node.bx || 0;
+      node.y += node.by || 0;
+      node.bx = 0;
+      node.by = 0;
+      breatheOn = 0;
       dragNode = { node, g, dx: node.x - p.x, dy: node.y - p.y, sx: evt.clientX, sy: evt.clientY };
       g.classList.add('is-dragging');
       suppressClick = false;
@@ -4590,12 +4612,22 @@ async function bootKb() {
   // 字典库的详情是主栏右侧的一列，不是全局抽屉：抽屉会盖住值表，而点一个词条时最想
   // 同时看到的正是它周围那几条。其余书架仍然用抽屉（那里详情很长，需要整栏）。
   // 只换"落点"，渲染代码一行不改——它在两个容器里长得一样。
-  const wordBody = $('kb-word-detail-body');
-  const useWordPane = isDict && !!wordBody;
-  const detailBody = useWordPane ? wordBody : $('kb-detail-body');
-  const detailHead = useWordPane ? $('kb-word-detail-head') : $('kb-detail-head');
-  const detailId = useWordPane ? $('kb-word-detail-id') : $('kb-detail-id');
-  const detailFoot = useWordPane ? $('kb-word-detail-foot') : $('kb-detail-foot');
+  // 字典库的详情是**弹窗**：它原先常驻在主栏右侧，占 ~330px 只为了偶尔一看，而值表现在
+  // 有 9 列。改成点「查看」才出来的覆盖层之后，表格拿回全部宽度，内容一点没少。
+  // 其余书架仍然走全局抽屉（那里详情很长、需要整栏，而且本来就是"点条目看全文"）。
+  //
+  // 只换"落点"，下面的渲染代码一行不改——它在抽屉和弹窗里长得一样。
+  const wordDlg = $('kb-word-dlg');
+  const wordDlgBody = $('kb-word-dlg-body');
+  const useWordDlg = isDict && !!wordDlgBody;
+  const detailBody = useWordDlg ? wordDlgBody : $('kb-detail-body');
+  const detailHead = useWordDlg ? $('kb-word-dlg-head') : $('kb-detail-head');
+  const detailId = useWordDlg ? $('kb-word-dlg-id') : $('kb-detail-id');
+  const detailFoot = useWordDlg ? $('kb-word-dlg-foot') : $('kb-detail-foot');
+
+  // 'view' = 只看；'edit' = 连编辑表单一起出。查看与编辑共用一个弹窗，因为内容是同一份，
+  // 分两套只会让字段名、格式、关联列表各写一遍然后慢慢跑偏。
+  let wordDlgMode = 'view';
   const titleNode = $('kb-title');
   const countNode = $('kb-count');
 
@@ -4731,6 +4763,116 @@ async function bootKb() {
       '库里的 ' + st.db_values + ' 条与文件里的 ' + st.file_values + ' 条不一致（文件改过了），需要重新导入。'));
   }
 
+  // opButton 画操作列里的一个小按钮。
+  //
+  // 三个动作都 stopPropagation：点"删除"绝不该顺带打开详情弹窗——一个会删数据的按钮，
+  // 它的点击只应该做一件事。
+  function opButton(label, kind, it) {
+    const b = el('button', 'op-btn' + (kind === 'del' ? ' op-del' : ''), label);
+    b.type = 'button';
+    b.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (kind === 'del') openDeleteValue(it);
+      else loadValueDetail(it.id, kind);
+    });
+    return b;
+  }
+
+  function openWordDlg() {
+    if (wordDlg) wordDlg.hidden = false;
+    const sc = $('kb-word-scrim');
+    if (sc) sc.hidden = false;
+  }
+
+  function closeWordDlg() {
+    if (wordDlg) wordDlg.hidden = true;
+    const sc = $('kb-word-scrim');
+    if (sc) sc.hidden = true;
+  }
+
+  // 弹窗的关闭方式：按钮 / 点遮罩 / Esc。三种都要有——只给一种，人会以为它卡住了。
+  {
+    const wc = document.getElementById('kb-word-dlg-close');
+    if (wc) wc.addEventListener('click', closeWordDlg);
+    const ws = document.getElementById('kb-word-scrim');
+    if (ws) ws.addEventListener('click', closeWordDlg);
+    const dc = document.getElementById('kb-del-cancel');
+    if (dc) dc.addEventListener('click', closeDeleteValue);
+    const ds = document.getElementById('kb-del-scrim');
+    if (ds) ds.addEventListener('click', closeDeleteValue);
+    const dk = document.getElementById('kb-del-confirm');
+    if (dk) dk.addEventListener('click', confirmDeleteValue);
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Escape') return;
+      const del = document.getElementById('kb-del-dlg');
+      if (del && !del.hidden) { closeDeleteValue(); return; }
+      const word = document.getElementById('kb-word-dlg');
+      if (word && !word.hidden) closeWordDlg();
+    });
+  }
+
+
+  // ------------------------------------------------ 删除一个值
+  //
+  // 单独一个确认弹窗，不用 window.confirm：原生 confirm 会阻塞浏览器，在门禁的 CDP 会话里
+  // 直接把整轮跑挂住；而且它没法说清"下次导入会把它带回来"这种后果。
+  let pendingDelete = null;
+
+  function openDeleteValue(it) {
+    pendingDelete = it;
+    const dlg = $('kb-del-dlg');
+    const sc = $('kb-del-scrim');
+    const name = $('kb-del-name');
+    const note = $('kb-del-note');
+    if (!dlg || !note) return;
+    if (name) name.textContent = String(it.value);
+
+    const files = Number(it.hint_count) || 0;
+    const bits = [];
+    if (files > 0) {
+      // 这句话必须说：值池是从文件导进来的，删库里的行不等于删文件里的行。
+      bits.push('它被 ' + files + ' 个值文件收录。删掉的是**库里的这一行**，'
+        + '下次导入这些文件它会重新出现——要它彻底消失，得去改值文件。');
+    } else {
+      bits.push('它不属于任何值文件（孤儿值），删掉就是彻底删掉。');
+    }
+    const rels = Array.isArray(it.associations) ? it.associations.length : 0;
+    if (rels > 0) bits.push(rels + ' 条关联会一起解除。');
+    bits.push('这个动作不能撤销。');
+    note.textContent = bits.join('');
+
+    dlg.hidden = false;
+    if (sc) sc.hidden = false;
+  }
+
+  function closeDeleteValue() {
+    pendingDelete = null;
+    const dlg = $('kb-del-dlg');
+    const sc = $('kb-del-scrim');
+    if (dlg) dlg.hidden = true;
+    if (sc) sc.hidden = true;
+  }
+
+  async function confirmDeleteValue() {
+    if (!pendingDelete) return;
+    const target = pendingDelete;
+    const btn = $('kb-del-confirm');
+    const note = $('kb-del-note');
+    if (btn) btn.disabled = true;
+    if (note) note.textContent = '删除中…';
+    try {
+      await postJSON('/api/kb/dict/value', { value_id: target.id, remove: true });
+      closeDeleteValue();
+      // 弹窗里正在看的如果正是这一条，要一起关掉，否则关着一个已经不存在的东西。
+      closeWordDlg();
+      await loadValues();
+      setStatus(valueStatus, '已删除「' + target.value + '」');
+    } catch (err) {
+      if (note) note.textContent = '删除失败：' + err.message;
+      if (btn) btn.disabled = false;
+    }
+  }
+
   // renderValues 画值表。列的顺序回答"先试哪个"，所以权重在最前。
   function renderValues() {
     if (!valueRows) return;
@@ -4738,12 +4880,12 @@ async function bootKb() {
     const items = (valuePage && Array.isArray(valuePage.items)) ? valuePage.items : [];
     if (!items.length) {
       if (valueQuery || valueCategoryKey || valueTagKey) {
-        emptyRow(valueRows, 6, '当前筛选没有匹配的值', '放宽关键词或清掉分类 / 标签筛选。');
+        emptyRow(valueRows, 9, '当前筛选没有匹配的值', '放宽关键词或清掉分类 / 标签筛选。');
       } else if (valuePage && valuePage.all_values === 0) {
-        emptyRow(valueRows, 6, '还没有任何值',
+        emptyRow(valueRows, 9, '还没有任何值',
           '点上方「导入值文件」，选一个值文件导进来（会先给你看一遍再写）。');
       } else {
-        emptyRow(valueRows, 6, '没有可显示的值', '刷新一次再试。');
+        emptyRow(valueRows, 9, '没有可显示的值', '刷新一次再试。');
       }
     }
     for (const it of items) {
@@ -4808,7 +4950,16 @@ async function bootKb() {
       tr.appendChild(chipCell(it.categories, 'cat'));
       tr.appendChild(chipCell(it.tags, 'tag'));
       tr.appendChild(el('td', '', it.comment || '—'));
-      const pick = () => loadValueDetail(it.id);
+      // 操作列。三个动作各自 stopPropagation：点"删除"不该顺带打开详情弹窗。
+      //
+      // 行的整体点击仍然保留（点空白处 = 查看），因为"点一行看它是什么"是最自然的动作；
+      // 但删除**绝不能**藏在这种大范围命中里——它只出现在一个明确的按钮上。
+      const opsCell = el('td', 'ops');
+      opsCell.appendChild(opButton('查看', 'view', it, pick));
+      opsCell.appendChild(opButton('编辑', 'edit', it, pick));
+      opsCell.appendChild(opButton('删除', 'del', it, pick));
+      tr.appendChild(opsCell);
+      function pick() { loadValueDetail(it.id, 'view'); }
       tr.addEventListener('click', pick);
       tr.addEventListener('keydown', (ev) => {
         if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); pick(); }
@@ -4957,7 +5108,10 @@ async function bootKb() {
   //
   // 右栏与"条目详情"共用同一个抽屉：两者的形状一样（标题 + 字段 + 一段说明），分成两套
   // 只会让打开/关闭、焦点回归、Esc 这些行为各写一遍。
-  async function loadValueDetail(id) {
+  // mode: 'view' 只看，'edit' 连编辑表单一起出。**不传就沿用当前模式**——记完命中、存完
+  // 备注之后要重画同一个弹窗，那时候再传一次模式只会把"编辑中"悄悄变回"只看"。
+  async function loadValueDetail(id, mode) {
+    if (mode) wordDlgMode = mode;
     if (detailId) detailId.textContent = '值 #' + id;
     if (detailBody) {
       clear(detailBody);
@@ -5028,6 +5182,9 @@ async function bootKb() {
       }
     });
 
+    // 编辑表单只在「编辑」模式出现。查看模式下这几个字段已经在上面那个 kvGrid 里
+    // 以只读的形式给过了——两种模式看到的值必须一致，所以它们共用同一个 data。
+    if (wordDlgMode === 'edit') {
     // 编辑区：这三个字段原先只有表、没有写入口，页面上永远是空。现在能改。
     detailBody.appendChild(el('div', 'sub-h', '编辑这个值'));
     const form = el('div', 'kb-edit');
@@ -5089,6 +5246,8 @@ async function bootKb() {
         saveBtn.disabled = false;
       }
     });
+
+    }
 
     const assoc = Array.isArray(data.associations) ? data.associations : [];
     // 来源：这个值从哪几份字典进来、在那份字典第几行、出现几次。
@@ -5186,9 +5345,13 @@ async function bootKb() {
         + '在这里改的备注 / 分类 / 标签是**全局**的，所有收录这个值的文件都会看到。'
         + '（id ' + data.id + '）';
     }
+    // 弹窗的标题与脚注：查看/编辑两种模式要让人一眼知道自己在哪一种里。
+    const dlgTitle = $('kb-word-dlg-title');
+    if (dlgTitle) dlgTitle.textContent = wordDlgMode === 'edit' ? '编辑词条' : '词条详情';
     const sideTitle = $('kb-side-title');
     if (sideTitle) sideTitle.textContent = '值详情';
-    openDrawer();
+    if (useWordDlg) openWordDlg();
+    else openDrawer();
   }
 
   // importValues 走"填表 → 先看一遍 → 确认导入"。
