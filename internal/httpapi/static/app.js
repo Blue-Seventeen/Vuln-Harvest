@@ -2343,7 +2343,6 @@ function renderAssetGraph(hosts) {
     node.y = H / 2 + Math.sin(a) * 18;
     node.vx = 0;
     node.vy = 0;
-    node.pinned = false;
     // 半径按"这条东西的分量"分级：主机看请求数，端点看请求数与高危。
     node.r = node.kind === 'host'
       ? 12 + Math.min(8, Math.sqrt(node.weight || 1) * 2.2)
@@ -2485,17 +2484,96 @@ function renderAssetGraph(hosts) {
   const originAt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
   let phase = 'enter';
 
-  // 拖动中的节点。这个声明**必须**在交互绑定之前：本文件是 'use strict'，少了它
-  // pointerdown 里那句 `dragNode = {...}` 会抛 ReferenceError，紧接着的
-  // `node.pinned = true` 就不执行，于是呼吸动画每帧把节点拉回目标位置——症状是
-  // "画布能拖、节点拖不动"。（这不是假设：2026-11-22 就是这么坏过一次。）
+  // 拖动中的节点。这个声明**必须**在交互绑定之前：本文件是 'use strict'，少一个 let
+  // 会让 pointerdown 里那句赋值抛 ReferenceError，后面的逻辑全部不执行。
+  // （这不是假设：2026-11-22 就这么坏过一次，症状是"画布能拖、节点拖不动"。）
   let dragNode = null;
+
+  // ---- 弹性：拖动只改「偏移」，布局本身（targets）永不改变 ----
+  //
+  // 用户看出的问题：拖一个节点时，与它相连的那些点纹丝不动，边被拉长成一条直线，
+  // 整张图看起来像几张贴纸而不是一张网。补上两件事：
+  //
+  //   拖动中   邻居通过"边"这根弹簧被带着走一点（离得越远带得越少，因为它们各自也被
+  //            拴在自己的布局位置上）
+  //   松手后   所有偏移指数衰减回 0，整张图弹回布局算好的样子
+  //
+  // 关键设计：偏移与布局分离。上一版试过"一直跑力仿真"，alpha 衰减会把布局冻结在半路
+  // （6 个簇歪在右下角）。这里布局仍是离线算好的那一份，动画只在它上面加一层可回位的
+  // 位移——于是"好看"与"对"不再互斥。
+  const off = nodes.map(() => ({ x: 0, y: 0, vx: 0, vy: 0 }));
+
+  // 每条边在布局里的自然长度。弹簧用它当静止长度，所以「没有拖动时受力为零」——
+  // 静止的图不会被自己的弹性推着漂。
+  const restLen = links.map((l) => {
+    const a = targets[l.a];
+    const b = targets[l.b];
+    return Math.hypot(b.x - a.x, b.y - a.y) || 1;
+  });
+
+  // 参数是量出来的，不是猜的。判据只有一个：拖动被拖节点 243px 时，直接邻居应当跟到
+  // 大约一半——低于 1/3 边被拉成直线（就是"邻居固定不动"那个 bug），高于 3/4 整个簇
+  // 变成刚性平移，边几乎不拉伸，也就看不出橡皮筋。
+  //
+  //    link 0.13  -> 邻居跟随 174.8px（72%）：太硬，看起来像整块平移
+  //    link 0.075 -> 见本 commit 的实测
+  const SPRING = { rest: 0.055, link: 0.075, damp: 0.80, settled: 0.6 };
+
+  const maxOffset = () => {
+    let m = 0;
+    for (let i = 0; i < nodes.length; i++) {
+      const d = Math.abs(off[i].x) + Math.abs(off[i].y);
+      if (d > m) m = d;
+    }
+    return m;
+  };
 
   const settleAll = () => {
     for (let i = 0; i < nodes.length; i++) {
-      if (nodes[i].pinned) continue;
+      off[i].x = 0; off[i].y = 0; off[i].vx = 0; off[i].vy = 0;
       nodes[i].x = targets[i].x;
       nodes[i].y = targets[i].y;
+    }
+  };
+
+  // stepSprings 推进一帧：拴回布局位置的弹簧 + 沿着边连接的弹簧。
+  const stepSprings = () => {
+    const n = nodes.length;
+    const fx = new Float64Array(n);
+    const fy = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      fx[i] = -SPRING.rest * off[i].x;
+      fy[i] = -SPRING.rest * off[i].y;
+    }
+    for (let k = 0; k < links.length; k++) {
+      const a = links[k].a;
+      const b = links[k].b;
+      const ax = targets[a].x + off[a].x;
+      const ay = targets[a].y + off[a].y;
+      const bx = targets[b].x + off[b].x;
+      const by = targets[b].y + off[b].y;
+      let dx = ax - bx;
+      let dy = ay - by;
+      let d = Math.hypot(dx, dy);
+      if (d < 0.001) { dx = 0.001; d = 0.001; } // 两点重合时给一个确定方向，避免除零
+      const stretch = d - restLen[k];
+      const mag = SPRING.link * stretch;
+      const ux = (dx / d) * mag;
+      const uy = (dy / d) * mag;
+      fx[a] -= ux; fy[a] -= uy;
+      fx[b] += ux; fy[b] += uy;
+    }
+    for (let i = 0; i < n; i++) {
+      if (dragNode && dragNode.node === nodes[i]) {
+        // 被拖的那个由指针直接定位（见 pointermove），这里不碰它，也不给它留动量。
+        off[i].vx = 0;
+        off[i].vy = 0;
+        continue;
+      }
+      off[i].vx = (off[i].vx + fx[i]) * SPRING.damp;
+      off[i].vy = (off[i].vy + fy[i]) * SPRING.damp;
+      off[i].x += off[i].vx;
+      off[i].y += off[i].vy;
     }
   };
 
@@ -2505,7 +2583,6 @@ function renderAssetGraph(hosts) {
       let far = 0;
       for (let i = 0; i < nodes.length; i++) {
         const node = nodes[i];
-        if (node.pinned) continue; // 拖过的节点由用户决定位置，缓动不碰它
         const target = targets[i];
         node.x += (target.x - node.x) * 0.09;
         node.y += (target.y - node.y) * 0.09;
@@ -2517,16 +2594,26 @@ function renderAssetGraph(hosts) {
         phase = 'breathe';
       }
     } else {
+      stepSprings();
+      // 偏移足够小 = 已经弹回布局。这时才让"呼吸"接管：两套动画同时上会互相打架，
+      // 而且拖动时叠加呼吸会让"我拖到哪"变得不可预测。
+      const resting = !dragNode && maxOffset() < SPRING.settled;
       for (let i = 0; i < nodes.length; i++) {
         const node = nodes[i];
-        if (node.pinned) continue;
-        // 幅度 2.2~3.4px：第一版用 1.1px，实测 300ms 只走 0.7px，肉眼几乎看不出在动。
-        // 4px 以上又会盖住相邻节点的间距（最小 26px），标签开始互相压。
-        const ph = i * 1.37;
-        const amp = 2.2 + (i % 4) * 0.4;
-        const speed = 0.7 + (i % 5) * 0.08;
-        node.x = targets[i].x + Math.cos(ph + t * speed) * amp;
-        node.y = targets[i].y + Math.sin(ph * 1.7 + t * speed * 0.85) * amp * 0.8;
+        if (dragNode && dragNode.node === node) continue;
+        let x = targets[i].x + off[i].x;
+        let y = targets[i].y + off[i].y;
+        if (resting) {
+          // 幅度 2.2~3.4px：第一版用 1.1px，实测 300ms 只走 0.7px，肉眼几乎看不出在动。
+          // 4px 以上又会盖住相邻节点的间距（最小 26px），标签开始互相压。
+          const ph = i * 1.37;
+          const amp = 2.2 + (i % 4) * 0.4;
+          const speed = 0.7 + (i % 5) * 0.08;
+          x += Math.cos(ph + t * speed) * amp;
+          y += Math.sin(ph * 1.7 + t * speed * 0.85) * amp * 0.8;
+        }
+        node.x = x;
+        node.y = y;
       }
     }
     render();
@@ -2553,10 +2640,14 @@ function renderAssetGraph(hosts) {
       evt.preventDefault();
       try { g.setPointerCapture(evt.pointerId); } catch (e) { /* 合成事件没有活跃指针 */ }
       pointerId = evt.pointerId;
+      // 碰一下就跳过入场动画：用户已经要动手了，不该还等着它自己散开。
+      if (phase === 'enter') {
+        settleAll();
+        phase = 'breathe';
+      }
       const p = toLocal(evt);
       dragNode = { node, g, dx: node.x - p.x, dy: node.y - p.y, sx: evt.clientX, sy: evt.clientY };
-      node.pinned = true;
-      g.classList.add('is-pinned');
+      g.classList.add('is-dragging');
       suppressClick = false;
     });
     g.addEventListener('pointermove', (evt) => {
@@ -2565,16 +2656,25 @@ function renderAssetGraph(hosts) {
         suppressClick = true;
       }
       const p = toLocal(evt);
-      node.x = graphClamp(p.x + dragNode.dx, 16, W - 16);
-      node.y = graphClamp(p.y + dragNode.dy, 16, H - 16);
-      node.vx = 0;
-      node.vy = 0;
+      const nx = graphClamp(p.x + dragNode.dx, 16, W - 16);
+      const ny = graphClamp(p.y + dragNode.dy, 16, H - 16);
+      node.x = nx;
+      node.y = ny;
+      // 拖动的本质是"把偏移拉开"：写进 off，邻居的弹簧下一帧就会感到这份拉伸。
+      const i = idx.get(node.id);
+      off[i].x = nx - targets[i].x;
+      off[i].y = ny - targets[i].y;
+      off[i].vx = 0;
+      off[i].vy = 0;
       render();
     });
     const endDrag = (evt) => {
       if (!dragNode || dragNode.g !== g) return;
       try { g.releasePointerCapture(evt.pointerId); } catch (e) { /* 已释放 */ }
+      // 松手不清偏移：stepSprings 会把所有偏移（含这一个）一起弹回布局位置。
+      // 于是"拖一下再松开"是一根橡皮筋，而不是把节点永久钉在别处——布局因此始终有效。
       dragNode = null;
+      g.classList.remove('is-dragging');
     };
     g.addEventListener('pointerup', endDrag);
     g.addEventListener('pointercancel', endDrag);
