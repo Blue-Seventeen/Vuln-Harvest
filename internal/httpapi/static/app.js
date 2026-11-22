@@ -2276,6 +2276,8 @@ function renderAssetGraph(hosts) {
   const box = $('graph-body');
   if (!box) return;
   clear(box);
+  // 记住这份数据：「重新布局」要把拖过的位置丢掉重算，而它需要同一份 hosts。
+  box.__hosts = hosts;
 
   if (hosts.length === 0) {
     box.appendChild(el('p', 'msg-note', '还没有主机。抓或导入一条请求之后，这里会出现主机与它的端点。'));
@@ -2290,6 +2292,9 @@ function renderAssetGraph(hosts) {
   for (const l of links) { l.a = idx.get(l.from); l.b = idx.get(l.to); }
   layoutForce(nodes, links, W, H);
 
+  const nodeById = new Map();
+  for (const node of nodes) nodeById.set(node.id, node);
+
   const svg = svgEl('svg', {
     class: 'asset-graph', viewBox: '0 0 ' + W + ' ' + H,
     preserveAspectRatio: 'xMidYMid meet', role: 'img'
@@ -2297,10 +2302,32 @@ function renderAssetGraph(hosts) {
   svg.appendChild(svgEl('title')).textContent =
     '资产网状图：' + hosts.length + ' 台主机、' + (nodes.length - hosts.length) + ' 个端点';
 
+  // 缩放与平移挂在 viewport 这一层上：节点坐标始终是"布局空间"的坐标，视图变换只在渲染时
+  // 套一层。两件事分开，拖动节点时才不需要反推自己有没有被缩放。
+  const viewport = svgEl('g', { class: 'ag-viewport' });
   const gEdges = svgEl('g', { class: 'ag-edges' });
   const gNodes = svgEl('g', { class: 'ag-nodes' });
+  viewport.appendChild(gEdges);
+  viewport.appendChild(gNodes);
+  svg.appendChild(viewport);
 
-  // 每个节点记住自己的边，hover 时只点亮相关的那些。
+  const view = { k: 1, tx: 0, ty: 0 };
+  const applyView = () => {
+    viewport.setAttribute('transform',
+      'translate(' + view.tx.toFixed(2) + ',' + view.ty.toFixed(2) + ') scale(' + view.k.toFixed(3) + ')');
+  };
+
+  // 屏幕坐标 → 布局空间坐标。getScreenCTM 反映的是 svg 自身的 viewBox 缩放（不含 viewport
+  // 那一层），所以先得到 viewBox 坐标，再手工反解 translate/scale。
+  const toLocal = (evt) => {
+    const pt = svg.createSVGPoint();
+    pt.x = evt.clientX;
+    pt.y = evt.clientY;
+    const p = pt.matrixTransform(svg.getScreenCTM().inverse());
+    return { x: (p.x - view.tx) / view.k, y: (p.y - view.ty) / view.k };
+  };
+
+  // 每个节点记住自己的边，hover 与拖动时只碰相关的那些。
   const epOfNode = new Map();
   for (const node of nodes) epOfNode.set(node.id, []);
 
@@ -2308,8 +2335,7 @@ function renderAssetGraph(hosts) {
   for (const l of links) {
     const a = nodes[l.a], b = nodes[l.b];
     const line = svgEl('line', { x1: a.x, y1: a.y, x2: b.x, y2: b.y, class: 'ag-edge' });
-    const key = a.id + '|' + b.id;
-    line.dataset.key = key;
+    line.dataset.key = a.id + '|' + b.id;
     gEdges.appendChild(line);
     edgeEls.push(line);
     epOfNode.get(a.id).push(line);
@@ -2317,8 +2343,26 @@ function renderAssetGraph(hosts) {
   }
 
   const nodeEls = [];
+  const nodeG = new Map();
   const hostCount = hosts.length;
   const showLabels = (nodes.length - hostCount) <= 30;
+
+  // repaint 把一个节点的位置写回 DOM，同时更新与它相连的边——只移动圆而不动线，会得到一张
+  // "节点跑了、线还留在原地"的图。
+  const repaint = (node) => {
+    const g = nodeG.get(node.id);
+    if (g) g.setAttribute('transform', 'translate(' + node.x.toFixed(1) + ',' + node.y.toFixed(1) + ')');
+    for (const line of epOfNode.get(node.id) || []) {
+      const parts = line.dataset.key.split('|');
+      const a = nodeById.get(parts[0]);
+      const b = nodeById.get(parts[1]);
+      if (!a || !b) continue;
+      line.setAttribute('x1', a.x.toFixed(1));
+      line.setAttribute('y1', a.y.toFixed(1));
+      line.setAttribute('x2', b.x.toFixed(1));
+      line.setAttribute('y2', b.y.toFixed(1));
+    }
+  };
 
   for (const node of nodes) {
     const isHost = node.kind === 'host';
@@ -2350,9 +2394,15 @@ function renderAssetGraph(hosts) {
 
     // 点击跳到「请求记录」：主机看这台的请求，端点也跳主机（V1 的请求页只按 host 过滤，
     // 假装能精确过滤到 path 会是一次骗人的跳转）。
-    const link = assetRequestLink(node.host, null);
-    g.addEventListener('click', () => { window.location.href = link; });
-    g.style.cursor = 'pointer';
+    //
+    // 拖动过的这一次点击必须被吞掉：拖完松手会触发 click，如果不判断，用户每拖一下就被
+    // 导航走一次，而这个动作看起来像"图坏了"。
+    const target = assetRequestLink(node.host, null);
+    let suppressClick = false;
+    g.addEventListener('click', () => {
+      if (suppressClick) { suppressClick = false; return; }
+      window.location.href = target;
+    });
 
     g.addEventListener('mouseenter', () => {
       const mine = epOfNode.get(node.id) || [];
@@ -2377,13 +2427,110 @@ function renderAssetGraph(hosts) {
       for (const line of edgeEls) line.classList.remove('is-lit', 'is-dim');
     });
 
+    // 拖动单个节点：用 pointer capture，move/up 直接发到这个 g 上，不需要在 document 上挂
+    // 全局监听（那样每渲染一次就多一份监听器，翻几次视图就泄漏一堆）。
+    let dragNode = null;
+    g.addEventListener('pointerdown', (evt) => {
+      if (evt.button !== 0) return;
+      evt.stopPropagation();
+      evt.preventDefault();
+      // setPointerCapture 在某些环境会抛（合成事件没有活跃指针）。拦下来而不是让它中断
+      // 后面的逻辑：拖不动是个小问题，拖动途中抛异常会留下半个状态。
+      try { g.setPointerCapture(evt.pointerId); } catch (e) { /* 没有指针可捕获时仍然允许拖 */ }
+      const p = toLocal(evt);
+      // 记下"按下点与节点中心的偏差"，否则节点会在按下的一瞬间跳到鼠标位置。
+      dragNode = { dx: node.x - p.x, dy: node.y - p.y, startX: evt.clientX, startY: evt.clientY, id: evt.pointerId };
+      suppressClick = false;
+    });
+    g.addEventListener('pointermove', (evt) => {
+      if (!dragNode || dragNode.id !== evt.pointerId) return;
+      if (Math.abs(evt.clientX - dragNode.startX) + Math.abs(evt.clientY - dragNode.startY) > 3) {
+        suppressClick = true;
+      }
+      const p = toLocal(evt);
+      node.x = graphClamp(p.x + dragNode.dx, 16, W - 16);
+      node.y = graphClamp(p.y + dragNode.dy, 16, H - 16);
+      repaint(node);
+    });
+    const endNodeDrag = (evt) => {
+      if (!dragNode || dragNode.id !== evt.pointerId) return;
+      try { g.releasePointerCapture(evt.pointerId); } catch (e) { /* 已经释放 */ }
+      dragNode = null;
+    };
+    g.addEventListener('pointerup', endNodeDrag);
+    g.addEventListener('pointercancel', endNodeDrag);
+
+    nodeG.set(node.id, g);
     nodeEls.push(g);
     gNodes.appendChild(g);
   }
 
-  svg.appendChild(gEdges);
-  svg.appendChild(gNodes);
+  // 画布平移：在空白处按下拖动。缩放变化后平移量是屏幕像素，要按 viewBox 与屏幕的比例换算，
+  // 否则放大两倍之后拖一格会走两格。
+  let pan = null;
+  svg.addEventListener('pointerdown', (evt) => {
+    if (evt.button !== 0) return;
+    const ctm = svg.getScreenCTM();
+    const scale = ctm && ctm.a ? ctm.a : 1;
+    try { svg.setPointerCapture(evt.pointerId); } catch (e) { /* 同节点拖动：没有指针也不拦 */ }
+    pan = { id: evt.pointerId, startX: evt.clientX, startY: evt.clientY, tx0: view.tx, ty0: view.ty, scale };
+    svg.classList.add('is-panning');
+  });
+  svg.addEventListener('pointermove', (evt) => {
+    if (!pan || pan.id !== evt.pointerId) return;
+    view.tx = pan.tx0 + (evt.clientX - pan.startX) / pan.scale;
+    view.ty = pan.ty0 + (evt.clientY - pan.startY) / pan.scale;
+    applyView();
+  });
+  const endPan = (evt) => {
+    if (!pan || pan.id !== evt.pointerId) return;
+    try { svg.releasePointerCapture(evt.pointerId); } catch (e) { /* 已经释放 */ }
+    pan = null;
+    svg.classList.remove('is-panning');
+  };
+  svg.addEventListener('pointerup', endPan);
+  svg.addEventListener('pointercancel', endPan);
+
+  // 滚轮缩放：以鼠标位置为不动点。缩到最小/最大时直接返回，避免 k 变成 0 或 ∞。
+  svg.addEventListener('wheel', (evt) => {
+    evt.preventDefault();
+    const factor = evt.deltaY < 0 ? 1.12 : 1 / 1.12;
+    const nextK = graphClamp(view.k * factor, 0.45, 3);
+    if (Math.abs(nextK - view.k) < 0.0001) return;
+    const pt = svg.createSVGPoint();
+    pt.x = evt.clientX;
+    pt.y = evt.clientY;
+    const p = pt.matrixTransform(svg.getScreenCTM().inverse());
+    const lx = (p.x - view.tx) / view.k;
+    const ly = (p.y - view.ty) / view.k;
+    view.k = nextK;
+    view.tx = p.x - lx * view.k;
+    view.ty = p.y - ly * view.k;
+    applyView();
+  }, { passive: false });
+
   box.appendChild(svg);
+
+  // 两个显式的出口：视图被拖歪之后要能回到原位；节点被拖乱之后要能重算布局。
+  // 不给这两个入口的图形界面，会让"我把它弄乱了"变成刷新页面。
+  const tools = el('div', 'graph-tools');
+  const resetView = el('button', 'btn', '重置视图');
+  resetView.type = 'button';
+  resetView.addEventListener('click', () => {
+    view.k = 1;
+    view.tx = 0;
+    view.ty = 0;
+    applyView();
+  });
+  const relayout = el('button', 'btn', '重新布局');
+  relayout.type = 'button';
+  relayout.addEventListener('click', () => {
+    // 拖动改的是 nodes 里的 x/y，重新布局就是丢掉那些位置重新算一遍。
+    renderAssetGraph(box.__hosts || []);
+  });
+  tools.appendChild(resetView);
+  tools.appendChild(relayout);
+  box.appendChild(tools);
 
   if (dropped > 0) {
     box.appendChild(el('p', 'foot-note',
@@ -4380,6 +4527,33 @@ async function bootKb() {
         '：收录 10 分封顶（半程 ' + (rule.hint_half || 20) + ' 份）' +
         '，命中 90 分（半程 ' + (rule.success_half || 20) + ' 次）']
     ]));
+
+    // 记录一次实战命中。这是权重里那 90 分**唯一的来源**：在它之前 success_count 在产品里
+    // 没有任何写入点，所以权重实际只由"被几份文件收录"决定、最高不到 10 分（100 分里的 10）。
+    //
+    // 每次点都 +1，不做"已命中过就不能再点"的限制：同一个值在两个目标上打中两次是两件事。
+    // 复用 kb-edit-row 的样式，不为一个按钮新增一条 CSS。
+    detailBody.appendChild(el('div', 'sub-h', '实战战绩'));
+    const hitRow = el('div', 'kb-edit-row');
+    const hitBtn = el('button', 'btn btn-primary', '记一次命中');
+    hitBtn.type = 'button';
+    const hitNote = el('span', 'msg-note', '');
+    hitRow.appendChild(hitBtn);
+    hitRow.appendChild(hitNote);
+    detailBody.appendChild(hitRow);
+    hitBtn.addEventListener('click', async () => {
+      hitBtn.disabled = true;
+      hitNote.textContent = '记录中…';
+      try {
+        await postJSON('/api/kb/dict/hit', { value_id: data.id, delta: 1 });
+        // 两个都要重拉：列表里的"命中"列与权重列都变了，只刷抽屉会让人以为没生效。
+        await loadValues();
+        await loadValueDetail(data.id);
+      } catch (err) {
+        hitNote.textContent = '记录失败：' + err.message;
+        hitBtn.disabled = false;
+      }
+    });
 
     // 编辑区：这三个字段原先只有表、没有写入口，页面上永远是空。现在能改。
     detailBody.appendChild(el('div', 'sub-h', '编辑这个值'));

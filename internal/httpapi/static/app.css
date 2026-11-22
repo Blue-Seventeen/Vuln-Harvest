@@ -3633,3 +3633,42 @@ body.modal-open {
   stroke-width: 2.4px;
   stroke-linejoin: round;
 }
+/* ---------- 网状图：拖拽、平移、缩放的指针反馈 ---------- */
+/* 画布本身可拖（平移），节点也可拖（挪位置）——两种拖动要有不同的光标，否则用户不知道
+   自己拖的是哪一个。 */
+.asset-graph {
+  cursor: grab;
+  touch-action: none;
+}
+
+.asset-graph.is-panning {
+  cursor: grabbing;
+}
+
+.ag-node {
+  cursor: grab;
+}
+
+.ag-node:active {
+  cursor: grabbing;
+}
+
+/* 拖动中不要选中文字：拖图时那一片会变成蓝色高亮，看起来像界面坏了。 */
+.asset-graph,
+.ag-label {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* 右下角的两个出口：重置视图 / 重新布局。 */
+.graph-tools {
+  position: absolute;
+  right: 10px;
+  bottom: 8px;
+  display: flex;
+  gap: 6px;
+}
+
+.graph-body {
+  position: relative;
+}
