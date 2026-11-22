@@ -1468,6 +1468,28 @@ func (d *DictDB) replaceVocabLinks(ctx context.Context, linkTable, linkCol, voca
 //
 // 代价必须说清：新建出来的值**没有任何来源文件**（hint_count = 0），在统计里就是一个孤儿值，
 // 权重只能靠命中挣。所以这里把 created 一起返回，让调用方把它讲明白，而不是悄悄建一条。
+// DeleteValue 从值池里删掉一个值。返回 false = 没有这个 id。
+//
+// # 删的是什么，不删什么
+//
+// 删的是**库里的这一行**，不是来源文件里的那一行。一个来自导入的值删掉之后，下次导入那份
+// 文件会把它重新建出来——这个后果调用方必须原样告诉用户，不能装作删干净了。
+// 真正想让它消失，要去改值文件。
+//
+// 关联与来源行靠外键 ON DELETE CASCADE 一起清掉（schema 里已声明，DSN 打开了
+// foreign_keys=1，且有测试钉住"关着的话 CASCADE 只是装饰"这件事）。
+func (d *DictDB) DeleteValue(ctx context.Context, id int64) (bool, error) {
+	res, err := d.db.ExecContext(ctx, `DELETE FROM dict_value WHERE id = ?`, id)
+	if err != nil {
+		return false, fmt.Errorf("kb: delete value %d: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("kb: delete value %d: %w", id, err)
+	}
+	return n > 0, nil
+}
+
 func (d *DictDB) ResolveOrCreateValue(ctx context.Context, text string) (int64, bool, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {

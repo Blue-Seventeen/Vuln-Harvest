@@ -3965,10 +3965,12 @@ body[data-page="kb"] .kb-head .btn.icon { padding: 4px 8px; line-height: 1; }
 body[data-page="kb"] .kb-wordbar { gap: 8px; flex-wrap: wrap; }
 body[data-page="kb"] .kb-wordbar .l { flex: 1; }
 
-/* 词条区：表格 + 右列详情 */
+/* 词条区：只有表格。详情原先常驻右列（320px），2026-11-22 改成「查看」按钮弹出的
+   覆盖层——那一列为了偶尔一看，占掉的是表格的宽度，而值表有 9 列。
+   .with-detail 这个 class 名留着是因为 HTML 上还在，但列轨道已经只剩一条。 */
 body[data-page="kb"] .kb-words.with-detail {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 320px;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   min-height: 0;
   flex: 1;
@@ -3980,29 +3982,6 @@ body[data-page="kb"] .kb-words > .card {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-}
-body[data-page="kb"] .kb-words > .detail {
-  border: 1px solid var(--line);
-  background: var(--panel);
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-}
-body[data-page="kb"] .kb-words > .detail > h3 {
-  margin: 0;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--line);
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--ink-2);
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-}
-body[data-page="kb"] .kb-words > .detail > h3 .dull { color: var(--ink-4); font-size: 11px; }
-body[data-page="kb"] .kb-words > .detail .detail-scroll { flex: 1; min-height: 0; overflow: auto; padding: 10px 12px; }
-body[data-page="kb"] .kb-words > .detail .detail-foot {
-  border-top: 1px solid var(--line); padding: 8px 12px; color: var(--ink-4); font-size: 11.5px;
 }
 body[data-page="kb"] .kb-value-grid td.ck { width: 26px; }
 body[data-page="kb"] .kb-value-grid { width: 100%; }
@@ -4306,4 +4285,43 @@ body[data-page="kb"] .kb-value-grid .assoc-more:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 260px;
+}
+
+
+/* ============================================================ 详情弹窗 / 操作列 */
+
+/* 遮罩：和导出对话框同一个形态，z-index 也一致。 */
+#kb-word-scrim,
+#kb-del-scrim {
+  display: block;
+  position: fixed;
+  inset: 0;
+  background: rgba(3, 6, 10, .62);
+  z-index: 60;
+}
+#kb-word-scrim[hidden],
+#kb-del-scrim[hidden] { display: none !important; }
+
+/* 详情内容比导出的预览长得多，给一个最小高度，避免弹窗在高瘦之间跳来跳去。 */
+body[data-page="kb"] .kb-dlg .dlg-body.dlg-tall { min-height: 340px; }
+body[data-page="kb"] #kb-word-dlg-body { display: block; }
+
+/* 操作列：三个小按钮。 */
+body[data-page="kb"] .kb-value-grid td.ops { white-space: nowrap; padding: 0 6px; }
+body[data-page="kb"] .op-btn {
+  font: inherit;
+  font-size: 11px;
+  line-height: 20px;
+  padding: 0 7px;
+  margin: 0 2px;
+  color: var(--ink-3);
+  background: none;
+  border: 1px solid var(--line-2);
+  cursor: pointer;
+}
+body[data-page="kb"] .op-btn:hover { color: var(--ink); border-color: var(--ink-4); }
+/* 删除用红色，且只在 hover 时才红：常驻红色会让整列变成警告墙，反而没人当真。 */
+body[data-page="kb"] .op-btn.op-del:hover {
+  color: #ff8b8b;
+  border-color: rgba(255, 90, 90, .55);
 }

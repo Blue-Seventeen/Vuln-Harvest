@@ -32,6 +32,11 @@ type dictValueEditInput struct {
 	Comment    *string   `json:"comment"`
 	Categories *[]string `json:"categories"` // 整组替换，不是增量
 	Tags       *[]string `json:"tags"`
+	// Remove = true 时**删除这个值**（其余字段忽略）。
+	//
+	// 和关联那个端点同一个约定（`remove: true`），因为"改一个值的字段"和"删掉这个值"是
+	// 同一个资源上的两种写，分成两个路径只会让路由表更长。
+	Remove bool `json:"remove"`
 }
 
 // dictAssocInput 是 POST /api/kb/dict/association 的请求体。
@@ -73,6 +78,21 @@ func (s *Server) handleKbDictValueEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer db.Close()
+
+	if in.Remove {
+		ok, err := db.DeleteValue(r.Context(), in.ValueID)
+		if err != nil {
+			writeDictWriteError(w, err)
+			return
+		}
+		if !ok {
+			writeErr(w, http.StatusNotFound, "没有这个值")
+			return
+		}
+		noStore(w)
+		writeJSON(w, map[string]any{"removed": true, "value_id": in.ValueID})
+		return
+	}
 
 	if err := db.UpdateValue(r.Context(), kb.ValueEdit{
 		ValueID:    in.ValueID,

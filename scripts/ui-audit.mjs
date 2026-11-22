@@ -1180,11 +1180,8 @@ async function seedDictionary(dir) {
           headers: [...document.querySelectorAll('#kb-values-panel thead th')].map((th) => th.textContent.trim()),
           valueStatus: t('#kb-value-statusline'),
           state: t('#kb-value-state'),
-          // 2026-11-22 起字典库的详情在主栏右侧那一列，全局抽屉收起。空态文案搬到
-          // #kb-word-detail-body；还量 #kb-drawer 的话会永远读到空串。
-          // 字典库的详情在主栏右侧那一列。这里量的是「那一列在不在」——量空态文案
-          // 会被「刚载入就自动选中第一行」这类时序打翻。
-          detailPane: !!document.querySelector('#kb-word-detail'),
+           // 2026-11-22 起字典库的详情是**弹窗**（原右栏已删）：表格拿回全部宽度，
+           // 详情由操作列的「查看」打开。开/关行为由下面的 kbDictDetailDlg 交互探针验。
           drawerEmpty: t('#kb-drawer .detail-empty')
         };
       })()`);
@@ -1219,7 +1216,33 @@ async function seedDictionary(dir) {
       const kbDictPoolOk = !!kbDictShared && kbDictShared.sources === '2';
       /* 右栏空态在字典书架上必须说"点一个值"，不能说"选一条知识"——后者对字典库是错话
        * （它没有条目）。这句话在首屏就会显示，所以它会出现在每一张截图里。 */
-      const kbDictDrawerOk = !!kbDict && kbDict.detailPane === true;
+      /* 详情弹窗：**点「查看」必须真的打开，Esc 必须真的关**。
+       *
+       * 只断言 #kb-word-dlg 存在是不够的——一个永远打不开的弹窗同样"存在"。
+       * 上一版右栏就是这么守的（量 #kb-word-detail 在不在），它只能说明元素没被删，
+       * 无法发现"点了没反应"。改成真点一次之后，这条断言才是一个可以被打破的检查。 */
+      const kbDictDetailDlg = await cdp.evaluate(`(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const dlg = document.getElementById('kb-word-dlg');
+        const row = document.querySelector('#kb-value-rows tr[data-value-id]');
+        const btn = row ? row.querySelector('td.ops .op-btn') : null;
+        if (!dlg || !btn) return { dlg: !!dlg, btn: !!btn };
+        if (!dlg.hidden) document.getElementById('kb-word-dlg-close').click();
+        btn.click();
+        let opened = false;
+        for (let i = 0; i < 40; i++) {
+          const body = document.getElementById('kb-word-dlg-body');
+          if (!dlg.hidden && body && (body.textContent || '').trim().length > 0) { opened = true; break; }
+          await sleep(50);
+        }
+        const bodyLen = ((document.getElementById('kb-word-dlg-body') || {}).textContent || '').trim().length;
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await sleep(80);
+        return { dlg: true, btn: true, opened, closedByEsc: dlg.hidden, bodyLen };
+      })()`);
+      const kbDictDetailDlgOk = !!kbDictDetailDlg
+        && kbDictDetailDlg.dlg === true && kbDictDetailDlg.btn === true
+        && kbDictDetailDlg.opened === true && kbDictDetailDlg.closedByEsc === true;
       /* v6 删掉了「作者分」：原文 Fuzz Armory 没有这个字段。
        *
        * 三条一起守，因为"删了一列"很容易变成"删错了一列"：
@@ -1383,13 +1406,13 @@ async function seedDictionary(dir) {
       add('kb-dict', !!(kbDictRowsOk && kbDictCountOk && kbDictModeOk && kbDictSearchOk
           && kbTabsOk && kbExportOk && kbGenOk && kbStatsOk && kbHitOk
           && kbCatOptionsOk && kbCatPickerOk
-          && kbDictPoolOk && kbDictDrawerOk && kbDictNoAuthorOk && kbDictWeightOk && kbSlashApiOk),
+          && kbDictPoolOk && kbDictDetailDlgOk && kbDictNoAuthorOk && kbDictWeightOk && kbSlashApiOk),
         kbDict ? { rows: kbDict.valueRows.length, api: kbDictApi.items.length,
           dictTabs: kbTabsProbe, exportCount: kbExport && kbExport.count, genCount: kbGen && kbGen.count, statsValues: kbStats && kbStats.values,
           /* 把每一条子断言的结果也报出来。一个只说"false"的复合检查，排查时等于没有信息——
            * 这一条刚才就让我猜了一轮。 */
           sub: { rows: kbDictRowsOk, count: kbDictCountOk, mode: kbDictModeOk, search: kbDictSearchOk,
-            pool: kbDictPoolOk, drawer: kbDictDrawerOk, noAuthor: kbDictNoAuthorOk,
+            pool: kbDictPoolOk, detailDlg: kbDictDetailDlgOk, noAuthor: kbDictNoAuthorOk,
             weight: kbDictWeightOk, slash: kbSlashApiOk, tabs: kbTabsOk,
             exportOk: kbExportOk, genOk: kbGenOk, statsOk: kbStatsOk,
             hit: kbHitOk, hitCount: hitRes && hitRes.success_count,
