@@ -45,8 +45,12 @@ type DictValue struct {
 	//
 	// 为什么只给摘要不给完整列表：列表一页最多 500 行，逐行查关联是 N+1 次查询，而表格里
 	// 只需要回答"它有没有配套值、最该配哪个"。完整列表留在详情里，那里只有一行要查。
-	AssociationCount int    `json:"association_count,omitempty"`
-	TopAssociation   string `json:"top_association,omitempty"`
+	AssociationCount int `json:"association_count,omitempty"`
+	// Associations 是这一页里该值的**全部**关联（双向算，按强度排序）。
+	//
+	// 只给"最强的那一个"是不够的：一个密码值和 admin、root、whoami 都配得上，只显示 admin
+	// 会让用户以为它只配了一个。关联本身很少（一个值通常 1-4 条），一次全取比"再查一次"简单。
+	Associations []string `json:"associations,omitempty"`
 }
 
 // Source 是"这个值被某份字典收录"这一事实。
@@ -564,17 +568,15 @@ func (d *DictDB) attachAssociationSummaries(ctx context.Context, vals []DictValu
 			return fmt.Errorf("kb: scan association summary: %w", err)
 		}
 		// 一条关联对**两端**都算数（表里只存一行，双向查）。每一端都要挑出"另一端"当配套。
+		// 用 append 而不是"只留第一条"：ROW 的排序已经按强度排好，所以先来的就是最强的，
+		// 而代价只是多存几个字符串。
 		if i, ok := index[valueID]; ok {
+			vals[i].Associations = append(vals[i].Associations, assocText)
 			vals[i].AssociationCount++
-			if vals[i].TopAssociation == "" {
-				vals[i].TopAssociation = assocText
-			}
 		}
 		if i, ok := index[assocID]; ok {
+			vals[i].Associations = append(vals[i].Associations, valueText)
 			vals[i].AssociationCount++
-			if vals[i].TopAssociation == "" {
-				vals[i].TopAssociation = valueText
-			}
 		}
 	}
 	return rows.Err()

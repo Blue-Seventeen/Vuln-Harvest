@@ -2489,104 +2489,152 @@ function renderAssetGraph(hosts) {
   // （这不是假设：2026-11-22 就这么坏过一次，症状是"画布能拖、节点拖不动"。）
   let dragNode = null;
 
-  // ---- 拖哪放哪：节点留在你放下的地方，邻居像水母一样被带过去 ----
+  // ---- 力仿真：拖的时候整张图在实时重算，松手后力平衡接管 ----
   //
-  // 这个交互改到第三版，前两版都是错的，错法不同：
-  //   ① 邻居完全不动 —— 边被拉成一条直线，整张图像贴纸
-  //   ② 松手弹回原处 —— 用户："没有水母那种拖哪放哪，反而位置还是固定的"
+  // 第 4 版。前三版都不对，错法各不相同：
+  //   ① 邻居不动      边拉成一条直线，整张图像贴纸
+  //   ② 松手弹回      "没有水母那种拖哪放哪，位置还是固定的"
+  //   ③ 弹簧单向追随  只有被拖节点周围一圈在动，整体仍像一根橡皮筋
   //
-  // 现在：拖到哪就留在哪；与它相连的点被拉过去，在新形状上重新安定下来。
+  // 参考物是本机 Obsidian 1.6.7 的关系图谱。把 resources/obsidian.asar 解开，真正的
+  // 物理引擎是 /sim.js（17KB，d3-force 的 WASM 移植）。手感的关键不在力模型，而在
+  // 两行状态更新：
   //
-  // 两套坐标，分工明确：
-  //   home     力导向算出的原始布局。**永不改变**——边的自然长度从这里取，
-  //            每个节点"想回到原处"的力也以它为准，所以整张图不会慢慢散开。
-  //   targets  当前的静止位置。拖动直接改它，松手后**不复位**。
+  //   sim.js   if (alphaTarget !== undefined) alphaTarget = t.alphaTarget
+  //            alpha += (alphaTarget - alpha) * alphaDecay
+  //   app.js   拖动 -> postMessage({alpha: .3, alphaTarget: .3, run: true})
+  //            松手 -> postMessage({alphaTarget: 0})
   //
-  // held[i] 记录"用户亲手放下的节点"：弹簧不再推它。想回到整齐的布局只有一条路——
-  // 点「重新布局」。这是唯一的复位入口，而不是让拖过的节点自己偷偷跑回去。
-  const home = targets.map((t) => ({ x: t.x, y: t.y }));
-  const held = new Array(nodes.length).fill(false);
-  const vel = nodes.map(() => ({ x: 0, y: 0 }));
+  // **拖动期间 alphaTarget = 0.3，永不冷却**：整张图以全功率持续求解。别的节点不是被
+  // 弹簧"拽"过去，而是在新位置上重新求平衡；松手才冷却，图停在力平衡处。水母感就是这个，
+  // 也正是③缺的东西——局部弹簧只能带动一圈邻居，不会让整张网重新成形。
+  //
+  // 被拖节点用 fx/fy 硬固定（sim.js: null == node.fx ? … : (node.x = node.fx, node.vx = 0)）。
+  // 松手清掉 fx/fy，力接管：节点会漂几像素到平衡点，但不弹回原位。
+  //
+  // 仍然是确定的：初始位置来自离线布局（按序号排布，不用 Math.random），力的一步也是
+  // 确定的，所以同一份数据必然得到同一张图、同一张截图。
+  const SIM = {
+    alpha: 0,            // 0 = 完全静止。首屏的离线布局算完之后就是这个状态。
+    alphaTarget: 0,
+    alphaMin: 0.001,     // 低于它、且目标也是 0 时，真的停下（交回呼吸动画）
+    alphaDecay: 0.08,    // Obsidian 用 0.0228（约 2 秒才起来）；这里快些，否则
+                         // "抓起节点"之后要等一下图才肯动，手感是迟滞的。
+    gain: 2.0,           // 位移增益：vx * alpha * gain
+    decay: 0.55,         // 速度阻尼，与离线布局里的 0.55 是同一个数
+  };
 
-  // 边的自然长度取**原始布局**的距离：节点被拖到哪里，"想要的边长"都不变，
-  // 形状才有记忆——这是网络看起来还像原来那张网的原因。
-  const restLen = links.map((l) => {
-    const a = home[l.a];
-    const b = home[l.b];
-    return Math.hypot(b.x - a.x, b.y - a.y) || 1;
-  });
-
-  // 参数。判据：把主机拖出去 240px 之后，直接邻居应当跟到六成以上、整个簇明显变形，
-  // 而不是一个个钉在原地。
-  //   link  邻居被拉向"恢复原边长"的力度（越大越像一整块平移）
-  //   rest  把每个节点弱拴回 home 的力度（防止一次拖动把整张图拖散）
-  //   damp  阻尼；settled 是"已经安定"的阈值，安定后才交给呼吸动画
-  // 参数是扫出来的（node 脚本，服务与浏览器同进程，避免中途被环境收走）：
-//
-//   rest=0.012 link=0.09   稳态边拉伸 1.26x / 邻居跟随 87%   ← 用户说的"固定死板"
-//   rest=0.02  link=0.04   稳态边拉伸 1.73x / 邻居跟随 65%
-//   rest=0.03  link=0.05   稳态边拉伸 1.82x / 邻居跟随 62%   ← 选这个
-//   rest=0.03  link=0.03   稳态边拉伸 2.10x / 邻居跟随 49%   ← 边拉太开，簇快散了
-//
-// 判据不是"峰值拉伸"：快速甩动时任何参数都能拉到 2.8x，那不代表手感。真正决定观感的
-// 是**按住不动时的稳态**——真人拖拽大部分时间在这个状态。1.8x 意味着边明显变长、
-// 邻居还在动，既不散也不僵。
-//   rest 把节点弱拴回 home（防止一次拖动把整张图扯散）
-//   link 邻居被拉向"恢复原边长"的力度（越大越像整块刚性平移）
-const SPRING = { link: 0.05, rest: 0.05, damp: 0.78, settled: 0.35 };
-
-  // 画布边界（与 layoutForce 里的留白同一套，标签不会被切）。
+  // 画布边界（与 layoutForce 里那套留白一致，标签不会被切）。
   const BX = 40;
   const BY_TOP = 46;
   const BY_BOTTOM = 40;
 
-  // snapToTargets 把渲染位置对齐到静止位置。入场动画与 1.8 秒兜底用它。
+  // 一条边的自然长度。必须与 layoutForce 里同一套算法，否则"首屏布局"和"拖动后的
+  // 平衡位置"是两个不同的图，一抓住节点就会跳一下。改这里必须同时改 layoutForce。
+  const deg = new Array(nodes.length).fill(0);
+  for (const l of links) { deg[l.a]++; deg[l.b]++; }
+  const wantLen = (i) => nodes[i].kind === 'host'
+    ? GRAPH_FORCE.springBase + GRAPH_FORCE.perDeg * Math.sqrt(deg[i])
+    : GRAPH_FORCE.springBase;
+  const CX = W / 2;
+  const CY = H / 2;
+
+  // snapToTargets 把渲染位置对齐到离线布局的结果。入场动画与 1.8 秒兜底用它。
   const snapToTargets = () => {
     for (let i = 0; i < nodes.length; i++) {
       nodes[i].x = targets[i].x;
       nodes[i].y = targets[i].y;
+      nodes[i].vx = 0;
+      nodes[i].vy = 0;
+      nodes[i].fx = null;
+      nodes[i].fy = null;
     }
   };
 
-  // stepTargets 推进一帧：把静止位置拉向"边长恢复 + 轻微回 home"的平衡点。
-  // 返回这一帧的最大速度，供 tick 判断是否已经安定。
-  const stepTargets = () => {
-    const n = nodes.length;
-    const fx = new Float64Array(n);
-    const fy = new Float64Array(n);
-    for (let i = 0; i < n; i++) {
-      fx[i] = -SPRING.rest * (targets[i].x - home[i].x);
-      fy[i] = -SPRING.rest * (targets[i].y - home[i].y);
+  // simStep 推进一帧力仿真。
+  //
+  // 力模型**刻意与 layoutForce 逐项相同**（同一个 repel / hostBoost / springK /
+  // centerPull / minSep）：离线布局等于把同一套力预跑 700 次到收敛，运行时从这里继续。
+  // 两处一旦不同步，松手之后图会缓缓漂到另一个形状——那种"说不清哪里不对"的毛病。
+  const simStep = () => {
+    const m = nodes.length;
+    const o = GRAPH_FORCE;
+    const ax = new Float64Array(m);
+    const ay = new Float64Array(m);
+
+    // 电荷斥力（O(n²)：上限 60 个节点 = 1770 对，60fps 只有 10 万次运算，够用）
+    for (let i = 0; i < m; i++) {
+      for (let j = i + 1; j < m; j++) {
+        const a = nodes[i], b = nodes[j];
+        let dx = b.x - a.x, dy = b.y - a.y;
+        let d2 = dx * dx + dy * dy;
+        if (d2 < 0.01) {
+          // 完全重合时给一个确定方向（不掷骰子），否则这两个点在整轮仿真里都不动。
+          dx = ((i % 2) ? 1 : -1) * 0.7;
+          dy = 0.7;
+          d2 = dx * dx + dy * dy;
+        }
+        const d = Math.sqrt(d2);
+        const boost = (a.kind === 'host' && b.kind === 'host') ? o.hostBoost : 1;
+        const f = (o.repel * boost) / d2;
+        const ux = (dx / d) * f, uy = (dy / d) * f;
+        ax[i] -= ux; ay[i] -= uy;
+        ax[j] += ux; ay[j] += uy;
+      }
     }
-    for (let k = 0; k < links.length; k++) {
-      const a = links[k].a;
-      const b = links[k].b;
-      let dx = targets[a].x - targets[b].x;
-      let dy = targets[a].y - targets[b].y;
-      let d = Math.hypot(dx, dy);
-      if (d < 0.001) { dx = 0.001; d = 0.001; } // 重合时给一个确定方向，避免除零
-      const mag = SPRING.link * (d - restLen[k]);
-      const ux = (dx / d) * mag;
-      const uy = (dy / d) * mag;
-      fx[a] -= ux; fy[a] -= uy;
-      fx[b] += ux; fy[b] += uy;
+
+    // 沿边的弹簧
+    for (const l of links) {
+      const a = nodes[l.a], b = nodes[l.b];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const d = Math.hypot(dx, dy) || 1;
+      const want = Math.max(wantLen(l.a), wantLen(l.b));
+      const f = (d - want) * o.springK;
+      const ux = (dx / d) * f, uy = (dy / d) * f;
+      ax[l.a] += ux; ay[l.a] += uy;
+      ax[l.b] -= ux; ay[l.b] -= uy;
     }
-    let moving = 0;
-    for (let i = 0; i < n; i++) {
-      if (held[i] || (dragNode && dragNode.node === nodes[i])) {
-        // 放下的、正在拖的：位置由用户决定，弹簧不碰。
-        vel[i].x = 0;
-        vel[i].y = 0;
+
+    // 向心：防止整张图被斥力慢慢推散
+    for (let i = 0; i < m; i++) {
+      ax[i] += (CX - nodes[i].x) * o.centerPull;
+      ay[i] += (CY - nodes[i].y) * o.centerPull;
+    }
+
+    // 积分。位移乘 alpha：alpha 归零时运动真的停止，这是"静止"和"假动画"的分界线。
+    const disp = SIM.alpha * SIM.gain;
+    for (let i = 0; i < m; i++) {
+      const node = nodes[i];
+      if (node.fx != null && node.fy != null) {
+        // 被拖的节点由指针硬固定，和 Obsidian 的 fx/fy 一样。
+        node.x = node.fx;
+        node.y = node.fy;
+        node.vx = 0;
+        node.vy = 0;
         continue;
       }
-      vel[i].x = (vel[i].x + fx[i]) * SPRING.damp;
-      vel[i].y = (vel[i].y + fy[i]) * SPRING.damp;
-      targets[i].x = graphClamp(targets[i].x + vel[i].x, BX, W - BX);
-      targets[i].y = graphClamp(targets[i].y + vel[i].y, BY_TOP, H - BY_BOTTOM);
-      const speed = Math.abs(vel[i].x) + Math.abs(vel[i].y);
-      if (speed > moving) moving = speed;
+      node.vx = (node.vx + ax[i]) * SIM.decay;
+      node.vy = (node.vy + ay[i]) * SIM.decay;
+      node.x = graphClamp(node.x + graphClamp(node.vx * disp, -20, 20), BX, W - BX);
+      node.y = graphClamp(node.y + graphClamp(node.vy * disp, -20, 20), BY_TOP, H - BY_BOTTOM);
     }
-    return moving;
+
+    // 去重叠。用直接推开而不是弹力：弹力会让贴在一起的两个点持续抖。
+    for (let pass = 0; pass < 2; pass++) {
+      for (let i = 0; i < m; i++) {
+        for (let j = i + 1; j < m; j++) {
+          const a = nodes[i], b = nodes[j];
+          let dx = b.x - a.x, dy = b.y - a.y;
+          let d = Math.hypot(dx, dy);
+          if (d >= o.minSep) continue;
+          if (d < 0.5) { dx = 0.5; dy = 0; d = 0.5; }
+          const push = (o.minSep - d) / 2;
+          const ux = dx / d, uy = dy / d;
+          if (!(a.fx != null && a.fy != null)) { a.x -= ux * push; a.y -= uy * push; }
+          if (!(b.fx != null && b.fy != null)) { b.x += ux * push; b.y += uy * push; }
+        }
+      }
+    }
   };
 
   const tick = (now) => {
@@ -2606,25 +2654,30 @@ const SPRING = { link: 0.05, rest: 0.05, damp: 0.78, settled: 0.35 };
         phase = 'breathe';
       }
     } else {
-      const moving = stepTargets();
-      // 安定之后才呼吸。运动时叠加呼吸会让"我拖到哪"变得不可预测。
-      const resting = !dragNode && moving < SPRING.settled;
+      // alpha 向目标靠拢。拖动期间目标被抬到 0.3，于是**永不冷却**；松手后目标归零，
+      // alpha 衰减，图停在力平衡处。这是整套手感的开关。
+      SIM.alpha += (SIM.alphaTarget - SIM.alpha) * SIM.alphaDecay;
+      const moving = SIM.alpha > SIM.alphaMin;
+      if (moving) simStep();
+
+      // 真的静止之后才让呼吸接管：正在求解时再叠加呼吸，"我拖到哪"就不可预测了。
+      const resting = !dragNode && !moving;
       for (let i = 0; i < nodes.length; i++) {
         const node = nodes[i];
-        if (dragNode && dragNode.node === node) continue;
-        let x = targets[i].x;
-        let y = targets[i].y;
+        if (dragNode && dragNode.node === node) { node.bx = 0; node.by = 0; continue; }
         if (resting) {
-          // 幅度 2.2~3.4px：第一版用 1.1px，实测 300ms 只走 0.7px，肉眼几乎看不出在动。
-          // 4px 以上又会盖住相邻节点的间距（最小 26px），标签开始互相压。
+          // 幅度 2.2~3.4px：第一版用 1.1px，实测 300ms 只走 0.7px，肉眼几乎看不出在动；
+          // 4px 以上会盖住相邻节点的间距（最小 26px），标签开始互相压。
+          // 呼吸是**渲染偏移**（bx/by），不写回 node.x/y——写回去就污染了仿真状态。
           const ph = i * 1.37;
           const amp = 2.2 + (i % 4) * 0.4;
           const speed = 0.7 + (i % 5) * 0.08;
-          x += Math.cos(ph + t * speed) * amp;
-          y += Math.sin(ph * 1.7 + t * speed * 0.85) * amp * 0.8;
+          node.bx = Math.cos(ph + t * speed) * amp;
+          node.by = Math.sin(ph * 1.7 + t * speed * 0.85) * amp * 0.8;
+        } else {
+          node.bx = 0;
+          node.by = 0;
         }
-        node.x = x;
-        node.y = y;
       }
     }
     render();
@@ -2667,26 +2720,26 @@ const SPRING = { link: 0.05, rest: 0.05, damp: 0.78, settled: 0.35 };
         suppressClick = true;
       }
       const p = toLocal(evt);
-      const nx = graphClamp(p.x + dragNode.dx, BX, W - BX);
-      const ny = graphClamp(p.y + dragNode.dy, BY_TOP, H - BY_BOTTOM);
-      node.x = nx;
-      node.y = ny;
-      // 拖动的本质是"把这个节点的静止位置挪走"：写进 targets，邻居的弹簧下一帧
-      // 就会感到这份拉伸，于是被带过去。松手后 targets 不再复位——拖哪放哪。
-      const i = idx.get(node.id);
-      targets[i].x = nx;
-      targets[i].y = ny;
-      vel[i].x = 0;
-      vel[i].y = 0;
+      // fx/fy = 硬固定，和 Obsidian 的 sim.js 一样（它也是 setAttribute fx/fy 然后
+      // 在求解时 x = fx, vx = 0）。不写 vx：被拖的节点不该积累动量。
+      node.fx = graphClamp(p.x + dragNode.dx, BX, W - BX);
+      node.fy = graphClamp(p.y + dragNode.dy, BY_TOP, H - BY_BOTTOM);
+      // 拖动期间把 alpha 抬到和目标同一个量级，图立刻开始重新求解——这就是
+      // "抓起来整张网都活了"的那一下。只置 alphaTarget 不够：alpha 从 0 爬上去
+      // 需要几十帧，手感是迟滞的。
+      SIM.alphaTarget = 0.3;
+      SIM.alpha = Math.max(SIM.alpha, 0.3);
       render();
     });
     const endDrag = (evt) => {
       if (!dragNode || dragNode.g !== g) return;
       try { g.releasePointerCapture(evt.pointerId); } catch (e) { /* 已释放 */ }
-      // 松手即"放下"：标记 held，弹簧从此不推它，位置就留在你放开的地方。
-      // （上一版让所有偏移一起弹回布局位置，用户的原话是"位置还是固定的，感觉不太行"。）
+      // 松手：清掉 fx/fy，让力接管。alphaTarget 归零 -> alpha 衰减 -> 图在力平衡处
+      // 停下。节点会漂几像素到新的平衡点，但不会弹回原布局位置（那正是上一版被否掉的行为）。
+      node.fx = null;
+      node.fy = null;
       dragNode = null;
-      held[idx.get(node.id)] = true;
+      SIM.alphaTarget = 0;
       g.classList.remove('is-dragging');
       g.classList.add('is-placed');
     };
@@ -4677,12 +4730,30 @@ async function bootKb() {
       vCell.appendChild(vText);
       // 关联值：跟在词条后面的小元素。**有关联才画**——一个恒定的占位符会让"没关联"
       // 和"关联是空的"看起来一样，那比不显示更糟。
-      if (it.top_association) {
-        const rel = el('span', 'assoc', String(it.top_association));
-        rel.title = it.association_count > 1
-          ? '关联值：' + it.top_association + '（共 ' + it.association_count + ' 个）'
-          : '关联值：' + it.top_association;
+      //
+      // 多个关联只平铺第一个，其余折成 +N（和标签列同一个套路）。这不是省事：一个密码值
+      // 可能同时配 admin/root/whoami，全铺开会把"词条"这一列撑得没法扫视。想看全部的人
+      // 点一下就有——而"只显示一个且不告诉你有几个"才是真的丢信息。
+      const rels = Array.isArray(it.associations) ? it.associations
+        : (it.top_association ? [it.top_association] : []);
+      if (rels.length) {
+        const rel = el('span', 'assoc', String(rels[0]));
+        rel.title = rels.length > 1
+          ? '关联值：' + rels.join('、') + '（共 ' + rels.length + ' 个）'
+          : '关联值：' + rels[0];
         vCell.appendChild(rel);
+        const rest = rels.length - 1;
+        if (rest > 0) {
+          const more = el('button', 'assoc-more', '+' + rest);
+          more.type = 'button';
+          more.title = '还有 ' + rest + ' 个关联值，点击查看全部';
+          // 不要冒泡：点这个按钮不该顺带打开右侧详情。
+          more.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            openAssocPopover(more, rels);
+          });
+          vCell.appendChild(more);
+        }
       }
       tr.dataset.valueId = String(it.id);
       const ckCell = el('td', 'ck');
@@ -6021,6 +6092,53 @@ function openChipPopover(anchor, names, kind) {
   // 延到下一轮再挂"点外面关闭"，否则这次点击自己就把它关掉了。
   setTimeout(() => document.addEventListener('click', closeChipPopover), 0);
   document.addEventListener('keydown', onChipPopoverKey);
+}
+
+// openAssocPopover 列出这个值的全部关联值。
+//
+// 与 openChipPopover 共用定位逻辑，但内容不同：关联值是**词条**，不是标签，所以不用
+// .vchip 那套彩色框——那是给分类/标签的分组识别用的，套在值上会让人误读成标签。
+let assocPopover = null;
+
+function closeAssocPopover() {
+  if (assocPopover) {
+    assocPopover.remove();
+    assocPopover = null;
+  }
+  document.removeEventListener('click', closeAssocPopover);
+  document.removeEventListener('keydown', onAssocPopoverKey);
+}
+
+function onAssocPopoverKey(ev) {
+  if (ev.key === 'Escape') closeAssocPopover();
+}
+
+function openAssocPopover(anchor, names) {
+  closeAssocPopover();
+  const box = el('div', 'chip-pop assoc-pop');
+  box.appendChild(el('div', 'chip-pop-h', '关联值 · 全部 ' + names.length + ' 个'));
+  const body = el('div', 'assoc-pop-body');
+  for (const n of names) body.appendChild(el('div', 'assoc-pop-item', String(n)));
+  box.appendChild(body);
+  document.body.appendChild(box);
+  assocPopover = box;
+
+  const a = anchor.getBoundingClientRect();
+  // 锚点没有布局盒（面板隐藏）时直接放弃：rect 全 0 会把弹层夹到视口左上角。
+  if (a.width === 0 && a.height === 0) {
+    closeAssocPopover();
+    return;
+  }
+  const b = box.getBoundingClientRect();
+  let left = a.left + a.width / 2 - b.width / 2;
+  left = Math.max(8, Math.min(left, window.innerWidth - b.width - 8));
+  let top = a.bottom + 6;
+  if (top + b.height > window.innerHeight - 8) top = a.top - b.height - 6;
+  box.style.left = Math.round(left) + 'px';
+  box.style.top = Math.round(Math.max(8, top)) + 'px';
+
+  setTimeout(() => document.addEventListener('click', closeAssocPopover), 0);
+  document.addEventListener('keydown', onAssocPopoverKey);
 }
 
 // chipCell 把一组分类或标签渲染成一格；空就给破折号，不留空格子。

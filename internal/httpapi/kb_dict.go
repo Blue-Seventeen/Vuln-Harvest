@@ -63,8 +63,9 @@ type dictValueRow struct {
 	Tags         []string `json:"tags"`
 	// AssociationCount / TopAssociation 是关联摘要（双向算）。有关联才出现，
 	// 没关联时被 omitempty 去掉——表格因此能"有关联才画那个小元素"。
-	AssociationCount int    `json:"association_count,omitempty"`
-	TopAssociation   string `json:"top_association,omitempty"`
+	AssociationCount int `json:"association_count,omitempty"`
+	// Associations 是**全部**关联（按强度排序）。前端拿它画"第一个 + +N"，点开看全部。
+	Associations []string `json:"associations,omitempty"`
 	// LastHitAt 只在详情里填：列表用不到，但页面要拿它算时间衰减。
 	//
 	// 这个字段**又是**在这一层被漏掉的——和关联摘要那次同一个原因。所以 detail 的映射
@@ -169,7 +170,7 @@ func (s *Server) handleKbValues(w http.ResponseWriter, r *http.Request) {
 			// 新加的字段不在这里补一遍就等于没加。后端测试全绿、页面却什么也没有，
 			// 就是这个原因。
 			AssociationCount: it.AssociationCount,
-			TopAssociation:   it.TopAssociation,
+			Associations:     it.Associations,
 		})
 	}
 	// 词表：小表查询，每次列表都带一份（页面据此填两个下拉）。

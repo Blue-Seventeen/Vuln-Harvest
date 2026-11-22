@@ -4272,3 +4272,38 @@ body[data-page="kb"] .kb-value-grid .assoc {
   color: var(--ink-4);
   font-size: 11px;
 }
+
+
+/* 「还有 N 个关联」的小按钮。
+   它和 .assoc 并排，但形态不同：关联是灰的字的**信息**，这个是可点的**动作**，
+   所以描边、用强调色、带 hover。 */
+body[data-page="kb"] .kb-value-grid .assoc-more {
+  display: inline-block;
+  vertical-align: bottom;
+  margin-left: 4px;
+  padding: 0 5px;
+  font: inherit;
+  font-size: 10px;
+  line-height: 15px;
+  color: var(--teal);
+  background: none;
+  border: 1px dashed var(--teal-dim);
+  cursor: pointer;
+}
+body[data-page="kb"] .kb-value-grid .assoc-more:hover {
+  color: var(--teal-mid);
+  border-color: var(--teal);
+}
+
+/* 关联弹层里的条目：一行一个值，等宽字体（它们是词条，不是标签）。 */
+.assoc-pop { min-width: 130px; }
+.assoc-pop-body { display: flex; flex-direction: column; gap: 3px; }
+.assoc-pop-item {
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 12px;
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 260px;
+}
