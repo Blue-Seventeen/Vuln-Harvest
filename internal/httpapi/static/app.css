@@ -4197,3 +4197,50 @@ body[data-page="kb"] .vchip.tag.v2 { color: var(--ink-2);     border-color: var(
 body[data-page="kb"] .vchip.tag.v3 { color: var(--teal-mid);  border-color: var(--teal-dim); }
 body[data-page="kb"] .vchip.tag.v4 { color: var(--amber);     border-color: var(--amber-dim); border-style: dashed; }
 body[data-page="kb"] .vchip.tag.v5 { color: var(--ink-2);     border-color: var(--line-hot); border-style: dashed; }
+
+/* 用户亲手放下的节点：虚线外环。它是一个状态提示——"这个位置是你定的，弹簧不会再推
+   它走；想回到整齐的布局，点「重新布局」"。没有这个标记，拖完就分不清"放下了"和
+   "只是还没弹回去"。 */
+.ag-node.is-placed circle {
+  stroke-dasharray: 3 2.4;
+}
+
+/* ============================================================ 词条表 · 居中与标签折叠 */
+
+/* 全部列居中。数字列原本靠右（.num），这里一并对齐——一张表里两种对齐方式，
+   眼睛要在半途换一次基准。 */
+body[data-page="kb"] .kb-value-grid th,
+body[data-page="kb"] .kb-value-grid td,
+body[data-page="kb"] .kb-value-grid th.num,
+body[data-page="kb"] .kb-value-grid td.num,
+body[data-page="kb"] .kb-value-grid td.mono-cell { text-align: center; }
+
+/* 备注收窄之后，长句要能断：否则一个长备注会把整列顶宽。 */
+body[data-page="kb"] .kb-value-grid td { overflow-wrap: anywhere; }
+
+/* 折叠出来的 “+N”。它是**按钮**不是标签，所以用虚线框 + 可点的手感区分开。 */
+body[data-page="kb"] .vchip.more {
+  cursor: pointer;
+  font-family: inherit;
+  background: none;
+  color: var(--teal);
+  border-color: var(--teal-dim);
+  border-style: dashed;
+  padding: 0 7px;
+}
+body[data-page="kb"] .vchip.more:hover { color: var(--teal-mid); border-color: var(--teal); }
+
+/* 标签弹层：挂在 body 上、用 fixed 定位。
+   表格在可滚动容器里，absolute 会被裁掉；fixed + 视口坐标才稳。 */
+.chip-pop {
+  position: fixed;
+  z-index: 70;
+  min-width: 150px;
+  max-width: 320px;
+  background: var(--panel-2);
+  border: 1px solid var(--line-2);
+  box-shadow: 0 18px 52px rgba(0, 0, 0, .62);
+  padding: 8px 10px 10px;
+}
+.chip-pop-h { color: var(--ink-4); font-size: 11px; margin-bottom: 6px; letter-spacing: .04em; }
+.chip-pop-body { display: flex; flex-wrap: wrap; gap: 4px 5px; }
