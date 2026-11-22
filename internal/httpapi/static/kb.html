@@ -129,10 +129,10 @@
     <label class="kb-all"><input type="checkbox" id="kb-value-all-bar"> 全选</label>
     <input class="input w-search" id="kb-value-search" type="search" placeholder="搜词条 / 备注" autocomplete="off">
     <select class="input" id="kb-value-sort">
-      <option value="weight">排序：权重从高到低</option>
-      <option value="hint">排序：重复从多到少</option>
-      <option value="success">排序：命中从多到少</option>
-      <option value="value">排序：词条 A→Z</option>
+      <option value="weight">排序：权重</option>
+      <option value="hint">排序：重复</option>
+      <option value="success">排序：命中</option>
+      <option value="value">排序：词条</option>
       <option value="index">排序：入库顺序</option>
     </select>
     <select class="input" id="kb-value-category"><option value="">分类：全部</option></select>
@@ -156,9 +156,21 @@
             <tr>
               <th class="ck"><input type="checkbox" id="kb-value-all" aria-label="全选当前页"></th>
               <th>词条</th>
-              <th class="num" style="width:66px">权重</th>
-              <th class="num" style="width:56px" title="被几个值文件收录；同一文件里写多遍只算一次">重复</th>
-              <th class="num" style="width:56px" title="实战命中次数">命中</th>
+              <!-- 这三列可点排序：正序 → 逆序 → 回到默认。用 button 而不是给 th 挂 onclick，
+                   否则键盘用户永远够不到它；aria-sort 挂在 th 上（ARIA 规定的位置是表头本身）。 -->
+              <th class="num sortable" style="width:66px" aria-sort="none">
+                <button class="th-sort" type="button" data-sort="weight"
+                        title="点一下正序、两下逆序、三下回到默认排序">权重<span class="th-arrow" aria-hidden="true"></span></button>
+              </th>
+              <th class="num sortable" style="width:56px" aria-sort="none"
+                  title="被几个值文件收录；同一文件里写多遍只算一次">
+                <button class="th-sort" type="button" data-sort="hint"
+                        title="点一下正序、两下逆序、三下回到默认排序">重复<span class="th-arrow" aria-hidden="true"></span></button>
+              </th>
+              <th class="num sortable" style="width:56px" aria-sort="none">
+                <button class="th-sort" type="button" data-sort="success"
+                        title="实战命中次数；点一下正序、两下逆序、三下回到默认排序">命中<span class="th-arrow" aria-hidden="true"></span></button>
+              </th>
               <th style="width:176px">分类</th>
               <th style="width:188px">标签</th>
               <!-- 备注收窄：原来它没有宽度，把剩下的全吃了，分类/标签被挤到放不下两个以上的标签 -->

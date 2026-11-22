@@ -4325,3 +4325,38 @@ body[data-page="kb"] .op-btn.op-del:hover {
   color: #ff8b8b;
   border-color: rgba(255, 90, 90, .55);
 }
+
+
+/* ============================================================ 可排序表头 */
+
+/* 表头按钮：把整格填满，让"可点区域"等于"看起来可点的那块"。
+   只给文字加下划线会很窄，鼠标要瞄准。 */
+body[data-page="kb"] .kb-value-grid th.sortable { padding: 0; }
+body[data-page="kb"] .kb-value-grid .th-sort {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  padding: 6px 4px;
+  font: inherit;
+  font-size: 11px;
+  letter-spacing: .04em;
+  color: var(--ink-3);
+  background: none;
+  border: none;
+  cursor: pointer;
+  transition: color .12s linear;
+}
+body[data-page="kb"] .kb-value-grid .th-sort:hover { color: var(--ink); }
+body[data-page="kb"] .kb-value-grid th.is-sorted .th-sort { color: var(--teal); }
+
+/* 箭头用等宽宽度占位：不加的话，图标从 ⇅ 变 ▲ 时列宽会跳，整张表抖一下。 */
+body[data-page="kb"] .kb-value-grid .th-arrow {
+  display: inline-block;
+  width: 1em;
+  font-size: 9px;
+  line-height: 1;
+  opacity: .45;
+}
+body[data-page="kb"] .kb-value-grid th.is-sorted .th-arrow { opacity: 1; }

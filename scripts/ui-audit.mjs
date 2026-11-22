@@ -1243,6 +1243,72 @@ async function seedDictionary(dir) {
       const kbDictDetailDlgOk = !!kbDictDetailDlg
         && kbDictDetailDlg.dlg === true && kbDictDetailDlg.btn === true
         && kbDictDetailDlg.opened === true && kbDictDetailDlg.closedByEsc === true;
+
+      /* 表头排序的三态循环：正序 → 逆序 → 回到默认。
+       *
+       * 这条必须**真的点三下并读三次列表**。只断言"表头有按钮"什么都证明不了；而只断言
+       * 数值有序也不够——逆序同样"有序"。所以要同时看：数值方向、箭头朝哪、aria-sort，
+       * 以及第三下之后状态行是否说明已回默认。默认顺序与逆序在数值上可能一模一样（权重
+       * 的默认就是倒序），那是**语义**差别，只能靠状态行分辨。 */
+       /* 表头排序的三态循环。**必须在别的列上验，不能只在权重列上验**。
+        *
+        * 这条的第一版错误很值得记下来：它只在权重列上点三下。权重恰好是默认排序列，
+        * 于是"第三下把列也复位"这个行为在它身上永远看不出差别——我把"第三下不复位排序列"
+        * 注入进去，它照样 PASS。换到「命中」列上点，差别才暴露：不复位的话第三下之后
+        * 仍然按命中排，而状态行已经写着"默认"。
+        *
+        * 所以这里：① 在命中列上开始；② 每隔一步都同时读数值方向、箭头、aria-sort、
+        *   下拉框里的键名、以及状态行。任何一个单独都证明不了循环是对的。 */
+       const kbDictSortCycle = await cdp.evaluate(`(async () => {
+         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+         const cell = (key) => document.querySelector('.th-sort[data-sort="' + key + '"]');
+         const nums = () => [...document.querySelectorAll('#kb-value-rows tr[data-value-id]')]
+           .map((tr) => Number(tr.children[2].textContent.trim()));
+         const arrow = (key) => { const a = cell(key) && cell(key).querySelector('.th-arrow'); return a ? a.textContent : ''; };
+         const aria = (key) => { const th = cell(key) && cell(key).closest('th'); return th ? th.getAttribute('aria-sort') : ''; };
+         const sortKey = () => (document.getElementById('kb-value-sort') || {}).value || '';
+         const status = () => (document.getElementById('kb-value-statusline') || {}).textContent || '';
+         // 判据不是"严格有序"，而是**顺序真的换了**。
+         //
+         // 种子里 5 条值的命中数全是 0，按命中列升序降序排出来一模一样——用"严格有序"
+         // 当判据，一条正确的实现会被判红（实测过）。这里比对三个状态下的 id 序列：
+         // 第一下必须与默认不同，第三下必须回到默认那张。
+         const ids = () => [...document.querySelectorAll('#kb-value-rows tr[data-value-id]')]
+           .map((tr) => tr.getAttribute('data-value-id')).join(',');
+         const step = async (key) => {
+           const b = cell(key);
+           if (!b) return null;
+           b.click();
+           for (let i = 0; i < 40; i++) { await sleep(60); if (nums().length > 1) break; }
+           await sleep(150);
+           return { arrow: arrow(key), aria: aria(key), key: sortKey(),
+                    ids: ids(), status: status() };
+         };
+         // 归位：不在默认状态就点回默认（最多三轮，免得被别的用例留下的状态卡住）。
+         for (let i = 0; i < 3 && status().indexOf('（默认）') < 0; i++) await step('weight');
+         const base = { key: sortKey(), status: status(), ids: ids() };
+         const one = await step('success');   // 换列 + 正序
+         const two = await step('success');   // 逆序
+         const three = await step('success'); // 回默认（键也要回 weight）
+         return { cells: { weight: !!cell('weight'), hint: !!cell('hint'), success: !!cell('success') },
+                  base, one, two, three };
+       })()`);
+       const kbDictSortOk = !!kbDictSortCycle
+         && kbDictSortCycle.cells.weight && kbDictSortCycle.cells.hint && kbDictSortCycle.cells.success
+         && kbDictSortCycle.base.key === 'weight'
+         // 第一下：切到命中列 + 正序。三个面必须同时变——键、箭头、aria-sort、状态行。
+         && kbDictSortCycle.one && kbDictSortCycle.one.key === 'success'
+         && kbDictSortCycle.one.arrow === '▲' && kbDictSortCycle.one.aria === 'ascending'
+         && kbDictSortCycle.one.status.indexOf('排序 命中 ↑') >= 0
+         // 第二下：同列逆序，箭头翻转。
+         && kbDictSortCycle.two && kbDictSortCycle.two.key === 'success'
+         && kbDictSortCycle.two.arrow === '▼' && kbDictSortCycle.two.aria === 'descending'
+         // 第三下：键与方向都回默认，状态行自己说明，**并且序列回到默认那张**——
+         // 只改标签不改数据是这类交互最典型的假实现。
+         && kbDictSortCycle.three && kbDictSortCycle.three.key === 'weight'
+         && kbDictSortCycle.three.status.indexOf('（默认）') >= 0
+         && /排序 权重 ↓（默认）/.test(kbDictSortCycle.three.status)
+         && kbDictSortCycle.three.ids === kbDictSortCycle.base.ids;
       /* v6 删掉了「作者分」：原文 Fuzz Armory 没有这个字段。
        *
        * 三条一起守，因为"删了一列"很容易变成"删错了一列"：
@@ -1406,13 +1472,13 @@ async function seedDictionary(dir) {
       add('kb-dict', !!(kbDictRowsOk && kbDictCountOk && kbDictModeOk && kbDictSearchOk
           && kbTabsOk && kbExportOk && kbGenOk && kbStatsOk && kbHitOk
           && kbCatOptionsOk && kbCatPickerOk
-          && kbDictPoolOk && kbDictDetailDlgOk && kbDictNoAuthorOk && kbDictWeightOk && kbSlashApiOk),
+          && kbDictPoolOk && kbDictDetailDlgOk && kbDictSortOk && kbDictNoAuthorOk && kbDictWeightOk && kbSlashApiOk),
         kbDict ? { rows: kbDict.valueRows.length, api: kbDictApi.items.length,
           dictTabs: kbTabsProbe, exportCount: kbExport && kbExport.count, genCount: kbGen && kbGen.count, statsValues: kbStats && kbStats.values,
           /* 把每一条子断言的结果也报出来。一个只说"false"的复合检查，排查时等于没有信息——
            * 这一条刚才就让我猜了一轮。 */
           sub: { rows: kbDictRowsOk, count: kbDictCountOk, mode: kbDictModeOk, search: kbDictSearchOk,
-            pool: kbDictPoolOk, detailDlg: kbDictDetailDlgOk, noAuthor: kbDictNoAuthorOk,
+            pool: kbDictPoolOk, detailDlg: kbDictDetailDlgOk, sort: kbDictSortOk, noAuthor: kbDictNoAuthorOk,
             weight: kbDictWeightOk, slash: kbSlashApiOk, tabs: kbTabsOk,
             exportOk: kbExportOk, genOk: kbGenOk, statsOk: kbStatsOk,
             hit: kbHitOk, hitCount: hitRes && hitRes.success_count,

@@ -4732,6 +4732,69 @@ async function bootKb() {
     return Number.isInteger(n) ? String(n) : n.toFixed(1);
   }
 
+  // ---------------------------------------------------------------- 表头排序
+  //
+  // 三态循环：**第一下正序 → 第二下逆序 → 第三下回到默认排序**。
+  //
+  // "默认排序"指页面打开时那个顺序（权重、方向由服务端决定），不是"我点它之前那一个"。
+  // 后者听起来更聪明，但它要求人记住一段只有自己知道的点击历史，点错三下也说不清回到了哪。
+  //
+  // 四种状态要分清，写成一个链式 if 很容易漏掉其中一条：
+  //   (别的列)      → 换到这一列，正序
+  //   (这一列, 默认) → 正序
+  //   (这一列, 正序) → 逆序
+  //   (这一列, 逆序) → 回默认
+  // 少了第二条，在默认状态下点权重会什么都不发生——而"点了没反应"是最难自己发现的那类 bug。
+  function effectiveDesc(key, desc) {
+    if (desc !== null && desc !== undefined) return !!desc;
+    // 与服务端 descByDefault 一致：计数类从多到少，文本类从少到多。
+    // 两处不一致的后果是"默认状态下箭头朝上、数据却是倒序的"——箭头撒谎比没有箭头更糟。
+    return key === 'weight' || key === 'hint' || key === 'success' || key === 'index';
+  }
+
+  const SORT_LABEL = { weight: '权重', hint: '重复', success: '命中', value: '词条', index: '入库顺序' };
+
+  function renderSortHeaders() {
+    const ths = document.querySelectorAll('#kb-values-panel thead th.sortable');
+    for (const th of ths) {
+      const btn = th.querySelector('.th-sort');
+      if (!btn) continue;
+      const key = btn.dataset.sort;
+      const active = valueSortKey === key;
+      const desc = effectiveDesc(key, valueDesc);
+      const arrow = btn.querySelector('.th-arrow');
+      // 未参与排序的列给一个淡淡的 ⇅：说明"这一列可以点"，而不是"这一列在排序"。
+      if (arrow) arrow.textContent = active ? (desc ? '▼' : '▲') : '⇅';
+      th.setAttribute('aria-sort', active ? (desc ? 'descending' : 'ascending') : 'none');
+      th.classList.toggle('is-sorted', active);
+    }
+    // 下拉框只表示"按哪一列"，方向交给箭头和「反序」。表头改列时同步过去，
+    // 否则同一个状态被两个控件各说一套，迟早互相矛盾。
+    if (valueSort && valueSort.value !== valueSortKey) {
+      const has = Array.prototype.some.call(valueSort.options, (o) => o.value === valueSortKey);
+      if (has) valueSort.value = valueSortKey;
+    }
+  }
+
+  function cycleHeaderSort(key) {
+    if (valueSortKey !== key) {
+      valueSortKey = key;
+      valueDesc = false;                       // 第一下：正序
+    } else if (valueDesc === null || valueDesc === undefined) {
+      valueDesc = false;                       // 默认 → 正序
+    } else if (valueDesc === false) {
+      valueDesc = true;                        // 第二下：逆序
+    } else {
+      // 第三下：回默认。键与方向**一起**复位——只复位方向会把你看的那一列留在别的键上，
+      // 看起来像"没恢复"。
+      valueSortKey = 'weight';
+      valueDesc = null;
+    }
+    valueOffset = 0;
+    renderSortHeaders();
+    loadValues();
+  }
+
   // renderValueState 写"这份字典的入库状态"。三种话必须分得清，否则作者不知道该干什么：
   //   never_imported → 还没导入，给导入按钮；
   //   in_sync        → 已入库，显示条数；
@@ -4981,6 +5044,10 @@ async function bootKb() {
       if (valuePage && valuePage.orphans > 0) {
         parts.push('另有 ' + valuePage.orphans + ' 条值不属于任何值文件');
       }
+      // 排序状态写进状态行：箭头只说"哪一列、朝向"，说不清"这是不是默认顺序"。
+      parts.push('排序 ' + (SORT_LABEL[valueSortKey] || valueSortKey)
+        + (effectiveDesc(valueSortKey, valueDesc) ? ' ↓' : ' ↑')
+        + (valueDesc === null || valueDesc === undefined ? '（默认）' : ''));
       if (valueRule) {
         // 公式是「两项各有预算，n/(n+半程) 逐次递减」（2026-11-22 起）。旧版读的是
         // hit_per / hit_cap / success_per / success_cap，那四个键已经不存在——不改这几行，
@@ -4992,6 +5059,7 @@ async function bootKb() {
       }
       valueStatus.textContent = parts.join(' · ');
     }
+    renderSortHeaders();
   }
 
   // loadValues 拉一页值。dictEntry 为空时就是"看整个池"——这正是字典书架的默认视图。
@@ -5031,7 +5099,7 @@ async function bootKb() {
       if (valueStatus) valueStatus.textContent = '值列表加载失败：' + err.message;
       if (valueRows) {
         clear(valueRows);
-        emptyRow(valueRows, 6, '值列表加载失败', err.message);
+        emptyRow(valueRows, 9, '值列表加载失败', err.message);
       }
       return;
     }
@@ -5548,6 +5616,17 @@ async function bootKb() {
         loadValues();
       });
     }
+    // 表头按钮。用事件委托而不是逐个 addEventListener：表头是静态的，但委托让"以后再加
+    // 一个可排序列"变成只改 HTML 的一件事，不必再回来补一行 JS。
+    const valueThead = document.querySelector('#kb-values-panel thead');
+    if (valueThead) {
+      valueThead.addEventListener('click', (ev) => {
+        const btn = ev.target.closest ? ev.target.closest('.th-sort') : null;
+        if (!btn || !btn.dataset.sort) return;
+        cycleHeaderSort(btn.dataset.sort);
+      });
+    }
+
     const reverse = $('kb-value-reverse');
     if (reverse) {
       reverse.addEventListener('click', () => {
