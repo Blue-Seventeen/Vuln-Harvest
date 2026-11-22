@@ -87,8 +87,11 @@ function Show-Status {
 function Stop-Demo {
     $procId = Get-DemoPid
     if ($procId) {
-        Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
-        Write-Host ('stopped pid ' + $procId)
+        # /T is required: the pid we store is the launcher cmd, and vhk is its CHILD.
+        # Stopping only the launcher leaves a vhk behind that still holds the port -
+        # measured: the next `start` then fails with "port 18080 is already in use".
+        & cmd.exe /c "taskkill /PID $procId /T /F" 2>&1 | Out-Null
+        Write-Host ('stopped pid ' + $procId + ' (whole tree)')
     } else {
         # The pid file can go missing; recognise "the one on this port" by its command line.
         foreach ($proc in Get-CimInstance Win32_Process -Filter "Name='vhk.exe'" -ErrorAction SilentlyContinue) {
