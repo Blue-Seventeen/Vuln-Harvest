@@ -380,8 +380,16 @@ function hhmmAdd(startText, addMinutes) {
 async function getJSON(url) {
   let res;
   try {
-    res = await fetch(url, { headers: { accept: 'application/json' } });
+    // 必须有超时。没有超时的 fetch 在服务已经挂住（进程卡死、SQLite 等锁）时**永远不会
+    // 返回**，页面就一直停在"加载中"，而用户无从知道发生了什么。本地接口 8 秒足够。
+    res = await fetch(url, {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(8000)
+    });
   } catch (err) {
+    if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+      throw new Error('服务 8 秒没有回应——它可能已经停止或卡住了。确认 vhk 还在运行，然后重试。');
+    }
     throw new Error('请求没有发出去：' + err);
   }
   let data = null;
@@ -2023,11 +2031,21 @@ async function bootRecon() {
   try {
     tree = await getJSON('/api/assets' + apiQuery());
   } catch (err) {
+    // 失败必须把**每一块**都改掉。上一版只改了顶部状态栏，左侧大面板与「层级链」还留着
+    // HTML 里写死的"加载中…"，于是页面看起来仍在加载、实际早已失败——2026-11-22 用户
+    // 看到的正是这个。占位符留在那里，本身就是一次误报。
     setStatus(status, '资产数据加载失败：' + err.message, true);
-    const body = view === 'tree' ? $('tree-body') : null;
-    if (body) {
-      clear(body);
-      body.appendChild(el('p', 'msg-note is-error', '资产数据加载失败：' + err.message));
+    setText('assets-summary', '加载失败');
+    for (const id of ['graph-body', 'tree-body', 'view-cards', 'view-table']) {
+      const box = $(id);
+      if (!box) continue;
+      clear(box);
+      box.appendChild(el('p', 'msg-note is-error', '资产数据加载失败：' + err.message));
+    }
+    const levels = $('asset-levels');
+    if (levels) {
+      clear(levels);
+      levels.appendChild(el('p', 'msg-note is-error', '没有数据可归纳。'));
     }
     return;
   }
@@ -2161,9 +2179,13 @@ function layoutForce(nodes, links, W, H) {
   // 边界留白必须把**标签**算进去：主机标签是居中画在节点上方 20px 的一行字，
   // 宽度约 100px，只给节点留 34px 边距会让最右边那台主机的名字被 viewBox 裁掉
   // （实测：static.acme.example 与 api.acme.example 都被切了尾巴）。
+  // 留白要把**标签**算进去，不是把节点算进去：
+  //   主机标签画在 y=-(r+8)，r 最大 20，所以文字基线最高到 -28px，字高约 10px，
+  //   顶端需要 38px。PAD_TOP=30 时最上面那台主机的名字会被画布上沿切掉（实测：
+  //   httpbin.org 只剩半截）。同理底部要留够节点半径 + 光晕。
   const PAD_X = 70;
-  const PAD_TOP = 30;
-  const PAD_BOTTOM = 34;
+  const PAD_TOP = 46;
+  const PAD_BOTTOM = 40;
 
   for (let step = 0; step < o.iter; step++) {
     const t = 0.9 - 0.75 * (step / o.iter);
