@@ -102,14 +102,23 @@
          没有"内容没变"的判定）。放一张永远是 0 的表比不放更坏——它会让"这批文件为什么没
          进来"看起来像功能坏了。这里按变型/收集的同一套写法，说清缺什么。 -->
     <div class="card">
-      <h2>导入队列 <span>还没接线</span></h2>
-      <div class="pad">
-        <div class="note">
-          目前一次导入一个文件，走「预览 → 导入」。批量拖进来三十个 .txt 时的队列
-          （逐个进度、跳过未变内容、失败重试）还没有后端：没有批次表、没有进度上报，
-          也就没有可以显示的东西。这一格在做出队列之前保持这段说明。
-        </div>
-      </div>
+      <!-- 导入队列：一批文件是一个**队列**，不是一次点击。一次拖进来三十个 .txt，逐个弹
+           确认框没法用，所以它需要一个能看进度的列表。
+           下面的行是**示意**：队列后端还没接（没有批次表、没有进度上报、没有"内容没变"
+           判定）。前端先按 mockup 定稿，接上后端时把这些行换成真实条目即可。 -->
+      <h2>导入队列 <span>示意 · 后端未接</span></h2>
+      <table class="queue">
+        <thead><tr><th>文件</th><th style="width:136px">状态</th></tr></thead>
+        <tbody>
+          <tr><td class="mono">…/params/values.txt</td><td><span class="st ok">已导入 5 条</span></td></tr>
+          <tr><td class="mono">…/top-common/values.txt</td><td><span class="st ok">已导入 9 条</span></td></tr>
+          <tr><td class="mono">…/big/part-1.txt</td><td><span class="st run">进行中 38%</span></td></tr>
+          <tr><td class="mono dull">…/big/part-2.txt</td><td><span class="st wait">等待</span></td></tr>
+          <tr><td class="mono dull">…/big/part-3.txt</td><td><span class="st wait">等待</span></td></tr>
+          <tr><td class="mono dull">…/old/dump.txt</td><td><span class="st skip">跳过 · 内容没变</span></td></tr>
+        </tbody>
+      </table>
+      <div class="recon queue-recon">本批 <b>6</b> 个文件 · 成功 <b>2</b> · 跳过 <b>1</b> · 失败 <b>0</b> · 剩余 <b>3</b></div>
     </div>
   </div>
 </section>
