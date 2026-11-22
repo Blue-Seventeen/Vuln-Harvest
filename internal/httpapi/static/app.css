@@ -4361,11 +4361,9 @@ body[data-page="kb"] .kb-value-grid .th-arrow {
 }
 body[data-page="kb"] .kb-value-grid th.is-sorted .th-arrow { opacity: 1; }
 
-/* 默认态：数据确实按它排，但这不是用户选的。
-   用 ink-2 而不是 ink-4——之前套了最暗的那档，结果"正在排序的列"比"没排序的列"(ink-3)
-   还淡，看起来像禁用。三者现在有明确层级：
-     teal  = 你选的排序（最显眼）
-     ink-2 = 默认排序（在排序、但你没选）
-     ink-3 = 未参与排序（可点，最淡） */
-body[data-page="kb"] .kb-value-grid th.is-default .th-sort { color: var(--ink-2); }
-body[data-page="kb"] .kb-value-grid th.is-default .th-arrow { opacity: .8; }
+/* 默认态不再单独着色：它和未排序列一样显示 ⇅，也就该一样是 ink-3。
+   现在只需要两档——
+     teal  = 你选的排序（唯一的彩色状态，一眼可辨）
+     ink-3 = 默认顺序，或这一列没参与排序
+   is-default 这个类保留着：它是**逻辑**标记（状态行与门禁探针要用），不是视觉标记。 */
+body[data-page="kb"] .kb-value-grid th.is-default .th-sort { color: var(--ink-3); }

@@ -4756,17 +4756,22 @@ async function bootKb() {
 
   const SORT_LABEL = { weight: '权重', hint: '重复', success: '命中', value: '词条', index: '入库顺序' };
 
-  // 一条规则：**三角形 = 这一列正在排序，⇅ = 这一列没参与排序**。
+  // 一条规则：**▲▼ = 你选了这个排序，⇅ = 你没选**。默认态一律是 ⇅。
   //
-  // 曾经为了区分"默认"和"用户选的"，给默认态用了空心三角（△ ▽）。实测发现两处毛病：
-  //   ① 9px 下的空心三角几乎是个小点，和 ⇅ 不像同一套控件——用户直接问"为什么权重那个
-  //      跟别的不一样"；
-  //   ② 更要命的是颜色：默认态套了 --ink-4（最暗），而不排序的列是 --ink-3，
-  //      于是"正在排序的列"比"没排序的列"还淡，看起来像禁用。
+  // 这条规则改过三次，三次的理由都留着：
   //
-  // 现在字形只表达"在不在排序"，"是不是你选的"交给颜色：用户选的用 teal，默认态用
-  // ink-2（比未排序的 ink-3 更亮）。第三下仍然看得出来——箭头从 teal 变回灰，加上状态行
-  // 那句"刚回到默认排序"。
+  //   ① 最初：默认态画实心 ▼（因为数据确实是按权重倒序的）。问题是三列在初始状态
+  //      长得不一样，用户直接问"为什么权重那个和别的不一样"。
+  //   ② 然后：默认态画空心 ▽ 并把颜色压暗。空心在 9px 下是个小点，压暗之后
+  //      "正在排序的列"比"没排序的列"(ink-3) 还淡，看起来像禁用。
+  //   ③ 现在：默认态就是 ⇅。
+  //
+  // 为什么 ③ 才对：默认顺序**不是**"用户按权重排了序"，它只是列表的静止状态。
+  // ⇅ 说的是"这一列上没有你的排序意图"——这是关于**交互**的事实，不是关于数据顺序的
+  // 断言，所以即使此刻列表恰好按权重倒序，⇅ 也没撒谎。"当前是什么顺序"由状态行说明。
+  //
+  // 顺带的好处：第三下从 ▼ 变回 ⇅，字形与颜色一起变，第三下终于天然可见，
+  // 不再需要靠颜色差异去补救。
   const ARROW_GLYPH = { up: '▲', down: '▼', off: '⇅' };
 
   function renderSortHeaders() {
@@ -4780,20 +4785,20 @@ async function bootKb() {
       // 默认 = 用户没在这个键上做过选择（valueDesc 还是 null）。
       const isDefault = active && (valueDesc === null || valueDesc === undefined);
       const arrow = btn.querySelector('.th-arrow');
+      // 只有"用户选的排序"才画三角；默认态与未排序列一样是 ⇅。
+      const chosen = active && !isDefault;
       if (arrow) {
-        // 方向照实画：默认态的数据**确实**是按它排的，所以默认态也用实心三角，
-        // 不能退回 ⇅（那是说"这一列没在排序"，与事实相反）。
-        arrow.textContent = active
+        arrow.textContent = chosen
           ? (desc ? ARROW_GLYPH.down : ARROW_GLYPH.up)
           : ARROW_GLYPH.off;
       }
-      btn.title = !active ? '点一下正序、两下逆序、三下回到默认排序'
-        : (isDefault ? '当前是默认排序；点一下改为正序'
-          : '点一下正序、两下逆序、三下回到默认排序');
-      // aria-sort 反映的是**数据真实的排序方向**，默认态也一样（数据确实按它倒着排），
-      // 所以这里不能让默认态退回 none。区分默认与否交给 is-default 这个类。
+      btn.title = chosen
+        ? '当前按这一列' + (desc ? '倒序' : '正序') + '；再点一次' + (desc ? '回到默认顺序' : '改为倒序')
+        : (isDefault ? '当前是默认顺序；点一下按这一列正序' : '点一下正序、两下逆序、三下回到默认顺序');
+      // aria-sort 在默认态仍报真实方向（列表确实按它倒序排），只是视觉上不给三角。
+      // 屏幕阅读器与视觉在这里有意不一致——见上面那段：⇅ 描述交互意图，不描述数据顺序。
       th.setAttribute('aria-sort', active ? (desc ? 'descending' : 'ascending') : 'none');
-      th.classList.toggle('is-sorted', active && !isDefault);
+      th.classList.toggle('is-sorted', chosen);
       th.classList.toggle('is-default', isDefault);
     }
     // 下拉框只表示"按哪一列"，方向交给箭头和「反序」。表头改列时同步过去，
@@ -4819,7 +4824,7 @@ async function bootKb() {
       valueDesc = null;
       // 回执要写在状态行里而不是只改箭头：默认就是权重倒序时，行序与前一步完全相同，
       // 光靠表格是看不出"刚发生了什么"的。
-      sortNotice = '刚回到默认排序（权重从高到低）';
+      sortNotice = '刚回到默认顺序';
     }
     if (valueDesc !== null) sortNotice = '';
     valueOffset = 0;
@@ -5076,10 +5081,13 @@ async function bootKb() {
       if (valuePage && valuePage.orphans > 0) {
         parts.push('另有 ' + valuePage.orphans + ' 条值不属于任何值文件');
       }
-      // 排序状态写进状态行：箭头只说"哪一列、朝向"，说不清"这是不是默认顺序"。
-      parts.push('排序 ' + (SORT_LABEL[valueSortKey] || valueSortKey)
-        + (effectiveDesc(valueSortKey, valueDesc) ? ' ↓' : ' ↑')
-        + (valueDesc === null || valueDesc === undefined ? '（默认）' : ''));
+      // 顺序写进状态行。表头在默认态一律是 ⇅，所以"列表当前是什么顺序"这件事
+      // **只有**状态行知道——它必须说清楚，否则读者看到一张按权重倒序、却没有任何
+      // 箭头标记的表，会以为顺序是随机的。
+      const sortDefault = valueDesc === null || valueDesc === undefined;
+      const sortName = SORT_LABEL[valueSortKey] || valueSortKey;
+      const sortDir = effectiveDesc(valueSortKey, valueDesc) ? '从高到低' : '从低到高';
+      parts.push((sortDefault ? '默认顺序：' : '排序：') + sortName + sortDir);
       // 回执只用一次就清掉。不清的话，它会在之后每一次刷新（换分类、翻页、记命中）
       // 都挂在状态行里——那时早就不是"刚"了。
       if (sortNotice) {

@@ -1354,7 +1354,10 @@ async function seedDictionary(dir) {
                     ids: ids(), status: status() };
          };
          // 归位：不在默认状态就点回默认（最多三轮）。
-         for (let i = 0; i < 3 && status().indexOf('（默认）') < 0; i++) await step('weight');
+         // 归位判据用状态行的新文案（'默认顺序：'），不是旧的 '（默认）'。
+         // 文案一改而这里不改，循环会空跑三次然后拿到一个非默认的基线——
+         // 症状是 base.weightArrow 不等于 ⇅，看起来像产品没复位。
+         for (let i = 0; i < 3 && status().indexOf('默认顺序：') < 0; i++) await step('weight');
          const baseIds = ids();
          const base = { key: sortKey(), weightArrow: arrow('weight'), weight: wInfo(),
                         status: status(), ids: baseIds };
@@ -1373,25 +1376,29 @@ async function seedDictionary(dir) {
        const kbDictSortOk = !!kbDictSortCycle
          && kbDictSortCycle.cells.weight && kbDictSortCycle.cells.hint && kbDictSortCycle.cells.success
          && kbDictSortCycle.base.key === 'weight'
-         // 第一下：切到命中列 + 正序
-         && kbDictSortCycle.one && kbDictSortCycle.one.key === 'success'
-         && kbDictSortCycle.one.arrow === '▲' && kbDictSortCycle.one.aria === 'ascending'
-         && kbDictSortCycle.one.status.indexOf('排序 命中 ↑') >= 0
-         // 第二下：同列逆序，箭头翻转
-         && kbDictSortCycle.two && kbDictSortCycle.two.key === 'success'
-         && kbDictSortCycle.two.arrow === '▼' && kbDictSortCycle.two.aria === 'descending'
-         // 第三下：键与方向都回默认，状态行自己说明，序列回到最初那张
-         && kbDictSortCycle.three && kbDictSortCycle.three.key === 'weight'
-         && kbDictSortCycle.three.status.indexOf('（默认）') >= 0
-         && /排序 权重 ↓（默认）/.test(kbDictSortCycle.three.status)
-         && kbDictSortCycle.three.ids === kbDictSortCycle.base.ids
-         // 第三下必须看得见：被点的列回 ⇅，权重列承接默认态且是实心 ▼（数据确实按它排）
-         && kbDictSortCycle.three.arrow === '⇅'
-         && kbDictSortCycle.three.weightArrow === '▼'
-         && kbDictSortCycle.base.weightArrow === '▼'
-         // 默认态与用户选择态互斥、且颜色不同——否则第三下在屏幕上没变化
+         // 默认态：**三列一律 ⇅**，和未排序列看不出区别。这是刻意的——
+         // 默认顺序只是列表的静止状态，不是"用户按某一列排了序"。
+         // 所以第三下从 ▼ 变回 ⇅ 时，字形与颜色一起变，天然可见。
+         && kbDictSortCycle.base.weightArrow === '⇅'
          && kbDictSortCycle.base.weight.isDefault === true
          && kbDictSortCycle.base.weight.isSorted === false
+         // 第一下：切到命中列 + 正序。三角出现、变青、状态行改口。
+         && kbDictSortCycle.one && kbDictSortCycle.one.key === 'success'
+         && kbDictSortCycle.one.arrow === '▲' && kbDictSortCycle.one.aria === 'ascending'
+         && kbDictSortCycle.one.status.indexOf('排序：命中从低到高') >= 0
+         // 第二下：同列逆序，箭头翻转。
+         && kbDictSortCycle.two && kbDictSortCycle.two.key === 'success'
+         && kbDictSortCycle.two.arrow === '▼' && kbDictSortCycle.two.aria === 'descending'
+         // 第三下：键与方向都回默认，序列回到最初那张，状态行说"默认顺序"并给出回执。
+         && kbDictSortCycle.three && kbDictSortCycle.three.key === 'weight'
+         && /默认顺序：权重从高到低/.test(kbDictSortCycle.three.status)
+         && kbDictSortCycle.three.status.indexOf('刚回到默认顺序') >= 0
+         && kbDictSortCycle.three.ids === kbDictSortCycle.base.ids
+         // 第三下必须看得见：被点的列回 ⇅，承接的权重列也是 ⇅（不是三角）。
+         && kbDictSortCycle.three.arrow === '⇅'
+         && kbDictSortCycle.three.weightArrow === '⇅'
+         // 同一列在「用户选的」与「默认」两态下：标记互斥，且**颜色必须不同**。
+         // 只比标记不比颜色的话，把两态画成同一个颜色照样能过（踩过）。
          && kbDictSortCycle.chosen.weight.isDefault === false
          && kbDictSortCycle.chosen.weight.isSorted === true
          && kbDictSortCycle.back.weight.isDefault === true
