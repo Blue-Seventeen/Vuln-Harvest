@@ -4428,7 +4428,14 @@ async function bootKb() {
 
   const importTop = $('kb-value-import-top');
   if (importTop) importTop.hidden = !isDict;
-  if (search) search.hidden = !isShelf;
+  // 字典页的标题行是 mockup 的形状（标题/页签/齿轮/导入），没有搜索框也没有"共 N 条"；
+  // 其余书架照旧。这里只改"显不显示"，不动它们的标记。
+  if (search) search.hidden = !isShelf || isDict;
+  // countNode 已在上面声明过，这里直接复用（重复 const 会让整页 boot 抛 SyntaxError，
+  // 而 Go 的 embed 不会检查 JS 语法——构建照样绿）。
+  if (countNode) countNode.hidden = isDict;
+  const shelfTools = $('kb-shelf-tools');
+  if (shelfTools && isDict) shelfTools.hidden = true;
   // 字典书架把"风险"表头换成"值数"（内容列在 renderRows 里同步换）。
   const riskHead = $('kb-th-risk');
   if (riskHead) riskHead.textContent = isDict ? '值数' : '风险';

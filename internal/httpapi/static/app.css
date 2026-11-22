@@ -3811,24 +3811,34 @@ body.modal-open {
    不限定作用域会串页。 */
 #kb-panel-stats .kpis {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-  padding: 12px 0 0;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 1px;
+  background: var(--line);
+  border: 1px solid var(--line);
+  margin: 12px 0 0;
 }
 #kb-panel-stats .kpi {
-  border: 1px solid var(--line);
   background: var(--panel);
-  padding: 10px 12px;
+  padding: 14px 16px 12px;
+  border: none;
+  position: relative;
 }
-#kb-panel-stats .kpi .k { color: var(--ink-3); font-size: 11.5px; }
+/* mockup 的标识不是四边框，是左上角一道 34px 的短彩线：它标记"这一格是什么类别"，
+   而边框只会让四格看起来像四个独立盒子。 */
+#kb-panel-stats .kpi::before {
+  content: "";
+  position: absolute; left: 0; top: 0; width: 34px; height: 1px;
+  background: var(--teal);
+}
+#kb-panel-stats .kpi.alert::before { background: var(--amber); }
+#kb-panel-stats .kpi .k { font-size: 11px; letter-spacing: .08em; color: var(--ink-4); }
 #kb-panel-stats .kpi .v {
-  color: var(--ink); font-family: var(--mono); font-size: 22px; line-height: 1.25;
-  margin-top: 2px;
+  font-family: var(--mono); font-size: 26px; line-height: 1.1;
+  color: #e8f1f7; margin-top: 6px;
 }
-#kb-panel-stats .kpi .v small { color: var(--ink-4); font-size: 12px; }
+#kb-panel-stats .kpi .v small { font-size: 13px; color: var(--ink-3); margin-left: 3px; }
 #kb-panel-stats .kpi .v.amber { color: var(--amber); }
-#kb-panel-stats .kpi .sub { color: var(--ink-4); font-size: 11px; margin-top: 3px; }
-#kb-panel-stats .kpi.alert { border-color: var(--amber-dim); }
+#kb-panel-stats .kpi .sub { font-size: 11px; color: var(--ink-4); margin-top: 3px; }
 #kb-panel-stats .kpi .klink { color: var(--amber-2); text-decoration: none; }
 #kb-panel-stats .kpi .klink:hover { text-decoration: underline; }
 
@@ -4102,3 +4112,17 @@ body[data-page="kb"] #kb-drawer[hidden] { display: none !important; }
 
 body[data-page="kb"] .body.kb-no-side { grid-template-columns: auto minmax(0, 1fr) !important; }
 body[data-page="kb"] .body.kb-no-side > .side { display: none !important; }
+
+
+/* 字典库的标题行照 mockup：标题在左，页签**居中**，齿轮与导入在右。
+   搜索框和「共 N 条」在 mockup 里没有——搜索在词条页的工具栏里，条数在页签上，
+   两个都在标题行重复一次只会把页签挤得不居中。 */
+body[data-page="kb"] .kb-head #kb-search,
+body[data-page="kb"] .kb-head #kb-count,
+body[data-page="kb"] .kb-head .l { display: none !important; }
+body[data-page="kb"] .kb-head #kb-dict-tabs {
+  flex: 1;
+  justify-content: center;
+  margin: 0;
+}
+body[data-page="kb"] .kb-head { gap: 18px; }
