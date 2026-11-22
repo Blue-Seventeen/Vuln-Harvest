@@ -116,12 +116,41 @@
           </ul>
         </section>
 
-        <section id="kb-panel-stats" class="kb-panel page-fill" hidden>
-          <div class="kb-panel-row">
-            <button class="btn" id="kb-stats-reload" type="button">重新统计</button>
-            <span class="msg-note" id="kb-stats-summary">—</span>
+        <!-- 概览：先回答"这个库现在什么样"。四块 KPI 之上不再挂别的解释。
+             形状照 mockups/kb-dictionary-v2.html 的 p-overview。 -->
+        <section id="kb-panel-stats" class="kb-panel page-fill kbd" hidden>
+          <div class="kpis" id="kb-kpis"></div>
+
+          <div class="cols">
+            <div class="card">
+              <h2>分类分布 <span>封闭词表 · 8 个</span></h2>
+              <div class="pad" id="kb-dist-cat"></div>
+            </div>
+            <div class="card">
+              <h2>权重分布 <span>由重复与命中算出</span></h2>
+              <div class="pad" id="kb-dist-weight"></div>
+            </div>
           </div>
-          <div class="kb-stats-grid" id="kb-stats-grid"></div>
+
+          <div class="cols">
+            <div class="card">
+              <h2>标签 <span>开放词表 · 只列出现过的</span></h2>
+              <div class="pad" id="kb-tags-card"></div>
+            </div>
+            <!-- 导入队列：mockup 里是一张进度表，但**后端没有这个功能**（没有队列、没有批次
+                 进度、没有跳过判定）。放一张永远是 0 的表比不放更坏——它会让"为什么这批文件
+                 没进来"看起来像功能坏了。这里按变型/收集的同一套写法，说清缺什么。 -->
+            <div class="card">
+              <h2>导入队列 <span>还没接线</span></h2>
+              <div class="pad">
+                <div class="note">
+                  目前一次导入一个文件，走「预览 → 导入」。批量拖进来三十个 .txt 时的队列
+                  （逐个进度、跳过未变内容、失败重试）还没有后端：没有批次表、没有进度上报，
+                  也就没有可以显示的东西。这一格在做出队列之前保持空白说明。
+                </div>
+              </div>
+            </div>
+          </div>
         </section>
 
 <section id="kb-dict-bar" hidden>

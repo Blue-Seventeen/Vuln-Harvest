@@ -3803,3 +3803,120 @@ body.modal-open {
 #kb-panel-stats .kb-stats-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
+
+
+/* ============================================================ 字典库 · 概览
+   照 mockups/kb-dictionary-v2.html 的 p-overview。全部选择器收在 [data-page="kb"]
+   之下：mockup 自己有一套 .panel/.card/.kpi，而 app.css 里也有同名类服务于别的页，
+   不限定作用域会串页。 */
+#kb-panel-stats .kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  padding: 12px 0 0;
+}
+#kb-panel-stats .kpi {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  padding: 10px 12px;
+}
+#kb-panel-stats .kpi .k { color: var(--ink-3); font-size: 11.5px; }
+#kb-panel-stats .kpi .v {
+  color: var(--ink); font-family: var(--mono); font-size: 22px; line-height: 1.25;
+  margin-top: 2px;
+}
+#kb-panel-stats .kpi .v small { color: var(--ink-4); font-size: 12px; }
+#kb-panel-stats .kpi .v.amber { color: var(--amber); }
+#kb-panel-stats .kpi .sub { color: var(--ink-4); font-size: 11px; margin-top: 3px; }
+#kb-panel-stats .kpi.alert { border-color: var(--amber-dim); }
+#kb-panel-stats .kpi .klink { color: var(--amber-2); text-decoration: none; }
+#kb-panel-stats .kpi .klink:hover { text-decoration: underline; }
+
+/* 两张卡的网格：2×2，卡片等高 */
+#kb-panel-stats .cols {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+#kb-panel-stats .cols:last-child { flex: 1; min-height: 0; }
+#kb-panel-stats .card {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+#kb-panel-stats .card > h2 {
+  margin: 0;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-2);
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+#kb-panel-stats .card > h2 span { color: var(--ink-4); font-size: 11px; font-weight: 400; }
+#kb-panel-stats .card .pad { padding: 10px 12px; overflow: auto; min-height: 0; }
+
+/* 分布行：名字 / 条 / 数 */
+#kb-panel-stats .dist { display: flex; flex-direction: column; gap: 5px; }
+#kb-panel-stats .drow {
+  display: grid;
+  grid-template-columns: 96px 1fr 40px;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+#kb-panel-stats .drow .nm { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#kb-panel-stats .drow .bar { height: 6px; background: var(--tile); border: 1px solid var(--line); }
+#kb-panel-stats .drow .bar > i { display: block; height: 100%; background: var(--teal-mid); }
+#kb-panel-stats .drow .num { text-align: right; font-family: var(--mono); color: var(--ink-3); }
+#kb-panel-stats .drow.zero .nm,
+#kb-panel-stats .drow.zero .num { color: var(--ink-4); }
+#kb-panel-stats .drow.zero .bar > i { background: transparent; }
+#kb-panel-stats .drow.uncat .nm,
+#kb-panel-stats .drow.uncat .num { color: var(--amber-2); }
+#kb-panel-stats .drow.uncat .bar > i { background: var(--amber-dim); }
+#kb-panel-stats .tag-empty {
+  color: var(--ink-4); border: 1px solid var(--line-2); font-size: 11px;
+  padding: 0 3px; margin-left: 4px;
+}
+
+/* 组与组之间的空隙：8 个分类与"未分类"不是同一类东西，用一道空隙分开 */
+#kb-panel-stats .dist-gap { height: 9px; border-top: 1px dashed var(--line-2); margin: 9px 0; }
+
+/* 对账行：柱子加起来不等于总数时，这一行负责解释差值去了哪里 */
+#kb-panel-stats .recon {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  color: var(--ink-4);
+  font-size: 11.5px;
+}
+#kb-panel-stats .recon b { color: var(--ink-2); font-family: var(--mono); font-weight: 500; }
+
+#kb-panel-stats .note {
+  color: var(--ink-4);
+  font-size: 11.5px;
+  line-height: 1.75;
+  padding: 8px 0 0;
+}
+
+/* 标签 chips */
+#kb-panel-stats .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+#kb-panel-stats .chip {
+  border: 1px solid var(--line-2);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  padding: 2px 7px;
+}
+#kb-panel-stats .chip b { color: var(--ink-3); font-family: var(--mono); margin-left: 5px; font-weight: 400; }
+
+@media (max-width: 1100px) {
+  #kb-panel-stats .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #kb-panel-stats .cols { grid-template-columns: minmax(0, 1fr); }
+}

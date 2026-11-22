@@ -1276,12 +1276,15 @@ async function seedDictionary(dir) {
         if (!b || !n) return null;
         if (b.click) b.click();
         for (let i = 0; i < 60; i++) {
-          if (n.querySelectorAll('.kb-stat-card').length >= 2) break;
+          if (n.querySelectorAll('.card > h2').length >= 2) break;
           await new Promise((r) => setTimeout(r, 100));
         }
-        const cards = Array.from(n.querySelectorAll('.kb-stat-card'));
-        const titles = cards.map((c) => (c.querySelector('.kb-stat-title') || {}).textContent || '');
-        const nums = Array.from(n.querySelectorAll('.kb-stat-row .n')).map((e) => e.textContent.trim());
+        // 2026-11-22 起概览照 mockup 重做：卡片是 .card > h2，数值是分布行的 .num。
+        // 旧选择器（.kb-stat-card / .kb-stat-row .n）已经不存在——不跟着改，这条会永远红，
+        // 而"红"的原因会是"页面没错、门禁在看一张不存在的卡"。
+        const cards = Array.from(n.querySelectorAll('.card'));
+        const titles = cards.map((c) => (c.querySelector('h2') || {}).textContent || '');
+        const nums = Array.from(n.querySelectorAll('.drow .num')).map((e) => e.textContent.trim());
         return { titles, nums, cards: cards.length };
       })()`);
       // 两张分布卡都在（分类分布、权重分布），且确实画出了行。
