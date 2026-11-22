@@ -75,7 +75,12 @@ import (
 // v6：**删掉 `author_weight`（作者分）**。原文 Fuzz Armory 里没有这个字段，它的权重只由
 // `hint_count` 与 `success_count` 两项得出；作者分是本项目自己加的，用户 2026-11-21 判定去掉。
 // 已经填过的分数折进 `comment`，不静默丢（见 upgradeV5ToV6）。
-const DictSchemaVersion = "6"
+//
+// v7：新增 `last_hit_at`（最近一次实战命中的时间）。理由是**命中是一次事件，不记时间就永远
+// 补不回来**：先落地"记录一次命中"、把时间存下来，时间衰减那一步可以之后按需算（权重是派生
+// 值，什么时候开始用它都不需要迁移）；反过来先做衰减再加列，中间那段命中就永远没有时间。
+// 空串表示"从没记录过命中"，不是 1970 年。
+const DictSchemaVersion = "7"
 
 // DictDBName 是字典库的文件名。
 //
@@ -152,6 +157,9 @@ CREATE TABLE IF NOT EXISTS dict_value (
     -- 这个值在**所有**字典里的总出现次数（= 所有来源行的 occurrences 之和）。
     -- 物化的派生量：只有导入与删来源会改它，改完立刻按来源重算（见 refreshHintCounts）。
     hint_count    INTEGER NOT NULL DEFAULT 0  CHECK (hint_count >= 0),
+    -- 最近一次实战命中的时刻（UTC RFC3339）。空串 = 从没记录过命中。
+    -- v7 才有；命中和它同一条 UPDATE 写入，见 RecordHit。
+    last_hit_at   TEXT    NOT NULL DEFAULT '',
     UNIQUE (value)
 );
 
@@ -351,6 +359,8 @@ func (d *DictDB) migrate() error {
 			err, next = d.upgradeV4ToV5(), "5"
 		case "5":
 			err, next = d.upgradeV5ToV6(), "6"
+		case "6":
+			err, next = d.upgradeV6ToV7(), "7"
 		default:
 			return fmt.Errorf("kb: %s has schema version %q, this build understands %q "+
 				"(a newer build wrote it; using an older build here would silently drop columns it does not know)",

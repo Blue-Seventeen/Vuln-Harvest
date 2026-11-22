@@ -22,14 +22,17 @@ import (
 //
 // HintCount 在单池下是**跨文件**的：这个值被几个值文件收录（同一文件内写多遍只算一次）。
 type DictValue struct {
-	ID           int64    `json:"id"`
-	Value        string   `json:"value"`
-	HintCount    int      `json:"hint_count"`
-	SuccessCount int      `json:"success_count"`
-	Comment      string   `json:"comment"`
-	Weight       float64  `json:"weight"`
-	Categories   []string `json:"categories"`
-	Tags         []string `json:"tags"`
+	ID           int64  `json:"id"`
+	Value        string `json:"value"`
+	HintCount    int    `json:"hint_count"`
+	SuccessCount int    `json:"success_count"`
+	// LastHitAt 是最近一次实战命中的时刻（UTC RFC3339）。空串 = 从没记录过。
+	// 只有详情查询取它（列表页不需要，也不该为它多扫一列），所以 omitempty。
+	LastHitAt  string   `json:"last_hit_at,omitempty"`
+	Comment    string   `json:"comment"`
+	Weight     float64  `json:"weight"`
+	Categories []string `json:"categories"`
+	Tags       []string `json:"tags"`
 	// Sources 是这个值被哪些值文件收录（路径 → 在那份文件里的行号）。
 	//
 	// 列表页**不填**（一页 50 行各带一串来源是没必要的负担），详情页才填全量。
@@ -386,9 +389,9 @@ func (d *DictDB) GetValue(ctx context.Context, rule WeightRule, id int64) (*Dict
 	// 漏改这一处不会报错——会把 id 绑到系数上、把系数绑到 id 上，然后返回一行错误的数据。
 	args := append(WeightArgs(rule), id)
 	err := d.db.QueryRowContext(ctx, `SELECT id, value, hint_count, success_count, comment,
-		`+WeightSQL+` AS weight
+		last_hit_at, `+WeightSQL+` AS weight
 		FROM dict_value WHERE id = ?3`, args...).
-		Scan(&v.ID, &v.Value, &v.HintCount, &v.SuccessCount, &v.Comment, &v.Weight)
+		Scan(&v.ID, &v.Value, &v.HintCount, &v.SuccessCount, &v.Comment, &v.LastHitAt, &v.Weight)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil

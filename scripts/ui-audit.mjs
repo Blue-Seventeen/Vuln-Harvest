@@ -1221,6 +1221,18 @@ async function seedDictionary(dir) {
       const kbExport = await getJson('/api/kb/dict/export?preview=1');
       const kbGen = await post('/api/kb/dict/generate',
         { kind: 'brute', brute: { charset: 'digits', min_len: 1, max_len: 2 } });
+      /* 记录一次命中：权重里那 90 分**唯一的来源**。这里不只验接口回 200——回 200 而库里
+       * 没变，是写端点最典型的假成功。所以要看到 success_count 真的 +1、时刻落库、并且
+       * 重新查询之后仍然是新值。 */
+      const hitBefore = (await getJson('/api/kb/values?limit=1&sort=weight')).items[0];
+      const hitRes = await post('/api/kb/dict/hit', { value_id: hitBefore.id, delta: 1 });
+      const hitAfter = (await getJson('/api/kb/values?limit=1&sort=weight')).items[0];
+      const kbHitOk = !!hitBefore && !!hitRes
+        && hitRes.success_count === (hitBefore.success_count || 0) + 1
+        && typeof hitRes.last_hit_at === 'string' && hitRes.last_hit_at.length > 0
+        && hitAfter.success_count === hitRes.success_count
+        && hitAfter.weight > hitBefore.weight;
+
       const kbStats = await getJson('/api/kb/dict/stats');
       /* 统计面板的两条渲染断言。它们守的是**截图才发现过的那类 bug**：
        *   ① 权重是渐近式算出来的（0.9090909090909091），直接塞进 String() 会让统计页
@@ -1322,7 +1334,7 @@ async function seedDictionary(dir) {
         && kbStats.weight_buckets.reduce((a, b) => a + b.count, 0) === kbStats.values;
 
       add('kb-dict', !!(kbDictRowsOk && kbDictCountOk && kbDictModeOk && kbDictSearchOk
-          && kbTabsOk && kbExportOk && kbGenOk && kbStatsOk
+          && kbTabsOk && kbExportOk && kbGenOk && kbStatsOk && kbHitOk
           && kbCatOptionsOk && kbCatPickerOk
           && kbDictPoolOk && kbDictDrawerOk && kbDictNoAuthorOk && kbDictWeightOk && kbSlashApiOk),
         kbDict ? { rows: kbDict.valueRows.length, api: kbDictApi.items.length,
@@ -1333,6 +1345,7 @@ async function seedDictionary(dir) {
             pool: kbDictPoolOk, drawer: kbDictDrawerOk, noAuthor: kbDictNoAuthorOk,
             weight: kbDictWeightOk, slash: kbSlashApiOk, tabs: kbTabsOk,
             exportOk: kbExportOk, genOk: kbGenOk, statsOk: kbStatsOk,
+            hit: kbHitOk, hitCount: hitRes && hitRes.success_count,
             statsTopCard: kbStatsTopCardOk, statsNoRawFloat: kbStatsNoRawFloat,
             statsBuckets: kbStats && kbStats.weight_buckets ? kbStats.weight_buckets.reduce((a, b) => a + b.count, 0) : null,
             statsCats: kbStats && kbStats.by_category ? kbStats.by_category.length : null,

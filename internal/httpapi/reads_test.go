@@ -84,6 +84,9 @@ var kbDictWriters = map[string]bool{
 	"RemoveAssociation": true,
 	"EnsureCategories":  true,
 	"EnsureTags":        true,
+	// RecordHit 是唯一一处真的会改 success_count 的地方。不登记它，"记录一次命中"可以
+	// 被搬进任何读侧文件而这条守卫仍是绿的——而它改的正是权重里那 90 分的唯一来源。
+	"RecordHit": true,
 }
 
 // pipelineWriters 是**管线**上的写入口。目前只有一个：Ingest（解析 + 落库 + 去重合并）。
@@ -278,6 +281,13 @@ var writeSideFiles = map[string][]string{
 		"db.UpdateValue",
 		"db.AddAssociation",
 	},
+	// 记录命中的写侧。锚点必须证明它真的写：`db.RecordHit` 是那次 UPDATE。少了它，这个
+	// 文件可以被改成"页面说记上了、库里 success_count 一点没动"而守卫仍是绿的。
+	"kb_dict_hit.go": {
+		"func (s *Server) handleKbDictHit",
+		"db.RecordHit",
+		"http.StatusNotFound",
+	},
 	// 被动收集的写侧。锚点必须证明它真的在写：开关本身不写库，真正落库的是 collectSink
 	// 调 pipeline.Ingest —— 少了那个锚点，这个文件可以被改成"开关能开、但什么都不入库"
 	// 而守卫仍是绿的。
@@ -356,6 +366,11 @@ func g(s *Server) { s.registry.DeleteProject(1, "") }
 	if !sawPurge {
 		t.Fatalf("the detector did not recognise store.PurgeScope, the one store entry that deletes rows "+
 			"irreversibly; a read-side handler could call it and this guard would stay green: %v", hits)
+	}
+	if hits := scanForWrites(t, "sample_hit.go",
+		"package httpapi\nvar _ = func(db *kb.DictDB) { db.RecordHit(nil, kb.WeightRule{}, 1, 1, time.Now()) }\n"); len(hits) == 0 {
+		t.Fatalf("the detector did not recognise db.RecordHit: a read-side handler could record a hit " +
+			"and this guard would stay green")
 	}
 	if hits := scanForWrites(t, "sample_kb.go", "package httpapi\nvar _ = kb.ApplyImport\n"); len(hits) == 0 {
 		t.Fatalf("the detector did not recognise kb.ApplyImport: a read-side handler could import " +

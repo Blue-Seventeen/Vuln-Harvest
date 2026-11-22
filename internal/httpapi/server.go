@@ -162,6 +162,7 @@ func New(registry *store.Registry, reg *analyzer.Registry) *Server {
 	mux.HandleFunc("/api/kb/dict/import", s.handleKbDictImport)
 	// 值级编辑与"配套值"关联：分类/标签/关联三张表必须有写入口，否则页面上那三列永远是空的。
 	mux.HandleFunc("/api/kb/dict/value", s.handleKbDictValueEdit)
+	mux.HandleFunc("/api/kb/dict/hit", s.handleKbDictHit)
 	mux.HandleFunc("/api/kb/dict/association", s.handleKbDictAssociation)
 	// 字典库的工具面板（手册的六件事：统计 / 导出 / 变型 / 生成 / 收集）。
 	// 统计、导出、生成预览都**只读**：生成只算值，要入库得走下面的导入那条路。
