@@ -304,6 +304,10 @@ globalThis.__vhkAudit = function (opts) {
     var nr = node.getBoundingClientRect();
     if (nr.width === 0 && nr.height === 0) continue;
     if (getComputedStyle(node).visibility === 'hidden') continue;
+    /* 落在多列网格（.cols）里的元素不算页级对齐基准：它按定义只占一列，左边缘不可能等于
+     * 内容左边缘。字典库的导入队列表就是这样——它是右栏那张卡里的表，按定稿的版式就该
+     * 在右半边，量的结果必然是"错位"。 */
+    if (node.closest && node.closest('.cols')) continue;
     seen.push(node);
     var l = nr.left;
     var key = landmarkSelectors[k];
