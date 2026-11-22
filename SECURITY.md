@@ -52,11 +52,44 @@ git log --all -p | Select-String -Pattern 'BEGIN [A-Z ]*PRIVATE KEY','ghp_','AKI
 ## 四、本仓库的具体约定
 
 - `.gitignore` 已忽略：`data/`（运行数据与数据库）、`vhk.exe`、`*.db`、`mockups/`（设计样稿）、
-  `doc/Hack3rX Fuzz Armory — 字典管理工具/`（第三方材料）、`.superpowers/`（本地工作目录）。
+  `doc/Hack3rX Fuzz Armory — 字典管理工具/`（第三方材料）、`.superpowers/`（本地工作目录）。<!-- secret-scan: allow —— 本行是在**声明**要忽略它，扫描器不该当成泄漏 -->
 - 演示/脚本里的路径一律走参数或环境变量（如 `VHK_DEMO_DATA`），**不写死内部目录**。
 - 测试夹具里的密钥样本必须是明显的假值，并且注释里说明它是假的。
 
-## 五、自动化（建议，尚未接入）
+## 五、自动化：本仓已接入 pre-commit 扫描
 
-`gitleaks` 或 `trufflehog` 的 pre-commit 钩子能在提交前拦下绝大多数误提交。目前用的是上面
-第二节的手工命令；接钩子是下一步。
+`scripts/secret-scan.mjs` + `.githooks/pre-commit`，在 `git commit` 时扫**暂存区**。
+
+**克隆之后必须跑一次**，否则守卫在你这台机器上根本不存在：
+
+```powershell
+pwsh -File scripts/install-hooks.ps1
+```
+
+它执行 `git config core.hooksPath .githooks`，装完立刻跑一次全量扫描确认能用。
+
+- 手动全量：`node scripts/secret-scan.mjs --all`
+- 手动只扫暂存区：`node scripts/secret-scan.mjs --staged`
+- 误报豁免：在命中行或**上一行**写 `secret-scan: allow`，并说明理由
+- `node` 不在时钩子**显式失败**（不是静默放行）；确要跳过用 `git commit --no-verify`
+
+为什么不用 gitleaks：本仓最常泄漏的不是云凭据，而是**本机路径与内部目录名**，那些不在
+gitleaks 的规则表里。两者不冲突，将来可以叠加。
+
+### 这个守卫自己验证过（故障注入）
+
+| 样本 | 期望 | 实测 |
+|---|---|---|
+| 真换行的 PEM 私钥正文 | 拦 | ✅ 拦下 |
+| `password = ***`（明文口令赋值） | 拦 | ✅ 拦下 |
+| `postgres://…口令…@主机/…`（带口令连接串） | 拦 | ✅ 拦下 |
+| `C:\Users\<用户名>\work` | 拦 | ✅ 拦下 |
+| `ghp_…`（GitHub 令牌） | 拦 | ✅ 拦下 |
+| `AKIAIOSFODNN7EXAMPLE`（AWS 官方示例） | 放 | ✅ 放行 |
+| 截断的 PEM 头 `-----BEGIN RSA PRIVATE KEY-----\nMIIE...` | 放 | ✅ 放行 |
+| `example.com` / `Bearer t0ken` | 放 | ✅ 放行 |
+| **真实执行 `git commit`** | 被拦 | ✅ exit 1，未产生提交 |
+
+第一版的私钥规则**永远不可能命中**：扫描器按行匹配，而 PEM 的头与正文天然分属两行，
+`\n` 从不出现在单行里。规则写得再对，只要跑不到就是零——这是故障注入发现的，不是读代码
+发现的。

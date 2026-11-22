@@ -1,0 +1,16 @@
+#!/bin/sh
+# 提交前敏感信息扫描。规则与处置方式见 SECURITY.md。
+#
+# 安装：pwsh -File scripts/install-hooks.ps1
+#      （它执行 git config core.hooksPath .githooks，对全仓生效）
+#
+# 故意不用 `|| exit 0` 之类兜底：node 不在时**必须显式失败**，而不是让提交悄悄过去。
+# 真要绕过请自己写 `git commit --no-verify`——那是一个需要主动做的动作，不是一个默认行为。
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "[pre-commit] 找不到 node，敏感信息扫描无法执行，已阻止本次提交。" >&2
+  echo "[pre-commit] 装好 Node 后重试；确认要跳过请用 git commit --no-verify。" >&2
+  exit 1
+fi
+
+node scripts/secret-scan.mjs --staged || exit 1

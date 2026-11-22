@@ -26,4 +26,5 @@ Desktop.ini
 # doc/ 下的原始手册与第三方资料：版权归属与内部信息都未澄清前不发布。
 mockups/
 doc/Hack3rX Fuzz Armory — 字典管理工具/
+# secret-scan: allow —— 这里出现内部目录名是**为了忽略它**，不是泄漏
 .superpowers/
