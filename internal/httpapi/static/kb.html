@@ -154,7 +154,13 @@
         <table class="grid kb-value-grid">
           <thead>
             <tr>
-              <th class="ck"><input type="checkbox" id="kb-value-all" aria-label="全选当前页"></th>
+              <!-- 勾选列也要有宽度：这张表是 table-layout:fixed，**没写宽度的列会按
+                   "剩余空间平分"算**，而它是唯一一个在 fixed 下被挤到 26px 的列
+                   （实测：26px 装不下 32px 的复选框，横向溢出 6px）。 -->
+              <th class="ck" style="width:32px"><input type="checkbox" id="kb-value-all" aria-label="全选当前页"></th>
+              <!-- 词条是**唯一一个不写宽度的列**：这张表是 table-layout:fixed，
+                   剩下多少它吃多少。它是弹性列不是疏忽——值长度本来就没法预估，
+                   给它固定宽度只会让别的列去承担变化。 -->
               <th>词条</th>
               <!-- 这三列可点排序：正序 → 逆序 → 回到默认。用 button 而不是给 th 挂 onclick，
                    否则键盘用户永远够不到它；aria-sort 挂在 th 上（ARIA 规定的位置是表头本身）。 -->
@@ -201,7 +207,7 @@
               <th style="width:170px">备注</th>
               <!-- 操作列：查看 / 编辑 / 删除。右栏详情删掉之后，这三个动作必须有个入口；
                    放在行里而不是"点整行开详情"，是因为删除不该藏在一次点击里。 -->
-              <th class="ops" style="width:132px">操作</th>
+              <th class="ops" style="width:138px">操作</th>
             </tr>
           </thead>
           <tbody id="kb-value-rows">

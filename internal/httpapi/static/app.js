@@ -5049,7 +5049,19 @@ async function bootKb() {
       // 也没法各算各的（筛选与统计都是分开的，展示却混着）。
       tr.appendChild(chipCell(it.categories, 'cat'));
       tr.appendChild(chipCell(it.tags, 'tag'));
-      tr.appendChild(el('td', '', it.comment || '—'));
+      // 备注用裁剪器而不是裸文本：这张表是 table-layout:fixed，长备注不裁就会画到
+      // 操作列上（实测那条"最常用的后台入口（原版作者分 80）"比列宽多 50px）。
+      // title 同时是门禁的要求——被截掉的部分必须能靠悬停看到，否则等于丢了。
+      const cmCell = el('td', '');
+      const cmText = String(it.comment || '');
+      if (cmText) {
+        const cm = el('span', 'ellipsis cell-clip', cmText);
+        cm.title = cmText;
+        cmCell.appendChild(cm);
+      } else {
+        cmCell.appendChild(el('span', 'dull', '—'));
+      }
+      tr.appendChild(cmCell);
       // 操作列。三个动作各自 stopPropagation：点"删除"不该顺带打开详情弹窗。
       //
       // 行的整体点击仍然保留（点空白处 = 查看），因为"点一行看它是什么"是最自然的动作；

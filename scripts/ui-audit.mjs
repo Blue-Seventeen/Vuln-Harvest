@@ -1556,6 +1556,126 @@ async function seedDictionary(dir) {
          && kbDictFunnel.tagLit === true
          && kbDictFunnel.catLitWhileTag === false
          && kbDictFunnel.rowsEnd === kbDictFunnel.rowsBase;
+       /* 值表的列宽必须**与内容无关**。
+        *
+        * 这条来自一个真实反馈：「勾选了某些字段后，顶部的标题宽度会变」。
+        * 症状不是"筛选坏了"，而是表格在 auto 布局下用内容决定列宽：
+        *
+        *   未筛选：  词条 186.8   备注 220.2
+        *   筛到 1 条：词条 237.0   备注 170.0      ← 同一张表，两列各移 50px
+        *
+        * 根因是备注列没有裁剪，一条长备注把它 170px 的声明宽度顶到 220，多出来的
+        * 只能从唯一没有声明宽度的词条列里扣。于是**任何改变"当前出现哪些备注"的操作**
+        * （筛选、搜索、翻页）都会让表头抖一下。
+        *
+        * 修法是这张表改 table-layout:fixed。这条断言钉的就是"改回去了没有"：
+        * 在三种筛选状态之间比**每一列的实际宽度**，差必须为 0。
+        *
+        * 只断言"筛选生效"是抓不住它的——筛选一直是生效的，抖的是布局。
+        */
+       const kbDictCols = await cdp.evaluate(`(async () => {
+         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+         const table = () => document.querySelector('#kb-values-panel table.kb-value-grid');
+         const widths = () => [...table().querySelectorAll('thead th')]
+           .map((th) => Math.round(th.getBoundingClientRect().width * 10) / 10);
+         const fbtn = (k) => document.querySelector('.th-filter[data-filter="' + k + '"]');
+         const pop = () => document.querySelector('.vocab-pop');
+         const rows = () => document.querySelectorAll('#kb-value-rows tr[data-value-id]').length;
+         const esc = async () => {
+           if (pop()) { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); await sleep(220); }
+         };
+         const clearAll = async () => {
+           for (const k of ['category', 'tag']) {
+             const b = fbtn(k);
+             const th = b && b.closest('th');
+             if (!th || !th.classList.contains('is-filtered')) continue;
+             b.click();
+             await sleep(280);
+             const c = pop() && pop().querySelector('.vocab-clear');
+             if (c) { c.click(); await sleep(800); }
+             await esc();
+           }
+           await esc();
+         };
+
+         // 先给 123456（只属于「凭据 · 密码」，筛「接口路径」时会被排除）挂一条长备注。
+         // 没有它，这条断言在"全是短值、备注全空"的夹具上是假通过的（实测过）。
+         const LONG = '这是一条很长的备注，用来让备注列在 auto 布局下必须变宽，' +
+                      '否则这条列宽断言什么都测不出来。';
+         const idOf123456 = async () => {
+           const r = await fetch('/api/kb/values?limit=50&query=123456');
+           const b = await r.json();
+           const it = (b.items || []).find((x) => x.value === '123456');
+           return it ? it.id : null;
+         };
+         const setComment = async (id, text) => {
+           if (!id) return false;
+           const r = await fetch('/api/kb/dict/value', {
+             method: 'POST',
+             headers: { 'Content-Type': 'application/json' },
+             body: JSON.stringify({ value_id: id, comment: text })
+           });
+           return r.ok;
+         };
+         const probeId = await idOf123456();
+         const seeded = await setComment(probeId, LONG);
+
+         // 重载列表，让长备注进到 DOM 里
+         document.querySelector('[data-dict-tab="values"]').click();
+         await sleep(1200);
+
+         // 清掉筛选（上面的 clearAll 在注入前跑，这里再跑一次以防状态不干净）
+         await clearAll();
+         await sleep(400);
+
+         // 布局方式必须真的是 fixed：auto 才是这个缺陷的根源
+         const layout = getComputedStyle(table()).tableLayout;
+         const base = { rows: rows(), w: widths() };
+
+         // 筛到只剩 1 条（最能改变"哪些备注在场"）
+         fbtn('category').click();
+         await sleep(400);
+         const b1 = [...pop().querySelectorAll('.vocab-row input')].find((b) => b.value === '接口路径');
+         if (b1) { b1.checked = true; b1.dispatchEvent(new Event('change', { bubbles: true })); }
+         await sleep(1300);
+         const one = { rows: rows(), w: widths() };
+
+         await esc();
+         await clearAll();   // 回全份
+
+         // 再按"重复"排一次：换的是排序，不是内容集合，但同样会重画整张表
+         const hintBtn = document.querySelector('.th-sort[data-sort="hint"]');
+         if (hintBtn) { hintBtn.click(); await sleep(1200); }
+         const sorted = { rows: rows(), w: widths() };
+
+         await esc();
+         await clearAll();
+         const back = { rows: rows(), w: widths() };
+
+         // 还原：长备注只是这条断言的素材，不该留在夹具里影响后面的检查。
+         await setComment(probeId, '');
+         const restored = await idOf123456();
+         if (probeId) {
+           await fetch('/api/kb/values?limit=50&query=123456');
+         }
+
+         return { layout, seeded, restored, base, one, sorted, back };
+       })()`);
+
+       const kbDictColsOk = !!kbDictCols
+         && kbDictCols.layout === 'fixed'
+         // 下限：长备注真的写进去了。没有它，下面的宽度比较在"全是短值"的夹具上
+         // 恒真——那是一条假断言，注入 auto 布局照样 PASS（实测过）。
+         && kbDictCols.seeded === true
+         && kbDictCols.base.w.length === 9
+         // 筛到 1 条：真的变了内容（否则这条断言测的是同一张表），但列宽一列都不许动
+         && kbDictCols.one.rows < kbDictCols.base.rows
+         && kbDictCols.one.w.every((w, i) => Math.abs(w - kbDictCols.base.w[i]) < 0.5)
+         // 换排序键重画一次：同样不许动
+         && kbDictCols.sorted.w.every((w, i) => Math.abs(w - kbDictCols.base.w[i]) < 0.5)
+         // 清掉筛选回到全份：还是原样
+         && kbDictCols.back.rows === kbDictCols.base.rows
+         && kbDictCols.back.w.every((w, i) => Math.abs(w - kbDictCols.base.w[i]) < 0.5);
       /* v6 删掉了「作者分」：原文 Fuzz Armory 没有这个字段。
        *
        * 三条一起守，因为"删了一列"很容易变成"删错了一列"：
@@ -1719,13 +1839,13 @@ async function seedDictionary(dir) {
       add('kb-dict', !!(kbDictRowsOk && kbDictCountOk && kbDictModeOk && kbDictSearchOk
           && kbTabsOk && kbExportOk && kbGenOk && kbStatsOk && kbHitOk
           && kbCatOptionsOk && kbCatPickerOk
-          && kbDictPoolOk && kbDictDetailDlgOk && kbDictSortOk && kbDictFunnelOk && kbDictNoAuthorOk && kbDictWeightOk && kbSlashApiOk),
+          && kbDictPoolOk && kbDictDetailDlgOk && kbDictSortOk && kbDictFunnelOk && kbDictColsOk && kbDictNoAuthorOk && kbDictWeightOk && kbSlashApiOk),
         kbDict ? { rows: kbDict.valueRows.length, api: kbDictApi.items.length,
           dictTabs: kbTabsProbe, exportCount: kbExport && kbExport.count, genCount: kbGen && kbGen.count, statsValues: kbStats && kbStats.values,
           /* 把每一条子断言的结果也报出来。一个只说"false"的复合检查，排查时等于没有信息——
            * 这一条刚才就让我猜了一轮。 */
           sub: { rows: kbDictRowsOk, count: kbDictCountOk, mode: kbDictModeOk, search: kbDictSearchOk,
-            pool: kbDictPoolOk, detailDlg: kbDictDetailDlgOk, sort: kbDictSortOk, funnel: kbDictFunnelOk, noAuthor: kbDictNoAuthorOk,
+            pool: kbDictPoolOk, detailDlg: kbDictDetailDlgOk, sort: kbDictSortOk, funnel: kbDictFunnelOk, cols: kbDictColsOk, noAuthor: kbDictNoAuthorOk,
             weight: kbDictWeightOk, slash: kbSlashApiOk, tabs: kbTabsOk,
             exportOk: kbExportOk, genOk: kbGenOk, statsOk: kbStatsOk,
             hit: kbHitOk, hitCount: hitRes && hitRes.success_count,
