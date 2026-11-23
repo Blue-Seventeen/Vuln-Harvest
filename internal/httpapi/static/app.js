@@ -4710,8 +4710,7 @@ async function bootKb() {
   const valueState = $('kb-value-state');
   const valueSearch = $('kb-value-search');
   const valueSort = $('kb-value-sort');
-  const valueCategory = $('kb-value-category');
-  const valueTag = $('kb-value-tag');
+  // 分类/标签的筛选入口在表头的漏斗上（见 openVocabFilter），不在这里。
 
   // dictEntry 在这个版本里**不再表示"选中的字典"**——字典库没有条目了（spec §17.5 J）。
   // 它是"按哪个导入批次筛"，空字符串 = 看整个值池（默认就是这个）。
@@ -4722,8 +4721,9 @@ async function bootKb() {
   let valueSortKey = 'weight';
   // null = 交给服务端按排序键决定（权重类倒序、值/原始顺序正序）；true/false = 用户明确反过来了。
   let valueDesc = null;
-  let valueCategoryKey = '';
-  let valueTagKey = '';
+  // 表头漏斗的筛选状态：**多选**，空数组 = 不限。
+  // 数据层一直支持多选（kb.DictFilter.Categories / Tags，导出在用），此前只是没有入口。
+  const valueFilter = { category: [], tag: [] };
   let valuePage = null;
   let valueRule = null;
 
@@ -4979,8 +4979,8 @@ async function bootKb() {
     clear(valueRows);
     const items = (valuePage && Array.isArray(valuePage.items)) ? valuePage.items : [];
     if (!items.length) {
-      if (valueQuery || valueCategoryKey || valueTagKey) {
-        emptyRow(valueRows, 9, '当前筛选没有匹配的值', '放宽关键词或清掉分类 / 标签筛选。');
+      if (hasValueFilter()) {
+        emptyRow(valueRows, 9, '当前筛选没有匹配的值', '放宽关键词，或点表头的漏斗清掉分类 / 标签筛选。');
       } else if (valuePage && valuePage.all_values === 0) {
         emptyRow(valueRows, 9, '还没有任何值',
           '点上方「导入值文件」，选一个值文件导进来（会先给你看一遍再写）。');
@@ -5075,7 +5075,7 @@ async function bootKb() {
       const limit = (valuePage && valuePage.limit) || items.length;
       const offset = (valuePage && valuePage.offset) || 0;
       const parts = ['显示 ' + items.length + ' 条（第 ' + (offset + 1) + '–' + (offset + items.length) + '）'];
-      parts.push(valueQuery || valueCategoryKey || valueTagKey
+      parts.push(hasValueFilter()
         ? '筛选后 ' + total + ' / 全份 ' + all
         : '全份 ' + all);
       if (valuePage && valuePage.orphans > 0) {
@@ -5105,7 +5105,10 @@ async function bootKb() {
       }
       valueStatus.textContent = parts.join(' · ');
     }
+    // 表头是"当前排序 / 当前筛选"的唯一显示处，所以它必须跟着每次渲染刷新：
+    // 排序箭头、漏斗的选中态与 aria-expanded 都在这里。
     renderSortHeaders();
+    renderFilterHeaders();
   }
 
   // loadValues 拉一页值。dictEntry 为空时就是"看整个池"——这正是字典书架的默认视图。
@@ -5135,8 +5138,9 @@ async function bootKb() {
     p.set('limit', '50');
     p.set('offset', String(valueOffset));
     if (valueQuery) p.set('query', valueQuery);
-    if (valueCategoryKey) p.set('category', valueCategoryKey);
-    if (valueTagKey) p.set('tag', valueTagKey);
+    // 多选各用逗号拼一个参数。空数组不发参数（发了 `categories=` 会得到一个空条件）。
+    if (valueFilter.category.length) p.set('categories', valueFilter.category.join(','));
+    if (valueFilter.tag.length) p.set('tags', valueFilter.tag.join(','));
     if (valueDesc !== null) p.set('desc', valueDesc ? '1' : '0');
     let data;
     try {
@@ -5158,7 +5162,6 @@ async function bootKb() {
     }
     renderValues();
     renderValueState();
-    fillValueVocab();
   }
 
   // categoryPicker 渲染"从封闭词表里勾"的分类选择器。
@@ -5195,28 +5198,152 @@ async function bootKb() {
     };
   }
 
-  // fillValueVocab 把分类/标签的选项填进两个下拉。
+  // ------------------------------------------------ 表头漏斗：分类 / 标签筛选
   //
-  // 选项来自**服务端的全池词表**，不是这一页的值：一页 50 行只带得到它们自己的分类，用户
-  // 想筛的分类大概率不在这一页，于是下拉看起来"永远只有三个选项"，而库里其实有二十个。
-  function fillValueVocab() {
-    if (!valuePage) return;
-    const cats = new Set(valuePage.category_options || []);
-    const tags = new Set(valuePage.tag_options || []);
-    const fill = (node, values, current) => {
-      if (!node) return;
-      const keep = node.value;
-      while (node.options.length > 1) node.remove(1);
-      for (const v of [...values].sort()) {
-        const opt = el('option', '', v);
-        opt.value = v;
-        node.appendChild(opt);
-      }
-      node.value = values.has(keep) ? keep : (current || '');
-    };
-    fill(valueCategory, cats, valueCategoryKey);
-    fill(valueTag, tags, valueTagKey);
+  // 一个漏斗只管**它所在的那一列**。此前这两个筛选是工具栏上的两个下拉，现在挪到表头上：
+  // 筛的是哪一列，入口就在哪一列旁边。同一个状态摆两个控件，迟早一个说着另一个的状态。
+  //
+  // **单选改多选**：数据层一直支持多选（kb.DictFilter.Categories / Tags，导出在用），
+  // 只是此前没有入口。勾两个分类 = "任一个是"，这正是漏斗该有的行为。
+  const FILTER_KIND = {
+    category: { label: '分类', vocab: 'category_options', empty: '库里还没有分类。' },
+    tag: { label: '标签', vocab: 'tag_options', empty: '库里还没有标签（标签由编辑词条时输入产生）。' }
+  };
+
+  function hasValueFilter() {
+    return !!valueQuery || valueFilter.category.length > 0 || valueFilter.tag.length > 0;
   }
+
+  // 选项来自**服务端的全池词表**，不是这一页的值：一页 50 行只带得到它们自己的分类，
+  // 用户想筛的分类大概率不在这一页，于是面板看起来"永远只有三个选项"，而库里其实有二十个。
+  function filterVocab(kind) {
+    const spec = FILTER_KIND[kind];
+    const list = valuePage && valuePage[spec.vocab];
+    return Array.isArray(list) ? list : [];
+  }
+
+  function renderFilterHeaders() {
+    for (const btn of document.querySelectorAll('#kb-values-panel .th-filter')) {
+      const kind = btn.dataset.filter;
+      if (!FILTER_KIND[kind]) continue;
+      const chosen = valueFilter[kind] || [];
+      const active = chosen.length > 0;
+      const th = btn.closest('th');
+      if (th) th.classList.toggle('is-filtered', active);
+      btn.setAttribute('aria-expanded', active ? 'true' : 'false');
+      // 漏斗本身不显示"选了什么"，所以 title 必须写清楚——否则挂了筛选的人只能靠
+      // 状态行的"筛选后 N / 全份 M"猜是哪一列在筛。
+      btn.title = active
+        ? FILTER_KIND[kind].label + '筛选：' + chosen.join('、') + '（点一下修改）'
+        : '按' + FILTER_KIND[kind].label + '筛选（可多选）';
+    }
+  }
+
+  let vocabPopover = null;
+
+  function closeVocabFilter() {
+    if (vocabPopover) {
+      vocabPopover.remove();
+      vocabPopover = null;
+    }
+    document.removeEventListener('click', onVocabDocClick);
+    document.removeEventListener('keydown', onVocabFilterKey);
+    renderFilterHeaders();
+  }
+
+  // 点面板**里面**不该关闭面板：勾选是连续的，关一次就要重开一次。
+  function onVocabDocClick(ev) {
+    if (vocabPopover && vocabPopover.contains(ev.target)) return;
+    closeVocabFilter();
+  }
+
+  function onVocabFilterKey(ev) {
+    if (ev.key === 'Escape') closeVocabFilter();
+  }
+
+  // renderVocabBody 画（或重画）面板的标题栏与选项列表。
+  //
+  // **每次状态变了都要重画**，不能只在打开时画一次：
+  //   - 「不限」按钮的存在与否取决于"这一列当前有没有筛选"，勾第一个之后它必须出现；
+  //   - 勾选态与 valueFilter 必须是同一份真相，一处变了另一处不跟，面板就会显示错的勾。
+  // 只重建 head/body 两段，不整块重建面板——整块重建会丢滚动位置。
+  function renderVocabBody(box, kind) {
+    const spec = FILTER_KIND[kind];
+    const vocab = filterVocab(kind);
+    const chosen = valueFilter[kind] || [];
+
+    for (const old of box.querySelectorAll('.chip-pop-h, .vocab-pop-body')) old.remove();
+
+    const head = el('div', 'chip-pop-h');
+    head.appendChild(el('span', '', spec.label + '筛选'));
+    if (chosen.length) {
+      const clear = el('button', 'vocab-clear', '不限');
+      clear.type = 'button';
+      clear.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        valueFilter[kind] = [];
+        valueOffset = 0;
+        renderVocabBody(box, kind);
+        renderFilterHeaders();
+        loadValues();
+      });
+      head.appendChild(clear);
+    }
+    box.appendChild(head);
+
+    const body = el('div', 'chip-pop-body vocab-pop-body');
+    if (!vocab.length) {
+      body.appendChild(el('div', 'msg-note', spec.empty));
+    }
+    for (const name of vocab) {
+      const row = el('label', 'vocab-row');
+      const cb = el('input', '');
+      cb.type = 'checkbox';
+      cb.value = name;
+      cb.checked = chosen.includes(name);
+      cb.addEventListener('change', (ev) => {
+        // 勾选不该冒泡到"点外面关闭"的监听上：连勾几个是常态，
+        // 每勾一次面板就关掉的话这个功能没法用。
+        ev.stopPropagation();
+        const cur = new Set(valueFilter[kind] || []);
+        if (cb.checked) cur.add(name);
+        else cur.delete(name);
+        valueFilter[kind] = [...cur];
+        valueOffset = 0;
+        // 立即生效，面板不关。
+        renderVocabBody(box, kind);
+        renderFilterHeaders();
+        loadValues();
+      });
+      row.appendChild(cb);
+      row.appendChild(el('span', 'vocab-name', name));
+      body.appendChild(row);
+    }
+    box.appendChild(body);
+  }
+
+  function openVocabFilter(kind, anchor) {
+    // 再点同一个漏斗 = 收起。
+    const wasOpen = !!vocabPopover && vocabPopover.dataset.kind === kind;
+    closeVocabFilter();
+    if (wasOpen) return;
+
+    const box = el('div', 'chip-pop vocab-pop');
+    box.dataset.kind = kind;
+
+    renderVocabBody(box, kind);
+    document.body.appendChild(box);
+    vocabPopover = box;
+    if (!placePopover(box, anchor)) {
+      closeVocabFilter();
+      return;
+    }
+    renderFilterHeaders();
+    // 延到下一轮再挂"点外面关闭"，否则这次点击自己就把它关掉了。
+    setTimeout(() => document.addEventListener('click', onVocabDocClick), 0);
+    document.addEventListener('keydown', onVocabFilterKey);
+  }
+
 
   // loadValueDetail 画右栏：这一行值的全部事实 + 双向关联。
   //
@@ -5681,18 +5808,14 @@ async function bootKb() {
         loadValues();
       });
     }
-    if (valueCategory) {
-      valueCategory.addEventListener('change', () => {
-        valueCategoryKey = valueCategory.value;
-        valueOffset = 0;
-        loadValues();
-      });
-    }
-    if (valueTag) {
-      valueTag.addEventListener('change', () => {
-        valueTagKey = valueTag.value;
-        valueOffset = 0;
-        loadValues();
+    // 表头漏斗：用事件委托，以后再加一个可筛列只改 HTML，不必回来补 JS。
+    const valueTheadF = document.querySelector('#kb-values-panel thead');
+    if (valueTheadF) {
+      valueTheadF.addEventListener('click', (ev) => {
+        const btn = ev.target.closest ? ev.target.closest('.th-filter') : null;
+        if (!btn || !btn.dataset.filter) return;
+        ev.stopPropagation();
+        openVocabFilter(btn.dataset.filter, btn);
       });
     }
     const prev = $('kb-value-prev');
@@ -6374,6 +6497,27 @@ function onChipPopoverKey(ev) {
   if (ev.key === 'Escape') closeChipPopover();
 }
 
+// placePopover 把弹层放到锚点下方（放不下就翻到上方），左右夹在视口内。
+//
+// 用 fixed + 视口坐标：表格在可滚动容器里，absolute 会被裁掉。
+// 锚点没有布局盒（所在面板 hidden）时返回 false —— rect 全 0 会让弹层被夹到视口
+// 左上角，看起来像"凭空冒出来一个框"。截图脚本踩过这个。
+//
+// 三个弹层（标签全展开、关联值、筛选）共用它：同一段定位逻辑抄三份，改一次要记得三处，
+// 而"忘了改其中一处"的表现是那个弹层跑到屏幕角落。
+function placePopover(box, anchor) {
+  const a = anchor.getBoundingClientRect();
+  if (a.width === 0 && a.height === 0) return false;
+  const b = box.getBoundingClientRect();
+  let left = a.left + a.width / 2 - b.width / 2;
+  left = Math.max(8, Math.min(left, window.innerWidth - b.width - 8));
+  let top = a.bottom + 6;
+  if (top + b.height > window.innerHeight - 8) top = a.top - b.height - 6;
+  box.style.left = Math.round(left) + 'px';
+  box.style.top = Math.round(Math.max(8, top)) + 'px';
+  return true;
+}
+
 // openChipPopover 在锚点旁边弹出全部标签。
 //
 // 定位用 fixed + 视口坐标：表格在可滚动容器里，absolute 会被裁掉。下方放不下就翻到上方，
@@ -6389,20 +6533,10 @@ function openChipPopover(anchor, names, kind) {
   document.body.appendChild(box);
   chipPopover = box;
 
-  const a = anchor.getBoundingClientRect();
-  // 锚点没有布局盒（所在面板是 hidden）时直接放弃：rect 全 0 会让弹层被夹到视口左上角，
-  // 看起来像"凭空冒出来一个框"。截图脚本踩到过这个。
-  if (a.width === 0 && a.height === 0) {
+  if (!placePopover(box, anchor)) {
     closeChipPopover();
     return;
   }
-  const b = box.getBoundingClientRect();
-  let left = a.left + a.width / 2 - b.width / 2;
-  left = Math.max(8, Math.min(left, window.innerWidth - b.width - 8));
-  let top = a.bottom + 6;
-  if (top + b.height > window.innerHeight - 8) top = a.top - b.height - 6;
-  box.style.left = Math.round(left) + 'px';
-  box.style.top = Math.round(Math.max(8, top)) + 'px';
 
   // 延到下一轮再挂"点外面关闭"，否则这次点击自己就把它关掉了。
   setTimeout(() => document.addEventListener('click', closeChipPopover), 0);
@@ -6438,19 +6572,10 @@ function openAssocPopover(anchor, names) {
   document.body.appendChild(box);
   assocPopover = box;
 
-  const a = anchor.getBoundingClientRect();
-  // 锚点没有布局盒（面板隐藏）时直接放弃：rect 全 0 会把弹层夹到视口左上角。
-  if (a.width === 0 && a.height === 0) {
+  if (!placePopover(box, anchor)) {
     closeAssocPopover();
     return;
   }
-  const b = box.getBoundingClientRect();
-  let left = a.left + a.width / 2 - b.width / 2;
-  left = Math.max(8, Math.min(left, window.innerWidth - b.width - 8));
-  let top = a.bottom + 6;
-  if (top + b.height > window.innerHeight - 8) top = a.top - b.height - 6;
-  box.style.left = Math.round(left) + 'px';
-  box.style.top = Math.round(Math.max(8, top)) + 'px';
 
   setTimeout(() => document.addEventListener('click', closeAssocPopover), 0);
   document.addEventListener('keydown', onAssocPopoverKey);

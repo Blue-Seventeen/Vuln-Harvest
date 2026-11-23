@@ -253,7 +253,11 @@ func (d *DictDB) QueryValues(ctx context.Context, rule WeightRule, f DictFilter)
 		if err := d.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dict_value`).Scan(&total); err != nil {
 			return nil, fmt.Errorf("kb: count pool values: %w", err)
 		}
-	case f.ImportPath != "" && strings.TrimSpace(f.Query) == "" && f.Category == "" && f.Tag == "" && !f.OrphansOnly:
+	// 多选（Categories / Tags）也必须算进"没有别的筛选"的判据。
+	// 漏掉它们的后果是 total 数出整份字典、items 只有命中筛选的几行——
+	// 页面上"共 N 条"与列表行数对不上，而两者都不报错。
+	case f.ImportPath != "" && strings.TrimSpace(f.Query) == "" && f.Category == "" && f.Tag == "" &&
+		len(f.Categories) == 0 && len(f.Tags) == 0 && !f.OrphansOnly:
 		if err := d.db.QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM dict_value_source WHERE import_path = ?`, f.ImportPath).Scan(&total); err != nil {
 			return nil, fmt.Errorf("kb: count values of %s: %w", f.ImportPath, err)

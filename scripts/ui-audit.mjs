@@ -1404,6 +1404,158 @@ async function seedDictionary(dir) {
          && kbDictSortCycle.back.weight.isDefault === true
          && kbDictSortCycle.back.key === 'weight'
          && kbDictSortCycle.chosen.weight.color !== kbDictSortCycle.back.weight.color;
+       /* 表头漏斗：分类 / 标签的筛选入口在**列头上**，而且必须**真的筛得动**。
+        *
+        * 只断言"有个漏斗按钮"什么都证明不了——一个永远打不开的按钮同样存在。这条要：
+        *   ① 点开 → 面板出现，选项是服务端给的**全池词表**（8 个分类，不是这一页见过的）；
+        *   ② 勾一个 → 行数真的变少，状态行改说"筛选后 N / 全份 M"，列头点亮；
+        *   ③ 再勾一个 → **多选**生效（并集），数据层本来就有这个能力、此前没有入口；
+        *   ④ 点「不限」→ 回到全份，列头熄灭；
+        *   ⑤ 标签漏斗独立工作，且不带上前一个的筛选。
+        *
+        * ④ 是关键那条：它坏过。面板内容只在**打开那一刻**画一次，勾选之后「不限」按钮
+        * 不会出现——于是选了就清不掉，只能刷新页面。所以断言里明确查"勾选之后按钮才在"。
+        */
+       const kbDictFunnel = await cdp.evaluate(`(async () => {
+         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+         const rows = () => document.querySelectorAll('#kb-value-rows tr[data-value-id]').length;
+         const status = () => (document.getElementById('kb-value-statusline') || {}).textContent || '';
+         const fbtn = (k) => document.querySelector('.th-filter[data-filter="' + k + '"]');
+         const thOf = (k) => { const b = fbtn(k); return b ? b.closest('th') : null; };
+         const pop = () => document.querySelector('.vocab-pop');
+         const boxesOf = () => pop() ? [...pop().querySelectorAll('.vocab-row input')] : [];
+         const esc = async () => {
+           if (pop()) { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); await sleep(220); }
+         };
+         const waitRows = async (want) => {
+           for (let i = 0; i < 70; i++) { await sleep(60); if (rows() === want) return true; }
+           return rows() === want;
+         };
+
+         // 归位：两条漏斗都清掉，从全份开始
+         // 观察点：记录每次列表请求的 URL。多选是否真的发出去了，只能从这里看。
+         const sent = [];
+         if (!window.__vhkFetchSpy) {
+           window.__vhkFetchSpy = true;
+           const orig = window.fetch;
+           window.fetch = function (...a) {
+             const u = String(a[0]);
+             if (u.indexOf('/api/kb/values') >= 0) sent.push(u);
+             return orig.apply(this, a);
+           };
+         }
+         window.__vhkSent = sent;
+
+         const clearAll = async () => {
+           for (const k of ['category', 'tag']) {
+             const th = thOf(k);
+             if (!th || !th.classList.contains('is-filtered')) continue;
+             fbtn(k).click();
+             await sleep(280);
+             const c = pop() && pop().querySelector('.vocab-clear');
+             if (c) { c.click(); await sleep(800); }
+             await esc();
+           }
+           await esc();
+         };
+         await clearAll();
+         const out = {};
+         out.rowsBase = rows();
+
+         // ① 打开分类漏斗
+         fbtn('category').click();
+         await sleep(420);
+         out.popOpened = !!pop();
+         out.vocabCount = boxesOf().length;
+         out.optionsArePoolVocab = out.vocabCount === 8;
+
+         // ② 勾第一个
+         const b1 = boxesOf()[0];
+         out.firstName = b1 ? b1.value : '';
+         if (b1) {
+           b1.checked = true;
+           b1.dispatchEvent(new Event('change', { bubbles: true }));
+         }
+         await sleep(1300);
+         out.rowsOne = rows();
+         out.statusOne = status();
+         out.catLit = thOf('category') ? thOf('category').classList.contains('is-filtered') : null;
+         out.clearBtnAfterPick = !!(pop() && pop().querySelector('.vocab-clear'));
+
+         // ③ 再勾一个（多选）
+         const b2 = boxesOf().find((b) => !b.checked);
+         out.secondName = b2 ? b2.value : '';
+         if (b2) {
+           b2.checked = true;
+           b2.dispatchEvent(new Event('change', { bubbles: true }));
+           await sleep(1300);
+         }
+         out.rowsTwo = rows();
+         out.statusTwo = status();
+         // 多选那一次真正发出去的 URL：0 个分类名 = 退化成了"只发第一个"
+         const lastSent = (window.__vhkSent || []).slice(-1)[0] || '';
+         // 用**实际点过的那两个名字**，不写死分类名：写死就跟着词表变红，
+         // 而那时坏掉的是门禁不是产品。
+         out.sentCats = [out.firstName, out.secondName]
+           .filter((n) => n && lastSent.indexOf(encodeURIComponent(n)) >= 0);
+         // 不用正则：这行在模板字符串里，反斜杠会被吃成非法 flags（踩过）。
+         const at = lastSent.indexOf('/api/kb/values');
+         out.sentUrl = at >= 0 ? lastSent.slice(at) : lastSent;
+
+         // ④ 点「不限」
+         const clr = pop() && pop().querySelector('.vocab-clear');
+         out.hadClear = !!clr;
+         if (clr) { clr.click(); await sleep(1300); }
+         out.rowsCleared = rows();
+         out.catLitAfterClear = thOf('category') ? thOf('category').classList.contains('is-filtered') : null;
+
+         // ⑤ 标签漏斗
+         await esc();
+         fbtn('tag').click();
+         await sleep(420);
+         out.tagPopOpened = !!pop();
+         const tb = boxesOf().find((b) => !b.checked);
+         out.tagName = tb ? tb.value : '';
+         if (tb) {
+           tb.checked = true;
+           tb.dispatchEvent(new Event('change', { bubbles: true }));
+           await sleep(1300);
+         }
+         out.rowsTag = rows();
+         out.tagLit = thOf('tag') ? thOf('tag').classList.contains('is-filtered') : null;
+         out.catLitWhileTag = thOf('category') ? thOf('category').classList.contains('is-filtered') : null;
+
+         // 收尾
+         await esc();
+         await clearAll();
+         out.rowsEnd = rows();
+         return out;
+       })()`);
+
+       const kbDictFunnelOk = !!kbDictFunnel
+         && kbDictFunnel.rowsBase > 1
+         && kbDictFunnel.popOpened === true
+         && kbDictFunnel.optionsArePoolVocab === true
+         && kbDictFunnel.firstName !== ''
+         && kbDictFunnel.rowsOne < kbDictFunnel.rowsBase
+         && kbDictFunnel.statusOne.indexOf('筛选后') >= 0
+         && kbDictFunnel.catLit === true
+         && kbDictFunnel.clearBtnAfterPick === true
+         && kbDictFunnel.secondName !== ''
+         // 多选要**真的多选**：这几次请求里必须有一次同时带了两个分类名。
+         // 只比行数是不够的（退化后的行数与单选一模一样，注入②证明过）。
+         && kbDictFunnel.sentCats.length === 2
+         // 并集不会比单个少；相等是允许的（两个分类若成员完全重合，并集就等于其中之一）。
+         && kbDictFunnel.rowsTwo >= kbDictFunnel.rowsOne
+         && kbDictFunnel.hadClear === true
+         && kbDictFunnel.rowsCleared === kbDictFunnel.rowsBase
+         && kbDictFunnel.catLitAfterClear === false
+         && kbDictFunnel.tagPopOpened === true
+         && kbDictFunnel.tagName !== ''
+         && kbDictFunnel.rowsTag < kbDictFunnel.rowsBase
+         && kbDictFunnel.tagLit === true
+         && kbDictFunnel.catLitWhileTag === false
+         && kbDictFunnel.rowsEnd === kbDictFunnel.rowsBase;
       /* v6 删掉了「作者分」：原文 Fuzz Armory 没有这个字段。
        *
        * 三条一起守，因为"删了一列"很容易变成"删错了一列"：
@@ -1567,13 +1719,13 @@ async function seedDictionary(dir) {
       add('kb-dict', !!(kbDictRowsOk && kbDictCountOk && kbDictModeOk && kbDictSearchOk
           && kbTabsOk && kbExportOk && kbGenOk && kbStatsOk && kbHitOk
           && kbCatOptionsOk && kbCatPickerOk
-          && kbDictPoolOk && kbDictDetailDlgOk && kbDictSortOk && kbDictNoAuthorOk && kbDictWeightOk && kbSlashApiOk),
+          && kbDictPoolOk && kbDictDetailDlgOk && kbDictSortOk && kbDictFunnelOk && kbDictNoAuthorOk && kbDictWeightOk && kbSlashApiOk),
         kbDict ? { rows: kbDict.valueRows.length, api: kbDictApi.items.length,
           dictTabs: kbTabsProbe, exportCount: kbExport && kbExport.count, genCount: kbGen && kbGen.count, statsValues: kbStats && kbStats.values,
           /* 把每一条子断言的结果也报出来。一个只说"false"的复合检查，排查时等于没有信息——
            * 这一条刚才就让我猜了一轮。 */
           sub: { rows: kbDictRowsOk, count: kbDictCountOk, mode: kbDictModeOk, search: kbDictSearchOk,
-            pool: kbDictPoolOk, detailDlg: kbDictDetailDlgOk, sort: kbDictSortOk, noAuthor: kbDictNoAuthorOk,
+            pool: kbDictPoolOk, detailDlg: kbDictDetailDlgOk, sort: kbDictSortOk, funnel: kbDictFunnelOk, noAuthor: kbDictNoAuthorOk,
             weight: kbDictWeightOk, slash: kbSlashApiOk, tabs: kbTabsOk,
             exportOk: kbExportOk, genOk: kbGenOk, statsOk: kbStatsOk,
             hit: kbHitOk, hitCount: hitRes && hitRes.success_count,

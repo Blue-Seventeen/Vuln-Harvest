@@ -127,6 +127,10 @@ func (s *Server) handleKbValues(w http.ResponseWriter, r *http.Request) {
 		Query:      strings.TrimSpace(q.Get("query")),
 		Category:   strings.TrimSpace(q.Get("category")),
 		Tag:        strings.TrimSpace(q.Get("tag")),
+		// 表头的漏斗筛选是**多选**：勾两个分类就是"任一个是"。
+		// 单选那对参数（category / tag）留着不动——统计与导出预览还在用它们。
+		Categories: splitQueryList(q, "categories"),
+		Tags:       splitQueryList(q, "tags"),
 		Sort:       strings.TrimSpace(q.Get("sort")),
 		Desc:       optionalBool(q),
 		Limit:      limit,
@@ -203,6 +207,37 @@ func (s *Server) handleKbValues(w http.ResponseWriter, r *http.Request) {
 //
 // truthy 对"缺失"和"给了 0"都返回 false，两者混在一起就让调用方无法表达"我要正序"。
 // 这里把"没给"与"给了 0"分开——它们控制的是同一件事的两个不同要求。
+// splitQueryList 读一个**多值**查询参数，返回去重后的列表。
+//
+// 两种写法都接受：`categories=a,b` 与 `categories=a&categories=b`。前者是页面用的（一个
+// 参数、逗号分隔），后者是 curl / 手工调试最自然的写法。只支持一种的话，另一种会**静默
+// 被忽略**——筛选没生效但页面不报错，那是最难发现的一类失败。
+//
+// 空项与纯空白直接丢掉：`categories=a,,b` 不该产生一个叫 "" 的分类条件（那会让 IN 列表
+// 永远匹配不到，于是"筛了等于没筛"看起来像筛选坏了）。
+//
+// 参数类型与 optionalBool 一致（map[string][]string），因为它就是 r.URL.Query() 的类型；
+// 单独引入 net/url 只会让同一份文件里出现两个名字不同的同型参数。
+func splitQueryList(q map[string][]string, key string) []string {
+	raw, ok := q[key]
+	if !ok {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool, len(raw))
+	for _, chunk := range raw {
+		for _, part := range strings.Split(chunk, ",") {
+			v := strings.TrimSpace(part)
+			if v == "" || seen[v] {
+				continue
+			}
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 func optionalBool(q map[string][]string) *bool {
 	vals, ok := q["desc"]
 	if !ok || len(vals) == 0 {

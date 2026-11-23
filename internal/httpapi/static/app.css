@@ -4367,3 +4367,96 @@ body[data-page="kb"] .kb-value-grid th.is-sorted .th-arrow { opacity: 1; }
      ink-3 = 默认顺序，或这一列没参与排序
    is-default 这个类保留着：它是**逻辑**标记（状态行与门禁探针要用），不是视觉标记。 */
 body[data-page="kb"] .kb-value-grid th.is-default .th-sort { color: var(--ink-3); }
+
+
+/* ============================================================ 表头漏斗（分类 / 标签筛选） */
+
+/* 表头内容：标签 + 漏斗。用 inline-flex 而不是让漏斗绝对定位——绝对定位在列宽变化时
+   会和文字重叠，而这两列的宽度是按内容定的。 */
+body[data-page="kb"] .kb-value-grid th.filtable { padding: 0 8px; }
+body[data-page="kb"] .kb-value-grid .th-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 26px;
+}
+
+/* 漏斗按钮：默认很淡（它是个可选动作，不该和列名抢注意力），
+   已筛选时点亮。 */
+body[data-page="kb"] .kb-value-grid .th-filter {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  color: var(--ink-4);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  cursor: pointer;
+  opacity: .8;
+  transition: opacity .12s linear, color .12s linear, border-color .12s linear;
+}
+/* 漏斗 11px 在 1440 宽的表头里几乎是个点。13px + 稍微加深才是"看得见但不起眼"。 */
+body[data-page="kb"] .kb-value-grid .th-filter .funnel { width: 13px; height: 13px; display: block; }
+body[data-page="kb"] .kb-value-grid .th-filter:hover { opacity: 1; color: var(--ink-2); }
+body[data-page="kb"] .kb-value-grid .th-filter:focus-visible { outline: 1px solid var(--teal); outline-offset: 1px; }
+
+/* 已筛选：整列标题点亮 + 漏斗实心。这一列的筛选必须一眼看得出来，
+   否则挂了筛选的人只会看到"列表少了东西"而不知道为什么。 */
+body[data-page="kb"] .kb-value-grid th.is-filtered .th-label { color: var(--teal); }
+body[data-page="kb"] .kb-value-grid th.is-filtered .th-filter {
+  color: var(--teal);
+  opacity: 1;
+  border-color: rgba(78, 200, 220, .45);
+  background: rgba(78, 200, 220, .08);
+}
+
+/* 筛选面板：复用 .chip-pop 的框（阴影/边框/z-index 保持一致），只加内容布局。 */
+body[data-page="kb"] .vocab-pop { min-width: 190px; max-width: 280px; }
+body[data-page="kb"] .vocab-pop .chip-pop-h {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 11px;
+  border-bottom: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+body[data-page="kb"] .vocab-pop .vocab-clear {
+  margin-left: auto;
+  font: inherit;
+  font-size: 11px;
+  color: var(--ink-3);
+  background: none;
+  border: none;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+body[data-page="kb"] .vocab-pop .vocab-clear:hover { color: var(--ink); }
+body[data-page="kb"] .vocab-pop .vocab-pop-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 300px;
+  overflow: auto;
+  padding: 4px 0;
+}
+body[data-page="kb"] .vocab-pop .vocab-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 11px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+body[data-page="kb"] .vocab-pop .vocab-row:hover { background: rgba(120, 180, 220, .08); }
+body[data-page="kb"] .vocab-pop .vocab-row input {
+  cursor: pointer;
+  margin: 0;
+  /* 与 .cat-pick input 同一个约定：浏览器默认的白色方块在深色面板上像一块洞。 */
+  accent-color: var(--accent, #4a9eff);
+}
+body[data-page="kb"] .vocab-pop .vocab-name { white-space: nowrap; }
