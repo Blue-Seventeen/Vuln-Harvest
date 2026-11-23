@@ -1,0 +1,1595 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>扇形卡片展开：数据从节点内部撒出去</title>
+<style>
+  :root {
+    --bg: #060a10; --panel: #0a1119; --line: #17232f; --line-2: #22333f;
+    --grid: rgba(30, 50, 62, .26);
+    --ink: #c2d1de; --ink-2: #9fb2c2; --ink-3: #7c93a5;
+    --teal: #4ec8dc; --teal-dim: #1d4652;
+    --amber: #e3a33f; --red: #e06c75; --green: #5bbf8a;
+    --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: #04070b; color: var(--ink);
+    font: 13px/1.5 system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+    overflow: hidden;
+  }
+
+  #graphLayer { position: absolute; inset: 0; display: flex; flex-direction: column; }
+
+  .gbar {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 14px;
+    padding: 10px 16px; border-bottom: 1px solid var(--line);
+    background: var(--panel); position: relative; z-index: 5;
+  }
+  .gbar h1 { font-size: 13px; font-weight: 600; margin: 0; }
+  .gbar .tag {
+    font-family: var(--mono); font-size: 10px; color: var(--ink-3);
+    border: 1px solid var(--line-2); border-radius: 3px; padding: 1px 6px;
+  }
+  .gbar .hint { margin-left: auto; color: var(--ink-3); font-size: 11px; }
+  .gbar .hint b { color: var(--teal); font-weight: 500; }
+
+  #stage {
+    flex: 1 1 auto; position: relative; min-height: 0; overflow: hidden;
+    background:
+      repeating-linear-gradient(to right, var(--grid) 0 1px, transparent 1px 46px),
+      repeating-linear-gradient(to bottom, var(--grid) 0 1px, transparent 1px 46px),
+      var(--bg);
+  }
+  svg { display: block; width: 100%; height: 100%; cursor: grab; }
+  svg.panning { cursor: grabbing; }
+
+  .col-head {
+    font-family: var(--mono); font-size: 10px; fill: var(--ink-3);
+    letter-spacing: .06em; pointer-events: none; user-select: none;
+  }
+  .col-head .n { fill: var(--ink-2); }
+
+  .edge { stroke: #1d3340; stroke-width: 1.1; fill: none; }
+  .edge.shared { stroke: #4a3a26; stroke-dasharray: 4 3; }
+  .edge.on { stroke: rgba(78, 200, 220, .62); stroke-width: 1.7; }
+  .edge.on.shared { stroke: rgba(200, 160, 90, .7); }
+
+  .node { cursor: pointer; }
+  .node circle {
+    fill: var(--panel); stroke: var(--line-2); stroke-width: 1.2;
+    transition: fill .1s, stroke .1s;
+  }
+  .node.leaf circle { fill: #0c151c; }
+  .node.hasKids circle { fill: #0d1a22; stroke: #2f5866; }
+  .node.root circle { fill: #141c26; stroke: var(--teal); stroke-width: 1.8; }
+  .node.hi circle { stroke: var(--amber); }
+  .node.sharedNode circle { stroke-dasharray: 3 2; stroke: #5a4728; }
+  .node.sel circle { stroke: var(--teal); stroke-width: 2.4; }
+
+  .node text { pointer-events: none; user-select: none; font-family: var(--mono); }
+  .node .lbl {
+    font-size: 11px; fill: var(--ink-2); text-anchor: middle;
+    paint-order: stroke; stroke: rgba(7,11,17,.94); stroke-width: 1.9px;
+    stroke-linejoin: round;
+  }
+  .node .sublbl {
+    font-size: 9px; fill: #6a8090; text-anchor: middle;
+    paint-order: stroke; stroke: rgba(7,11,17,.94); stroke-width: 1.7px;
+    stroke-linejoin: round;
+  }
+  .node .toggle {
+    font-size: 10px; fill: var(--teal); font-weight: 700; text-anchor: middle;
+    pointer-events: auto; cursor: pointer;
+  }
+  .node .toggle:hover { fill: #7fdeee; }
+  .node:hover circle { stroke: var(--teal); stroke-width: 1.9; }
+  .node.lit circle { stroke: var(--teal); stroke-width: 1.9; }
+  .node.dim { opacity: .30; transition: opacity .25s ease; }
+  .node.hidden { display: none; }
+
+  .node.focused circle {
+    stroke: var(--teal); stroke-width: 2.6; fill: #10242c;
+  }
+  .node.focused { filter: drop-shadow(0 0 12px rgba(78, 200, 220, .65)); }
+
+  /* ============================================================
+     扇形卡片
+     ============================================================
+     卡片不是"贴在右边的抽屉"，而是全部从**节点的屏幕位置**长出来：
+     每张卡的 transform-origin 落在节点右侧一点，靠 rotate 呈扇形散开。
+     所以视觉上数据是从节点内部撒出去的，而不是从旁边滑进来。 */
+
+  /* 卡片**一律正对用户**（不旋转），扇面感由位置沿圆弧 + 叶片图形表达。
+     位置用 left/top 过渡（4 张卡，代价可忽略），所以卡片是"滑"过去的，
+     不是瞬移。 */
+
+  /* 从节点拉到每张卡的射线 —— "数据从节点引出来"的视觉线索 */
+  /* 扇子的叶片：从枢轴到每张卡近边的楔形。这是"扇形"的结构本身，
+     和卡片（内容）分开 —— 卡片正着，叶片斜着，互不妥协。 */
+  
+  /* ================= 右侧模态框 ================= */
+  #modal { position: absolute; inset: 0; pointer-events: none; z-index: 30; }
+
+  /* 连接线：从聚焦节点右缘一路接到面板左缘 —— 真正"连上" */
+  #mline {
+    position: absolute; height: 1.5px;
+    background: linear-gradient(to right,
+      rgba(78, 200, 220, .95), rgba(78, 200, 220, .55));
+    transform-origin: 0 50%;
+    opacity: 0;
+  }
+  #mdot {
+    position: absolute; width: 7px; height: 7px; margin: -3.5px 0 0 -3.5px;
+    border-radius: 50%; background: var(--teal);
+    box-shadow: 0 0 10px rgba(78, 200, 220, .8);
+    opacity: 0;
+  }
+
+  /* 悬浮面板：四边都离窗口有距离，垂直居中，明显浮在图之上 */
+  .mpanel {
+    /* 右间距按比例给：1460px 窗口 -> ~208px，2400px 窗口 -> ~342px。
+       固定 px 会导致窄窗口上面板贴边、宽窗口上又显得太靠右。 */
+    position: absolute; right: clamp(96px, 14.2%, 380px); top: 50%; width: 540px;
+    height: min(660px, calc(100% - 120px));
+    display: flex; flex-direction: column;
+    background: linear-gradient(178deg, #0b141d, #071016);
+    border: 1px solid var(--line-2);
+    border-radius: 3px;
+    box-shadow: 0 42px 96px rgba(0, 0, 0, .74),
+                0 0 0 1px rgba(78, 200, 220, .07),
+                0 0 60px rgba(78, 200, 220, .05);
+    /* 关闭时必须彻底不接收指针事件：opacity:0 的元素仍然可以挡住点击，
+       否则面板覆盖区域内的节点会"点不动"，且没有任何视觉线索。 */
+    pointer-events: none;
+    opacity: 0;
+    transform: translateY(-50%) translateX(28px) scale(.985);
+    transition: opacity .22s ease, transform .28s cubic-bezier(.16, .84, .32, 1);
+  }
+  #modal.on .mpanel {
+    opacity: 1; transform: translateY(-50%) translateX(0) scale(1);
+    pointer-events: auto;
+  }
+
+  /* 叠页容器：overflow:hidden 让旋转中的页在面板内被裁掉 */
+  .mpages { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden; }
+  .mpage {
+    position: absolute; inset: 0; overflow: auto;
+    transform-origin: 0% 50%;        /* 支点 = 页面左中（同 h-fan 的卡片支点） */
+    will-change: transform, opacity;
+    pointer-events: none;
+    /* 必须不透明：否则后三页会一起透出来糊成一团。
+       前页盖住后页，只有在旋转露缝时才看得见后面还有几页。 */
+    background: linear-gradient(178deg, #0b141d, #071016);
+    padding: 12px 16px 14px;
+    scrollbar-gutter: stable both-edges;
+    overscroll-behavior: contain;
+  }
+  .mpage.front { pointer-events: auto; }
+  .mpage::-webkit-scrollbar { width: 6px; height: 6px; }
+  .mpage::-webkit-scrollbar-track { background: transparent; }
+  .mpage::-webkit-scrollbar-thumb {
+    background: rgba(78, 200, 220, .26); border-radius: 99px;
+  }
+  .mpage:hover::-webkit-scrollbar-thumb { background: rgba(78, 200, 220, .46); }
+  @supports (-moz-appearance: none) {
+    .mpage { scrollbar-width: thin; scrollbar-color: rgba(78, 200, 220, .30) transparent; }
+  }
+
+  .mh {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 10px;
+    padding: 11px 14px 10px; border-bottom: 1px solid var(--line);
+    background: linear-gradient(to bottom, rgba(20, 42, 52, .5), transparent);
+  }
+  .mh .kicker {
+    font-family: var(--mono); font-size: 9px; letter-spacing: .14em;
+    color: var(--ink-3); text-transform: uppercase;
+  }
+  .mh .mhost {
+    font-family: var(--mono); font-size: 14px; color: var(--ink-1);
+    letter-spacing: .02em;
+  }
+  .mh .mspacer { margin-left: auto; }
+  .mh .mtotal {
+    font-family: var(--mono); font-size: 9px; color: var(--teal);
+    border: 1px solid var(--teal-dim); background: rgba(78, 200, 220, .07);
+    padding: 1px 6px;
+  }
+  .mh .mx {
+    width: 22px; height: 22px; display: grid; place-items: center;
+    background: #0b141c; border: 1px solid var(--line-2);
+    color: var(--ink-3); font-size: 14px; line-height: 1; cursor: pointer;
+  }
+  .mh .mx:hover { border-color: var(--teal); color: var(--teal); }
+
+  .mtabs {
+    flex: 0 0 auto; display: flex; gap: 0;
+    border-bottom: 1px solid var(--line); padding: 0 8px;
+  }
+  .mtab {
+    /* 按内容宽度排布（等分会导致短标签之间出现大段空隙） */
+    flex: 0 0 auto; display: flex; align-items: center; gap: 7px;
+    padding: 8px 13px 7px; cursor: pointer;
+    font-family: var(--mono); font-size: 10px; color: var(--ink-3);
+    background: none; border: none; border-bottom: 2px solid transparent;
+    letter-spacing: .06em; white-space: nowrap;
+  }
+  .mtab .ti { font-size: 8.5px; opacity: .8; }
+  .mtab .tn { margin-left: auto; font-size: 8.5px; opacity: .75; }
+  .mtab:hover { color: var(--ink-2); }
+  .mtab.on { color: var(--teal); border-bottom-color: var(--teal); }
+  .mtab.on .tn { opacity: 1; }
+
+    background: rgba(78, 200, 220, .26); border-radius: 99px;
+  }
+  .mbody:hover::-webkit-scrollbar-thumb { background: rgba(78, 200, 220, .46); }
+  @supports (-moz-appearance: none) {
+    }
+
+  /* 叶片：枢轴 -> 卡片近边中点的**细长导引线**，不是实心大三角。
+     之前把卡片整个近边当三角底边，4 个三角形糊住了半屏。 */
+  .ray { stroke: rgba(78, 200, 220, .20); stroke-width: 1; }
+  .ray.active { stroke: rgba(78, 200, 220, .58); stroke-width: 1.7; }
+  /* 激活卡片浮起 */
+
+  /* 卡片内部的分节标题（一张卡里放两组内容时用） */
+  .sh2 {
+    font-family: var(--mono); font-size: 9px; letter-spacing: .12em;
+    color: var(--ink-3); text-transform: uppercase;
+    margin: 13px 0 6px; padding-bottom: 4px;
+    border-bottom: 1px solid var(--line);
+  }
+  .sh2:first-child { margin-top: 0; }
+
+  /* 卡片左侧的青色高光边，表示"从节点这里引出来的" */
+  /* 左侧那条 2px 青色渐变竖条已移除：
+   它只加在左边，与右边不对称，视觉重心整个压向左侧。
+   现在卡片四边只有统一的 1px 边框。 */
+
+  .fh {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 9px;
+    /* 压紧一点，把省下的高度让给正文（卡片总高由几何上限锁死） */
+    padding: 6px 13px 6px; border-bottom: 1px solid var(--line);
+    background: linear-gradient(to bottom, rgba(20, 42, 52, .55), transparent);
+  }
+  .fh .idx {
+    font-family: var(--mono); font-size: 9px; color: var(--teal);
+    border: 1px solid var(--teal-dim); padding: 1px 5px; letter-spacing: .05em;
+  }
+  .fh .tt {
+    font-family: var(--mono); font-size: 11px; letter-spacing: .13em;
+    color: var(--teal); text-transform: uppercase;
+  }
+  .fh .n {
+    margin-left: auto;
+    font-family: var(--mono); font-size: 9px; letter-spacing: .04em;
+    /* 原来这里是 --ink-3（最暗的灰）纯文字，和左侧带边框的 01 徽标一比，
+       右半边几乎是空的 -> "左重右轻"的视错觉。做成同级胶囊把重量配平。 */
+    color: var(--teal);
+    border: 1px solid var(--teal-dim);
+    background: rgba(78, 200, 220, .07);
+    padding: 1px 6px;
+    white-space: nowrap;
+  }
+
+  .fb {
+    flex: 1 1 auto; min-height: 0; overflow: auto;
+    /* 上下对称 + 左右由 scrollbar-gutter 对称：
+       原来只有右侧被滚动条吃掉 6px，正文整体偏左，是"左重右轻"的机械原因之一。 */
+    padding: 9px 13px 10px;
+    scrollbar-gutter: stable both-edges;
+    overscroll-behavior: contain;   /* 滚到底不要把外层翻卡手势带进来 */
+  }
+  /* 默认滚动条是系统灰白粗条，和深色主题冲突。
+     注意：Chrome 里只要写了 scrollbar-width / scrollbar-color，
+     就会忽略 ::-webkit-scrollbar 规则（两者互斥）。所以这里只用 webkit 版，
+     标准属性隔离到 @supports 里只给 Firefox。 */
+  .fb::-webkit-scrollbar { width: 6px; height: 6px; }
+  .fb::-webkit-scrollbar-track { background: transparent; }
+  .fb::-webkit-scrollbar-thumb {
+    background: rgba(78, 200, 220, .26);
+    border-radius: 99px;
+    transition: background .18s ease;
+  }
+  .fb:hover::-webkit-scrollbar-thumb { background: rgba(78, 200, 220, .46); }
+  .fb::-webkit-scrollbar-thumb:hover { background: rgba(78, 200, 220, .70); }
+  .fb::-webkit-scrollbar-corner { background: transparent; }
+  @supports (-moz-appearance: none) {
+    .fb { scrollbar-width: thin; scrollbar-color: rgba(78, 200, 220, .30) transparent; }
+  }
+
+  /* 卡片内的通用组件 */
+  .kv { font-family: var(--mono); font-size: 10.5px; line-height: 1.95; }
+  .kv .r { display: flex; gap: 9px; align-items: baseline; }
+  .kv .k { color: var(--ink-3); flex: 0 0 82px; }
+  .kv .v { color: var(--ink-2); word-break: break-all; }
+  .kv .v .many { color: var(--amber); }
+
+  .ptable { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11.5px; }
+  .ptable th {
+    text-align: left; font-weight: 500; font-size: 9px; letter-spacing: .1em;
+    color: var(--ink-3); padding: 0 6px 6px 0; border-bottom: 1px solid var(--line);
+  }
+  .ptable td { padding: 6px 6px 6px 0; border-bottom: 1px solid rgba(23,35,47,.55); }
+  .ptable tr:last-child td { border-bottom: 0; }
+  .ptable tr:hover td { background: rgba(78,200,220,.05); }
+  .ptable .pnum b { color: var(--teal); font-weight: 500; font-size: 13px; }
+  .ptable .svc { color: var(--ink-2); }
+  .ptable .st { font-size: 8.5px; padding: 0 4px; border: 1px solid; }
+  .ptable .st.open { color: var(--green); border-color: #24462f; }
+  .ptable .st.filtered { color: var(--amber); border-color: #463724; }
+  .ptable .web { color: var(--teal); font-size: 8.5px; }
+
+  .tree { font-family: var(--mono); font-size: 11px; line-height: 1.9; }
+  .tree .row { white-space: nowrap; display: flex; align-items: center; gap: 6px; }
+  .tree .row:hover { background: rgba(78,200,220,.05); }
+  .tree .ind { color: #24343f; white-space: pre; }
+  .tree .dir { color: var(--teal); opacity: .85; }
+  .tree .leaf { color: var(--ink-2); }
+  .tree .stat { font-size: 8.5px; padding: 0 4px; border: 1px solid; }
+  .tree .stat.s2 { color: var(--green); border-color: #24462f; }
+  .tree .stat.s4 { color: var(--amber); border-color: #463724; }
+  .tree .stat.s5 { color: var(--red); border-color: #46262a; }
+  .tree .row.hi .leaf { color: var(--amber); }
+  .tree .q { color: #56707f; font-size: 9.5px; }
+  .tree .fmeta { margin-left: auto; color: #3f5461; font-size: 8.5px; }
+  .tree .grp {
+    color: var(--teal); font-size: 9.5px; margin: 9px 0 4px;
+    padding-bottom: 3px; border-bottom: 1px dashed #1b2833; letter-spacing: .05em;
+  }
+  .tree .grp:first-child { margin-top: 0; }
+
+  .tl { position: relative; padding-left: 15px; }
+  .tl::before {
+    content: ''; position: absolute; left: 3px; top: 3px; bottom: 3px;
+    width: 1px; background: linear-gradient(to bottom, var(--teal-dim), transparent);
+  }
+  .tl .ev { position: relative; padding: 6px 0; }
+  .tl .ev::before {
+    content: ''; position: absolute; left: -15px; top: 12px; width: 6px; height: 6px;
+    border-radius: 50%; background: var(--panel); border: 1px solid var(--ink-3);
+  }
+  .tl .ev.hit::before { border-color: var(--red); background: #2a1518; box-shadow: 0 0 7px rgba(224,108,117,.55); }
+  .tl .ev.ok::before { border-color: var(--green); }
+  .tl .ev .r1 { display: flex; align-items: baseline; gap: 8px; }
+  .tl .ev .when { font-family: var(--mono); font-size: 9px; color: #4b6270; flex: 0 0 auto; }
+  .tl .ev .nm { font-size: 11.5px; color: var(--ink-2); }
+  .tl .ev .tool { font-family: var(--mono); font-size: 9px; color: var(--ink-3); }
+  .tl .ev .res { margin-left: auto; font-family: var(--mono); font-size: 8.5px; padding: 0 5px; border: 1px solid; flex: 0 0 auto; }
+  .tl .ev .res.hit { color: var(--red); border-color: #46262a; }
+  .tl .ev .res.ok { color: var(--green); border-color: #24462f; }
+  .tl .ev .res.no { color: var(--ink-3); border-color: var(--line-2); }
+  .tl .ev .r2 { font-family: var(--mono); font-size: 9.5px; color: #4b6270; margin-top: 1px; }
+
+  .nb .nt { padding: 7px 0; border-bottom: 1px dashed #16222b; }
+  .nb .nt:last-child { border-bottom: 0; }
+  .nb .r1 { display: flex; gap: 8px; align-items: baseline; margin-bottom: 2px; }
+  .nb .when { font-family: var(--mono); font-size: 9px; color: #4b6270; }
+  .nb .by { font-family: var(--mono); font-size: 8.5px; padding: 0 4px;
+    border: 1px solid var(--line-2); color: var(--teal); }
+  .nb .by.derive { color: var(--ink-3); }
+  .nb .tx { font-size: 11.5px; color: var(--ink-2); line-height: 1.65; }
+  .nb .add {
+    margin-top: 9px; width: 100%; background: #0b141c; border: 1px dashed var(--line-2);
+    color: var(--ink-3); font-family: var(--mono); font-size: 10.5px;
+    padding: 7px; cursor: text; text-align: left;
+  }
+  .nb .add:hover { border-color: var(--teal); color: var(--teal); }
+
+  /* 概览卡的指标 */
+  .kpis { display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; margin-bottom: 11px; }
+  .kpi { border: 1px solid var(--line); padding: 7px 9px; background: #08121a; }
+  .kpi .k { font-family: var(--mono); font-size: 8px; color: var(--ink-3); letter-spacing: .1em; }
+  .kpi .v { font-family: var(--mono); font-size: 17px; color: var(--ink); margin-top: 1px; }
+  .kpi .v.hot { color: var(--amber); }
+  .kpi .v.bad { color: var(--red); }
+
+  .bigid { margin-bottom: 11px; }
+  .bigid .hk { font-family: var(--mono); font-size: 17px; color: var(--ink); word-break: break-all; }
+  .bigid .meta { font-family: var(--mono); font-size: 10px; color: var(--ink-3); margin-top: 3px; }
+  .bigid .meta b { color: var(--teal); font-weight: 500; }
+
+  .badges { display: flex; gap: 6px; margin-bottom: 11px; flex-wrap: wrap; }
+  .badge { font-family: var(--mono); font-size: 9px; letter-spacing: .09em;
+    padding: 2px 7px; border: 1px solid var(--line-2); color: var(--ink-3); }
+  .badge.hot { border-color: #46262a; color: var(--red); background: rgba(70,38,42,.2); }
+
+  /* 底部：扇形进度指示（像一小段刻度尺） */
+
+  .ripple {
+    position: absolute; border-radius: 50%; pointer-events: none;
+    border: 1.5px solid var(--teal); opacity: .8;
+    transform: translate(-50%, -50%) scale(0);
+    animation: rip .55s ease-out forwards;
+    z-index: 19;
+  }
+  @keyframes rip { to { transform: translate(-50%, -50%) scale(1); opacity: 0; } }
+
+  .efoot {
+    flex: 0 0 auto; display: flex; gap: 18px;
+    padding: 7px 16px; border-top: 1px solid var(--line);
+    background: var(--panel); color: var(--ink-3);
+    font-size: 11px; font-family: var(--mono); position: relative; z-index: 5;
+  }
+  .efoot b { color: var(--ink-2); font-weight: 500; }
+</style>
+</head>
+<body>
+
+<div id="graphLayer">
+  <div class="gbar">
+    <span class="tag">模态框</span>
+    <h1>点节点 → 就地聚焦 → 悬浮详情面板</h1>
+    <span class="hint"><b>点节点</b>聚焦 · <b>←→</b> 翻页 · <b>ESC / 点空白</b> 收起 · 点 −/+ 折叠</span>
+  </div>
+  <div id="stage"></div>
+  <div class="efoot">
+    <span><b>节点</b> <span id="f-visible">—</span></span>
+    <span><b>边</b> <span id="f-edges">—</span></span>
+    <span><b>列</b> <span id="f-cols">—</span></span>
+    <span><b>标签</b> <span id="f-card">—</span></span>
+    <span><b>空闲 DOM 改写</b> <span id="f-mut">—</span></span>
+  </div>
+</div>
+
+<div id="modal" aria-hidden="true">
+  <div id="mline"></div>
+  <div id="mdot"></div>
+  <div class="mpanel">
+    <div class="mh">
+      <span class="kicker" id="m-kind">主机</span>
+      <span class="mhost" id="m-host">—</span>
+      <span class="mspacer"></span>
+      <span class="mtotal" id="m-total">—</span>
+      <button class="mx" id="m-close" title="关闭（也可点空白处 / ESC）">×</button>
+    </div>
+    <div class="mtabs" id="m-tabs"></div>
+    <div class="mpages" id="m-pages"></div>
+  </div>
+</div>
+
+<script>
+'use strict';
+
+// ============================================================
+// 数据
+// ============================================================
+const MOCK = {
+  org: 'Acme 集团',
+  roots: [
+    { name: 'acme.example', subs: ['app', 'api', 'static', 'old', 'dev', 'staging'] },
+    { name: 'acme-cdn.example', subs: ['img', 'cdn'] }
+  ],
+  subToIPs: {
+    'app.acme.example': ['203.0.113.10', '203.0.113.11'],
+    'api.acme.example': ['203.0.113.10'],
+    'static.acme.example': ['198.51.100.7'],
+    'old.acme.example': ['198.51.100.7'],
+    'dev.acme.example': ['203.0.113.44'],
+    'staging.acme.example': ['203.0.113.44'],
+    'img.acme-cdn.example': ['198.51.100.7'],
+    'cdn.acme-cdn.example': ['198.51.100.7']
+  },
+  ipPorts: {
+    '203.0.113.10': [
+      { port: 443, proto: 'https', svc: 'nginx/1.24.0', state: 'open', web: true },
+      { port: 22, proto: 'ssh', svc: 'OpenSSH 8.9', state: 'open' },
+      { port: 3306, proto: 'mysql', svc: 'MySQL 8.0.32', state: 'filtered' }
+    ],
+    '203.0.113.11': [{ port: 443, proto: 'https', svc: 'nginx/1.24.0', state: 'open', web: true }],
+    '198.51.100.7': [
+      { port: 443, proto: 'https', svc: 'Apache/2.4.57', state: 'open', web: true },
+      { port: 8080, proto: 'http', svc: 'Jetty 11', state: 'open', web: true }
+    ],
+    '203.0.113.44': [{ port: 22, proto: 'ssh', svc: 'OpenSSH 9.6', state: 'open' }]
+  },
+  sites: {
+    'app.acme.example': [
+      { p: '/api/test1/config', m: 'GET', s: 200, high: 1, params: [] },
+      { p: '/api/test2/config', m: 'GET', s: 200, high: 0, params: [] },
+      { p: '/api/upload', m: 'POST', s: 200, high: 1, params: [] },
+      { p: '/api/v2/admin/users/list', m: 'GET', s: 200, high: 2, params: ['page', 'size'] },
+      { p: '/api/v2/admin/audit', m: 'GET', s: 403, high: 0, params: [] },
+      { p: '/admin/config', m: 'GET', s: 200, high: 1, params: [] },
+      { p: '/admin/login', m: 'POST', s: 200, high: 1, params: ['user', 'pass'] },
+      { p: '/health', m: 'GET', s: 204, high: 0, params: [] }
+    ],
+    'api.acme.example': [
+      { p: '/v1/token', m: 'POST', s: 200, high: 0, params: ['grant_type'] },
+      { p: '/v1/admin/secrets', m: 'GET', s: 200, high: 1, params: [] },
+      { p: '/v1/admin/keys', m: 'GET', s: 403, high: 0, params: [] },
+      { p: '/v2/health', m: 'GET', s: 200, high: 0, params: [] }
+    ],
+    'static.acme.example': [
+      { p: '/img/logo.png', m: 'GET', s: 200, high: 0, params: [] },
+      { p: '/img/icons/a.svg', m: 'GET', s: 200, high: 0, params: [] },
+      { p: '/assets/app.js', m: 'GET', s: 200, high: 0, params: [] }
+    ],
+    'old.acme.example': [{ p: '/legacy/report.jsp', m: 'GET', s: 0, high: 0, params: ['q'] }],
+    'dev.acme.example': [{ p: '/debug/env', m: 'GET', s: 200, high: 1, params: [] }],
+    'staging.acme.example': [],
+    'img.acme-cdn.example': [{ p: '/u/avatar.png', m: 'GET', s: 200, high: 0, params: [] }],
+    'cdn.acme-cdn.example': []
+  }
+};
+
+const DETAIL_EXTRA = {
+  'app.acme.example': {
+    takenOver: true,
+    first: '2026-11-17 08:14', last: '2026-11-22 19:52',
+    files: [
+      { d: 0, name: 'var/www/html', dir: true },
+      { d: 1, name: 'index.php', size: '2.1K' },
+      { d: 1, name: '.env', size: '412B', hi: true, note: '含 DB_PASS' },
+      { d: 0, name: 'etc/nginx', dir: true },
+      { d: 1, name: 'nginx.conf', size: '3.4K' },
+      { d: 0, name: 'root', dir: true },
+      { d: 1, name: '.ssh/id_rsa', size: '1.6K', hi: true },
+      { d: 1, name: 'backup.sql', size: '48M', hi: true }
+    ],
+    tests: [
+      { when: '11-22 19:52', name: '越权访问 /api/v2/admin/users', tool: '手工 HTTP', res: 'hit', detail: '返回 200，含 12 条用户记录；普通 token 即可读' },
+      { when: '11-22 19:40', name: 'Actuator 未鉴权', tool: 'nuclei', res: 'hit', detail: '8080 /actuator/env 暴露数据库连接串' },
+      { when: '11-21 16:08', name: 'SQL 注入（登录接口）', tool: 'sqlmap', res: 'ok', detail: '未发现注入点，参数已预编译' },
+      { when: '11-21 14:30', name: '目录爆破', tool: 'ffuf', res: 'ok', detail: '发现 /admin/config、/.env' },
+      { when: '11-20 11:02', name: 'SSH 弱口令', tool: 'hydra', res: 'no', detail: '22 端口仅允许密钥登录' },
+      { when: '11-20 09:15', name: '端口扫描', tool: 'nmap -sV', res: 'ok', detail: '443/8080/22 开放，3306 被过滤' }
+    ],
+    notes: [
+      { when: '11-22', by: '手录', tx: '/api/v2/admin 需 Bearer token，.env 里的 DB 账号可复用' },
+      { when: '11-21', by: '手录', tx: '8080 Actuator 暴露 heapdump，可读内存明文密码' },
+      { when: '11-20', by: '推导', tx: '两个 IP 解析同一域名，疑似负载均衡' }
+    ]
+  },
+  'api.acme.example': {
+    takenOver: false, first: '2026-11-17 09:02', last: '2026-11-22 18:30', files: [],
+    tests: [
+      { when: '11-22 18:30', name: 'API 越权遍历 /v1/admin/*', tool: '手工 HTTP', res: 'ok', detail: '/v1/admin/keys 返回 403，鉴权正常' },
+      { when: '11-21 10:11', name: 'JWT 弱密钥', tool: 'hashcat', res: 'no', detail: 'token 签名无法爆破' }
+    ],
+    notes: [{ when: '11-22', by: '手录', tx: '/v1/token 用 grant_type=password 可直接换 token' }]
+  },
+  'static.acme.example': {
+    takenOver: false, first: '2026-11-18 07:40', last: '2026-11-22 12:05', files: [],
+    tests: [{ when: '11-22 12:05', name: '静态资源目录遍历', tool: 'ffuf', res: 'no', detail: '无目录列举' }],
+    notes: []
+  },
+  'old.acme.example': {
+    takenOver: false, first: '2026-11-19 15:20', last: '2026-11-20 09:40', files: [],
+    tests: [{ when: '11-20 09:40', name: 'JSP 老组件探测', tool: 'nuclei', res: 'no', detail: '未响应' }],
+    notes: [{ when: '11-20', by: '推导', tx: '状态码 0，疑似已下线但 DNS 仍解析' }]
+  },
+  'dev.acme.example': {
+    takenOver: false, first: '2026-11-20 14:00', last: '2026-11-21 11:20', files: [],
+    tests: [{ when: '11-21 11:20', name: '调试端点 /debug/env', tool: '手工 HTTP', res: 'hit', detail: '暴露环境变量，含 AWS 临时凭证' }],
+    notes: [{ when: '11-21', by: '手录', tx: '/debug/env 有 AWS_ACCESS_KEY，需要确认是否可用' }]
+  },
+  'staging.acme.example': { takenOver: false, first: '2026-11-20 14:00', last: '2026-11-20 14:00', files: [], tests: [], notes: [] },
+  'img.acme-cdn.example': { takenOver: false, first: '2026-11-18 07:40', last: '2026-11-18 07:40', files: [], tests: [], notes: [] },
+  'cdn.acme-cdn.example': { takenOver: false, first: '2026-11-18 07:40', last: '2026-11-18 07:40', files: [], tests: [], notes: [] }
+};
+
+// ============================================================
+// 建树
+// ============================================================
+let seq = 0;
+const mkNode = (label, sub, kind, extra) => Object.assign({
+  id: 'n' + (++seq), label, sub, kind,
+  children: [], parent: null, collapsed: true,
+  high: 0, shared: false, hostKey: null
+}, extra || {});
+
+const root = mkNode(MOCK.org, '核心', 'org', { collapsed: false });
+const ipSeen = {};
+const hostDetail = {};
+
+for (const r of MOCK.roots) {
+  const rNode = mkNode(r.name, '根域名', 'root', { collapsed: false });
+  rNode.parent = root; root.children.push(rNode);
+
+  for (const sub of r.subs) {
+    const host = sub + '.' + r.name;
+    const sNode = mkNode(host, '子域', 'sub', { collapsed: false, hostKey: host });
+    sNode.parent = rNode; rNode.children.push(sNode);
+
+    const eps = MOCK.sites[host] || [];
+    const highN = eps.filter((p) => (p.high || 0) > 0).length;
+    if (highN > 0) sNode.high = highN;
+    if (eps.length) sNode.sub = eps.length + ' 端点';
+
+    const det = { ips: [], ports: {}, paths: eps, extra: DETAIL_EXTRA[host] || null };
+    for (const ip of MOCK.subToIPs[host] || []) {
+      det.ips.push(ip);
+      for (const pt of MOCK.ipPorts[ip] || []) {
+        const key = pt.port + '/' + pt.proto;
+        if (!det.ports[key]) det.ports[key] = { port: pt.port, proto: pt.proto, svc: pt.svc, state: pt.state, web: !!pt.web, ips: [] };
+        if (det.ports[key].ips.indexOf(ip) < 0) det.ports[key].ips.push(ip);
+      }
+    }
+    hostDetail[host] = det;
+
+    for (const ip of det.ips) {
+      const iNode = mkNode(ip, '主机', 'ip', { collapsed: true, hostKey: host });
+      iNode.parent = sNode; sNode.children.push(iNode);
+      if (ipSeen[ip]) { iNode.shared = true; } else { ipSeen[ip] = iNode; }
+    }
+  }
+}
+
+const all = [];
+(function walk(n) { all.push(n); for (const c of n.children) walk(c); })(root);
+
+const colIndexOf = (n) => ({ org: 0, root: 1, sub: 2, ip: 3 }[n.kind] || 0);
+for (const n of all) n.col = colIndexOf(n);
+const totalCols = 4;
+const COL_NAMES = ['组织', '根域名', '子域名', '主机 / IP'];
+
+const isVisible = (n) => {
+  let p = n.parent;
+  while (p) { if (p.collapsed) return false; p = p.parent; }
+  return true;
+};
+const radiusOf = (n) => {
+  if (n.kind === 'org') return 15;
+  const base = { root: 10.5, sub: 8.5, ip: 6.5 }[n.kind] || 5;
+  return n.children.length > 0 ? base + 1.2 : base;
+};
+
+// ============================================================
+// 布局 / 动画
+// ============================================================
+const COL_GAP = 230, COL_X0 = 130, LEAF_GAP = 58, TOP_PAD = 92;
+for (const n of all) { n.x = 0; n.y = 0; n.vy = 0; n.hx = 0; n.hy = 0; n._birth = 0; n._fs = 1; }
+
+function computeTargets() {
+  const vis = all.filter((n) => n._vis);
+  if (!vis.length) return;
+  let row = 0;
+  const rowOf = {};
+  function assignRows(n) {
+    const kids = n.collapsed ? [] : n.children.filter((c) => c._vis);
+    if (kids.length === 0) { rowOf[n.id] = row; row += 1; return; }
+    for (const c of kids) assignRows(c);
+    rowOf[n.id] = (rowOf[kids[0].id] + rowOf[kids[kids.length - 1].id]) / 2;
+  }
+  assignRows(root);
+  for (const n of vis) {
+    n.hx = COL_X0 + n.col * COL_GAP;
+    n.hy = TOP_PAD + rowOf[n.id] * LEAF_GAP;
+  }
+}
+
+const ANIM = { springK: 0.16, damp: 0.60, maxStep: 6, pushRatio: 0.42, pushLimit: 5, passes: 3 };
+let animating = false, stillFrames = 0;
+
+function animateColumns() {
+  const V = all.filter((n) => n._vis);
+  let moving = false;
+  for (const n of V) {
+    const dy = n.hy - n.y;
+    if (Math.abs(dy) > 0.12 || Math.abs(n.vy) > 0.12) moving = true;
+    n.vy = (n.vy + dy * ANIM.springK) * ANIM.damp;
+    n.vy = Math.max(-ANIM.maxStep, Math.min(ANIM.maxStep, n.vy));
+    n.y += n.vy;
+  }
+  const EPS = 0.05;
+  for (let pass = 0; pass < ANIM.passes; pass++) {
+    for (let c = 0; c < totalCols; c++) {
+      const col = V.filter((n) => n.col === c);
+      if (col.length < 2) continue;
+      col.sort((a, b) => a.y - b.y);
+      for (let i = 0; i + 1 < col.length; i++) {
+        const a = col[i], b = col[i + 1];
+        const gap = b.y - a.y;
+        if (gap >= LEAF_GAP - EPS) continue;
+        const push = Math.min(ANIM.pushLimit, (LEAF_GAP - gap) * ANIM.pushRatio);
+        if (push > 0.02) moving = true;
+        a.y -= push / 2; b.y += push / 2;
+        a.vy *= 0.5; b.vy *= 0.5;
+      }
+    }
+  }
+  if (!moving) { if (++stillFrames > 3) animating = false; } else stillFrames = 0;
+}
+
+// ============================================================
+// 图谱渲染
+// ============================================================
+const NS = 'http://www.w3.org/2000/svg';
+const mk = (tag, attrs) => {
+  const e = document.createElementNS(NS, tag);
+  if (attrs) for (const k in attrs) e.setAttribute(k, attrs[k]);
+  return e;
+};
+
+const svg = mk('svg');
+document.getElementById('stage').appendChild(svg);
+svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+
+const viewport = mk('g');
+svg.appendChild(viewport);
+const headG = mk('g'); viewport.appendChild(headG);
+const edgeG = mk('g'); viewport.appendChild(edgeG);
+const nodeG = mk('g'); viewport.appendChild(nodeG);
+
+const gByID = {};
+for (const n of all) {
+  const g = mk('g', { class: 'node' });
+  g.dataset.id = n.id;
+  const circ = mk('circle', { r: radiusOf(n) });
+  g.appendChild(circ);
+  if (n.kind === 'org') g.classList.add('root');
+  if (n.children.length > 0) g.classList.add('hasKids');
+  if (n.children.length === 0) g.classList.add('leaf');
+  if (n.high > 0) g.classList.add('hi');
+  if (n.shared) g.classList.add('sharedNode');
+
+  const lbl = mk('text', { class: 'lbl' });
+  g.appendChild(lbl);
+  const sub = mk('text', { class: 'sublbl' });
+  g.appendChild(sub);
+
+  g.addEventListener('click', (ev) => { ev.stopPropagation(); onNodeClick(n, g); });
+  g.addEventListener('mouseenter', () => highlight(n));
+  g.addEventListener('mouseleave', () => clearHighlight);
+
+  nodeG.appendChild(g);
+  gByID[n.id] = g;
+  n._g = g; n._lbl = lbl; n._sub = sub; n._circle = circ;
+}
+
+function refreshStructure() {
+  for (const n of all) n._wasVis = n._vis === true;
+  for (const n of all) {
+    const vis = isVisible(n);
+    if (vis && !n._wasVis) {
+      const p = n.parent;
+      n.y = p && p._vis ? p.y : TOP_PAD;
+      n.vy = 0; n._birth = performance.now();
+    }
+    n._vis = vis;
+  }
+  computeTargets();
+  animating = true; stillFrames = 0;
+  drawHeads();
+  dirty = true;
+}
+
+function drawHeads() {
+  while (headG.firstChild) headG.removeChild(headG.firstChild);
+  for (let c = 0; c < totalCols; c++) {
+    const x = COL_X0 + c * COL_GAP;
+    const allN = all.filter((n) => n.col === c).length;
+    const visN = all.filter((n) => n.col === c && n._vis).length;
+    const t = mk('text', { x, y: 26, 'text-anchor': 'middle', class: 'col-head' });
+    t.textContent = COL_NAMES[c] + ' ';
+    const num = mk('tspan', { class: 'n' });
+    num.textContent = visN + '/' + allN;
+    t.appendChild(num);
+    headG.appendChild(t);
+  }
+}
+
+let edgeEls = [], edgeFor = [];
+function syncEdges() {
+  const need = all.filter((n) => n._vis && n.parent && n.parent._vis);
+  while (edgeEls.length < need.length) {
+    const line = mk('line', { class: 'edge' });
+    edgeG.appendChild(line); edgeEls.push(line);
+  }
+  for (let i = 0; i < edgeEls.length; i++) {
+    const n = need[i];
+    if (!n) { edgeEls[i].setAttribute('visibility', 'hidden'); continue; }
+    edgeEls[i].setAttribute('visibility', 'visible');
+    edgeEls[i].setAttribute('class', 'edge' + (n.shared ? ' shared' : ''));
+  }
+  edgeFor = need;
+  document.getElementById('f-edges').textContent = need.length;
+}
+
+let dirty = true, litChain = null;
+
+function renderAll() {
+  for (let i = 0; i < edgeFor.length; i++) {
+    const n = edgeFor[i], line = edgeEls[i];
+    const p = n.parent;
+    line.setAttribute('x1', p.x.toFixed(1)); line.setAttribute('y1', p.y.toFixed(1));
+    line.setAttribute('x2', n.x.toFixed(1)); line.setAttribute('y2', n.y.toFixed(1));
+    const on = !!(litChain && litChain.has(n.id));
+    if (on !== (line._lit === true)) { line.classList.toggle('on', on); line._lit = on; }
+  }
+  const now = performance.now();
+  for (const n of all) {
+    const g = gByID[n.id];
+    if (!n._vis) { if (!n._hid) { g.classList.add('hidden'); n._hid = true; } continue; }
+    if (n._hid) { g.classList.remove('hidden'); n._hid = false; }
+
+    let sc = 1;
+    if (n._birth) {
+      const age = (now - n._birth) / 1000;
+      if (age < 0.32) sc = 0.72 + 0.28 * (1 - (1 - age / 0.32) * (1 - age / 0.32));
+      else n._birth = 0;
+    }
+    g.setAttribute('transform',
+      'translate(' + n.x.toFixed(1) + ',' + n.y.toFixed(1) + ')'
+      + (sc !== 1 ? ' scale(' + sc.toFixed(3) + ')' : ''));
+
+    n._lbl.textContent = n.label;
+    n._sub.textContent = n.sub || '';
+    const r = radiusOf(n) * (n._fs || 1);
+    n._circle.setAttribute('r', r.toFixed(2));
+    n._lbl.setAttribute('x', 0); n._lbl.setAttribute('y', -(r + 6));
+    n._sub.setAttribute('x', 0); n._sub.setAttribute('y', -(r + 17));
+
+    let tg = n._toggle;
+    if (n.children.length > 0) {
+      if (!tg) {
+        tg = mk('text', { class: 'toggle' });
+        tg.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          n.collapsed = !n.collapsed;
+          refreshStructure();
+        });
+        n._g.appendChild(tg); n._toggle = tg;
+      }
+      tg.textContent = n.collapsed ? '+' + n.children.length : '−';
+      tg.setAttribute('x', 0); tg.setAttribute('y', r + 3);
+      tg.setAttribute('visibility', 'visible');
+    } else if (tg) tg.setAttribute('visibility', 'hidden');
+  }
+  dirty = false;
+}
+
+function chainOf(n) {
+  const s = new Set();
+  let p = n;
+  while (p) { s.add(p.id); p = p.parent; }
+  return s;
+}
+
+// 悬停只提亮，不压暗任何节点
+function highlight(n) {
+  if (MODAL.open) return;
+  const chain = chainOf(n);
+  for (const m of all) {
+    if (!m._g || !m._vis) continue;
+    m._g.classList.toggle('lit', chain.has(m.id));
+  }
+  litChain = chain;
+  for (const e of edgeEls) e._lit = undefined;
+  dirty = true;
+}
+
+function clearHighlight() {
+  for (const m of all) if (m._g) m._g.classList.remove('lit', 'dim');
+  litChain = null;
+  for (const e of edgeEls) e._lit = undefined;
+  dirty = true;
+}
+
+// 聚焦：这条链亮，链外压暗（温和）
+function lightFocusPath(id) {
+  const n = all.find((x) => x.id === id);
+  if (!n) return;
+  const chain = chainOf(n);
+  for (const m of all) {
+    if (!m._g) continue;
+    const on = chain.has(m.id);
+    m._g.classList.toggle('lit', on);
+    m._g.classList.toggle('dim', !on && m._vis);
+  }
+  litChain = chain;
+  for (const e of edgeEls) e._lit = undefined;
+  dirty = true;
+}
+
+// ---- 视图 ----
+const view = { tx: 50, ty: 20, s: 1 };
+const applyView = () => viewport.setAttribute('transform',
+  'translate(' + view.tx + ',' + view.ty + ') scale(' + view.s + ')');
+applyView();
+
+const stageEl = document.getElementById('stage');
+
+const toLocal = (evt) => {
+  const m = svg.getScreenCTM();
+  if (!m) return { x: 0, y: 0 };
+  const p = new DOMPoint(evt.clientX, evt.clientY).matrixTransform(m.inverse());
+  return { x: (p.x - view.tx) / view.s, y: (p.y - view.ty) / view.s };
+};
+
+let panning = null, suppressClick = false;
+let dragEndedAt = 0;   // 拖拽结束时刻，用于吞掉紧随其后的一次 click
+const DRAG_QUIET_MS = 250;
+svg.addEventListener('pointerdown', (ev) => {
+  if (ev.button !== 0) return;
+  if (ev.target.closest && ev.target.closest('.node')) return;
+  panning = { sx: ev.clientX, sy: ev.clientY, tx: view.tx, ty: view.ty, moved: false };
+  svg.classList.add('panning');
+  try { svg.setPointerCapture(ev.pointerId); } catch (e) {}
+});
+svg.addEventListener('pointermove', (ev) => {
+  if (!panning) return;
+  const dx = ev.clientX - panning.sx, dy = ev.clientY - panning.sy;
+  if (Math.abs(dx) + Math.abs(dy) > 3) panning.moved = true;
+  view.tx = panning.tx + dx; view.ty = panning.ty + dy;
+  applyView();
+});
+svg.addEventListener('pointerup', () => {
+  suppressClick = !!(panning && panning.moved);
+  panning = null; svg.classList.remove('panning');
+});
+svg.addEventListener('click', (ev) => {
+  if (suppressClick) { suppressClick = false; return; }
+  if (performance.now() - dragEndedAt < DRAG_QUIET_MS) return;   // 刚拖拽完，不算点击
+  if (ev.target.closest && ev.target.closest('.node')) return;
+  if (MODAL.open) closeModal();     // ★ 点空白处退出
+});
+svg.addEventListener('wheel', (ev) => {
+  if (MODAL.open) return;
+  ev.preventDefault();
+  const p = toLocal(ev);
+  const old = view.s;
+  const next = Math.min(4, Math.max(0.2, view.s * (ev.deltaY < 0 ? 1.12 : 1 / 1.12)));
+  if (next === old) return;
+  view.tx = p.x - (p.x - view.tx) * (next / old);
+  view.ty = p.y - (p.y - view.ty) * (next / old);
+  view.s = next;
+  applyView();
+}, { passive: false });
+
+// ============================================================
+// 卡片内容：每台主机 7 张卡
+// ============================================================
+function cardsFor(host) {
+  const det = hostDetail[host];
+  const ports = det ? Object.values(det.ports).sort((a, b) => a.port - b.port) : [];
+  const paths = det ? det.paths : [];
+  const extra = det ? det.extra : null;
+  const files = extra ? extra.files : [];
+  const tests = extra ? extra.tests : [];
+  const notes = extra ? extra.notes : [];
+  const taken = !!(extra && extra.takenOver);
+  const highN = paths.filter((p) => (p.high || 0) > 0).length;
+
+  const sameIp = [];
+  for (const other in hostDetail) {
+    if (other === host) continue;
+    if (det && hostDetail[other].ips.some((ip) => det.ips.indexOf(ip) >= 0)) sameIp.push(other);
+  }
+
+  // 只做 4 张卡。原因不是"想少做"，而是**几何**：卡片旋转后外接框会变宽
+  // （w·cosθ + h·sinθ），5 张卡在 1500px 的屏上一定放不下而不重叠。
+  // 所以把 7 类信息并成 4 组，每组内部用小标题分区。
+  return [
+    {
+      t: '概览 · 指纹', n: taken ? '已拿下' : '未拿下',
+      build: (b) => {
+        buildOverview(b, host, det);
+        b.appendChild(el('div', 'sh2', '指纹与归属'));
+        buildFingerprint(b, host, ports, sameIp, det);
+      }
+    },
+    { t: '端口 · 服务', n: ports.length + ' 个', build: (b) => buildPorts(b, ports) },
+    { t: 'Web 路径', n: paths.length + ' 端点', build: (b) => buildPaths(b, paths, ports) },
+    {
+      t: '文件 · 测试 · 备注',
+      n: files.length + ' / ' + tests.length + ' / ' + notes.length,
+      build: (b) => {
+        b.appendChild(el('div', 'sh2', '主机文件' + (taken ? '' : '（未拿下）')));
+        buildFiles(b, files, taken);
+        b.appendChild(el('div', 'sh2', '渗透测试'));
+        buildTests(b, tests);
+        b.appendChild(el('div', 'sh2', '备注 · 情报'));
+        buildNotes(b, notes);
+      }
+    }
+  ];
+}
+
+// ---- 各卡构建器 ----
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function buildOverview(box, host, det, st) {
+  const extra = det ? det.extra : null;
+  const paths = det ? det.paths : [];
+  const ports = det ? Object.values(det.ports) : [];
+  const highN = paths.filter((p) => (p.high || 0) > 0).length;
+  const taken = !!(extra && extra.takenOver);
+  const files = extra ? extra.files : [];
+  const tests = extra ? extra.tests : [];
+  const notes = extra ? extra.notes : [];
+
+  const idb = el('div', 'bigid');
+  idb.appendChild(el('div', 'hk', host));
+  const meta = el('div', 'meta');
+  if (det && det.ips.length) {
+    det.ips.forEach((ip, i) => {
+      if (i) meta.appendChild(document.createTextNode(' · '));
+      meta.appendChild(el('b', '', ip));
+    });
+    meta.appendChild(document.createTextNode(' · ' + paths.length + ' 端点'));
+  } else {
+    meta.textContent = '还没有观测数据';
+  }
+  idb.appendChild(meta);
+  box.appendChild(idb);
+
+  const badges = el('div', 'badges');
+  badges.appendChild(el('span', 'badge' + (highN > 0 ? ' hot' : ''), '高危 ' + highN));
+  badges.appendChild(el('span', 'badge' + (taken ? ' hot' : ''), taken ? '已拿下 · 文件可读' : '未拿下'));
+  badges.appendChild(el('span', 'badge', det && det.ips.length > 1 ? det.ips.length + ' 个 IP（N:M）' : '单一 IP'));
+  box.appendChild(badges);
+
+  const kp = el('div', 'kpis');
+  const rows = [
+    ['端口', String(ports.length), ''],
+    ['Web 端点', String(paths.length), ''],
+    ['文件', String(files.length), taken ? 'bad' : ''],
+    ['高危', String(highN), highN > 0 ? 'hot' : ''],
+    ['测试', String(tests.length), ''],
+    ['备注', String(notes.length), '']
+  ];
+  for (const [k, v, cls] of rows) {
+    const d = el('div', 'kpi');
+    d.appendChild(el('div', 'k', k));
+    d.appendChild(el('div', 'v ' + cls, v));
+    kp.appendChild(d);
+  }
+  box.appendChild(kp);
+
+  const kv = el('div', 'kv');
+  const rows2 = [
+    ['首次发现', extra ? extra.first : '—'],
+    ['最近活动', extra ? extra.last : '—'],
+    ['所属根域', host.split('.').slice(-2).join('.')],
+    ['发现来源', paths.length ? 'proxy 被动流量' : '—']
+  ];
+  for (const [k, v] of rows2) {
+    const r = el('div', 'r');
+    r.appendChild(el('span', 'k', k));
+    r.appendChild(el('span', 'v', v));
+    kv.appendChild(r);
+  }
+  box.appendChild(kv);
+}
+
+function buildPorts(box, ports) {
+  const t = el('table', 'ptable');
+  const hr = el('tr');
+  for (const h of ['端口', '服务', '状态', 'Web']) hr.appendChild(el('th', '', h));
+  t.appendChild(hr);
+  if (!ports.length) {
+    const tr = el('tr');
+    const td = el('td', 'svc', '未探测到端口');
+    td.colSpan = 4;
+    tr.appendChild(td); t.appendChild(tr);
+  }
+  for (const p of ports) {
+    const tr = el('tr');
+    const td1 = el('td', 'pnum');
+    td1.appendChild(el('b', '', String(p.port)));
+    const td2 = el('td', 'svc', p.proto + '  ' + p.svc);
+    const td3 = el('td');
+    td3.appendChild(el('span', 'st ' + p.state, p.state));
+    const td4 = el('td', 'web', p.web ? '是' : '—');
+    tr.append(td1, td2, td3, td4);
+    t.appendChild(tr);
+  }
+  box.appendChild(t);
+}
+
+function buildFingerprint(box, host, ports, sameIp, det) {
+  const kv = el('div', 'kv');
+  const rows = [
+    ['Web 容器', ports.filter((p) => p.web).map((p) => p.svc + '（' + p.port + '）').join(' · ') || '—'],
+    ['全部服务', ports.map((p) => p.port + '/' + p.proto).join(' · ') || '—'],
+    ['WAF', '未识别（未做主动探测）'],
+    ['证书', host.indexOf('acme.example') >= 0 ? 'CN=*.acme.example，至 2027-03' : '未采集'],
+    ['解析 IP', det && det.ips.length ? det.ips.join('、') : '—']
+  ];
+  for (const [k, v] of rows) {
+    const r = el('div', 'r');
+    r.appendChild(el('span', 'k', k));
+    r.appendChild(el('span', 'v', v));
+    kv.appendChild(r);
+  }
+  box.appendChild(kv);
+
+  const kv2 = el('div', 'kv');
+  kv2.style.marginTop = '12px';
+  const r2 = el('div', 'r');
+  r2.appendChild(el('span', 'k', '同 IP 子域'));
+  const vv = el('span', 'v', sameIp.length ? sameIp.join('、') : '—');
+  if (sameIp.length > 1) vv.appendChild(el('span', 'many', '  (N:M)'));
+  r2.appendChild(vv);
+  kv2.appendChild(r2);
+  box.appendChild(kv2);
+}
+
+function buildPaths(box, paths, ports) {
+  const tree = el('div', 'tree');
+  if (!paths.length) {
+    tree.appendChild(el('div', 'q', '没有抓到的请求路径。'));
+    box.appendChild(tree);
+    return;
+  }
+  const webPorts = ports.filter((p) => p.web);
+  if (webPorts.length > 1) {
+    const grp = el('div', 'grp', webPorts.map((p) => p.port + '/' + p.proto).join(' + ') + '  · ' + paths.length + ' 端点');
+    tree.appendChild(grp);
+  }
+  appendTrie(tree, paths);
+  box.appendChild(tree);
+}
+
+function appendTrie(box, list) {
+  const trie = { byName: {}, children: [] };
+  for (const ep of list) {
+    const segs = ep.p.split('/').filter(Boolean);
+    let cur = trie;
+    for (let i = 0; i < segs.length; i++) {
+      let ch = cur.byName[segs[i]];
+      if (!ch) { ch = { name: segs[i], byName: {}, children: [], ep: null }; cur.byName[segs[i]] = ch; cur.children.push(ch); }
+      if (i === segs.length - 1) ch.ep = ep;
+      cur = ch;
+    }
+  }
+  const walk = (node, depth) => {
+    const row = el('div', 'row' + (node.ep && node.ep.high > 0 ? ' hi' : ''));
+    const ind = el('span', 'ind', depth === 0 ? '' : '│ '.repeat(depth - 1) + '├─ ');
+    const nm = el('span', node.ep ? 'leaf' : 'dir',
+      node.name + (node.children.length && !node.ep ? '/' : ''));
+    row.append(ind, nm);
+    if (node.ep) {
+      row.appendChild(el('span', 'stat s' + Math.floor(node.ep.s / 100),
+        node.ep.s === 0 ? '—' : String(node.ep.s)));
+      row.appendChild(el('span', 'q', node.ep.m));
+      if (node.ep.params.length) row.appendChild(el('span', 'q', '?' + node.ep.params.join('&')));
+    }
+    box.appendChild(row);
+    for (const c of node.children) walk(c, depth + 1);
+  };
+  for (const c of trie.children) walk(c, 0);
+}
+
+function buildFiles(box, files, taken) {
+  const tree = el('div', 'tree');
+  if (!files.length) {
+    tree.appendChild(el('div', 'q', taken ? '还没有文件数据。' : '未拿下，读不到文件结构。'));
+    box.appendChild(tree);
+    return;
+  }
+  for (const f of files) {
+    const row = el('div', 'row' + (f.hi ? ' hi' : ''));
+    row.appendChild(el('span', 'ind', f.d === 0 ? '' : '└─ '));
+    row.appendChild(el('span', f.dir ? 'dir' : 'leaf', f.name + (f.dir ? '/' : '')));
+    if (f.size) row.appendChild(el('span', 'fmeta', f.size));
+    if (f.note) row.appendChild(el('span', 'q', f.note));
+    tree.appendChild(row);
+  }
+  box.appendChild(tree);
+}
+
+function buildTests(box, tests) {
+  const tl = el('div', 'tl');
+  if (!tests.length) {
+    tl.appendChild(el('div', 'q', '还没有针对这台资产做过测试。'));
+    box.appendChild(tl);
+    return;
+  }
+  for (const t of tests) {
+    const ev = el('div', 'ev ' + t.res);
+    const r1 = el('div', 'r1');
+    r1.appendChild(el('span', 'when', t.when));
+    r1.appendChild(el('span', 'nm', t.name));
+    r1.appendChild(el('span', 'tool', t.tool));
+    r1.appendChild(el('span', 'res ' + t.res,
+      t.res === 'hit' ? '命中' : (t.res === 'ok' ? '完成' : '无结果')));
+    ev.appendChild(r1);
+    if (t.detail) ev.appendChild(el('div', 'r2', t.detail));
+    tl.appendChild(ev);
+  }
+  box.appendChild(tl);
+}
+
+function buildNotes(box, notes) {
+  const nb = el('div', 'nb');
+  if (!notes.length) {
+    nb.appendChild(el('div', 'q', '还没有备注。'));
+  }
+  for (const n of notes) {
+    const d = el('div', 'nt');
+    const r1 = el('div', 'r1');
+    r1.appendChild(el('span', 'when', n.when));
+    r1.appendChild(el('span', 'by' + (n.by === '推导' ? ' derive' : ''), n.by));
+    d.appendChild(r1);
+    d.appendChild(el('div', 'tx', n.tx));
+    nb.appendChild(d);
+  }
+  const add = el('button', 'add', '+ 添加备注');
+  nb.appendChild(add);
+  box.appendChild(nb);
+}
+
+// ============================================================
+// 悬浮详情面板
+//
+// 放弃"卡片扇形"：扇形要保证 4 张卡互不重叠又要够大，几何上被
+//   内圈约束 (R - w/2)·Δθ >= h
+// 死锁在 330x110，再大就会互相压住或顶出画面；而且卡片离节点太远，
+// 连接线永远显得"又长又没连上"。
+//
+// 改成：聚焦节点挪到面板左侧，右侧弹出一个真正的模态框。
+// 面板高度用满视口，4 类信息用标签页切换 —— 不再受尺寸上限约束。
+// ============================================================
+const modalEl = document.getElementById('modal');
+const mLineEl = document.getElementById('mline');
+const mDotEl = document.getElementById('mdot');
+const mTabsEl = document.getElementById('m-tabs');
+const mPagesEl = document.getElementById('m-pages');
+const mHostEl = document.getElementById('m-host');
+const mKindEl = document.getElementById('m-kind');
+const mTotalEl = document.getElementById('m-total');
+
+const FOCUS_SCALE = 2.35;
+let viewTween = null, viewBefore = null;
+
+function easeOutCubic(p) { return 1 - Math.pow(1 - p, 3); }
+
+const MODAL = {
+  open: false,
+  host: null,
+  nodeId: null,
+  specs: [],
+  pages: [],
+  tab: 0,          // 目标页（整数）
+  activeF: 0,      // 当前浮点位置（驱动旋转动画）
+  reveal: 0,
+  revealTarget: 0,
+  pendingCleanup: false,
+  anchor: { x: 0, y: 0 },
+};
+
+// 叠页动画参数（参考 h-fan.html：共用左中支点做刚性旋转）
+const PAGE_STEP = 7.5;        // 每页旋转角（度）
+const PAGE_SCALE = 0.055;     // 每远一页缩小多少
+const PAGE_FADE = 0.32;       // 每远一页淡多少
+
+// 面板几何：直接量 DOM，避免和 CSS 里的数值两处维护
+function panelRect() {
+  const pr = document.querySelector('.mpanel').getBoundingClientRect();
+  const st = stageEl.getBoundingClientRect();
+  return {
+    left: pr.left - st.left, top: pr.top - st.top,
+    width: pr.width, height: pr.height,
+    right: st.right - pr.right, bottom: st.bottom - pr.bottom,
+  };
+}
+
+// 聚焦节点应该落在面板左侧多远
+// 节点到面板左缘的间距：面板往左挪后这里不能太小，否则连线几乎看不见
+const NODE_GAP = 118;
+
+function onNodeClick(n, g) {
+  if (!n.hostKey) {
+    if (n.children.length === 0) return;
+    n.collapsed = !n.collapsed;
+    refreshStructure();
+    return;
+  }
+  if (MODAL.open && MODAL.nodeId === n.id) { closeModal(); return; }
+  openModal(n.hostKey, g);
+}
+
+function openModal(host, gEl) {
+  const id = gEl.dataset.id;
+  if (MODAL.open && MODAL.nodeId === id) return;
+  if (MODAL.open) closeModal(true);
+
+  MODAL.open = true;
+  MODAL.host = host;
+  MODAL.nodeId = id;
+  MODAL.specs = cardsFor(host);
+  MODAL.tab = 0;
+  MODAL.activeF = 0;
+  MODAL.reveal = 0;
+  MODAL.revealTarget = 1;
+  MODAL.pendingCleanup = false;
+
+  lightFocusPath(id);
+  for (const n of all) if (n._g) n._g.classList.toggle('focused', n.id === id);
+  if (gEl === nodeG.lastChild) nodeG.appendChild(gEl);
+
+  buildModalHead(host);
+  buildTabs();
+  buildPages();
+  modalEl.classList.add('on');
+
+  document.getElementById('f-card').textContent = String(MODAL.specs.length);
+
+  // 视野：把聚焦节点送到面板左侧，让连线短、且真的接到面板
+  if (!viewBefore) viewBefore = { tx: view.tx, ty: view.ty, s: view.s };
+  const pr = panelRect();
+  MODAL.anchor = { x: pr.left - NODE_GAP, y: Math.round(stageEl.clientHeight * 0.5) };
+  const s = view.s;
+  const node = all.find((n) => n.id === id);
+  if (node) {
+    viewTween = {
+      start: 0, dur: 520,
+      from: { tx: view.tx, ty: view.ty, s: view.s },
+      to: {
+        tx: MODAL.anchor.x - stageEl.getBoundingClientRect().left - node.x * s,
+        ty: MODAL.anchor.y - stageEl.getBoundingClientRect().top - node.y * s,
+        s,
+      },
+    };
+  }
+  poseModal();
+  posePages();
+  makeRipple(MODAL.anchor.x, MODAL.anchor.y);
+}
+
+// 涟漪：视觉上把"从节点长出去"这件事说清楚
+function makeRipple(x, y) {
+  const r = document.createElement('div');
+  r.style.cssText = 'position:absolute;width:10px;height:10px;border-radius:50%;'
+    + 'border:1px solid rgba(78,200,220,.7);left:' + (x - 5) + 'px;top:' + (y - 5) + 'px;'
+    + 'pointer-events:none;z-index:5;opacity:.9;transition:transform .5s ease-out,opacity .5s ease-out';
+  stageEl.appendChild(r);
+  requestAnimationFrame(() => {
+    r.style.transform = 'scale(9)';
+    r.style.opacity = '0';
+  });
+  setTimeout(() => r.remove(), 560);
+}
+
+function closeModal(instant) {
+  if (!MODAL.open) return;
+  MODAL.open = false;
+  MODAL.nodeId = null;
+  for (const n of all) if (n._g) n._g.classList.remove('focused');
+  clearHighlight();
+  document.getElementById('f-card').textContent = '—';
+  modalEl.classList.remove('on');
+
+  if (viewBefore) {
+    viewTween = { start: 0, dur: 520, from: { tx: view.tx, ty: view.ty, s: view.s }, to: viewBefore };
+    viewBefore = null;
+  }
+  if (instant) {
+    MODAL.reveal = 0; MODAL.revealTarget = 0;
+    poseModal();
+    return;
+  }
+  MODAL.revealTarget = 0;
+  MODAL.pendingCleanup = true;
+}
+
+function buildModalHead(host) {
+  mHostEl.textContent = host;
+  const n = all.find((x) => x.id === MODAL.nodeId);
+  mKindEl.textContent = n ? (n.kind === 'ip' ? '主机 / IP' : '子域名') : '主机';
+  const det = hostDetail[host];
+  const ports = det ? Object.keys(det.ports).length : 0;
+  const paths = det ? det.paths.length : 0;
+  mTotalEl.textContent = ports + ' 端口 · ' + paths + ' 路径';
+}
+
+function buildTabs() {
+  mTabsEl.innerHTML = '';
+  MODAL.specs.forEach((spec, i) => {
+    const b = document.createElement('button');
+    b.className = 'mtab' + (i === MODAL.tab ? ' on' : '');
+    const ti = document.createElement('span');
+    ti.className = 'ti';
+    ti.textContent = String(i + 1).padStart(2, '0');
+    const tt = document.createElement('span');
+    tt.textContent = String(spec.t).split(' · ')[0];
+    const tn = document.createElement('span');
+    tn.className = 'tn';
+    tn.textContent = spec.n;
+    b.appendChild(ti); b.appendChild(tt); b.appendChild(tn);
+    b.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      goTab(i);
+    });
+    mTabsEl.appendChild(b);
+  });
+}
+
+// 四页一次性建好，全部叠在一起；切换只是改 activeF，不重建 DOM
+function buildPages() {
+  mPagesEl.innerHTML = '';
+  MODAL.pages = [];
+  MODAL.specs.forEach((spec, i) => {
+    const pg = document.createElement('div');
+    pg.className = 'mpage';
+    pg.dataset.i = String(i);
+    if (spec.build) spec.build(pg);
+    mPagesEl.appendChild(pg);
+    MODAL.pages.push(pg);
+  });
+}
+
+// —— h-fan 式叠页：以页面左中为支点做刚性旋转 ——
+function posePages() {
+  const a = MODAL.activeF;
+  for (let i = 0; i < MODAL.pages.length; i++) {
+    const pg = MODAL.pages[i];
+    const d = i - a;
+    const ad = Math.abs(d);
+    // 后页：左收 + 略缩 + 轻微旋转。横向偏移是为了露出"还有几页"的纸边，
+    // 否则后面几页会被前页完全盖住，看不出叠了东西。
+    const ang = d * PAGE_STEP;
+    const sc = Math.max(0.90, 1 - ad * PAGE_SCALE);
+    const op = Math.max(0.18, 1 - ad * PAGE_FADE);
+    const push = -Math.min(ad, 3) * 9;
+    pg.style.transform = 'translateX(' + push.toFixed(1) + 'px) rotate('
+      + ang.toFixed(2) + 'deg) scale(' + sc.toFixed(3) + ')';
+    pg.style.opacity = op.toFixed(3);
+    pg.style.zIndex = String(60 - Math.round(ad * 10));
+    pg.classList.toggle('front', ad < 0.5);
+    // 最前面那页要盖满，别的页让出边沿
+    pg.style.boxShadow = (ad < 0.5) ? 'none' : '-3px 0 0 -1px rgba(78,200,220,.16)';
+  }
+}
+
+function goTab(i) {
+  const n = MODAL.specs.length;
+  if (!n) return;
+  MODAL.tab = ((i % n) + n) % n;
+  updateTabs();
+  // 不重置 scrollTop：每页保留自己的阅读位置。
+}
+
+// 滚一格：环形循环，永远有下一页
+function stepPage(dir) {
+  const n = MODAL.specs.length;
+  if (!n) return;
+  MODAL.tab = ((MODAL.tab + dir) % n + n) % n;
+  updateTabs();
+}
+
+function updateTabs() {
+  const tabs = mTabsEl.children;
+  for (let i = 0; i < tabs.length; i++) tabs[i].classList.toggle('on', i === MODAL.tab);
+}
+
+// 面板开合：reveal 驱动连线长度与端点
+function poseModal() {
+  const rev = MODAL.reveal;
+  const pr = panelRect();
+  const ax = MODAL.anchor.x, ay = MODAL.anchor.y;
+
+  const x0 = ax + 14;
+  const x1 = pr.left - 1;
+  const len = Math.max(0, (x1 - x0) * rev);
+  mLineEl.style.left = x0 + 'px';
+  mLineEl.style.top = ay + 'px';
+  mLineEl.style.width = len + 'px';
+  mLineEl.style.opacity = String(Math.min(1, rev * 1.4));
+
+  mDotEl.style.left = (x0 + len) + 'px';
+  mDotEl.style.top = ay + 'px';
+  mDotEl.style.opacity = String(Math.min(1, rev * 1.4));
+}
+
+document.getElementById('m-close').addEventListener('click', (ev) => {
+  ev.stopPropagation();
+  closeModal();
+});
+
+document.addEventListener('keydown', (e) => {
+  if (!MODAL.open) return;
+  if (e.key === 'Escape') { e.preventDefault(); closeModal(); return; }
+  if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { e.preventDefault(); stepPage(1); }
+  else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { e.preventDefault(); stepPage(-1); }
+});
+
+window.addEventListener('resize', () => {
+  if (!MODAL.open) return;
+  poseModal();
+});
+
+// ============================================================
+// 主循环
+// ============================================================
+function tick(now) {
+  let busy = false;
+
+  if (animating) { animateColumns(); busy = true; }
+
+  // 模态框开合：reveal 驱动连线长度与端点
+  if (MODAL.reveal !== MODAL.revealTarget) {
+    const dRev = MODAL.revealTarget - MODAL.reveal;
+    if (Math.abs(dRev) > 0.004) {
+      MODAL.reveal += dRev * 0.22;
+      poseModal();
+      busy = true;
+    } else {
+      MODAL.reveal = MODAL.revealTarget;
+      poseModal();
+      busy = true;
+    }
+  }
+  // 收拢动画跑完后再清空内容，否则会瞬间消失
+  if (MODAL.pendingCleanup && MODAL.reveal <= 0.001) {
+    MODAL.pendingCleanup = false;
+    mPagesEl.innerHTML = '';
+    MODAL.pages = [];
+    mTabsEl.innerHTML = '';
+  }
+
+  // 叠页旋转：activeF 平滑追随 tab（h-fan 式刚性旋转，逐页角度差固定）
+  if (MODAL.pages.length) {
+    const dF = MODAL.tab - MODAL.activeF;
+    if (Math.abs(dF) > 0.0015) {
+      MODAL.activeF += dF * 0.20;
+      posePages();
+      busy = true;
+    } else if (MODAL.activeF !== MODAL.tab) {
+      MODAL.activeF = MODAL.tab;
+      posePages();
+      busy = true;
+    }
+  }
+
+  // 节点放大 / 还原
+  for (const n of all) {
+    if (!n._g) continue;
+    const target = (n.id === MODAL.nodeId) ? FOCUS_SCALE : 1;
+    const d = target - n._fs;
+    if (Math.abs(d) > 0.004) { n._fs += d * 0.20; busy = true; }
+    else if (n._fs !== target) { n._fs = target; busy = true; }
+  }
+
+  // 视野补间
+  if (viewTween) {
+    if (!viewTween.start) viewTween.start = now;
+    const p = Math.min(1, (now - viewTween.start) / viewTween.dur);
+    const e = easeOutCubic(p);
+    view.tx = viewTween.from.tx + (viewTween.to.tx - viewTween.from.tx) * e;
+    view.ty = viewTween.from.ty + (viewTween.to.ty - viewTween.from.ty) * e;
+    view.s = viewTween.from.s + (viewTween.to.s - viewTween.from.s) * e;
+    applyView();
+    if (p >= 1) viewTween = null;
+    busy = true;
+  }
+
+  if (busy) dirty = true;
+  if (dirty) renderAll();
+
+  requestAnimationFrame(tick);
+}
+
+// ---- 初始化 ----
+for (const n of all) n._vis = isVisible(n);
+computeTargets();
+for (const n of all) { n.x = n.hx; n._fs = 1; if (n._vis) { n.y = n.hy; n.vy = 0; } }
+drawHeads();
+syncEdges();
+renderAll();
+document.getElementById('f-cols').textContent = totalCols;
+document.getElementById('f-visible').textContent = all.filter((n) => n._vis).length;
+
+(function selfCheck() {
+  let count = 0;
+  const mo = new MutationObserver((muts) => { count += muts.length; });
+  mo.observe(svg, { attributes: true, subtree: true, characterData: true, childList: true });
+  setInterval(() => {
+    document.getElementById('f-mut').textContent = count + '/秒';
+    count = 0;
+  }, 1000);
+})();
+
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
