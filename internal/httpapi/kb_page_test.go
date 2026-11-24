@@ -15,7 +15,7 @@ import (
 	"github.com/Blue-Seventeen/vuln-harvest/internal/kb"
 )
 
-// kbShelves 是五个书架的 id 与名字，与 app.js 的 KB_SHELVES 一致。
+// kbShelves 是六个书架的 id 与名字，与 app.js 的 KB_SHELVES 一致。
 //
 // **技能库不在这里**：技能是 Agent 的概念，它在模型管理下面的 Skills（见 sectionPages 的
 // /models/skills）。少一个书架、或多一个，这条守卫都要红。
@@ -23,6 +23,7 @@ var kbShelves = []struct{ id, label string }{
 	{"dictionary", "字典库"},
 	{"fingerprint", "指纹库"},
 	{"vulnerability", "漏洞库"},
+	{"evasion", "对抗库"},
 	{"playbook", "流程库"},
 	{"tool", "工具库"},
 }
@@ -213,12 +214,12 @@ func TestModelPageSaysWhatEachSectionNeeds(t *testing.T) {
 	}
 }
 
-// kbKinds 是 spec §1 的五类知识（skill 已搬到模型管理下的 Skills）。
+// kbKinds 是 spec §1 的六类知识（skill 已搬到模型管理下的 Skills）。
 //
 // 它**不与 kb.Kinds 共享**：两者相比才有意义（见 TestKbKindsMatchTheImplementation）。
-var kbKinds = []string{"dictionary", "fingerprint", "vulnerability", "playbook", "tool"}
+var kbKinds = []string{"dictionary", "fingerprint", "vulnerability", "evasion", "playbook", "tool"}
 
-// TestKbKindsMatchTheImplementation 钉住"spec 声明的五类"与"kb.Kinds 实现的那几类"是同一批。
+// TestKbKindsMatchTheImplementation 钉住"spec 声明的六类"与"kb.Kinds 实现的那几类"是同一批。
 //
 // 两边都必须存在：spec 表是本文件手写的（不共享才能比），kb.Kinds 是真正的路由与校验依据。
 // 只有它们对得上，"五类"这句话才同时是文档与代码。技能搬走时这条会一起把两边拉住——

@@ -79,10 +79,11 @@ const ACT_DETAIL_TAB = (label) => `(async () => {
  *
  * 多状态页面（请求记录：右栏的六个页签是懒渲染的）各占一条。 */
 const GLOBAL_LABELS = ['项目管理', '插件管理', '模型管理', '知识中心'];
-/* 知识中心五个书架的名字与 id（与 app.js 的 KB_SHELVES、pages.go 的 sectionPages 一致）。
+/* 知识中心六个书架的名字与 id（与 app.js 的 KB_SHELVES、pages.go 的 sectionPages 一致）。
  * 技能库不在这里：技能是 Agent 的概念，它在模型管理下面的 /models/skills。 */
 const KB_SHELVES = [
   ['dictionary', '字典库'], ['fingerprint', '指纹库'], ['vulnerability', '漏洞库'],
+  ['evasion', '对抗库'],
   ['playbook', '流程库'], ['tool', '工具库']
 ];
 /* 模型管理四个分区的名字与 id（与 app.js 的 MODEL_SECTIONS 一致）。 */
@@ -90,13 +91,16 @@ const MODEL_SECTIONS = [
   ['presets', 'Agent 预设'], ['mcp', 'MCP 管理'], ['skills', 'Skills 管理'], ['providers', '模型接入']
 ];
 const kbShelfLabel = (id) => (KB_SHELVES.find((e) => e[0] === id) || ['', id])[1];
+/* 对抗库两条种子条目的 id：/kb/evasion 的检查要按 id 认人，而不是"有一行就行"。 */
+const EVASION_ACTIVE_ID = 'evasion/ui-audit-waf-comment';
+const EVASION_DRAFT_ID = 'evasion/ui-audit-waf-draft';
 const PROJECT_LABELS = ['项目概览', '操作中枢', '目标范围', '资产视图', '请求记录', '漏洞发现', '报告导出'];
 /* 协议里的五个工具名，来自 internal/capability（spec §9 的顺序）。空态页的"我们实际有什么"
  * 必须显示这五个真名字；写错一个（例如把点写成下划线）就是一条 real-data 违规。 */
 const MCP_TOOL_NAMES = ['ingest.request', 'analyze.run', 'query.assets', 'query.findings', 'report.export'];
-/* 项目内**不可达**的全局能力（用户要的是"项目里看不到工具接入/模型配置/经验库"）。
+/* 项目内**不可达**的全局能力（用户要的是"项目里看不到工具接入/模型配置/对抗库"）。
  * 页面名与功能名都列进来：一个只改了 label 的实现也应该被抓住。 */
-const GLOBAL_ONLY_WORDS = ['插件管理', '模型管理', '知识中心', '工具接入', '模型配置', '经验库'];
+const GLOBAL_ONLY_WORDS = ['插件管理', '模型管理', '知识中心', '工具接入', '模型配置', '对抗库'];
 
 function buildPages(projectId) {
   const p = (leaf) => '/p/' + projectId + '/' + leaf;
@@ -141,7 +145,7 @@ function buildPages(projectId) {
       const grid = document.querySelector('#kb-cards');
       const cnt = document.querySelector('#kb-count');
       if (!grid || !cnt) return false;
-      return grid.querySelectorAll('.kb-card').length === 5
+      return grid.querySelectorAll('.kb-card').length === 6
         && /^共 \d+ 条$/.test((cnt.textContent || '').trim());
     }
   },
@@ -404,11 +408,15 @@ async function main(argv) {
    * 值文件里第 3 行重复一次（/admin），于是它的 hint_count=2、权重最高——排序检查因此有
    * 一个确定的期望值可看，而不是"随便什么顺序都算对"。 */
   async function seedKbEntries(dir) {
-    /* 铺两条真条目：指纹库一条、漏洞库一条。
+    /* 铺四条真条目：指纹库一条、漏洞库一条、对抗库**两条**（一条 active、一条 draft）。
      *
-     * 为什么必须铺：字典库在 v4 之后**没有条目文件**（spec §17.5 J），如果其它五类也一条
-     * 都没有，总览页的"五类计数 / 最近更新"就全是 0——那种页面上一个写错的数字和正确的
-     * 0 长得一模一样，"总览有真实内容"这条检查等于没检查。 */
+     * 为什么必须铺：字典库在 v4 之后**没有条目文件**（spec §17.5 J），如果其它几类也一条
+     * 都没有，总览页的"各类计数 / 最近更新"就全是 0——那种页面上一个写错的数字和正确的
+     * 0 长得一模一样，"总览有真实内容"这条检查等于没检查。
+     *
+     * 对抗库铺两条而不是一条，是因为这一类最要紧的性质**只在两条时才看得见**：草稿默认
+     * 不进检索。只铺一条 draft，默认视图是空的，检查只能验"空页渲染正常"；有一条 active
+     * 垫底，才能同时验"active 出现、draft 不出现"——那才是"未验证的手法不冒充已验证"。 */
     const entries = [
       {
         kind: 'fingerprint', slug: 'ui-audit-weblogic',
@@ -429,6 +437,32 @@ async function main(argv) {
           updated_at: '2026-11-20T10:00:00+08:00'
         },
         body: '# 任意文件上传\n'
+      },
+      {
+        kind: 'evasion', slug: 'ui-audit-waf-comment',
+        header: {
+          schema: 1, id: EVASION_ACTIVE_ID, kind: 'evasion',
+          title: 'MySQL 版本注释吞 SQL 关键字',
+          summary: '关键字被拦时，把它塞进版本条件注释里，而 WAF 的正则不解析注释语法。',
+          status: 'active',
+          applies_to: 'MySQL 5.7 词法',
+          why_it_works: 'MySQL 会把 /*!50000x*/ 里的内容按版本条件执行，而过滤器的正则不解析注释语法。',
+          created_at: '2026-11-20T10:00:00+08:00', updated_at: '2026-11-20T10:00:00+08:00'
+        },
+        body: '# 版本注释\n\n只在真实目标上确认过一次，写成 active。\n'
+      },
+      {
+        kind: 'evasion', slug: 'ui-audit-waf-draft',
+        header: {
+          schema: 1, id: EVASION_DRAFT_ID, kind: 'evasion',
+          title: '宝塔 WAF 用大小写混写绕关键字',
+          summary: '从资料里抄的手法，还没在真实目标上试过。',
+          status: 'draft',
+          applies_to: '宝塔 WAF 3.x',
+          why_it_works: 'WAF 的匹配是大小写敏感的，而 MySQL 的关键字不区分大小写。',
+          created_at: '2026-11-20T10:00:00+08:00', updated_at: '2026-11-20T10:00:00+08:00'
+        },
+        body: '# 大小写混写\n\n草稿：还没验证。\n'
       }
     ];
     for (const e of entries) {
@@ -1108,9 +1142,9 @@ async function seedDictionary(dir) {
        *   - 列表行数 = 接口 matched，且每行都有 kind_label 与 id；
        *   - 状态行是"显示 N / 共 M"，不是把 len(items) 当总数；
        *   - 坏文件块与知识目录来自接口，不是写死的文案。 */
-      /* 知识中心 /kb 是总览：五个书架各一张卡 + 最近更新一条。判据全部来自接口：
+      /* 知识中心 /kb 是总览：六个书架各一张卡 + 最近更新一条。判据全部来自接口：
        *   - 左栏二级目录有五项，计数与 /api/kb/summary 的 counts 一致；
-       *   - 五张卡按 KB_SHELVES 的顺序、每张既有名字也有条数，href 指向各自的库；
+       *   - 六张卡按 KB_SHELVES 的顺序、每张既有名字也有条数，href 指向各自的库；
        *   - 最近更新 6 行（或全库不足 6 条时等于条数），按更新时间倒序；
        *   - 总览页上没有列表、没有搜索框、没有详情抽屉（那是书架页的东西）。 */
       await visit('/kb');
@@ -1155,20 +1189,20 @@ async function seedDictionary(dir) {
       })()`);
       const kbApi = await (await fetch(base + '/api/kb/entries?include_draft=1&include_old=1', { headers: { accept: 'application/json' } })).json();
       const kbSummary = await (await fetch(base + '/api/kb/summary', { headers: { accept: 'application/json' } })).json();
-      const kbKinds = ['dictionary', 'fingerprint', 'vulnerability', 'playbook', 'tool'];
-      /* 左栏五个数：四个书架数**条目**，字典库数**值池**。
+      const kbKinds = ['dictionary', 'fingerprint', 'vulnerability', 'evasion', 'playbook', 'tool'];
+      /* 左栏六个数：五个书架数**条目**，字典库数**值池**。
        *
        * 字典库没有条目（spec §17.5 J），拿 counts.dictionary 去比会永远得到 "字典库0"，
        * 而用户看到的那一项其实是池里有多少个值。 */
       const kbShelfNavCount = (k) => (k === 'dictionary'
         ? String(kbSummary.dictionary_values || 0)
         : String((kbSummary.counts && kbSummary.counts[k]) || 0));
-      const kbSubsOk = !!kb && kb.subs.length === 5
+      const kbSubsOk = !!kb && kb.subs.length === 6
         && kbKinds.every((k, i) => kb.subs[i].href === '/kb/' + k
           && kb.subs[i].text === kbShelfLabel(k) + kbShelfNavCount(k));
       // 总览不能是"全 0 也算过"：至少有一条真实条目、池里至少有一个值。
       const kbHasDataOk = (kbSummary.total || 0) > 0 && (kbSummary.dictionary_values || 0) > 0;
-      const kbCardsOk = !!kb && kb.cards.length === 5
+      const kbCardsOk = !!kb && kb.cards.length === 6
         && kbKinds.every((k, i) => kb.cards[i].href === '/kb/' + k
           && kb.cards[i].name === kbShelfLabel(k) && kb.cards[i].n !== '');
       const kbRecentOk = !!kb && kb.recent.length === Math.min(kbApi.items.length, 6)
@@ -1205,6 +1239,72 @@ async function seedDictionary(dir) {
       const kbShelfModeOk = !!kbShelf && kbShelf.listHidden === false && kbShelf.title === '漏洞库';
       add('kb-shelf', !!(kbShelfRowsOk && kbShelfStatusOk && kbShelfNavOk && kbShelfModeOk),
         kbShelf ? { rows: kbShelf.rows.length, api: kbShelfApi.items.length, statusline: kbShelf.statusline, current: kbShelf.current } : {});
+
+      /* 对抗库 /kb/evasion：它是**第一个靠必填字段成立的书架**，验的是两条东西——
+       *
+       *   ① 两个必填字段真的被当成中文标签显示（`applies_to` 这种英文 key 摆在抽屉里，
+       *      等于这一页只是个空壳）；
+       *   ② **草稿默认不进检索**。这是这一类最要紧的安全性质：一条没在真实目标上验证过的
+       *      对抗手法，不能长得像已验证的。所以先看默认视图（只该有 active），再把状态
+       *      切到"全部状态"看 draft 出场且带「草稿」。两步都要，只验一半等于没验。
+       *
+       * 数据来自 seedKbEntries 铺的两条（一条 active、一条 draft）。 */
+      await visit('/kb/evasion');
+      const kbEvasionDefault = await cdp.evaluate(`(() => {
+        const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
+        return {
+          title: t('#kb-title'),
+          rows: [...document.querySelectorAll('#kb-rows tr[data-id]')].map((tr) => tr.getAttribute('data-id'))
+        };
+      })()`);
+      const kbEvasionDefaultOk = !!kbEvasionDefault
+        && kbEvasionDefault.title === '对抗库'
+        && kbEvasionDefault.rows.indexOf(EVASION_ACTIVE_ID) >= 0
+        && kbEvasionDefault.rows.indexOf(EVASION_DRAFT_ID) < 0;
+
+      await cdp.evaluate(`(async () => {
+        const sel = document.querySelector('#kb-status');
+        if (sel) { sel.value = 'all'; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+        for (let i = 0; i < 60; i++) {
+          if (document.querySelectorAll('#kb-rows tr[data-id]').length >= 2) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        return true;
+      })()`);
+      const kbEvasionAll = await cdp.evaluate(`(() => {
+        const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
+        return {
+          rows: [...document.querySelectorAll('#kb-rows tr[data-id]')].map((tr) => tr.getAttribute('data-id')),
+          table: t('#kb-rows')
+        };
+      })()`);
+      const kbEvasionDraftOk = !!kbEvasionAll && kbEvasionAll.rows.indexOf(EVASION_DRAFT_ID) >= 0;
+
+      // 抽屉里两个字段的中文标签（在"全部状态"下点开那条 active 的）。
+      await cdp.evaluate(`(async () => {
+        const tr = document.querySelector('#kb-rows tr[data-id="' + ${JSON.stringify(EVASION_ACTIVE_ID)} + '"]');
+        if (tr && tr.click) tr.click();
+        for (let i = 0; i < 60; i++) {
+          if (document.querySelectorAll('#kb-detail-body dt').length > 0) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        return true;
+      })()`);
+      const kbEvasionDrawer = await cdp.evaluate(`(() => {
+        const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
+        return {
+          labels: [...document.querySelectorAll('#kb-detail-body dt')].map((d) => d.textContent.replace(/\\s+/g, ' ').trim()),
+          body: t('#kb-detail-body')
+        };
+      })()`);
+      const kbEvasionLabelsOk = !!kbEvasionDrawer
+        && kbEvasionDrawer.labels.indexOf('什么在拦我') >= 0
+        && kbEvasionDrawer.labels.indexOf('为什么能过去') >= 0
+        && kbEvasionDrawer.labels.indexOf('applies_to') < 0
+        && kbEvasionDrawer.body.indexOf('why_it_works') < 0;
+
+      add('kb-evasion', !!(kbEvasionDefaultOk && kbEvasionDraftOk && kbEvasionLabelsOk),
+        { default: kbEvasionDefault, all: kbEvasionAll, labels: kbEvasionDrawer && kbEvasionDrawer.labels });
 
       /* 字典书架 /kb/dictionary：它是唯一有第二层的书架——上面是"有哪些字典"，
        * 下面是"这份字典里有哪些值"。值不在文件里（kb.db 是值的源），所以这一页必须验

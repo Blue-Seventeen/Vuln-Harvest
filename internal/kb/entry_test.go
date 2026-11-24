@@ -156,19 +156,66 @@ func TestParseEntryToolRequiresRisk(t *testing.T) {
 	}
 }
 
+func TestParseEntryEvasionRequiresThreeFields(t *testing.T) {
+	// 对抗库的三条必填各挡一种"退化成 payload 清单"的形状：
+	//   applies_to   缺了 → 不知道它在打谁，条目无法被检索，也无法挂到资产视图的 WAF 指纹上；
+	//   why_it_works 缺了 → 只剩"这么写就过了"，那是字典库里的值，不是知识；
+	//   status       缺了 → "从资料抄的"会被 default 成 active，冒充"已在真实目标验证过"。
+	//
+	// 三条分别验一次，是因为它们压的是三种不同的谎，不是同一条规则的三个副本。
+	base := func() map[string]any {
+		return map[string]any{
+			"schema": 1, "id": "evasion/bt-waf-comment-v2", "kind": "evasion",
+			"title":        "宝塔 WAF 用版本注释吞关键字",
+			"summary":      "关键字被拦时，把 SQL 关键字塞进版本条件注释里",
+			"status":       "draft",
+			"applies_to":   "宝塔 WAF 3.x",
+			"why_it_works": "MySQL 把 /*!50000x*/ 里的内容按版本条件执行，而 WAF 的正则不认识这段语法",
+			"created_at":   "2026-11-24T10:00:00+08:00",
+		}
+	}
+
+	if _, err := ParseEntry(entryFile(t, base(), "步骤…"), "entries/evasion/bt-waf-comment-v2.md"); err != nil {
+		t.Fatalf("三个字段齐了应当通过: %v", err)
+	}
+
+	for _, missing := range []string{"applies_to", "why_it_works", "status"} {
+		h := base()
+		delete(h, missing)
+		_, err := ParseEntry(entryFile(t, h, ""), "entries/evasion/bt-waf-comment-v2.md")
+		if !errors.Is(err, ErrInvalidEntry) {
+			t.Errorf("evasion 缺 %s 应当被拒，得到 %v", missing, err)
+			continue
+		}
+		// 报错要点名是哪个字段缺了：写条目的人正卡在那一步，一句"字段不合法"帮不上忙。
+		if !strings.Contains(err.Error(), missing) {
+			t.Errorf("缺 %s 的报错里没有提到它: %v", missing, err)
+		}
+	}
+}
+
+func TestParseEntryEvasionOnlyChecksEvasion(t *testing.T) {
+	// 反向：这三条只压在 evasion 上。别的 kind 不写 applies_to 照样能过——否则这一改动会
+	// 悄悄把已有五类的条目全变成"不合法"。
+	raw := entryFile(t, validHeader(), "")
+	if _, err := ParseEntry(raw, "entries/vulnerability/weblogic-file-upload.md"); err != nil {
+		t.Fatalf("vulnerability 不该被 evasion 的必填牵连: %v", err)
+	}
+}
+
 func TestSplitIDRejectsBadSlugs(t *testing.T) {
 	cases := []string{
-		"tool/SQL-Blind",   // 大写
-		"tool/sql blind",   // 空格
-		"tool/sql_blind",   // 下划线
-		"tool/-leading",    // 以短横线开头
-		"tool/trailing-",   // 以短横线结尾
-		"tool/a",           // 太短
-		"tool/con",         // Windows 保留名
-		"tool/nul",         // Windows 保留名
-		"tool/com1",        // Windows 保留名
-		"tool/x/y",         // 双层
-		"tool/",            // 空 slug
+		"tool/SQL-Blind",    // 大写
+		"tool/sql blind",    // 空格
+		"tool/sql_blind",    // 下划线
+		"tool/-leading",     // 以短横线开头
+		"tool/trailing-",    // 以短横线结尾
+		"tool/a",            // 太短
+		"tool/con",          // Windows 保留名
+		"tool/nul",          // Windows 保留名
+		"tool/com1",         // Windows 保留名
+		"tool/x/y",          // 双层
+		"tool/",             // 空 slug
 		"/sql-blind",        // 空 kind
 		"unknown/sql-blind", // 未知 kind
 	}

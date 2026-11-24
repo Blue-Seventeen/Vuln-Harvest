@@ -73,6 +73,7 @@ var sectionPages = map[string]string{
 	"/kb/dictionary":    "kb.html",
 	"/kb/fingerprint":   "kb.html",
 	"/kb/vulnerability": "kb.html",
+	"/kb/evasion":       "kb.html",
 	"/kb/playbook":      "kb.html",
 	"/kb/tool":          "kb.html",
 	"/models/presets":   "models.html",

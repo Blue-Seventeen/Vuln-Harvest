@@ -42,21 +42,25 @@ import (
 	"unicode/utf8"
 )
 
-// Kinds 是五类知识，顺序即界面上书架的固定顺序（字典 → 指纹 → 漏洞 → 流程 → 工具）。
+// Kinds 是六类知识，顺序即界面上书架的固定顺序（字典 → 指纹 → 漏洞 → 对抗 → 流程 → 工具）。
 //
 // 顺序写死而不是按文件排序：同一个书架在每次打开时都应当在同一位置，谁先建条目不该改变
 // 导航的形状。
 //
+// **对抗库排在漏洞库之后**：读起来是"有什么 → 是什么 → 缺什么 → 拦什么 → 怎么串"。它回答的
+// 是"我卡住了，什么在拦我"，紧挨着"这个洞怎么验"才找得到（2026-11-24 用户拍板）。
+//
 // **skill 不在这里**：技能是 Agent 的概念（一段可被加载的指令），它的家是模型管理下的
 // Skills；参考知识（"这是什么"）与指令（"下一步怎么做"）是两件事，混在一个库里会让
 // "只读参考、不执行"这条边界说不清。技能条目因此也不再是 kb 的一种 kind。
-var Kinds = []string{"dictionary", "fingerprint", "vulnerability", "playbook", "tool"}
+var Kinds = []string{"dictionary", "fingerprint", "vulnerability", "evasion", "playbook", "tool"}
 
-// KindLabels 是五类知识的中文名，与 Kinds 一一对应。
+// KindLabels 是六类知识的中文名，与 Kinds 一一对应。
 var KindLabels = map[string]string{
 	"dictionary":    "字典库",
 	"fingerprint":   "指纹库",
 	"vulnerability": "漏洞库",
+	"evasion":       "对抗库",
 	"playbook":      "流程库",
 	"tool":          "工具库",
 }
@@ -76,6 +80,10 @@ const (
 	// MaxWhenToUseRunes / MaxNotForRunes 是"什么时候用/别用"的上限。
 	MaxWhenToUseRunes = 200
 	MaxNotForRunes    = 120
+	// MaxAppliesToRunes / MaxWhyItWorksRunes 是对抗库两个必填字段的上限。前者要短到能当索引键
+	// （"宝塔 WAF 3.x"），后者要够写清一段机制，但不必写成文章（正文才是步骤）。
+	MaxAppliesToRunes  = 120
+	MaxWhyItWorksRunes = 300
 )
 
 var (
@@ -136,6 +144,15 @@ type entryHeader struct {
 	Source    json.RawMessage `json:"source"`
 }
 
+// evasionHeader 是「对抗库」专有的两个必填字段。
+//
+// 它们**不并进 entryHeader**：那两个字段只有这一类用，塞进索引结构会让"entryHeader = 所有
+// kind 都有、且要进索引的字段"这条设计说不清。
+type evasionHeader struct {
+	AppliesTo  string `json:"applies_to"`
+	WhyItWorks string `json:"why_it_works"`
+}
+
 // ParseEntry 解析一个条目文件的字节。
 //
 // slashPath 是**相对 KB 根**的路径（形如 `entries/vulnerability/x.md`），只用于两条校验：
@@ -187,6 +204,13 @@ func ParseEntry(raw []byte, slashPath string) (*Entry, error) {
 		return nil, err
 	}
 
+	// 对抗库必须显式写 status：其余 kind 省略 status 是"我在用"，而这一类条目省略就等于把
+	// "从资料里抄的、没在真实目标上验证过"冒充成"已验证"。两句话看起来一样，后果差很远。
+	if kind == "evasion" && typed.Status == "" {
+		return nil, fmt.Errorf("%w: evasion 必须写 status（draft = 还没在真实目标上验证过，"+
+			"active = 验证过），不许省略", ErrInvalidEntry)
+	}
+
 	status := typed.Status
 	if status == "" {
 		status = "active"
@@ -199,6 +223,25 @@ func ParseEntry(raw []byte, slashPath string) (*Entry, error) {
 	}
 	if typed.Risk == "" && kind == "tool" {
 		return nil, fmt.Errorf("%w: %s 必须写 risk", ErrInvalidEntry, kind)
+	}
+
+	// 对抗库多两道必填。这是把"它不许退化成 payload 清单"从一句注释变成机器可查的唯一办法：
+	// 只写"这么写就过了"的条目属于字典库（那是值），写得清"为什么能过去"的才是知识。
+	if kind == "evasion" {
+		var ev evasionHeader
+		if err := json.Unmarshal(header, &ev); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrHeaderJSON, err)
+		}
+		if err := checkEvasionText("applies_to", ev.AppliesTo,
+			"什么在拦我，要具体到能当索引键，例如「宝塔 WAF 3.x」「MySQL 5.7 词法」",
+			MaxAppliesToRunes); err != nil {
+			return nil, err
+		}
+		if err := checkEvasionText("why_it_works", ev.WhyItWorks,
+			"为什么能过去——机制，不是步骤；步骤写正文",
+			MaxWhyItWorksRunes); err != nil {
+			return nil, err
+		}
 	}
 	if err := checkTime("created_at", typed.CreatedAt, true); err != nil {
 		return nil, err
@@ -344,6 +387,15 @@ func checkText(field, s string, min, max int) error {
 		return fmt.Errorf("%w: %s 有 %d 个字符，上限 %d", ErrInvalidEntry, field, n, max)
 	}
 	return nil
+}
+
+// checkEvasionText 与 checkText 的差别只在"空着的时候"：这两个字段是对抗库存在的理由，
+// 空着要连带说出它该写什么，而不是一句通用的"不能为空"——写条目的人多半正卡在这一步。
+func checkEvasionText(field, s, hint string, max int) error {
+	if strings.TrimSpace(s) == "" {
+		return fmt.Errorf("%w: evasion 必须写 %s（%s）", ErrInvalidEntry, field, hint)
+	}
+	return checkText(field, s, 0, max)
 }
 
 func checkTime(field, s string, required bool) error {

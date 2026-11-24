@@ -263,7 +263,11 @@ func kbHeaderOrder(kind string) []string {
 		"dictionary":    {"values_file", "values_version", "categories"},
 		"fingerprint":   {"product_id", "match", "weight", "version_extract", "notes"},
 		"vulnerability": {"layer", "parent_id", "class_key", "product_id", "version_constraints", "patch_status", "patch_status_as_of", "source_vuln_id", "cve", "cwe", "owasp", "advisory_urls", "severity_default", "severity_rule", "poc_level", "exp_level", "checks", "report", "overrides", "notes"},
-		"playbook":      {"entry_node", "nodes", "edges", "success_criteria"},
+		// 对抗库只有两个专属字段，且都必填：applies_to 是"什么在拦我"（也是唯一的组织轴），
+		// why_it_works 是"为什么能过去"（机制）。顺序上先"拦我的是什么"再"为什么能过"，
+		// 与列表里的两列一致。
+		"evasion":  {"applies_to", "why_it_works", "notes"},
+		"playbook": {"entry_node", "nodes", "edges", "success_criteria"},
 		"tool":          {"tool_key", "command_argv", "args", "stdout_kind", "notes"},
 	}
 	return append(base, specific[kind]...)
@@ -291,6 +295,7 @@ func kbFieldLabel(key string) string {
 		"cve": "CVE", "cwe": "CWE", "owasp": "OWASP", "advisory_urls": "公告链接",
 		"severity_default": "默认等级", "severity_rule": "定级规则", "poc_level": "POC 等级", "exp_level": "EXP 等级",
 		"checks": "检查方法", "report": "报告影响 / 修复", "overrides": "覆盖",
+		"applies_to": "什么在拦我", "why_it_works": "为什么能过去",
 		"prerequisites": "前提", "inputs": "输入", "outputs": "输出", "tool_refs": "用到的工具",
 		"vuln_refs": "相关漏洞类型", "success_criteria": "成功标准", "failure_modes": "失败模式",
 		"entry_node": "入口节点", "nodes": "节点", "edges": "连线",
