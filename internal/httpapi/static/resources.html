@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>资源中心 · Vuln-Harvest</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body data-page="resources">
+<div class="shell">
+<header class="top" id="chrome"></header>
+<div class="body">
+<aside class="rail" id="rail" aria-label="主导航"></aside>
+<main class="main">
+<h1 class="sr-only">资源中心</h1>
+
+<!-- 标题行：地址决定形态。/resources 是总览（两个分区都画），/resources/<分区> 只看一段——
+     与知识中心、模型管理同一条规则，同一份实现（pages.go 的 sectionPages）。 -->
+<section>
+  <div class="sec-h">
+    <span class="n" id="res-title">资源中心</span>
+    <span class="cnt" id="res-count">共 — 段</span>
+    <span class="l"></span>
+  </div>
+  <p class="foot-note" title="资源中心放的是平台自己要用的本地文件，与知识中心的区别在于：那边是读了做判断的参考，这边是拿来就能用的实物。">平台自己要用的本地文件：运行环境与图片素材。</p>
+</section>
+
+<!-- 运行环境 -->
+<section class="page-fill" id="res-sec-runtimes" data-section="runtimes" hidden>
+  <div class="sec-h"><span class="n">运行环境</span><span class="l"></span><span class="cnt">未实现</span></div>
+  <div class="panel fill corner">
+    <div class="h">这一层要放什么</div>
+    <div class="c scroll">
+      <p class="msg-note">便携的 Python、Java、C++ 运行环境：解释器、虚拟机、编译器各自落在本地的哪个目录。外部工具成败取决于脚下这层在不在。</p>
+      <p class="foot-note" title="缺三件：登记（把目录写进哪张表）、探测（读版本与架构，判定可用）、以及取用方（插件与脚本执行时按需选哪个版本）。同一语言多版本要能并存，平台不猜默认。">缺：登记、探测、取用方。多版本并存、平台不猜默认。</p>
+    </div>
+  </div>
+</section>
+
+<!-- 图片素材 -->
+<section class="page-fill" id="res-sec-assets" data-section="assets" hidden>
+  <div class="sec-h"><span class="n">图片素材</span><span class="l"></span><span class="cnt">未实现</span></div>
+  <div class="panel fill corner">
+    <div class="h">这一层要放什么</div>
+    <div class="c scroll">
+      <p class="msg-note">报告与文章里的配图：截图、拓扑、证明漏洞存在的画面。它们要跟着数据目录一起搬走，导出之后也还能看见。</p>
+      <p class="foot-note" title="缺：存放目录、导入与引用方式，以及导出时怎么把图带上（内联、打包、还是相对路径）。最后一条决定报告换台机器还能不能看。">缺：目录、导入与引用、导出时怎么把图带上。</p>
+    </div>
+  </div>
+</section>
+</main>
+<aside class="side" aria-label="上下文面板">
+  <div class="panel corner">
+    <div class="h">分区</div>
+    <div class="c" id="res-sections"><div class="msg-note">加载中…</div></div>
+  </div>
+  <div class="panel corner">
+    <div class="h">运行时</div>
+    <div class="c" id="res-meta"><div class="msg-note">加载中…</div></div>
+  </div>
+</aside>
+</div>
+<footer class="status" id="statusbar"></footer>
+</div>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

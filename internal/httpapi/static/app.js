@@ -36,6 +36,9 @@
 const GLOBAL_PAGES = [
   { path: '/projects', label: '项目管理', icon: 'projects', count: 'projects', scope: 'global' },
   { path: '/plugins', label: '插件管理', icon: 'plugins', count: 'plugins', scope: 'global' },
+  // 资源中心紧挨着插件管理：两者都与"外部软件能不能跑"有关，但分界不同——插件管外部软件
+  // 本身，资源中心管平台自己的本地文件（运行环境、图片素材）。
+  { path: '/resources', label: '资源中心', icon: 'resources', scope: 'global' },
   { path: '/models', label: '模型管理', icon: 'models', count: 'models', scope: 'global' },
   { path: '/kb', label: '知识中心', icon: 'kb', count: 'kb', scope: 'global' }
 ];
@@ -82,11 +85,23 @@ const MODEL_SECTIONS = [
   ['providers', '模型接入', 'provider、模型名与凭据。']
 ];
 
+// RESOURCE_SECTIONS 是资源中心下面的两个分区，形状与 KB_SHELVES / MODEL_SECTIONS 完全一样：
+// 两个地址共用一个 resources.html，由地址决定"我在哪一段"。
+//
+// **它与插件管理的分界**（2026-11-24 用户拍板）：插件管外部软件（把外部工具当插件集合进来、
+// 调用、取回结果，像 Goby 那样），资源中心管平台自己的数据。所以这里放的是"我们手里的东西"，
+// 不是"外部软件的能力"——后者一旦进了这个表，两个模块就会纠缠。
+const RESOURCE_SECTIONS = [
+  ['runtimes', '运行环境', '便携的 Python / Java / C++：解释器、虚拟机、编译器落在本地哪个目录。'],
+  ['assets', '图片素材', '报告与文章里的配图：截图、拓扑、证明漏洞存在的画面。']
+];
+
 // SECTION_GROUPS 把"全局页 → 它的第二层"收成一张表：左栏画子项、页面决定形态，都读它。
 // 上一版只有知识中心，靠一条对 /kb 的 if 特判；加第二个区时那种写法就要再加一条。
 const SECTION_GROUPS = [
   { parent: '/kb', list: KB_SHELVES, current: () => kbShelf(), countPrefix: 'kb', aria: '知识中心的书架' },
-  { parent: '/models', list: MODEL_SECTIONS, current: () => modelSection(), countPrefix: null, aria: '模型管理的分区' }
+  { parent: '/models', list: MODEL_SECTIONS, current: () => modelSection(), countPrefix: null, aria: '模型管理的分区' },
+  { parent: '/resources', list: RESOURCE_SECTIONS, current: () => resourceSection(), countPrefix: null, aria: '资源中心的分区' }
 ];
 
 // subSectionOf 回答"我在 parent 下面的哪一个子页里"（不在这一层就返回空串）。
@@ -112,12 +127,18 @@ function kbShelfLabel(id) { return sectionLabel(KB_SHELVES, id); }
 function modelSection() { return subSectionOf('models', MODEL_SECTIONS); }
 function modelSectionLabel(id) { return sectionLabel(MODEL_SECTIONS, id); }
 
+// resourceSection 同理，回答"当前在资源中心的哪一段"。
+function resourceSection() { return subSectionOf('resources', RESOURCE_SECTIONS); }
+function resourceSectionLabel(id) { return sectionLabel(RESOURCE_SECTIONS, id); }
+
 // ICONS 是左栏十个图标的 path 数据：16×16 视口、fill:none、1.5px 描边、方头方角。
 // 图形语义照 04（四宫格 / 滑杆 / 层叠 / 书页 / 圆弧 / 准星 / 靶环 / 列表 / 盾牌 / 下载），
 // 但 04 的圆润填充风换成 09 的直线语言；颜色由 CSS 控制（青，选中琥珀）。
 const ICONS = {
   projects: ['M2.5 2.5h4.6v4.6H2.5z', 'M8.9 2.5h4.6v4.6H8.9z', 'M2.5 8.9h4.6v4.6H2.5z', 'M8.9 8.9h4.6v4.6H8.9z'],
   plugins: ['M2.5 5.1h11', 'M2.5 10.9h11', 'M5.9 3.8h2.2v2.6H5.9z', 'M8.4 9.6h2.2v2.6H8.4z'],
+  // 资源中心：一个带抽屉的文件柜（外框 + 两个抽屉 + 把手）。不用"硬盘"是因为它与"库表"太像。
+  resources: ['M2.6 2.9h10.8v10.2H2.6z', 'M2.6 7.1h10.8', 'M6.4 5h3.2', 'M6.4 9.2h3.2'],
   models: ['M8 2.3 13.5 5 8 7.7 2.5 5z', 'M2.8 8 8 10.6 13.2 8', 'M2.8 11 8 13.6 13.2 11'],
   kb: ['M2.5 3.3h4.1L8 4.5v8.3l-1.4-1.2H2.5z', 'M13.5 3.3H9.4L8 4.5v8.3l1.4-1.2h4.1z'],
   overview: ['M2.6 12.4a5.4 5.4 0 0 1 10.8 0', 'M8 11.4 10.6 8.3', 'M7.3 10.7h1.4v1.4H7.3z'],
@@ -4582,6 +4603,45 @@ async function bootPlugins() {
   fillRuntime($('plugin-meta'), meta);
 }
 
+// ---------------------------------------------------------------- 页面：资源中心（两段，诚实空态）
+//
+// 与模型管理、知识中心同一个形状：/resources 是总览（两段都画），/resources/<段> 只看一段，
+// 形态由地址决定而不是一个 JS 变量——刷新、后退、贴链接得到的都是同一页。
+//
+// 两段的清单在 RESOURCE_SECTIONS（与左栏子项同一份），内容全部写在 HTML 里，这里只负责显隐、
+// 标题与两处**真数据**（数据目录、构建版本）。**一处都不假装**：没有登记表、没有探测结果，
+// 所以不画任何"扫描中"或"共 N 个"——那种东西与真实的 0 长得一样。
+async function bootResources() {
+  const section = resourceSection();
+  for (const [id] of RESOURCE_SECTIONS) {
+    const box = $('res-sec-' + id);
+    if (box) box.hidden = section !== '' && section !== id;
+  }
+  const label = section ? resourceSectionLabel(section) : '资源中心';
+  setText('res-title', label);
+  setText('res-count', section ? '' : '共 ' + RESOURCE_SECTIONS.length + ' 段');
+  document.title = label + ' · Vuln-Harvest';
+
+  const meta = await loadMeta();
+  // 右栏第一个面板画两个分区各自的状态。**不写计数**：登记表与探测都还没有，一个
+  // "共 0 个"会和"真的一个都没有"长得一模一样，而这两句话在这里是同一句废话。
+  const box = $('res-sections');
+  if (box) {
+    clear(box);
+    for (const [id, name] of RESOURCE_SECTIONS) {
+      const row = el('div', 'tool');
+      row.appendChild(el('span', 'nm', name));
+      const st = el('span', 'st warn', '未实现');
+      st.title = '这一分区还没有登记表、没有探测、也没有取用方。';
+      row.appendChild(st);
+      // 当前页所在的分区标出来：右栏是"我在哪"的第二处佐证（第一处是左栏的 aria-current）。
+      if (id === section) row.appendChild(el('span', 'vv', '当前'));
+      box.appendChild(row);
+    }
+  }
+  fillRuntime($('res-meta'), meta);
+}
+
 // ---------------------------------------------------------------- 页面：模型管理（四段，诚实空态 + 真数据）
 //
 // 这一层有**两种形态**，与知识中心同一个规则：/models 是总览（四段都画），/models/<段> 只看
@@ -6440,6 +6500,7 @@ const PAGES = {
   report: bootReport,
   projects: bootProjects,
   plugins: bootPlugins,
+  resources: bootResources,
   scope: bootScope,
   models: bootModels,
   kb: bootKb,

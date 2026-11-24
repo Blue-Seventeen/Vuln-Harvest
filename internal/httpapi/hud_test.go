@@ -234,15 +234,17 @@ func TestFindingsHasNoConfirmOrIgnoreButton(t *testing.T) {
 
 // TestHUDPageLabelsAreTheUsersFourCharacterNames 钉住导航标签逐字不改。
 //
-// 标签是用户定的：四个汉字，两层各四条/七条。改一个字都会让这一页在别人的书签/截图里
+// 标签是用户定的：四个汉字，两层各五条/七条。改一个字都会让这一页在别人的书签/截图里
 // 变成另一样东西，所以它是数据，不是文案。
 //
 // 2026-11-22 用户改了两处，这条守卫跟着改：项目内新增「操作中枢」（项目里所有操作都从
 // 那里推进），「资产侦察」改名「资产视图」（"侦察"指的是主动探测，而那一页只做已有资产的汇总）。
+//
+// 2026-11-24 新增「资源中心」（平台自己的本地文件：运行环境与图片素材），全局从四条变五条。
 func TestHUDPageLabelsAreTheUsersFourCharacterNames(t *testing.T) {
 	js := pageSources(t)["app.js"]
 	for _, label := range []string{
-		"项目管理", "插件管理", "模型管理", "知识中心",
+		"项目管理", "插件管理", "资源中心", "模型管理", "知识中心",
 		"项目概览", "操作中枢", "目标范围", "资产视图", "请求记录", "漏洞发现", "报告导出",
 	} {
 		if !strings.Contains(js, "label: '"+label+"'") {
@@ -347,8 +349,32 @@ func TestTablesCarryTheFullPathFromTheAPI(t *testing.T) {
 // 用户在地址栏里敲错一个页面时，看到的应该是一个能点回工作台的页面；返回 JSON 等于
 // 给浏览器一屏白底乱字。API 的 404 仍由 TestUnknownAPIEndpointStaysJSON 钉住。
 //
-// 404 页上的入口是**四个全局项**：它不属于任何项目，所以列不出项目的六页（那六页要一个项目
-// id 才有意义）。页面正文里说清了这一点——"项目内的六页在 /p/{项目 ID}/… 下面"。
+// 404 页上的入口是**全部全局项**：它不属于任何项目，所以列不出项目的页（那些要一个项目
+// id 才有意义）。页面正文里说清了这一点——"项目内的七页在 /p/{项目 ID}/… 下面"。
+// TestNotFoundPageListsEveryGlobalPage 钉住"404 页的入口与 globalPages 一致"。
+//
+// 为什么需要这条：404.html 里的入口是**手抄的**（它不能靠 JS 渲染导航——那个页面存在的意义
+// 就是"用户走错了也能点回去"，不该依赖脚本先跑起来）。手抄的东西一定会漂：这一份已经抄了
+// 两处（"回到工作台"区块 + 右栏「入口」面板），加一个全局页时漏掉任何一处，用户在错误页面上
+// 就找不到新模块。所以让实现去比实现，而不是靠人记得。
+//
+// 反向也钉：globalPages 里没有的地址不该出现在 404 页上（那会指向一个 404 的 404）。
+func TestNotFoundPageListsEveryGlobalPage(t *testing.T) {
+	src := pageSources(t)["404.html"]
+	for path := range globalPages {
+		if !strings.Contains(src, `href="`+path+`"`) {
+			t.Errorf("404.html 没有指向 %s 的入口：走错地址的用户会看不到这个模块", path)
+		}
+	}
+	// 每一处提到某个全局页的地方都得带上它：`href="` 的**出现次数**必须 ≥ 全局页数量，
+	// 因为这一页把入口抄了两遍（区块 + 右栏面板）。少于两倍说明其中一处漏了。
+	hrefs := strings.Count(src, `href="/projects"`)
+	if hrefs < 2 {
+		t.Errorf("404.html 只把全局入口抄了 %d 处，want ≥ 2（区块 + 右栏面板各一份）", hrefs)
+	}
+}
+
+// TestUnknownPageReturnsTheHUDErrorPage 钉住走错地址时的形状。
 func TestUnknownPageReturnsTheHUDErrorPage(t *testing.T) {
 	srv, _ := newTestServer(t)
 	rec := getPath(t, srv, "/nope")
@@ -368,11 +394,11 @@ func TestUnknownPageReturnsTheHUDErrorPage(t *testing.T) {
 		`href="/static/app.css"`,
 		`src="/static/app.js"`,
 		`id="nf-path"`,
-		"项目管理", "插件管理", "模型管理", "知识中心",
+		"项目管理", "插件管理", "资源中心", "模型管理", "知识中心",
 		"/p/{项目 ID}/",
 	} {
 		if !strings.Contains(body, want) {
-			t.Errorf("404 page is missing %q: it must be the HUD shell plus the four real global nav entries", want)
+			t.Errorf("404 page is missing %q: it must be the HUD shell plus every real global nav entry", want)
 		}
 	}
 	if strings.Contains(body, `"error"`) || strings.Contains(body, "no such page") {

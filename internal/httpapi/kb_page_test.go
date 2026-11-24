@@ -175,8 +175,8 @@ func TestRailSecondLevelIsSharedBetweenAreas(t *testing.T) {
 	if strings.Contains(js, "page.path === '/kb'") {
 		t.Error("renderRail 里还有对 /kb 的特判：第二个区会需要再抄一条 if")
 	}
-	// 两个区都要在同一张表里，否则左栏只会画其中一个。
-	for _, want := range []string{"parent: '/kb'", "parent: '/models'"} {
+	// 每个区都要在同一张表里，否则左栏只会画其中一个。
+	for _, want := range []string{"parent: '/kb'", "parent: '/models'", "parent: '/resources'"} {
 		if !strings.Contains(js, want) {
 			t.Errorf("SECTION_GROUPS 里没有 %s", want)
 		}
@@ -187,6 +187,70 @@ func TestRailSecondLevelIsSharedBetweenAreas(t *testing.T) {
 	}
 	if !strings.Contains(js, "aria-current") {
 		t.Error("二级目录没有标记当前项（aria-current）")
+	}
+}
+
+// TestResourceSectionsAreTheirOwnURLs 钉住资源中心的两个分区各有地址，且共用 resources.html。
+//
+// 与模型管理、知识中心同一条规则。这里另钉一条这个区特有的：**两个分区都在"平台自己的本地
+// 文件"这一侧**，而插件的地址不出现在资源中心的清单里——插件管外部软件，资源中心管平台数据，
+// 两者的生命周期归属不同（spec §15）。
+func TestResourceSectionsAreTheirOwnURLs(t *testing.T) {
+	js := pageSources(t)["app.js"]
+	sections := []struct{ id, label string }{
+		{"runtimes", "运行环境"},
+		{"assets", "图片素材"},
+	}
+	for _, want := range sections {
+		url := "/resources/" + want.id
+		name, ok := sectionPages[url]
+		if !ok {
+			t.Errorf("sectionPages 没有 %s：每个分区都该有自己的地址", url)
+			continue
+		}
+		if name != "resources.html" {
+			t.Errorf("%s 用的是 %s：两个分区应当共用一份页面文件", url, name)
+		}
+		if _, ok := pageFiles[url]; !ok {
+			t.Errorf("pageFiles 里没有 %s：新页面不会自动进入页面守卫", url)
+		}
+		if !strings.Contains(js, "'"+want.id+"', '"+want.label+"'") {
+			t.Errorf("app.js 的 RESOURCE_SECTIONS 里没有 %s（%s）", want.id, want.label)
+		}
+	}
+	// 父地址本身由 globalPages 承载，是这一层的落点。
+	if sectionPages["/resources"] != "" {
+		t.Error("/resources 不该在 sectionPages 里：它由 globalPages 承载")
+	}
+}
+
+// TestResourcePageSaysWhatEachSectionNeeds 钉住两个分区各自写清"缺什么"。
+//
+// 诚实页的判据不是"有一句空话"，而是**每一段**都能回答"放什么 / 缺什么"。两段共用一份
+// resources.html，所以按 data-section 逐个查；少一段，那条检查就没有输入。
+//
+// 另钉三条这个区特有的：
+//   - 不出现计数（"共 0 个"与"真的一个都没有"长得一样，而这里两者都是废话）；
+//   - 不出现"下载 / 安装 / 升级"这类动作用词——这一版没有任何获取能力的实现，
+//     写上去就是在暗示它已经能获取；
+//   - 不出现按钮（点不动的按钮比一句说明更坏）。
+func TestResourcePageSaysWhatEachSectionNeeds(t *testing.T) {
+	src := pageSources(t)["resources.html"]
+	for _, id := range []string{"runtimes", "assets"} {
+		if !strings.Contains(src, `data-section="`+id+`"`) {
+			t.Errorf("resources.html 缺少 %s 这一段", id)
+		}
+	}
+	if n := strings.Count(src, `class="foot-note"`); n < 2 {
+		t.Errorf("resources.html 只有 %d 条 foot-note：两段要各说一次缺什么", n)
+	}
+	if strings.Contains(src, "<button") {
+		t.Error("resources.html 出现了按钮：这一版两个分区都不可操作")
+	}
+	for _, banned := range []string{"下载", "安装", "升级"} {
+		if strings.Contains(src, banned) {
+			t.Errorf("resources.html 写了 %q：这一版没有任何获取能力的实现", banned)
+		}
 	}
 }
 

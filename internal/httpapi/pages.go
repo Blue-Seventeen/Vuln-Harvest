@@ -43,15 +43,21 @@ import (
 	"strings"
 )
 
-// globalPages 是**全局页**：它们不属于任何项目，左栏只有这四项。
+// globalPages 是**全局页**：它们不属于任何项目，左栏只有这几项。
 //
-// 工具接入（插件）、Agent 能力（模型管理）、知识库是**跨项目共享**的能力，所以它们只在全局区
-// 出现——这一条是设计，不是缺失（见项目内的左栏：那七项里没有它们）。
+// 工具接入（插件）、平台资源（运行环境与图片素材）、Agent 能力（模型管理）、知识库是
+// **跨项目共享**的能力，所以它们只在全局区出现——这一条是设计，不是缺失（见项目内的左栏：
+// 那七项里没有它们）。
+//
+// **插件与资源中心的分界**（2026-11-24 用户拍板）：插件管**外部软件**（把外部工具当插件集合
+// 进来，调用并取回结果，像 Goby 那样），资源中心管**平台自己的数据**（文章配图、便携运行
+// 环境）。两者的生命周期归属不同：前者的生命周期在外面，后者在我们手里。
 var globalPages = map[string]string{
-	"/projects": "projects.html",
-	"/plugins":  "plugins.html",
-	"/models":   "models.html",
-	"/kb":       "kb.html",
+	"/projects":  "projects.html",
+	"/plugins":   "plugins.html",
+	"/resources": "resources.html",
+	"/models":    "models.html",
+	"/kb":        "kb.html",
 }
 
 // sectionPages 是**第二层子页**：一个全局页下面的若干页，它们共用一个 HTML 文件。
@@ -80,6 +86,10 @@ var sectionPages = map[string]string{
 	"/models/mcp":       "models.html",
 	"/models/skills":    "models.html",
 	"/models/providers": "models.html",
+	// 资源中心的两个分区：运行环境（便携解释器/虚拟机/编译器）与图片素材（报告与文章配图）。
+	// 它们是同一个形状（一级页 + 若干分区 + 共用一份页面文件），所以复用上面这张表，不另起机制。
+	"/resources/runtimes": "resources.html",
+	"/resources/assets":   "resources.html",
 }
 
 // projectPages 是**项目内页**：键是 URL 的最后一段，实际地址是 /p/{projectID}/{键}。
