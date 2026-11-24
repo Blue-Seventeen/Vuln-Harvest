@@ -254,6 +254,7 @@ type navEntry struct {
 	path  string
 	label string
 	scope string
+	icon  string
 }
 
 // navEntries 从 app.js 源码里解出导航清单。
@@ -280,6 +281,9 @@ func navEntries(t *testing.T, js string) []navEntry {
 		}
 		if m := regexp.MustCompile(`scope:\s*'([^']+)'`).FindStringSubmatch(obj); m != nil {
 			e.scope = m[1]
+		}
+		if m := regexp.MustCompile(`icon:\s*'([^']+)'`).FindStringSubmatch(obj); m != nil {
+			e.icon = m[1]
 		}
 		out = append(out, e)
 	}

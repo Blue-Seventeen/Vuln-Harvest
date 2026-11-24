@@ -276,6 +276,56 @@ func TestGlobalNavOrderIsTheUsersOrder(t *testing.T) {
 	}
 }
 
+// TestEveryNavEntryHasItsOwnIcon 钉住左栏图标的两个失效模式。
+//
+// 这一层此前**完全没有守卫**，而它的两种错都不报错、也不影响任何测试：
+//   - 图标名拼错（`icon: 'settnigs'`）：`ICONS[name] || []` 会画一个空 svg，
+//     左栏那一项只是"没有图标"，看起来像设计如此；
+//   - 两项共用一个图标：两个不同模块长得一样，用户靠图标区分时就会点错。
+//
+// 判据从 app.js 解出导航条目，与 ICONS 的键两头对：每个条目引用的图标都要存在，
+// 且没有一个图标被两个条目共用。读源码而不是抄清单——抄一份在漂开时仍然是绿的。
+func TestEveryNavEntryHasItsOwnIcon(t *testing.T) {
+	js := pageSources(t)["app.js"]
+	nav := navEntries(t, js)
+	if len(nav) == 0 {
+		t.Fatal("app.js 里解不出任何导航条目")
+	}
+	// ICONS 的键。**必须先把 ICONS 的代码块切出来**：ACTION_ICONS 的键（new / temp /
+	// folder / import）也是两格缩进的 `name: [`，直接全文扫会把它们算成左栏图标，
+	// 于是 `icon: 'new'` 这种错会被放过——那是这条守卫唯一要防的错。
+	defined := map[string]bool{}
+	block := ""
+	if i := strings.Index(js, "const ICONS = {"); i >= 0 {
+		if j := strings.Index(js[i:], "\n};"); j > 0 {
+			block = js[i : i+j]
+		}
+	}
+	if block == "" {
+		t.Fatal("app.js 里找不到 ICONS 对象：这条守卫失去了比对的一方")
+	}
+	for _, m := range regexp.MustCompile(`(?m)^\s{2}([a-z][a-z0-9]*):\s*\[`).FindAllStringSubmatch(block, -1) {
+		defined[m[1]] = true
+	}
+	usedBy := map[string]string{}
+	for _, e := range nav {
+		if e.icon == "" {
+			t.Errorf("导航项 %s 没有声明 icon：左栏会画一个空位", e.path)
+			continue
+		}
+		if !defined[e.icon] {
+			t.Errorf("导航项 %s 用的图标 %q 在 ICONS 里不存在：左栏会静默地画一个空 svg",
+				e.path, e.icon)
+			continue
+		}
+		if prev, ok := usedBy[e.icon]; ok {
+			t.Errorf("图标 %q 被 %s 与 %s 共用：两个模块会长得一样", e.icon, prev, e.path)
+			continue
+		}
+		usedBy[e.icon] = e.path
+	}
+}
+
 // TestTablesRenderCompleteKeyColumns 钉住 P0：关键列不截断。
 //
 // 缺陷的根因是 .truncate{max-width:0} 被压在标题、路径、规则出处、位置上：表格只用了
