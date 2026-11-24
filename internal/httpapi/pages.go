@@ -52,12 +52,17 @@ import (
 // **插件与资源中心的分界**（2026-11-24 用户拍板）：插件管**外部软件**（把外部工具当插件集合
 // 进来，调用并取回结果，像 Goby 那样），资源中心管**平台自己的数据**（文章配图、便携运行
 // 环境）。两者的生命周期归属不同：前者的生命周期在外面，后者在我们手里。
+//
+// **顺序由用户定**（2026-11-24）：项目管理 → 知识中心 → 模型管理 → 插件管理 → 资源中心 →
+// 系统设置。这张 map 无序，顺序只由 app.js 的 GLOBAL_PAGES 表达；这里排成同样的次序是为了
+// 让人读代码时不必再去别处找一遍。
 var globalPages = map[string]string{
 	"/projects":  "projects.html",
+	"/kb":        "kb.html",
+	"/models":    "models.html",
 	"/plugins":   "plugins.html",
 	"/resources": "resources.html",
-	"/models":    "models.html",
-	"/kb":        "kb.html",
+	"/settings":  "settings.html",
 }
 
 // sectionPages 是**第二层子页**：一个全局页下面的若干页，它们共用一个 HTML 文件。

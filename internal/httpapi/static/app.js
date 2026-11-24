@@ -33,14 +33,21 @@
 // 而"渲染哪些项"由当前地址属于哪一层决定（见 renderRail）。
 //
 // label 一律四个汉字（架构决定）；icon 是 04 左栏图标的语义，按 09 重画成 1.5px 直角线稿。
+// GLOBAL_PAGES 是全局区的五个页 + 系统设置。**顺序由用户定**（2026-11-24）：
+// 项目管理 → 知识中心 → 模型管理 → 插件管理 → 资源中心 → 系统设置。
+//
+// 顺序不是审美：左栏是这个产品唯一一张"地图"，位置变了，别人的肌肉记忆与截图就都失效。
+// 所以它写在这里一次，别处（404 页、ui-audit、守卫）都从这一份读或与它比对。
 const GLOBAL_PAGES = [
   { path: '/projects', label: '项目管理', icon: 'projects', count: 'projects', scope: 'global' },
+  { path: '/kb', label: '知识中心', icon: 'kb', count: 'kb', scope: 'global' },
+  { path: '/models', label: '模型管理', icon: 'models', count: 'models', scope: 'global' },
   { path: '/plugins', label: '插件管理', icon: 'plugins', count: 'plugins', scope: 'global' },
-  // 资源中心紧挨着插件管理：两者都与"外部软件能不能跑"有关，但分界不同——插件管外部软件
+  // 资源中心紧跟在插件管理之后：两者都与"外部软件能不能跑"有关，但分界不同——插件管外部软件
   // 本身，资源中心管平台自己的本地文件（运行环境、图片素材）。
   { path: '/resources', label: '资源中心', icon: 'resources', scope: 'global' },
-  { path: '/models', label: '模型管理', icon: 'models', count: 'models', scope: 'global' },
-  { path: '/kb', label: '知识中心', icon: 'kb', count: 'kb', scope: 'global' }
+  // 系统设置垫底：它管的是"这个工作台怎么跑"，不属于上面任何一类的日常动线。
+  { path: '/settings', label: '系统设置', icon: 'settings', scope: 'global' }
 ];
 const PROJECT_PAGES = [
   { path: '/overview', label: '项目概览', icon: 'overview', scope: 'project' },
@@ -139,6 +146,11 @@ const ICONS = {
   plugins: ['M2.5 5.1h11', 'M2.5 10.9h11', 'M5.9 3.8h2.2v2.6H5.9z', 'M8.4 9.6h2.2v2.6H8.4z'],
   // 资源中心：一个带抽屉的文件柜（外框 + 两个抽屉 + 把手）。不用"硬盘"是因为它与"库表"太像。
   resources: ['M2.6 2.9h10.8v10.2H2.6z', 'M2.6 7.1h10.8', 'M6.4 5h3.2', 'M6.4 9.2h3.2'],
+  // 系统设置：双圆 + 四根短齿（齿轮意象）。与 scope 的"单圆 + 十字"能区分开；
+  // 两者也永远不会出现在同一条左栏里（scope 是项目内页）。
+  settings: ['M8 3.4a4.6 4.6 0 1 0 0 9.2 4.6 4.6 0 0 0 0-9.2z',
+    'M8 6.4a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2z',
+    'M8 1.7v1.7', 'M8 12.6v1.7', 'M1.7 8h1.7', 'M12.6 8h1.7'],
   models: ['M8 2.3 13.5 5 8 7.7 2.5 5z', 'M2.8 8 8 10.6 13.2 8', 'M2.8 11 8 13.6 13.2 11'],
   kb: ['M2.5 3.3h4.1L8 4.5v8.3l-1.4-1.2H2.5z', 'M13.5 3.3H9.4L8 4.5v8.3l1.4-1.2h4.1z'],
   overview: ['M2.6 12.4a5.4 5.4 0 0 1 10.8 0', 'M8 11.4 10.6 8.3', 'M7.3 10.7h1.4v1.4H7.3z'],
@@ -4603,6 +4615,56 @@ async function bootPlugins() {
   fillRuntime($('plugin-meta'), meta);
 }
 
+// ---------------------------------------------------------------- 页面：系统设置（诚实空态 + 真数据）
+//
+// 这一页只有一件事要说清：**所有设置都在启动时定死，界面上改不了**。所以它不画任何输入框、
+// 开关或"保存"按钮——画了就是在承诺能改，而这正是我们在别处一直在修的那种谎。
+//
+// 中间栏的"当前生效的值"全部来自 /api/meta，是服务端**现在真的在用**的那些；右栏是同一份
+// 事实的另一种排布（运行时 + 表）。两处都不手抄数字。
+async function bootSettings() {
+  const meta = await loadMeta();
+  const schema = meta && meta.schema_version ? 'v' + meta.schema_version : '—';
+  setText('settings-schema', schema);
+
+  const facts = $('settings-facts');
+  if (facts) {
+    clear(facts);
+    if (!meta || meta.error) {
+      facts.appendChild(el('div', 'notice is-error', '运行时事实读不到：'
+        + (meta && meta.error ? meta.error : '响应形状不对')));
+    } else {
+      facts.appendChild(kvGrid([
+        ['数据目录', meta.data_dir || '—'],
+        ['构建版本', meta.version || '—'],
+        ['schema', schema],
+        ['表数', metaTables(meta) ? Object.keys(metaTables(meta)).length : '—']
+      ]));
+      setText('settings-count', '—');
+      const note = el('p', 'msg-note',
+        '这些值只能通过启动参数或环境变量改（例如 VHK_DATA_DIR），改完要重启。');
+      facts.appendChild(note);
+    }
+  }
+
+  // 右栏表清单与插件页读的是同一份 /api/meta：这里不是"再抄一遍"，是同一份事实的第二个入口
+  // （左栏底部也读它）。三处都读一份，才不会出现三个不一样的 schema 版本。
+  const tbox = $('settings-tables');
+  if (tbox) {
+    clear(tbox);
+    const tables = metaTables(meta);
+    if (!tables) {
+      tbox.appendChild(el('div', 'notice is-error', '库表清单读不到：'
+        + (meta && meta.error ? meta.error : '响应形状不对')));
+    } else {
+      for (const [name, rows] of Object.entries(tables)) {
+        appendMetaRow(tbox, name, rows, true);
+      }
+    }
+  }
+  fillRuntime($('settings-meta'), meta);
+}
+
 // ---------------------------------------------------------------- 页面：资源中心（两段，诚实空态）
 //
 // 与模型管理、知识中心同一个形状：/resources 是总览（两段都画），/resources/<段> 只看一段，
@@ -6501,6 +6563,7 @@ const PAGES = {
   projects: bootProjects,
   plugins: bootPlugins,
   resources: bootResources,
+  settings: bootSettings,
   scope: bootScope,
   models: bootModels,
   kb: bootKb,

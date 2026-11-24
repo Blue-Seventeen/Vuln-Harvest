@@ -240,16 +240,39 @@ func TestFindingsHasNoConfirmOrIgnoreButton(t *testing.T) {
 // 2026-11-22 用户改了两处，这条守卫跟着改：项目内新增「操作中枢」（项目里所有操作都从
 // 那里推进），「资产侦察」改名「资产视图」（"侦察"指的是主动探测，而那一页只做已有资产的汇总）。
 //
-// 2026-11-24 新增「资源中心」（平台自己的本地文件：运行环境与图片素材），全局从四条变五条。
+// 2026-11-24 新增「资源中心」（平台自己的本地文件：运行环境与图片素材）与「系统设置」
+// （全部设置都在启动时定死，界面上改不了），全局从四条变六条。
 func TestHUDPageLabelsAreTheUsersFourCharacterNames(t *testing.T) {
 	js := pageSources(t)["app.js"]
 	for _, label := range []string{
-		"项目管理", "插件管理", "资源中心", "模型管理", "知识中心",
+		"项目管理", "知识中心", "模型管理", "插件管理", "资源中心", "系统设置",
 		"项目概览", "操作中枢", "目标范围", "资产视图", "请求记录", "漏洞发现", "报告导出",
 	} {
 		if !strings.Contains(js, "label: '"+label+"'") {
 			t.Errorf("app.js lost the nav label %q", label)
 		}
+	}
+}
+
+// TestGlobalNavOrderIsTheUsersOrder 钉住左栏全局区的**顺序**。
+//
+// 为什么顺序也要守卫：上一条只查"每个标签都在"，它抓不到调换。而左栏是这个产品唯一一张地图，
+// 顺序变了，别人的肌肉记忆与截图就一起失效——那和改名字是同一类破坏，只是更隐蔽（页面看起来
+// 完全正常，只是位置不对）。
+//
+// 用户 2026-11-24 明确排序：项目管理 → 知识中心 → 模型管理 → 插件管理 → 资源中心 → 系统设置。
+// 判据直接读 app.js 的 nav 条目（navEntries 保持源码顺序），不是另抄一份清单比对清单。
+func TestGlobalNavOrderIsTheUsersOrder(t *testing.T) {
+	js := pageSources(t)["app.js"]
+	want := []string{"/projects", "/kb", "/models", "/plugins", "/resources", "/settings"}
+	var got []string
+	for _, e := range navEntries(t, js) {
+		if e.scope == "global" {
+			got = append(got, e.path)
+		}
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("全局区顺序是 %v，用户定的是 %v", got, want)
 	}
 }
 

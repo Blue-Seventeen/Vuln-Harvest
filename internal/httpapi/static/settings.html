@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>系统设置 · Vuln-Harvest</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body data-page="settings">
+<div class="shell">
+<header class="top" id="chrome"></header>
+<div class="body">
+<aside class="rail" id="rail" aria-label="主导航"></aside>
+<main class="main">
+<h1 class="sr-only">系统设置</h1>
+
+<section class="page-fill">
+  <div class="sec-h"><span class="n">系统</span><span class="l"></span><span class="r" id="settings-count">—</span></div>
+  <div class="panel fill corner">
+    <div class="h">这个工作台跑在哪<span class="r" id="settings-schema">—</span></div>
+    <div class="c scroll">
+      <div class="empty-glyph">⚙</div>
+      <h2 class="empty-h2">现在没有一项可以在这里改</h2>
+      <p class="foot-note" title="数据目录、并发、代理端口、日志级别都在启动时定死（数据目录可由 VHK_DATA_DIR 指定），界面上不提供修改。所以这里不画任何输入框或开关——画了就是在承诺能改。">所有设置都在启动时定死，界面上改不了。</p>
+      <div class="sub-h">当前生效的值</div>
+      <div id="settings-facts"><div class="msg-note">加载中…</div></div>
+      <div class="sub-h">将来这里会管什么</div>
+      <p class="msg-note">数据目录、外部进程并发、被动收集代理的端口、日志与诊断级别。这些一旦可改，都要回答同一个问题：改了之后要不要重启、已经落盘的数据跟着变不变。</p>
+      <p class="foot-note" title="缺：一份配置的读写与保存语义（哪些改动立即生效、哪些要重启），以及每项改动落不落审计。没有这两条之前不开放编辑。">缺：配置读写与生效语义、改动审计。</p>
+    </div>
+  </div>
+</section>
+</main>
+<aside class="side" aria-label="上下文面板">
+  <div class="panel corner">
+    <div class="h">运行时</div>
+    <div class="c" id="settings-meta"><div class="msg-note">加载中…</div></div>
+  </div>
+  <div class="panel corner">
+    <div class="h">数据</div>
+    <div class="c" id="settings-tables"><div class="msg-note">加载中…</div></div>
+  </div>
+</aside>
+</div>
+<footer class="status" id="statusbar"></footer>
+</div>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

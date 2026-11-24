@@ -78,7 +78,10 @@ const ACT_DETAIL_TAB = (label) => `(async () => {
  * 所以这份清单由 buildPages(projectId) 生成，而不是一个静态数组。
  *
  * 多状态页面（请求记录：右栏的六个页签是懒渲染的）各占一条。 */
-const GLOBAL_LABELS = ['项目管理', '插件管理', '资源中心', '模型管理', '知识中心'];
+// 全局区六项，顺序与 app.js 的 GLOBAL_PAGES 一致（用户 2026-11-24 定序）。
+// nav-layer 会按这个顺序逐项比对左栏的 textContent（各标签首次出现的位置必须单调递增），
+// 顺序错就是一条违规。上一版这个常量只声明、从不使用——一条"看起来在守顺序"的死代码。
+const GLOBAL_LABELS = ['项目管理', '知识中心', '模型管理', '插件管理', '资源中心', '系统设置'];
 /* 知识中心六个书架的名字与 id（与 app.js 的 KB_SHELVES、pages.go 的 sectionPages 一致）。
  * 技能库不在这里：技能是 Agent 的概念，它在模型管理下面的 /models/skills。 */
 const KB_SHELVES = [
@@ -100,7 +103,7 @@ const PROJECT_LABELS = ['项目概览', '操作中枢', '目标范围', '资产�
 const MCP_TOOL_NAMES = ['ingest.request', 'analyze.run', 'query.assets', 'query.findings', 'report.export'];
 /* 项目内**不可达**的全局能力（用户要的是"项目里看不到工具接入/模型配置/对抗库"）。
  * 页面名与功能名都列进来：一个只改了 label 的实现也应该被抓住。 */
-const GLOBAL_ONLY_WORDS = ['插件管理', '资源中心', '模型管理', '知识中心', '工具接入', '模型配置', '对抗库', '运行环境'];
+const GLOBAL_ONLY_WORDS = ['插件管理', '资源中心', '模型管理', '知识中心', '系统设置', '工具接入', '模型配置', '对抗库', '运行环境'];
 
 function buildPages(projectId) {
   const p = (leaf) => '/p/' + projectId + '/' + leaf;
@@ -127,9 +130,10 @@ function buildPages(projectId) {
     { key: 'recon-table', path: p('recon') + '?view=table' },
     { key: 'scope', path: p('scope') },
     { key: 'report', path: p('report') },
-    // ---- 全局五页：不属于任何项目
+    // ---- 全局六页：不属于任何项目（这里的次序只是量测顺序，左栏次序由 GLOBAL_LABELS 钉）
     { key: 'projects', path: '/projects' },
     { key: 'plugins', path: '/plugins' },
+    { key: 'settings', path: '/settings' },
     // 资源中心也有第二层（/resources/runtimes、/resources/assets），且两段都是诚实页。
     // 总览把两段都画出来，所以它同时是"两个分区都在"的检查点。
     { key: 'resources', path: '/resources' },
@@ -2871,15 +2875,17 @@ async function seedDictionary(dir) {
         };
       })()`;
       const pages = [
+        // 顺序与左栏一致（项目管理 → 知识中心 → 模型管理 → 插件管理 → 资源中心 → 系统设置），
+        // 这样报告里读到的次序就是用户看到的次序。
         { key: 'projects', path: '/projects', layer: 'global' },
-        { key: 'plugins', path: '/plugins', layer: 'global' },
-        { key: 'resources', path: '/resources', layer: 'global' },
-        // 第二层子页仍然是全局层：它有子目录，但没有项目内页的七项，也没有「← 项目管理」。
-        { key: 'resources/runtimes', path: '/resources/runtimes', layer: 'global' },
+        { key: 'kb', path: '/kb', layer: 'global' },
         { key: 'models', path: '/models', layer: 'global' },
         // 第二层子页仍然是全局层：它有子目录，但没有项目内页的七项，也没有「← 项目管理」。
         { key: 'models/skills', path: '/models/skills', layer: 'global' },
-        { key: 'kb', path: '/kb', layer: 'global' },
+        { key: 'plugins', path: '/plugins', layer: 'global' },
+        { key: 'resources', path: '/resources', layer: 'global' },
+        { key: 'resources/runtimes', path: '/resources/runtimes', layer: 'global' },
+        { key: 'settings', path: '/settings', layer: 'global' },
         { key: 'p/overview', path: '/p/' + projectId + '/overview', layer: 'project' },
         { key: 'p/console', path: '/p/' + projectId + '/console', layer: 'project' },
         { key: 'p/scope', path: '/p/' + projectId + '/scope', layer: 'project' },
@@ -2903,6 +2909,25 @@ async function seedDictionary(dir) {
               violations.push({ type: 'nav-layer', page: page.key, state: 'default', selector: '.rail',
                 text: 'a global page shows the project item "' + label + '" in the rail' });
             }
+          }
+          // 全局区的**顺序**。左栏是这个产品唯一一张地图，位置变了和改名是同一类破坏，只是更隐蔽
+          // （页面看起来完全正常，只是次序不对）。判据用 rail 的 textContent 里各标签首次出现的
+          // 位置必须单调递增——textContent 保留 DOM 顺序，所以这是真的顺序检查，不是"都在就行"。
+          let prevAt = -1;
+          for (const label of GLOBAL_LABELS) {
+            const at = dom.rail.indexOf(label);
+            if (at < 0) {
+              violations.push({ type: 'nav-layer', page: page.key, state: 'default', selector: '.rail',
+                text: 'the global rail is missing "' + label + '"' });
+              continue;
+            }
+            if (at < prevAt) {
+              violations.push({ type: 'nav-layer', page: page.key, state: 'default', selector: '.rail',
+                text: 'the global rail order is wrong at "' + label + '": got '
+                  + GLOBAL_LABELS.join(' / ') });
+              break;
+            }
+            prevAt = at;
           }
           // 授权概念已整体移除：只有项目管理页做正文级负向断言。
           if (page.key === 'projects' && dom.body && dom.body.includes('授权')) {
