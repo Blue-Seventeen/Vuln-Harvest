@@ -254,6 +254,33 @@ func TestResourcePageSaysWhatEachSectionNeeds(t *testing.T) {
 	}
 }
 
+// TestSettingsPageIsNotEditable 钉住系统设置最要紧的那条：**它现在什么都改不了**。
+//
+// 这一页唯一可能造成的伤害，是画出一个能改东西的界面：一个输入框、一个下拉、一个"保存"，
+// 每一个都会让人以为设置可以在这里改，而实际上数据目录、并发、代理端口、日志级别全都在启动时
+// 定死。所以判据是**源码里不存在任何可编辑控件**，不只是"没有按钮"。
+//
+// 另钉两条：不得预先列"将来管什么"的清单（用户 2026-11-24：这个模块里放什么他后面再想，
+// 提前列出来就成了承诺）；以及必须有一句 foot-note 说清"全都在启动时定死"。
+func TestSettingsPageIsNotEditable(t *testing.T) {
+	src := pageSources(t)["settings.html"]
+	for _, banned := range []string{"<input", "<select", "<textarea", "<button"} {
+		if strings.Contains(src, banned) {
+			t.Errorf("settings.html 出现了可编辑控件 %q：这一页现在什么都改不了，画出来就是在承诺能改", banned)
+		}
+	}
+	if !strings.Contains(src, "启动时定死") {
+		t.Error("settings.html 没有说清设置都在启动时定死")
+	}
+	// "将来放什么"只能写到"还没定"这一步。出现具体条目（比如"并发"）就是在预告功能。
+	if !strings.Contains(src, "还没有定") {
+		t.Error("settings.html 没有写明这个模块将来放什么还没定")
+	}
+	if n := strings.Count(src, `class="foot-note"`); n < 2 {
+		t.Errorf("settings.html 只有 %d 条 foot-note：要各说一次'改不了'与'内容待定'", n)
+	}
+}
+
 // TestModelPageSaysWhatEachSectionNeeds 钉住四个分区各自写清"缺什么"。
 //
 // 诚实页的判据不是"有一句空话"，而是**每一段**都能回答"放什么 / 为什么是空的 / 缺什么才有"。
