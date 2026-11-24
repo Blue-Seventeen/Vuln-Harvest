@@ -112,7 +112,7 @@ func TestParseEntryErrors(t *testing.T) {
 		{name: "bad json", raw: []byte("---json\n{nope}\n---\n"), path: good, want: ErrHeaderJSON},
 		{name: "id missing kind prefix", raw: entryFile(t, mutate(func(h map[string]any) { h["id"] = "weblogic" }), ""), path: good, want: ErrInvalidEntry},
 		{name: "unknown kind prefix", raw: entryFile(t, mutate(func(h map[string]any) { h["id"] = "exploit/x"; h["kind"] = "exploit" }), ""), path: good, want: ErrInvalidEntry},
-		{name: "kind mismatch", raw: entryFile(t, mutate(func(h map[string]any) { h["kind"] = "skill" }), ""), path: good, want: ErrInvalidEntry},
+		{name: "kind mismatch", raw: entryFile(t, mutate(func(h map[string]any) { h["kind"] = "tool" }), ""), path: good, want: ErrInvalidEntry},
 		{name: "path mismatch", raw: entryFile(t, validHeader(), ""), path: "entries/vulnerability/other.md", want: ErrPathMismatch},
 		{name: "path outside entries", raw: entryFile(t, validHeader(), ""), path: "vulnerability/weblogic-file-upload.md", want: ErrPathMismatch},
 		{name: "schema wrong", raw: entryFile(t, mutate(func(h map[string]any) { h["schema"] = 2 }), ""), path: good, want: ErrInvalidEntry},
@@ -137,35 +137,38 @@ func TestParseEntryErrors(t *testing.T) {
 	}
 }
 
-func TestParseEntrySkillAndToolRequireRisk(t *testing.T) {
+func TestParseEntryToolRequiresRisk(t *testing.T) {
+	// skill 已经不在本包的 Kinds 里（它搬到模型管理下的 Skills），所以这里只剩 tool：
+	// 风险等级是"这个工具会不会毁东西"的陈述，缺了它就等于让一个 destructive 的工具
+	// 与一个只读工具长得一样。
 	h := map[string]any{
-		"schema": 1, "id": "skill/sql-blind", "kind": "skill",
-		"title": "布尔盲注", "summary": "用真假条件差异确认注入",
+		"schema": 1, "id": "tool/sqlmap", "kind": "tool",
+		"title": "sqlmap", "summary": "自动注入工具",
 		"created_at": "2026-11-19T10:00:00+08:00",
 	}
-	_, err := ParseEntry(entryFile(t, h, ""), "entries/skill/sql-blind.md")
+	_, err := ParseEntry(entryFile(t, h, ""), "entries/tool/sqlmap.md")
 	if !errors.Is(err, ErrInvalidEntry) {
-		t.Fatalf("skill 缺 risk 应当被拒: %v", err)
+		t.Fatalf("tool 缺 risk 应当被拒: %v", err)
 	}
 	h["risk"] = "caution"
-	if _, err := ParseEntry(entryFile(t, h, ""), "entries/skill/sql-blind.md"); err != nil {
+	if _, err := ParseEntry(entryFile(t, h, ""), "entries/tool/sqlmap.md"); err != nil {
 		t.Fatalf("补上 risk 后应当通过: %v", err)
 	}
 }
 
 func TestSplitIDRejectsBadSlugs(t *testing.T) {
 	cases := []string{
-		"skill/SQL-Blind",   // 大写
-		"skill/sql blind",   // 空格
-		"skill/sql_blind",   // 下划线
-		"skill/-leading",    // 以短横线开头
-		"skill/trailing-",   // 以短横线结尾
-		"skill/a",           // 太短
-		"skill/con",         // Windows 保留名
-		"skill/nul",         // Windows 保留名
-		"skill/com1",        // Windows 保留名
-		"skill/x/y",         // 双层
-		"skill/",            // 空 slug
+		"tool/SQL-Blind",   // 大写
+		"tool/sql blind",   // 空格
+		"tool/sql_blind",   // 下划线
+		"tool/-leading",    // 以短横线开头
+		"tool/trailing-",   // 以短横线结尾
+		"tool/a",           // 太短
+		"tool/con",         // Windows 保留名
+		"tool/nul",         // Windows 保留名
+		"tool/com1",        // Windows 保留名
+		"tool/x/y",         // 双层
+		"tool/",            // 空 slug
 		"/sql-blind",        // 空 kind
 		"unknown/sql-blind", // 未知 kind
 	}
@@ -176,7 +179,7 @@ func TestSplitIDRejectsBadSlugs(t *testing.T) {
 			}
 		})
 	}
-	if _, slug, err := splitID("skill/sql-blind"); err != nil || slug != "sql-blind" {
+	if _, slug, err := splitID("tool/sql-blind"); err != nil || slug != "sql-blind" {
 		t.Fatalf("合法 id 被拒: slug=%q err=%v", slug, err)
 	}
 }
@@ -237,15 +240,15 @@ func TestScanRootMissingDirectoryIsNotAnError(t *testing.T) {
 func TestScanRootReadsValidFilesAndReportsBrokenOnes(t *testing.T) {
 	root := t.TempDir()
 	writeEntry(t, root, "entries/vulnerability/weblogic-file-upload.md", entryFile(t, vulnHeader("vulnerability/weblogic-file-upload", "WebLogic 任意文件上传"), "正文"))
-	writeEntry(t, root, "entries/skill/sql-blind.md", entryFile(t, map[string]any{
-		"schema": 1, "id": "skill/sql-blind", "kind": "skill", "risk": "caution",
-		"title": "布尔盲注", "summary": "用真假条件差异确认注入",
+	writeEntry(t, root, "entries/tool/sqlmap.md", entryFile(t, map[string]any{
+		"schema": 1, "id": "tool/sqlmap", "kind": "tool", "risk": "caution",
+		"title": "sqlmap", "summary": "自动注入工具",
 		"created_at": "2026-11-19T09:00:00+08:00",
 	}, "步骤"))
-	writeEntry(t, root, "entries/skill/broken.md", []byte("没有头\n"))
+	writeEntry(t, root, "entries/tool/broken.md", []byte("没有头\n"))
 	writeEntry(t, root, "entries/vulnerability/README.md.txt", []byte("不是 md，应当被忽略\n"))
-	writeEntry(t, root, "entries/skill/notes.txt", []byte("也不是 md\n"))
-	writeEntry(t, root, "entries/skill/nested/deep.md", entryFile(t, map[string]any{}, ""))
+	writeEntry(t, root, "entries/tool/notes.txt", []byte("也不是 md\n"))
+	writeEntry(t, root, "entries/tool/nested/deep.md", entryFile(t, map[string]any{}, ""))
 
 	res := ScanRoot(root)
 	if !res.Exists {
@@ -254,13 +257,13 @@ func TestScanRootReadsValidFilesAndReportsBrokenOnes(t *testing.T) {
 	if len(res.Entries) != 2 {
 		t.Fatalf("条目数 = %d, want 2: %v", len(res.Entries), res.Errors)
 	}
-	if res.Counts["vulnerability"] != 1 || res.Counts["skill"] != 1 {
+	if res.Counts["vulnerability"] != 1 || res.Counts["tool"] != 1 {
 		t.Fatalf("counts = %v", res.Counts)
 	}
 	if len(res.Errors) != 2 {
 		t.Fatalf("坏文件数 = %d, want 2（broken.md 与 nested 目录）: %v", len(res.Errors), res.Errors)
 	}
-	if res.Errors[0].Path != "entries/skill/broken.md" {
+	if res.Errors[0].Path != "entries/tool/broken.md" {
 		t.Errorf("errors 未按路径排序: %v", res.Errors)
 	}
 	// 坏文件不进 counts：一个读不动的文件不能被算成"这里有一条知识"。
@@ -315,10 +318,10 @@ func TestScanRootIgnoresDictionaryEntryDirectory(t *testing.T) {
 func TestScanRootTruncationIsMarked(t *testing.T) {
 	root := t.TempDir()
 	for i := 0; i < 3; i++ {
-		slug := fmt.Sprintf("s-%d", i)
-		writeEntry(t, root, "entries/skill/"+slug+".md", entryFile(t, map[string]any{
-			"schema": 1, "id": "skill/" + slug, "kind": "skill", "risk": "safe",
-			"title": "技能", "summary": "摘要", "created_at": "2026-11-19T09:00:00+08:00",
+		slug := fmt.Sprintf("t-%d", i)
+		writeEntry(t, root, "entries/tool/"+slug+".md", entryFile(t, map[string]any{
+			"schema": 1, "id": "tool/" + slug, "kind": "tool", "risk": "safe",
+			"title": "工具", "summary": "摘要", "created_at": "2026-11-19T09:00:00+08:00",
 		}, ""))
 	}
 	res := scanRoot(root, 2)
@@ -340,7 +343,7 @@ func TestFilterEntries(t *testing.T) {
 			"schema": 1, "id": id, "kind": kind, "title": title, "summary": title + " 的摘要",
 			"status": status, "created_at": "2026-11-19T09:00:00+08:00",
 		}
-		if kind == "skill" || kind == "tool" {
+		if kind == "tool" {
 			h["risk"] = "safe"
 		}
 		if tags != nil {
@@ -351,8 +354,8 @@ func TestFilterEntries(t *testing.T) {
 	}
 	add("vulnerability/sqli-bool", "vulnerability", "布尔盲注", "active", []string{"sql"})
 	add("vulnerability/xss", "vulnerability", "反射型 XSS", "draft", nil)
-	add("skill/sql-blind", "skill", "SQL 盲注手法", "active", []string{"sql"})
-	add("skill/old-trick", "skill", "老手法", "deprecated", nil)
+	add("tool/sqlmap", "tool", "SQL 注入工具", "active", []string{"sql"})
+	add("tool/old-trick", "tool", "老工具", "deprecated", nil)
 
 	res := ScanRoot(root)
 
@@ -365,7 +368,7 @@ func TestFilterEntries(t *testing.T) {
 	if got := len(res.FilterEntries(Filter{IncludeDraft: true, IncludeOld: true})); got != 4 {
 		t.Fatalf("全含 = %d, want 4", got)
 	}
-	if got := len(res.FilterEntries(Filter{Kind: "skill"})); got != 1 {
+	if got := len(res.FilterEntries(Filter{Kind: "tool"})); got != 1 {
 		t.Fatalf("按 kind = %d, want 1", got)
 	}
 	if got := len(res.FilterEntries(Filter{Query: "sql"})); got != 2 {

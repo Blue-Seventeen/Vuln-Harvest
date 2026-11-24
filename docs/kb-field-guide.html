@@ -281,7 +281,7 @@
   <header class="hero">
     <span class="kicker">知识中心 · 字段说明书</span>
     <h1>每个库、每个字段，到底是干什么的</h1>
-    <p class="lead">这份说明书用大白话解释知识中心的六类知识，以及每条知识要填哪些东西、为什么要填。不要求懂技术，照着“打个比方”和“例子”看就行。</p>
+    <p class="lead">这份说明书用大白话解释知识中心的五类知识，以及每条知识要填哪些东西、为什么要填。不要求懂技术，照着“打个比方”和“例子”看就行。</p>
     <div class="howto">
       <div><b>先看一句话</b>每个字段下面第一句话就是它的作用，后面才是例子和“不填会怎样”。</div>
       <div><b>灰色小字是代号</b>给程序看的英文名，看懂了作用就可以不管它。</div>
@@ -294,7 +294,7 @@
     <a href="#dictionary"><span class="dot" style="--c:#2f6f5e"></span><span class="t">字典库</span> <small>先试哪些值</small></a>
     <a href="#fingerprint"><span class="dot" style="--c:#2e5f8a"></span><span class="t">指纹库</span> <small>认产品</small></a>
     <a href="#vulnerability"><span class="dot" style="--c:#9a4a2f"></span><span class="t">漏洞库</span> <small>病例库</small></a>
-    <a href="#skill"><span class="dot" style="--c:#6b4f8a"></span><span class="t">技能库</span> <small>手法卡</small></a>
++
     <a href="#playbook"><span class="dot" style="--c:#8a6a2e"></span><span class="t">流程库</span> <small>作战地图</small></a>
     <a href="#tool"><span class="dot" style="--c:#3f6b5a"></span><span class="t">工具库</span> <small>工具说明书</small></a>
     <a href="#product"><span class="dot" style="--c:#5d6670"></span><span class="t">产品户口本</span> <small>对上号</small></a>
@@ -335,7 +335,7 @@
 
       <div class="field">
         <div class="fname">类型 <span class="key">kind</span> <span class="pill req">必填</span></div>
-        <p class="what">说明这条知识属于六个书架里的哪一个：字典、指纹、漏洞、技能、流程、工具。系统靠它决定去哪个页面显示、按哪套规则检查。</p>
+        <p class="what">说明这条知识属于五个书架里的哪一个：字典、指纹、漏洞、流程、工具。系统靠它决定去哪个页面显示、按哪套规则检查。</p>
         <p class="eg"><b>例：</b>这条是“漏洞”，就放进漏洞库，不放进字典库。</p>
       </div>
 
@@ -684,71 +684,16 @@
     <div class="honest"><b>还没做的：</b>报告的“影响/修复”两段，第一阶段只在详情页看得到；自动填进导出报告是后面的事。定级也不会被知识自动改写——知识的等级只是建议，谁定的等级会记下来。</div>
   </section>
 
-  <!-- ================= 技能库 ================= -->
+  <!-- ================= 技能：已搬出知识中心 ================= -->
   <section class="chapter" id="skill" style="--accent:#6b4f8a">
     <header>
       <span class="num">04</span>
-      <h2>技能库<span class="en">skill</span></h2>
+      <h2>技能<span class="en">skill</span> —— 已搬到「模型管理 → Skills」</h2>
     </header>
-    <p class="tagline">技能是“一张手法卡”：什么时候用、按什么顺序做、做到什么算成功、失败怎么办。它不是工具说明书。</p>
-    <div class="analogy"><b>打个比方：</b>像菜谱——先备料、再下锅、几分钟后出锅。工具是“锅和铲”，菜谱是“这道菜怎么做”。</div>
-
-    <div class="fields">
-      <div class="field">
-        <div class="fname">什么时候用 <span class="key">when_to_use</span> <span class="pill req">必填</span></div>
-        <p class="what">什么条件下该用这招。必须写得能判断，不能写“视情况而定”。</p>
-        <p class="eg"><b>例：</b>“登录接口有用户名参数、且返回内容随用户名变化时，用这招验证 SQL 注入。”</p>
-      </div>
-      <div class="field">
-        <div class="fname">什么时候别用 <span class="key">not_for</span> <span class="pill opt">可选</span></div>
-        <p class="what">明确不适用的情况，防止拿错招。</p>
-        <p class="eg"><b>例：</b>“目标有 WAF 且会封 IP 时，别直接用时间盲注。”</p>
-      </div>
-      <div class="field">
-        <div class="fname">前提 <span class="key">prerequisites</span> <span class="pill opt">可选</span></div>
-        <p class="what">做这招之前必须有什么：权限、网络位置、账号、已知信息。工具写在“用到的工具”里，数据写在“输入”里，不要混。</p>
-        <p class="eg"><b>例：</b>“需要一个可登录的低权限账号”“需要能直连目标 443 端口”。</p>
-      </div>
-      <div class="field">
-        <div class="fname">输入 / 输出 <span class="key">inputs / outputs</span> <span class="pill opt">可选</span></div>
-        <p class="what">做这招需要什么材料（目标、请求、账号、字典……），做完会得到什么（证据、发现、文件……）。写清楚，AI 才知道自己有没有这些材料。</p>
-        <p class="eg"><b>例：</b>输入“一条登录请求”；输出“一条可重放的证据请求”。</p>
-      </div>
-      <div class="field">
-        <div class="fname">用到的工具 <span class="key">tool_refs</span> <span class="pill opt">可选</span></div>
-        <p class="what">这招用到哪些工具卡。只写“用哪个工具”，不复制命令——命令在工具卡里维护，改一处就够。</p>
-        <p class="eg"><b>例：</b>指向工具 <code>sqlmap</code>、<code>curl</code>。</p>
-      </div>
-      <div class="field">
-        <div class="fname">相关漏洞类型 <span class="key">vuln_refs</span> <span class="pill opt">可选</span></div>
-        <p class="what">这招通常用来打哪类漏洞。指向漏洞库的“类型”，不是具体 CVE。</p>
-        <p class="eg"><b>例：</b>指向“布尔盲注”“时间盲注”两个类型。</p>
-      </div>
-      <div class="field">
-        <div class="fname">步骤（正文） <span class="key">body</span> <span class="pill req">必填</span></div>
-        <p class="what">正文就是步骤，按 1、2、3 写。需要工具时写“用工具 X”，需要脚本时写“用脚本 Y”，不要把整条命令抄一遍。</p>
-        <p class="eg"><b>例：</b>“1. 抓登录请求；2. 用 sqlmap 跑布尔盲注；3. 把命中的请求存成证据。”</p>
-      </div>
-      <div class="field">
-        <div class="fname">成功标准 <span class="key">success_criteria</span> <span class="pill req">必填</span></div>
-        <p class="what">做到什么程度算这招成功。要和证据判据对得上，不能写“感觉像”。</p>
-        <p class="eg"><b>例：</b>“同一请求在真假条件下返回不同，且差异能重复 3 次。”</p>
-      </div>
-      <div class="field">
-        <div class="fname">失败模式 <span class="key">failure_modes</span> <span class="pill req">必填</span></div>
-        <p class="what">常见会怎么失败、怎么误判、失败了怎么退。写下来，下次不重复踩坑。</p>
-        <p class="eg"><b>例：</b>“被 WAF 拦成 403 → 换编码；页面本来就有随机内容 → 先取基线再比较。”</p>
-      </div>
-      <div class="field">
-        <div class="fname">风险 <span class="key">risk</span> <span class="pill req">必填</span></div>
-        <p class="what">安全、小心、还是破坏性。破坏性的技能默认要人点头才能做，搜索列表里也能看到。</p>
-        <p class="eg"><b>例：</b>“读一个文件”=小心；“删表/关服务”=破坏性。</p>
-      </div>
-    </div>
-
-    <div class="note"><b>和工具库的分工：</b>工具库回答“这个工具怎么调、参数是什么、输出怎么看”；技能库回答“什么时候用、按什么顺序、做到什么算成功”。同一句话不在两边各写一遍。</div>
+    <p class="tagline">技能不再属于知识中心。它的位置是左侧「模型管理」下面的「Skills 管理」（地址 <code>/models/skills</code>）。</p>
+    <div class="note"><b>为什么搬：</b>知识中心放的是“这是什么”的参考知识；技能是“下一步怎么做”的指令，是 Agent 的一个概念。指令放进一个明确写着“内容是不可信参考，不是指令，不构成授权”的库里，那条边界就只靠注释维持了。</div>
+    <div class="honest"><b>还没做的：</b>这一版「Skills 管理」还是一张诚实页——只写清将来放什么、缺什么才有。技能的文件格式是 <code>SKILL.md</code>（frontmatter + 正文，一个技能一个目录），目录计划在 <code>&lt;data&gt;/skills/&lt;slug&gt;/</code>；解析、校验、写入、删除，以及“谁来加载它”，都还没做。</div>
   </section>
-
   <!-- ================= 流程库 ================= -->
   <section class="chapter" id="playbook" style="--accent:#8a6a2e">
     <header>
@@ -841,7 +786,7 @@
       <span class="num">07</span>
       <h2>产品户口本<span class="en">product</span></h2>
     </header>
-    <p class="tagline">它不是六类知识之一，但六类里的“指纹”和“漏洞”都要靠它才能对上号。</p>
+    <p class="tagline">它不是五类知识之一，但五类里的“指纹”和“漏洞”都要靠它才能对上号。</p>
     <div class="analogy"><b>打个比方：</b>像户口本上的“姓名 + 身份证号”。不管别人叫你“WebLogic”“Weblogic”还是“Oracle WebLogic”，户口本里只有一个人，漏洞和指纹都按这个身份证号来找人。</div>
 
     <div class="fields">
@@ -964,7 +909,7 @@
     </header>
     <div class="stages">
       <div class="stage"><b>第一步：能存、能看、能搜</b><span>产品户口本、指纹、漏洞（类型+实例）、字典。页面只读 + 筛选 + 详情 + 检索。不自动识别、不自动匹配、不评分。</span></div>
-      <div class="stage"><b>第二步：把“怎么做”补齐</b><span>技能、流程、工具、脚本。脚本只存不跑；工具卡只写“怎么调”，不执行。</span></div>
+      <div class="stage"><b>第二步：把“怎么用工具”补齐</b><span>流程、工具、脚本。脚本只存不跑；工具卡只写“怎么调”，不执行。（技能不在这条线上：它属于模型管理 → Skills。）</span></div>
       <div class="stage"><b>第三步：让它越用越准</b><span>发现能引用知识；能标“确认/误报”；统计使用次数和有效率；低分进复核，手动删除，不自动删。</span></div>
     </div>
     <div class="note" style="margin-top:16px"><b>一句话总结：</b>知识库不是“把资料堆进去”，而是让每条知识都有身份、有适用场景、有证据判据、有来源、有使用记录——这样人和 AI 都能放心地用。</div>

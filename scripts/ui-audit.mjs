@@ -79,10 +79,15 @@ const ACT_DETAIL_TAB = (label) => `(async () => {
  *
  * 多状态页面（请求记录：右栏的六个页签是懒渲染的）各占一条。 */
 const GLOBAL_LABELS = ['项目管理', '插件管理', '模型管理', '知识中心'];
-/* 知识中心六个书架的名字与 id（与 app.js 的 KB_SHELVES、pages.go 的 kbPages 一致）。 */
+/* 知识中心五个书架的名字与 id（与 app.js 的 KB_SHELVES、pages.go 的 sectionPages 一致）。
+ * 技能库不在这里：技能是 Agent 的概念，它在模型管理下面的 /models/skills。 */
 const KB_SHELVES = [
   ['dictionary', '字典库'], ['fingerprint', '指纹库'], ['vulnerability', '漏洞库'],
-  ['skill', '技能库'], ['playbook', '流程库'], ['tool', '工具库']
+  ['playbook', '流程库'], ['tool', '工具库']
+];
+/* 模型管理四个分区的名字与 id（与 app.js 的 MODEL_SECTIONS 一致）。 */
+const MODEL_SECTIONS = [
+  ['presets', 'Agent 预设'], ['mcp', 'MCP 管理'], ['skills', 'Skills 管理'], ['providers', '模型接入']
 ];
 const kbShelfLabel = (id) => (KB_SHELVES.find((e) => e[0] === id) || ['', id])[1];
 const PROJECT_LABELS = ['项目概览', '操作中枢', '目标范围', '资产视图', '请求记录', '漏洞发现', '报告导出'];
@@ -122,7 +127,7 @@ function buildPages(projectId) {
     { key: 'projects', path: '/projects' },
     { key: 'plugins', path: '/plugins' },
     { key: 'models', path: '/models' },
-    // 知识中心有两层：/kb 是总览（六张书架卡片 + 最近更新），/kb/<kind> 是某一个书架的列表。
+    // 知识中心有两层：/kb 是总览（五张书架卡片 + 最近更新），/kb/<kind> 是某一个书架的列表。
     // 两种形状（网格 vs 表格 + 抽屉）都要量，所以书架单独占一条。
     // ready：这一页的内容是异步渲染的，量布局前必须等它画完。只给需要它的页面加，
   // 不是所有页面都异步——给每一页都加一个"总是立刻为真"的 ready 只会增加噪音。
@@ -136,7 +141,7 @@ function buildPages(projectId) {
       const grid = document.querySelector('#kb-cards');
       const cnt = document.querySelector('#kb-count');
       if (!grid || !cnt) return false;
-      return grid.querySelectorAll('.kb-card').length === 6
+      return grid.querySelectorAll('.kb-card').length === 5
         && /^共 \d+ 条$/.test((cnt.textContent || '').trim());
     }
   },
@@ -402,7 +407,7 @@ async function main(argv) {
     /* 铺两条真条目：指纹库一条、漏洞库一条。
      *
      * 为什么必须铺：字典库在 v4 之后**没有条目文件**（spec §17.5 J），如果其它五类也一条
-     * 都没有，总览页的"六类计数 / 最近更新"就全是 0——那种页面上一个写错的数字和正确的
+     * 都没有，总览页的"五类计数 / 最近更新"就全是 0——那种页面上一个写错的数字和正确的
      * 0 长得一模一样，"总览有真实内容"这条检查等于没检查。 */
     const entries = [
       {
@@ -1057,15 +1062,55 @@ async function seedDictionary(dir) {
         && /MCP/.test(models.footer.tools) && /^[0-9]+$/.test(models.footer.projects)),
       models ? models.footer : {});
 
-      /* 知识中心已从"诚实空态"变成真页面：这里查的是**六类书架与真数据**。
+      /* 模型管理是**四个分区**：/models 总览四段都画，/models/<段> 只看一段。
+       *
+       * 判据是三件事，全都能被"少一段/多一段/名字改了"打破：
+       *   - 总览上四段都可见，且左栏二级目录四项的 href 与名字与表一致；
+       *   - 进到某一分区时，只有那一段可见，其余三段 hidden；
+       *   - 每一段都有一条 foot-note（"缺什么"），而不是一句空话。 */
+      const MODEL_SECTION_IDS = MODEL_SECTIONS.map(([id]) => id);
+      const sectionState = async () => cdp.evaluate(`(() => {
+        const subs = [...document.querySelectorAll('.rail .sub-list a')].map((a) => ({
+          href: a.getAttribute('href'), text: a.textContent.replace(/\\s+/g, ' ').trim()
+        }));
+        const secs = {};
+        for (const id of ${JSON.stringify(MODEL_SECTION_IDS)}) {
+          const n = document.querySelector('#model-sec-' + id);
+          secs[id] = n ? n.hidden : null;
+        }
+        const notes = {};
+        for (const id of ${JSON.stringify(MODEL_SECTION_IDS)}) {
+          const n = document.querySelector('#model-sec-' + id + ' .foot-note');
+          notes[id] = n ? n.textContent.replace(/\\s+/g, ' ').trim() : '';
+        }
+        const title = document.querySelector('#model-title');
+        return { subs, secs, notes, title: title ? title.textContent.trim() : '' };
+      })()`);
+      const modelOverview = await sectionState();
+      const modelSubsOk = !!modelOverview && modelOverview.subs.length === MODEL_SECTIONS.length
+        && MODEL_SECTIONS.every(([id, label], i) => modelOverview.subs[i].href === '/models/' + id
+          && modelOverview.subs[i].text === label);
+      const modelAllShownOk = !!modelOverview
+        && MODEL_SECTION_IDS.every((id) => modelOverview.secs[id] === false);
+      await visit('/models/skills');
+      const modelOne = await sectionState();
+      const modelOneShownOk = !!modelOne
+        && MODEL_SECTION_IDS.every((id) => modelOne.secs[id] === (id !== 'skills'))
+        && modelOne.title === 'Skills 管理';
+      const modelNotesOk = !!modelOverview
+        && MODEL_SECTION_IDS.every((id) => (modelOverview.notes[id] || '').length >= 8);
+      add('models-sections', !!(modelSubsOk && modelAllShownOk && modelOneShownOk && modelNotesOk),
+        modelOverview ? { subs: modelOverview.subs.map((x) => x.text), secs: modelOverview.secs, title: modelOne ? modelOne.title : '' } : {});
+
+      /* 知识中心已从"诚实空态"变成真页面：这里查的是**五类书架与真数据**。
        * 判据全部来自接口/bootKb 的真实行为：
-       *   - 七个页签（全部 + 六类）都在，且计数来自 summary.counts；
+       *   - 六个页签（全部 + 五类）都在，且计数来自 summary.counts；
        *   - 列表行数 = 接口 matched，且每行都有 kind_label 与 id；
        *   - 状态行是"显示 N / 共 M"，不是把 len(items) 当总数；
        *   - 坏文件块与知识目录来自接口，不是写死的文案。 */
-      /* 知识中心 /kb 是总览：六个书架各一张卡 + 最近更新一条。判据全部来自接口：
-       *   - 左栏二级目录有六项，计数与 /api/kb/summary 的 counts 一致；
-       *   - 六张卡按 KB_SHELVES 的顺序、每张既有名字也有条数，href 指向各自的库；
+      /* 知识中心 /kb 是总览：五个书架各一张卡 + 最近更新一条。判据全部来自接口：
+       *   - 左栏二级目录有五项，计数与 /api/kb/summary 的 counts 一致；
+       *   - 五张卡按 KB_SHELVES 的顺序、每张既有名字也有条数，href 指向各自的库；
        *   - 最近更新 6 行（或全库不足 6 条时等于条数），按更新时间倒序；
        *   - 总览页上没有列表、没有搜索框、没有详情抽屉（那是书架页的东西）。 */
       await visit('/kb');
@@ -1110,27 +1155,27 @@ async function seedDictionary(dir) {
       })()`);
       const kbApi = await (await fetch(base + '/api/kb/entries?include_draft=1&include_old=1', { headers: { accept: 'application/json' } })).json();
       const kbSummary = await (await fetch(base + '/api/kb/summary', { headers: { accept: 'application/json' } })).json();
-      const kbKinds = ['dictionary', 'fingerprint', 'vulnerability', 'skill', 'playbook', 'tool'];
-      /* 左栏六个数：五个书架数**条目**，字典库数**值池**。
+      const kbKinds = ['dictionary', 'fingerprint', 'vulnerability', 'playbook', 'tool'];
+      /* 左栏五个数：四个书架数**条目**，字典库数**值池**。
        *
        * 字典库没有条目（spec §17.5 J），拿 counts.dictionary 去比会永远得到 "字典库0"，
        * 而用户看到的那一项其实是池里有多少个值。 */
       const kbShelfNavCount = (k) => (k === 'dictionary'
         ? String(kbSummary.dictionary_values || 0)
         : String((kbSummary.counts && kbSummary.counts[k]) || 0));
-      const kbSubsOk = !!kb && kb.subs.length === 6
+      const kbSubsOk = !!kb && kb.subs.length === 5
         && kbKinds.every((k, i) => kb.subs[i].href === '/kb/' + k
           && kb.subs[i].text === kbShelfLabel(k) + kbShelfNavCount(k));
       // 总览不能是"全 0 也算过"：至少有一条真实条目、池里至少有一个值。
       const kbHasDataOk = (kbSummary.total || 0) > 0 && (kbSummary.dictionary_values || 0) > 0;
-      const kbCardsOk = !!kb && kb.cards.length === 6
+      const kbCardsOk = !!kb && kb.cards.length === 5
         && kbKinds.every((k, i) => kb.cards[i].href === '/kb/' + k
           && kb.cards[i].name === kbShelfLabel(k) && kb.cards[i].n !== '');
       const kbRecentOk = !!kb && kb.recent.length === Math.min(kbApi.items.length, 6)
         && kb.recent.every((r, i) => i === 0 || r.when <= kb.recent[i - 1].when)
         && kb.recent.every((r) => /^\/kb\//.test(r.href));
       // 总览页没有列表与搜索框（那是书架页的东西），但右栏**要在**：它显示"知识库状态"
-      // （根目录、扫描时刻、六类计数、坏文件数）。把它藏掉会让三栏塌成两栏。
+      // （根目录、扫描时刻、五类计数、坏文件数）。把它藏掉会让三栏塌成两栏。
       const kbOverviewOk = !!kb && kb.listHidden === true && kb.searchHidden === true
         && kb.sideTitle === '知识库状态' && kb.sideKV >= 9;
       const kbCountOk = !!kb && kb.count === ('共 ' + kbSummary.total + ' 条');
@@ -2726,6 +2771,8 @@ async function seedDictionary(dir) {
         { key: 'projects', path: '/projects', layer: 'global' },
         { key: 'plugins', path: '/plugins', layer: 'global' },
         { key: 'models', path: '/models', layer: 'global' },
+        // 第二层子页仍然是全局层：它有子目录，但没有项目内页的六项，也没有「← 项目管理」。
+        { key: 'models/skills', path: '/models/skills', layer: 'global' },
         { key: 'kb', path: '/kb', layer: 'global' },
         { key: 'p/overview', path: '/p/' + projectId + '/overview', layer: 'project' },
         { key: 'p/console', path: '/p/' + projectId + '/console', layer: 'project' },

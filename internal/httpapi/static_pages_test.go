@@ -298,7 +298,7 @@ func TestNavigationAndPagesAgree(t *testing.T) {
 	js := pageSources(t)["app.js"]
 	nav := navEntries(t, js)
 	if len(nav) != len(globalPages)+len(projectPages) {
-		t.Fatalf("app.js declares %d nav entries, want %d (four global + six project pages)",
+		t.Fatalf("app.js declares %d nav entries, want %d (four global + seven project pages)",
 			len(nav), len(globalPages)+len(projectPages))
 	}
 
@@ -381,7 +381,7 @@ func TestProjectPageLinksCarryTheProjectPrefix(t *testing.T) {
 // projects.html 从这份名单里**移出**了：它现在是真功能（卡片 + 新建表单 + 进入），不是一张
 // 说明"将来放什么"的占位页。它的内容要求（空态、卡片字段、新建表单）由
 // project_layer_test.go 里的用例钉。
-// kb.html 也从这份名单里**移出**了：知识中心现在是真功能（六类书架 + 列表 + 筛选 + 详情），
+// kb.html 也从这份名单里**移出**了：知识中心现在是真功能（五类书架 + 列表 + 筛选 + 详情），
 // 它的内容要求由 kb_page_test.go 里的用例钉。
 // scope.html 同样**移出**（2026-11-22）：目标范围现在是一份会执行的策略——白/黑名单逐条编辑
 // （含 IPv6）、"空白名单是否放行"的开关、以及代理转发前与入库前的两处拦截。它的一行限制

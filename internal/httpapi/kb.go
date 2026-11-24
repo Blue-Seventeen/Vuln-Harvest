@@ -36,7 +36,7 @@ func (s *Server) kbRoot() string {
 	return filepath.Join(s.dataDir, "kb")
 }
 
-// handleKbSummary 返回 GET /api/kb/summary：六类计数、根目录、坏文件清单、扫描时刻。
+// handleKbSummary 返回 GET /api/kb/summary：五类计数、根目录、坏文件清单、扫描时刻。
 func (s *Server) handleKbSummary(w http.ResponseWriter, r *http.Request) {
 	if !allow(w, r) {
 		return
@@ -263,7 +263,6 @@ func kbHeaderOrder(kind string) []string {
 		"dictionary":    {"values_file", "values_version", "categories"},
 		"fingerprint":   {"product_id", "match", "weight", "version_extract", "notes"},
 		"vulnerability": {"layer", "parent_id", "class_key", "product_id", "version_constraints", "patch_status", "patch_status_as_of", "source_vuln_id", "cve", "cwe", "owasp", "advisory_urls", "severity_default", "severity_rule", "poc_level", "exp_level", "checks", "report", "overrides", "notes"},
-		"skill":         {"prerequisites", "inputs", "outputs", "tool_refs", "vuln_refs", "success_criteria", "failure_modes"},
 		"playbook":      {"entry_node", "nodes", "edges", "success_criteria"},
 		"tool":          {"tool_key", "command_argv", "args", "stdout_kind", "notes"},
 	}

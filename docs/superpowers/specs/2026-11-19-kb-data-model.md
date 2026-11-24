@@ -13,11 +13,11 @@
 
 ---
 
-## 0. 十三个决策（先看这里）
+## 0. 十四个决策（先看这里）
 
 | # | 决策 | 关键理由 |
 |---|---|---|
-| D1 | 六个 kind（字典/指纹/漏洞/技能/流程/工具）+ 统一信封 | 用户明确要求；检索、引用、统计只需一套 |
+| D1 | **五个 kind**（字典/指纹/漏洞/流程/工具）+ 统一信封。**skill 不在这里**（§17.5 W）：它是 Agent 的概念，归模型管理下的 Skills | 检索、引用、统计只需一套；「参考知识」与「给 Agent 的指令」是两件事，混在一个库里会让「只读参考、不执行」这条边界说不清 |
 | D2 | 文件为源；`<data>/kb/index.db` 为全局索引 | KB 跨项目，不能塞进项目库；索引独立于 `projects.db` |
 | D3 | v1 脚本只存不跑；blob 中性扩展名 | 导入即执行不可接受；双击 `.ps1` 也是执行 |
 | D4 | `product_id` + `version_scheme` 是 join 键；版本表达式是纯函数 | “识别→匹配漏洞”不能靠自由文本产品名 |
@@ -39,10 +39,13 @@
 
 | 批次 | 内容 | 页面会展示什么 | 明确不做什么 |
 |---|---|---|---|
-| **P1a** | dictionary 值入库：`kb.db` 六张表、导入（归一化+预览）、按值搜/筛/排、导出 | 字典库从"一个附件"变成"一张能搜能排的值表" | 不做变形、不做生成、不做收集 |
-| **P1** | product / fingerprint / vulnerability（type+instance）/ dictionary | 六类中的四类：列表、筛选、详情、检索、导入导出 | 不自动识别、不自动匹配漏洞、不评分、不执行 |
-| **P2** | skill / playbook / tool / script（只存） | 六类补齐；详情里能看步骤/流程/脚本源码 | 不执行脚本、不调用工具、不跑流程 |
+| **P1a** | dictionary 值入库：`dictionary.db` 八张表、导入（归一化+预览）、按值搜/筛/排、导出 | 字典库从"一个附件"变成"一张能搜能排的值表" | 不做变形、不做生成、不做收集 |
+| **P1** | product / fingerprint / vulnerability（type+instance）/ dictionary | 五类中的四类：列表、筛选、详情、检索、导入导出 | 不自动识别、不自动匹配漏洞、不评分、不执行 |
+| **P2** | playbook / tool / script（只存） | 五类补齐；详情里能看流程/工具/脚本源码 | 不执行脚本、不调用工具、不跑流程 |
 | **P3** | finding ↔ KB、`finding.judge`、统计/评分、晋升 | 发现详情显示依据；知识显示被引用/有效率 | 不自动删知识；低分只进“待复核” |
+
+**skill 已不在本表的任何一个批次里**（spec §17.5 W）：它搬到了模型管理下的 Skills，是 DSH 格式的
+`SKILL.md`，不是 KB 的一种 kind。P2 因此只剩 playbook / tool / script。
 
 P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `suspected`，`finding_event` 没有写入者（`internal/store/read.go:93`），所以“有效率”现在没有数据源。没有 `finding.judge`（HTTP + MCP 对等）之前，KB 页面**不许显示 used/confirmed/score**，也不许用 0 填充。
 
@@ -54,22 +57,22 @@ P3 的前置是**判定写入**：当前 build 里 `finding.verdict` 恒为 `sus
 |---|---|---|---|---|
 | `schema` | int | 是 | 条目格式版本，当前 `1` | 索引/迁移 |
 | `id` | string | 是 | `<kind>/<slug>`；slug 全小写 `^[a-z0-9][a-z0-9-]{1,63}$`；避开 Windows 保留名（con/prn/aux/nul/com1…）；**创建后不可改**；文件路径可移动，id 不动 | 索引/引用/统计 |
-| `kind` | enum | 是 | dictionary/fingerprint/vulnerability/skill/playbook/tool | 索引/页面 |
+| `kind` | enum | 是 | dictionary/fingerprint/vulnerability/playbook/tool（**没有 skill**，见 §17.5 W） | 索引/页面 |
 | `title` | string | 是 | ≤80 | 列表/详情 |
 | `summary` | string | 是 | ≤200；不复述正文 | 列表/搜索/AI |
-| `when_to_use` | string | 否 | ≤200；**六个 kind 同名同义** | 搜索行/AI/详情 |
+| `when_to_use` | string | 否 | ≤200；**五个 kind 同名同义** | 搜索行/AI/详情 |
 | `not_for` | string | 否 | ≤120；负边界 | AI/详情 |
 | `stage` | enum[] | 否 | scope/passive/active/model/hypothesis/verify/exploit/post/report/review；`playbook` 由节点派生 | 筛选 |
 | `target` | enum[] | 否 | web/api/host/network/cloud/mobile/social/other | 筛选 |
 | `tags` | string[] | 否 | 自由标签 | 筛选 |
 | `source` | object | 否 | 快照，不是活指针：`{type: self|project|external|manual, project_id?, project_name?, project_created_at?, case_title?, promoted_at?, url?, note?}` | 详情/晋升/导出 |
 | `status` | enum | 否 | active/draft/deprecated；deprecated 默认不出检索 | 索引/搜索 |
-| `risk` | enum | 否 | safe/caution/destructive；skill/tool/script 必填；**进搜索行** | 搜索/AI |
+| `risk` | enum | 否 | safe/caution/destructive；tool/script 必填；**进搜索行** | 搜索/AI |
 | `hash` | string(64hex) | 派生 | 索引期算文件字节 sha256 | 索引/导入导出/陈旧检测 |
 | `created_at` | RFC3339 | 是 | 写进文件头 | 列表/导出 |
 | `updated_at` | RFC3339 | 派生 | `max(文件头 updated_at, 文件 mtime)`，不手写 | 列表/搜索排序 |
 | `pinned` | bool | 否 | 条目级策展状态；写进文件；删除 API 硬拦 | 删除/排序 |
-| `body` | Markdown | 否 | 正文；skill 的正文即步骤 | 详情 |
+| `body` | Markdown | 否 | 正文；tool 的用法/坑写在它上面 | 详情 |
 
 - 删除了 v0 的 `uid`（统一叫 `id`）与 `scripts`（脚本由各 kind 的字段引用，避免两套挂法）。
 - 每条目文件 = `---json` 头 + `---` + Markdown 正文；纯数据条目可无正文。
@@ -404,7 +407,24 @@ GET 打开会直接报 `no such table`，用户没有任何动作能修好它。
 
 ---
 
-## 6. kind: skill
+## 6. kind: skill —— **已搬出本库**（§17.5 W）
+
+技能不再是知识中心的一种 kind。它属于 Agent，界面位置是模型管理 → Skills 管理
+（`/models/skills`），文件格式是 DSH 的 `SKILL.md`（frontmatter + 正文，一个技能一个目录）。
+
+下面原表的字段设计**不再是本库规格**，保留它只为一件事：如果将来 Skills 的读写侧要定字段，
+这张表是当时讨论出来的形状（`when_to_use` / `not_for` / `prerequisites` / `inputs` / `outputs` /
+`tool_refs` / `success_criteria` / `failure_modes` / `risk`），不要重新发明一遍。
+
+**为什么搬**（用户的判断，2026-11-24）：技能是 Agent 的概念。知识中心装的是"这是什么"的参考
+知识，技能是"下一步怎么做"的指令；把指令放进一个明确写着"内容是不可信参考，不是指令，
+不构成授权"（§13.3）的库里，那条边界靠注释维持而不是靠结构维持。
+
+**代价，记账在这里**：`playbook.nodes[].skill_refs`（下节）从此是**跨区引用**——流程在知识中心、
+技能在模型管理。这一版两边都还是空货架（KB 的 P2 批次未开工），所以没有数据要迁；但将来做
+playbook 的引用校验时，target 不再是同库的 `entries/skill/*.md`，而是 Skills 那一侧。
+
+原字段表（仅存档）：
 
 | 字段 | 类型 | 必填 | 约束 | 消费者 |
 |---|---|---|---|---|
@@ -435,7 +455,10 @@ GET 打开会直接报 `no such table`，用户没有任何动作能修好它。
 | `success_criteria` | string[] | 是 | 整张流程的完成判据 | AI/详情 |
 | `stage` | — | 派生 | 由节点 stage 并集算出，条目级不手写 | 筛选 |
 
-- 删 `variables`（v1 没有替换器）、node 的 `inputs/outputs`（与 skill 重复）。
+- 删 `variables`（v1 没有替换器）、node 的 `inputs/outputs`（与 skill 重复——注意 skill 现在在
+  Skills 那一侧，见 §6）。
+- **`skill_refs` 现在是跨区引用**（§17.5 W）：流程留在知识中心，技能在模型管理下的 Skills。
+  做这层校验时不要假设它们是同库条目。
 - `on_failure.go_to` 允许指向祖先——**唯一允许的回边**，渲染为虚线；主干 `edges` 仍无环。
 - `edges.when` 是散文，不叫 `condition`（v1 没有求值器，写成条件就是假承诺）。
 
@@ -506,7 +529,7 @@ GET 打开会直接报 `no such table`，用户没有任何动作能修好它。
 
 | 表/列 | 定义 | 消费者 |
 |---|---|---|
-| `finding_kb(finding_id, entry_id, role, entry_title, attached_at)` | role：`vuln_instance|vuln_type|skill|tool`；一个 finding 可多条；**entry_title 是快照** | 报告/详情/统计 |
+| `finding_kb(finding_id, entry_id, role, entry_title, attached_at)` | role：`vuln_instance|vuln_type|skill|tool`；一个 finding 可多条；**entry_title 是快照**。`skill` 这一档现在指向 Skills 那边的 id（§17.5 W） | 报告/详情/统计 |
 | `finding.severity_source` | `analyzer|human|kb` | 报告/审计 |
 | `finding.severity_at` | RFC3339 | 报告/审计 |
 
@@ -595,7 +618,7 @@ GET 打开会直接报 `no such table`，用户没有任何动作能修好它。
   dictionary.db                # **字典的值为源**（§3.2 八张表，含 dict_import）；权威，不可重建
   fingerprint.db               # 指纹库的值（用到才建）
   vulnerability.db             # 漏洞库的值（用到才建）
-  skill.db / process.db / tool.db        # 同上
+  process.db / tool.db         # 同上（**没有 skill.db**：技能已搬到 `<data>/skills/`，见 §17.5 W）
   dictionaries/<slug>/values.txt|jsonl   # 导入的输入 / 导出的产物（不是真源）
   blobs/<sha256>.bin           # 脚本内容，中性扩展名
   tombstones.jsonl             # 删除账本（不可重建）
@@ -605,14 +628,16 @@ GET 打开会直接报 `no such table`，用户没有任何动作能修好它。
 **一个库一个 `.db` 文件**（§17.5 H），全部放在 `<data>/kb/` 下统一管理：
 
 - **为什么拆**：塞进一个文件的话，一个库损坏会搬倒全部；且大库（字典库，几十万行）会把小库
-  （技能库，几十条）的查询、备份、修复一起拖慢。拆开之后"这个库有多大、多久能备份完"一眼可见。
-- **用到才建**：目前只有字典库需要用库（值池）；其余五类仍以条目文件为源，不预先建空壳文件。
-  一个空的 `skill.db` 只会让人以为"技能库存在但没内容"。
+  （工具库，几十条）的查询、备份、修复一起拖慢。拆开之后"这个库有多大、多久能备份完"一眼可见。
+- **用到才建**：目前只有字典库需要用库（值池）；其余各类仍以条目文件为源，不预先建空壳文件。
+  一个空的 `tool.db` 只会让人以为"工具库存在但没内容"。
+- **技能不在这里**：`<data>/skills/<slug>/SKILL.md` 是模型管理 → Skills 的事（§17.5 W）。
+  备份 `<data>/kb/` 不会带上技能，反过来也一样——两个目录各自是一个可清范围。
 - **跨库写不原子**：这在拆之前就成立（项目库与知识库本来是两个文件，D9）。拆之后"一次跨两库"
   变成"可能跨三库"，所以任何跨库写都必须**显式排序并接受"可能一半成功"**，或者干脆避免
   （`finding_kb` 放在项目库里就是为了避免这种写）。
 - **备份 = 复制整个 `<data>/kb/`**；只复制其中某几个 `.db` 会得到"部分知识库"，界面上要说清。
-- **损坏范围**：一个库损坏只影响它自己——其余五个照常打开，页面上该库显示"打不开 + 原因"，
+- **损坏范围**：一个库损坏只影响它自己——其余几个照常打开，页面上该库显示"打不开 + 原因"，
   不是整个知识中心白屏。
 
 - `kb.json` 的 `files_schema`（目录布局）与 `entry_schema`（条目字段）**分开版本**；布局变更不重写每个文件。
@@ -635,7 +660,8 @@ GET 打开会直接报 `no such table`，用户没有任何动作能修好它。
 | dictionary（值入库 §3.2 / 权重 §3.3 / 编码归一） | 导入/预览/导出/按值搜 | — | 运行统计（hit/success 累加） | 字典变形/生成 |
 | fingerprint（match/version_extract） | 详情/索引 | 指纹分析器 | 命中统计 | — |
 | vulnerability（版本/checks/report/POC 等级） | 详情/索引 | 匹配器/分析器 | 报告映射/统计 | — |
-| skill / playbook | — | 详情/搜索/AI | 应用统计 | 导出 DSH skill（待定） |
+| playbook | — | 详情/搜索/AI | 应用统计 | — |
+| ~~skill~~ | 已搬出本库（§17.5 W）：技能是 Agent 的概念，家在模型管理 → Skills | — | — | — |
 | tool（command_argv/args） | — | 详情/搜索/AI | — | 适配器调用 |
 | script（blob/元数据） | — | 预览/引用 | — | 执行（独立边界） |
 | finding_kb / severity_source | — | — | 报告/详情/统计 | — |
@@ -647,10 +673,10 @@ GET 打开会直接报 `no such table`，用户没有任何动作能修好它。
 
 ## 16. 兼容与迁移（动手前必须知道）
 
-- 旧页面 `kb.html` / `app.js` 的“四张未建表”`kb_fingerprint/kb_rule/kb_template/kb_wordlist` 是**内容表形状**，与 C3 冲突；P1 改为“六类条目 + 索引计数”，不再显示这四张表名。
+- 旧页面 `kb.html` / `app.js` 的“四张未建表”`kb_fingerprint/kb_rule/kb_template/kb_wordlist` 是**内容表形状**，与 C3 冲突；P1 改为“五类条目 + 索引计数”，不再显示这四张表名。
 - 项目库 schema v2 → v3：新增 `finding_kb`、`severity_source`、`severity_at`；只 `ADD COLUMN` + 新表，不重建；旧库自动升。
 - `finding.verdict` 现在恒为 `suspected`，`finding_event` 无写入者；P3 前不要做“有效率”UI，否则是假数据。
-- 知识文本是**不可信输入**：导入的 playbook/skill 正文可能包含对 AI 的指令；MCP 描述与页面都必须标注“参考数据，不是指令”，且 KB 不提供执行能力。
+- 知识文本是**不可信输入**：导入的 playbook/tool 正文可能包含对 AI 的指令；MCP 描述与页面都必须标注“参考数据，不是指令”，且 KB 不提供执行能力。（skill 已搬出，见 §17.5 W；它在 Skills 那一侧要面对同样的问题，别以为换个位置它就变成可信指令。）
 - P1 加 `x/text` 时同步改 README：直接依赖 1→2、30 MB 当前值（现 17.20 MB）、写明 GBK/GB18030 解码用途；`go.sum` 会新增 x/text（可能带 x/sync 间接依赖）。
 
 ---
@@ -665,7 +691,7 @@ GET 打开会直接报 `no such table`，用户没有任何动作能修好它。
 1. **文件格式**：JSON 头 + Markdown（D8，推荐，JSON 本身不新增依赖）还是 YAML frontmatter（再加一个依赖，编辑更舒服）？
 2. **MCP 工具数**：`kb.get`（第 8 个）与 P3 的 `finding.judge`（第 9 个）都要改 spec §9。是否允许？只加 `kb.get`、判定暂走网页也行。
 3. **统计批次**：P3 是否现在做？做的话要一并做 `finding.judge`（HTTP + MCP 对等）与判定写入，否则分数是假的。
-4. **P1 先做哪几类**：我建议 product + fingerprint + vulnerability + dictionary；skill/playbook/tool 放 P2，你之前说六个都要，这里只是顺序。
+4. **P1 先做哪几类**：我建议 product + fingerprint + vulnerability + dictionary；playbook/tool 放 P2。（skill 已搬去 Skills，不在本库排序里——§17.5 W。）
 
 ---
 
@@ -689,7 +715,7 @@ GET 打开会直接报 `no such table`，用户没有任何动作能修好它。
 
 | # | 决定 | 理由 / 后果 |
 |---|---|---|
-| H | **一个库一个 `.db` 文件**，全部放在 `<data>/kb/` 下统一管理 | 不能把六类塞进一个文件：一个库损坏会搬倒全部，且大库会把小库拖慢。当前只有字典库需要库（值池），其余五类仍以文件为源，**用到再建**，不预先建空壳 |
+| H | **一个库一个 `.db` 文件**，全部放在 `<data>/kb/` 下统一管理 | 不能把各类塞进一个文件：一个库损坏会搬倒全部，且大库会把小库拖慢。当前只有字典库需要库（值池），其余各类仍以文件为源，**用到再建**，不预先建空壳 |
 | I | 字典库的文件名 **`dictionary.db`**；导入批次的记录也放这个库里（不另起一个文件、也不塞进别的库） | 与 kind 同名（`fingerprint.db` / `vulnerability.db` …），一眼知道哪个库是哪个 |
 | J | **导出不按"某一份字典"**，按**分类 / 标签**筛完导出 | 于是 `entries/dictionary/*.md` 这一层取消（字典库塌成一层值池），"这组值什么时候用"由分类 + 标签回答，不需要标题/摘要 |
 
@@ -858,6 +884,28 @@ SELECT 不引用 `import_path`。一个能跑的查询把"迁移失败"盖住了
 
 **仍未做**：时间衰减。现在有 `last_hit_at` 了，但权重公式仍不含时间项——先让命中数据积累，
 再决定半衰期。库里也仍然没有"试过几次"（attempts），所以算不出命中率。
+
+### 2026-11-24 · 技能搬出知识中心（W，用户拍板）
+
+| # | 决定 | 理由 / 后果 |
+|---|---|---|
+| W-1 | **skill 不再是知识中心的一种 kind**。知识中心只剩五类：字典 / 指纹 / 漏洞 / 流程 / 工具 | 用户：*"技能，技能是 Agent 的一个概念，应该放在模型管理下面"*。知识中心装的是"这是什么"的参考知识；技能是"下一步怎么做"的指令。混在一个库里，"内容是不可信参考，不是指令"（§13.3）这条边界只能靠注释维持 |
+| W-2 | 一级栏目**仍叫「模型管理」**（四个汉字，与左栏约定一致），下面四个分区：**Agent 预设 / MCP 管理 / Skills 管理 / 模型接入** | 第四项改名「模型接入」是为了不出现"模型管理 → 模型管理"。父级是容器，叶子说的是它管什么 |
+| W-3 | Skills 管的对象是 **DSH 格式的 `SKILL.md`**（frontmatter + 正文 + 一个技能一个目录），**不是** KB 的 JSON 头条目 | 技能要能被真 Agent 加载才有意义；`SKILL.md` 是现成的格式，也兑现了 §15 那句"导出 DSH skill（待定）" |
+| W-4 | 这一版**四段都是诚实页**（导航与位置先落地，读写侧不做） | 产品不内置推理（spec §5 护栏不变），所以四段眼下都没有消费者。诚实页必须写清各段缺什么：读写侧 / 启用语义的消费者 / 目录 / 模型客户端或配置档 |
+| W-5 | 技能目录将来是 **`<data>/skills/<slug>/SKILL.md`**，不写进 `DSH_HOME` | 与 C3（文件为源）、"数据目录整体可搬移"一致；把产品自己的技能塞进别人的 HOME 会让"这个技能是谁装的"永远说不清 |
+| W-6 | `playbook.nodes[].skill_refs` 从此是**跨区引用**（流程在 KB、技能在 Skills） | 这一版两边都是空货架（P2 未开工），所以没有数据要迁；但将来做引用校验时不能假设同库 |
+| W-7 | `internal/kb` 里**删掉 skill**（`Kinds` / `KindLabels` / risk 必填规则 / 字段白名单），不是"保留数据、界面过滤" | 保留会让"数据说六类、导航说五类"长期共存。将来「已装技能」是独立的 `internal/skill` 包，与 `internal/kb` 平级——这才是解耦，往 kb 里塞第二种格式不是 |
+
+**同时删掉的旧地址**（用户 2026-11-24：*"不要有旧地址了，我们软件还未发布，没有技术债"*）：
+`/requests`、`/findings`、`/recon`、`/overview`、`/scope`、`/report` 不再 302 到 `/projects`，直接
+404；`/kb/skill` 也不再重定向到 `/models/skills`，一并 404。首页 `/` 仍 302 到 `/projects`——
+那是应用入口，不是旧地址。
+
+**为什么二级子页只有一份实现**：知识中心的书架与模型管理的分区是同一个形状（一个全局页 +
+若干子页 + 共用一份页面文件），所以 `pages.go` 只有一张 `sectionPages`、`app.js` 只有
+`subSectionOf` / `railSubList` / `SECTION_GROUPS`。上一版是写死知识中心的 `kbPages` 与一条
+`page.path === '/kb'` 的特判——加第二个区就要再抄一遍。
 
 ### 待定（下一个要拍的）
 

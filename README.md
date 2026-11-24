@@ -62,25 +62,35 @@ go run ./cmd/vhk serve
 两层导航，全部四个汉字。**项目在 URL 里**：全局页在根下，项目内页在 `/p/{项目 ID}/` 下。
 
 ```
-全局（不属于任何项目）：  /projects  /plugins  /models  /kb  /kb/{dictionary|fingerprint|vulnerability|skill|playbook|tool}
+全局（不属于任何项目）：  /projects  /plugins  /models  /kb
+  └ 第二层子页：          /kb/{dictionary|fingerprint|vulnerability|playbook|tool}
+                          /models/{presets|mcp|skills|providers}
 项目内（项目在 URL 里）：  /p/{id}/overview  /console  /scope  /recon  /requests  /findings  /report
 
 顶部（全局）： 品牌 —— 没有项目名
 顶部（项目内）：项目名  批次 ▾  ← 项目管理
-左栏（全局）： 项目管理  插件管理  模型管理  知识中心 ─┬ 字典库 / 指纹库 / 漏洞库 / 技能库 / 流程库 / 工具库（进到知识中心这一层才展开）
+左栏（全局）： 项目管理  插件管理  模型管理 ─┬ Agent 预设 / MCP 管理 / Skills 管理 / 模型接入
+                              知识中心 ─┬ 字典库 / 指纹库 / 漏洞库 / 流程库 / 工具库
 左栏（项目内）：项目概览  操作中枢  目标范围  资产视图  请求记录  漏洞发现  报告导出
 ```
 
-工具接入（插件）、模型配置、知识库是**跨项目共享**的能力，只在全局区出现——项目内看不到它们是
-设计，不是缺失。反方向也一样：全局页上没有"当前项目"，所以没有项目名，也没有批次选择。
+工具接入（插件）、Agent 能力（预设 / MCP / 技能 / 模型接入）、知识库是**跨项目共享**的能力，
+只在全局区出现——项目内看不到它们是设计，不是缺失。反方向也一样：全局页上没有"当前项目"，
+所以没有项目名，也没有批次选择。
+
+**技能不属于知识中心。** 知识中心放的是"这是什么"的参考知识（字典 / 指纹 / 漏洞 / 流程 / 工具），
+技能是"下一步怎么做"的指令、是 Agent 的概念，所以它在模型管理下面的 Skills。两件事混在一个库里，
+"只读参考、不执行"那条边界就说不清了（spec §17.5 W）。
 
 | URL | 页面 | 这一版有什么 |
 |---|---|---|
-| `/` | — | 302 到 `/projects` |
+| `/` | — | 302 到 `/projects`（应用入口，不是旧地址） |
 | `/projects` | 项目管理（应用首页） | Yakit 式抬头（共 N 个 + 搜索）+ 四个操作块（只有「新建项目」可用，其余三个未实现且灰掉）+ 一行一项目的表格（项目 / 项目背景 / 存储路径 / 占用大小 / 最近活动 / 编辑·删除·进入）；新建 / 编辑 / 删除都走同一套居中模态框（名称必填，重名 409） |
-| `/plugins` `/models` | 插件管理 / 模型管理 | 诚实页：将来放什么、现在为什么是空的、缺什么才能有；插件页列出真实注册的分析器 |
-| `/kb` | 知识中心（总览） | 六张书架卡片（各多少条、放什么、最近三条）+ 最近更新六条；卡片与「最近更新」都深链接到具体条目 |
-| `/kb/{kind}` | 六个书架 | `dictionary` `fingerprint` `vulnerability` `skill` `playbook` `tool` 各有自己的地址；列表 + 关键词/状态筛选 + 详情栏；数据来自 `<data>/kb/entries/<kind>/<slug>.md`（`---json` 头 + Markdown 正文），每次请求重扫目录，读不动的文件逐个列路径与原因 |
+| `/plugins` | 插件管理 | 诚实页：将来放什么、现在为什么是空的、缺什么才能有；列出真实注册的分析器 |
+| `/models` | 模型管理（总览） | 四段都画：Agent 预设 / MCP 管理 / Skills 管理 / 模型接入。每段写清"放什么 / 为什么是空的 / 缺什么才有"，另有两处真数据：我们对外暴露的 MCP 工具与 `model_config`/`model_audit` 的真实状态 |
+| `/models/{presets\|mcp\|skills\|providers}` | 模型管理的四个分区 | 各有地址、共用一个 `models.html`（与知识中心书架同一套机制）：进到某一段时只显那一段 |
+| `/kb` | 知识中心（总览） | 五张书架卡片（各多少条、放什么、最近三条）+ 最近更新六条；卡片与「最近更新」都深链接到具体条目 |
+| `/kb/{kind}` | 五个书架 | `dictionary` `fingerprint` `vulnerability` `playbook` `tool` 各有自己的地址；列表 + 关键词/状态筛选 + 详情栏；数据来自 `<data>/kb/entries/<kind>/<slug>.md`（`---json` 头 + Markdown 正文），每次请求重扫目录，读不动的文件逐个列路径与原因 |
 | `/kb/{kind}` 的字典 | 值浏览（两层，单池） | 字典是唯一"内容粒度 ≠ 条目粒度"的一类：一份字典里几万个值，每个值有自己的权重/分类/标签/配套关联。所以字典页是两层——上面"有哪些字典"（多一列**值数**），下面选中那份字典的**值表**（按权重排序、按值/备注搜、按分类/标签筛、分页、翻向），右栏可以改作者权重/备注/分类/标签、配 `admin : 123456` 这种配套值。值以 `<data>/kb/kb.db` 为源，不在 Markdown 里。**值池是全局的**（spec D13）：同一个值不管被多少份字典收录，池里只有一行，靠来源表记录"它被哪几份字典收录、在那份字典第几行"，于是"重复次数"能跨字典累加、删掉一份字典不会删值 |
 | `/p/{id}/overview` | 项目概览 | 四个真实数字（请求 / 主机 / 发现 / 高危），来自与报告同一批 loader 的 `total`。**只看结果**：能开启的东西不在这里 |
 | `/p/{id}/console` | 操作中枢 | 功能模块的开关与地址：被动收集（本地 MITM 代理，开启后给出 `127.0.0.1:8090`，Yakit/Burp 的上下游代理填它即可）、根证书的下载/一键装/一键卸、实时计数。未实现的模块（主动探测）也列在这里，标「未实现」且不给按钮 |
@@ -90,8 +100,10 @@ go run ./cmd/vhk serve
 | `/p/{id}/findings` | 漏洞发现 | 结论列表 + 点请求号打开同一个抽屉 + 规则出处 |
 | `/p/{id}/report` | 报告导出 | 渲染后的报告预览（sandbox iframe，带自己的排版与界面同源样式表）+ 下载 Markdown + MCP 连接信息 |
 
-旧的扁平地址（`/requests`、`/findings`、`/recon`、`/overview`、`/scope`、`/report`）不再存在：
-它们 302 到 `/projects`，**不静默猜一个项目**。`/p/{非数字}/…` 与不存在的项目都走同一页 404。
+**没有旧地址。** 曾经的扁平页面地址（`/requests`、`/findings`、`/recon`、`/overview`、`/scope`、
+`/report`）已经不存在，也不做 302——软件尚未发布，没有部署在用的书签要照顾，而留一条重定向等于
+给"两套 URL 都算数"开一个口子。它们与走错的书架（`/kb/skill`、`/models/nope`）一样落到 404；
+`/p/{非数字}/…` 与不存在的项目也是同一页 404。
 
 页面共用 `internal/httpapi/static/app.css`（一份样式，CSS 变量统一）与 `app.js`（全部 JS，只用
 `textContent`）。仓库里没有构建链、没有 npm、没有 CSS 框架。
@@ -153,7 +165,8 @@ go run ./cmd/vhk serve
 | 项 | 现状 |
 |---|---|
 | 多批次管理 | schema 里已有项目与批次两层（一个项目下多批），但界面只能选、不能建；导入永远写进最新一批 |
-| 插件管理 / 模型管理 | 两页是"诚实页"：写清将来放什么、现在为什么空、缺什么才有（没有假按钮） |
+| 插件管理 | 诚实页：写清将来放什么、现在为什么空、缺什么才有（没有假按钮） |
+| Agent 预设 / MCP 连接 / Skills / 模型接入 | 四段都是诚实页（`/models` 下）。产品不内置推理、不加载技能，所以四段都还没有消费者 |
 | 知识中心 | 只读：能放、能看、能筛、能搜；**导入 / 编辑 / 删除 / 评分未实现**，脚本只存不跑 |
 | 原始报文留存 | `raw_ref` 目前是常量，尚无可回溯的原始包存储 |
 | 报告证据章节 | M1 报告只有资产与发现两章 |
@@ -208,7 +221,7 @@ go test ./... -count=1
 | `TestListPagesDistinguishEmptyFromFailed` | 列表页区分"空"与"失败"，条数分母来自服务端 `total` |
 | `TestStatusZeroIsNeverShownAsZero` | 没抓到响应显示 `—`，时间用服务端折好的本地时间 |
 | `TestNavigationAndPagesAgree` | 导航（`app.js`）与页面路由（`pages.go`）指向同一批 URL |
-| `TestHonestPagesAnswerThreeQuestions` | 六个诚实页都写全"将来放什么 / 现在为什么空 / 缺什么才有"，且没有灰按钮 |
+| `TestHonestPagesAnswerThreeQuestions` | 诚实页都写全"将来放什么 / 现在为什么空 / 缺什么才有"，且没有灰按钮 |
 | `TestNavigationAndPagesAgree` / `TestImportPanelSaysWhatTheTextChannelLoses` | 导入面板的提示与"为什么"链接真的存在 |
 | `TestReadSideCannotWriteToTheDatabase` | 读侧（`lists.go` + `scope.go`）不写库 |
 | `TestMigrateUpgradesAV1DatabaseInPlace` | v1 库能就地升到 v2，且证据一个字节都不少 |

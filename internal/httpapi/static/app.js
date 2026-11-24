@@ -52,31 +52,63 @@ const PROJECT_PAGES = [
   { path: '/findings', label: '漏洞发现', icon: 'findings', count: 'findings', scope: 'project' },
   { path: '/report', label: '报告导出', icon: 'report', scope: 'project' }
 ];
-// KB_SHELVES 是知识中心的六个书架：id（地址最后一段，也是条目头的 kind）、名字、这个库放什么。
+// KB_SHELVES 是知识中心的五个书架：id（地址最后一段，也是条目头的 kind）、名字、这个库放什么。
+//
+// 技能库**不在这里**：技能是 Agent 的概念（一段可被加载的指令），它在模型管理下面的 Skills。
+// 知识中心只放"这是什么"的参考知识，不放"下一步怎么做"的指令——两件事混在一个库里，
+// "只读参考、不执行"那条边界就说不清了。
 //
 // 用数组而不是 { path: ... } 对象：static_pages_test.go 从 app.js 源码里解导航清单
-// （四个全局页 + 六个项目页），书架是全局页内部的一层，不该被算成第七个全局页面。
+// （四个全局页 + 七个项目页），书架是全局页内部的一层，不该被算成第五个全局页面。
 const KB_SHELVES = [
   ['dictionary', '字典库', '路径、账号、目录名这类"要多、要全"的清单。一条知识 = 一份值列表 + 它的来源与编码。'],
   ['fingerprint', '指纹库', '怎么认出一个产品：响应头、标题、favicon、以及从哪个字段里抽版本号。'],
   ['vulnerability', '漏洞库', '某类漏洞怎么验、某个产品哪个版本有洞；PoC / EXP / 脚本只是被引用的资源。'],
-  ['skill', '技能库', '一套可复用的手法：前提、输入、成功标准、失败时怎么办。'],
   ['playbook', '流程库', '从授权到报告的路子图：有哪些节点、按什么顺序、在哪一步回头。'],
   ['tool', '工具库', '本机工具怎么调：命令、参数、输出怎么读。这里只存不跑。']
 ];
 
-// kbShelf / kbShelfLabel 解析"当前在哪个书架"。只从地址读——书架是"我在哪"，不是筛选器状态。
-function kbShelf() {
+// MODEL_SECTIONS 是模型管理下面的四个分区，形状与 KB_SHELVES 完全一样：四个地址共用一个
+// models.html，由地址决定"我在哪一段"。
+//
+// 第四项叫「模型接入」而不是「模型管理」：父级已经叫模型管理，重名会让人分不清"哪一层在说
+// 配置"。四个名字都是四个汉字，与左栏的约定一致。
+const MODEL_SECTIONS = [
+  ['presets', 'Agent 预设', '一个 Agent 由什么组成：提示词、能用的工具子集、绑定的技能。'],
+  ['mcp', 'MCP 管理', '本机接了哪些 MCP 服务、各自暴露哪些工具。'],
+  ['skills', 'Skills 管理', '可被 Agent 加载的 SKILL.md：名字、说明、什么时候用。'],
+  ['providers', '模型接入', 'provider、模型名与凭据。']
+];
+
+// SECTION_GROUPS 把"全局页 → 它的第二层"收成一张表：左栏画子项、页面决定形态，都读它。
+// 上一版只有知识中心，靠一条对 /kb 的 if 特判；加第二个区时那种写法就要再加一条。
+const SECTION_GROUPS = [
+  { parent: '/kb', list: KB_SHELVES, current: () => kbShelf(), countPrefix: 'kb', aria: '知识中心的书架' },
+  { parent: '/models', list: MODEL_SECTIONS, current: () => modelSection(), countPrefix: null, aria: '模型管理的分区' }
+];
+
+// subSectionOf 回答"我在 parent 下面的哪一个子页里"（不在这一层就返回空串）。
+// 知识中心与模型管理共用它：两处的第二层形状完全一样，各写一份只会漂。
+function subSectionOf(parent, list) {
   const seg = here().split('/').filter((x) => x !== '');
-  if (seg.length !== 2 || seg[0] !== 'kb') return '';
+  if (seg.length !== 2 || seg[0] !== parent) return '';
   const id = seg[1];
-  return KB_SHELVES.some((entry) => entry[0] === id) ? id : '';
+  return list.some((entry) => entry[0] === id) ? id : '';
 }
 
-function kbShelfLabel(id) {
-  const entry = KB_SHELVES.find((e) => e[0] === id);
+// sectionLabel 取子页的中文名；认不出来返回空串，由调用方决定怎么显示。
+function sectionLabel(list, id) {
+  const entry = list.find((e) => e[0] === id);
   return entry ? entry[1] : '';
 }
+
+// kbShelf / kbShelfLabel 解析"当前在哪个书架"。只从地址读——书架是"我在哪"，不是筛选器状态。
+function kbShelf() { return subSectionOf('kb', KB_SHELVES); }
+function kbShelfLabel(id) { return sectionLabel(KB_SHELVES, id); }
+
+// modelSection 同理，回答"当前在模型管理的哪一段"。
+function modelSection() { return subSectionOf('models', MODEL_SECTIONS); }
+function modelSectionLabel(id) { return sectionLabel(MODEL_SECTIONS, id); }
 
 // ICONS 是左栏十个图标的 path 数据：16×16 视口、fill:none、1.5px 描边、方头方角。
 // 图形语义照 04（四宫格 / 滑杆 / 层叠 / 书页 / 圆弧 / 准星 / 靶环 / 列表 / 盾牌 / 下载），
@@ -838,11 +870,10 @@ function renderRail() {
     rail.appendChild(el('div', 'grp', '工作区'));
     for (const page of GLOBAL_PAGES) {
       rail.appendChild(railLink(page));
-      // 二级目录只在"这一层里"出现：在项目管理页上看不到六个书架，正如项目内页看不到全局项。
+      // 二级目录只在"这一层里"出现：在项目管理页上看不到书架，正如项目内页看不到全局项。
       // 展开状态不靠 JS 记忆，靠地址——/kb 与 /kb/<kind> 都在知识中心这一层里。
-      if (page.path === '/kb' && kbSectionActive()) {
-        rail.appendChild(railSubList());
-      }
+      const sub = subListFor(page.path);
+      if (sub) rail.appendChild(railSubList(sub));
     }
     appendRailFoot(rail);
     return;
@@ -931,27 +962,43 @@ function railLink(page) {
   return a;
 }
 
-// kbSectionActive 是"当前地址属于知识中心这一层"。
-function kbSectionActive() {
+// subListFor 回答"这个全局页下面有没有第二层"，有就给出一份画子项所需的描述。
+//
+// 它取代了上一版那条写死知识中心的判断：那是一个只认一个区名的分支，加第二个区就得再抄
+// 一条 if。现在谁有子页就画谁的，清单来自 SECTION_GROUPS。
+function subListFor(path) {
+  const group = SECTION_GROUPS.find((g) => g.parent === path);
+  if (!group) return null;
   const p = here();
-  return p === '/kb' || p.startsWith('/kb/');
+  if (p !== group.parent && !p.startsWith(group.parent + '/')) return null;
+  return {
+    parent: group.parent,
+    list: group.list,
+    current: group.current(),
+    countPrefix: group.countPrefix,
+    aria: group.aria
+  };
 }
 
-// railSubList 画知识中心下面的六个书架。计数先写 "—"，由 bootKb 从 /api/kb/summary 填真值：
-// 左栏写着"字典库 1"而书架上空着，是这一版别处已经修过一次的那种谎。
-function railSubList() {
+// railSubList 画一个全局页下面的子项。
+//
+// countPrefix 非空时先写 "—" 占位，由对应的 boot 函数从接口填真值：左栏写着"字典库 1"而
+// 书架上空着，是这一版别处已经修过一次的那种谎。诚实页没有数字，就一个计数位都不画——
+// 画出来等于说"有数字，只是还没加载"。
+function railSubList(sub) {
   const box = el('div', 'sub-list');
-  box.setAttribute('aria-label', '知识中心的书架');
-  const current = kbShelf();
-  for (const entry of KB_SHELVES) {
+  box.setAttribute('aria-label', sub.aria);
+  for (const entry of sub.list) {
     const [id, label] = entry;
-    const a = el('a', 'sub' + (id === current ? ' on' : ''));
-    a.href = '/kb/' + id;
+    const a = el('a', 'sub' + (id === sub.current ? ' on' : ''));
+    a.href = sub.parent + '/' + id;
     a.appendChild(el('span', 't', label));
-    const k = el('span', 'k none', '—');
-    k.id = 'count-kb-' + id;
-    a.appendChild(k);
-    if (id === current) a.setAttribute('aria-current', 'page');
+    if (sub.countPrefix) {
+      const k = el('span', 'k none', '—');
+      k.id = 'count-' + sub.countPrefix + '-' + id;
+      a.appendChild(k);
+    }
+    if (id === sub.current) a.setAttribute('aria-current', 'page');
     box.appendChild(a);
   }
   return box;
@@ -4533,11 +4580,25 @@ async function bootPlugins() {
   fillRuntime($('plugin-meta'), meta);
 }
 
-// ---------------------------------------------------------------- 页面：模型管理（诚实空态 + 真数据）
-// 三栏：为什么空（spec §5）/ 我们实际有什么（5 个 MCP 工具，来自 /api/meta 的 capability 清单）/
-// 库里有什么（model_config / model_audit 的真实状态 + schema 版本）。中间与右边都不是文案，
-// 是 /api/meta 返回的事实；model_config / model_audit 不在 schema v2 里，所以写 0 行 + 未建。
+// ---------------------------------------------------------------- 页面：模型管理（四段，诚实空态 + 真数据）
+//
+// 这一层有**两种形态**，与知识中心同一个规则：/models 是总览（四段都画），/models/<段> 只看
+// 一段。地址而不是一个 JS 变量决定形态——刷新、后退、把链接贴给别人，得到的都是同一页。
+//
+// 四段的清单在 MODEL_SECTIONS（与左栏子项同一份）。每段自己写清"放什么 / 为什么是空的 /
+// 缺什么才有"；这里只补两处**真数据**：我们对外暴露的 MCP 工具（/api/meta 的 capability
+// 清单）与 model_config / model_audit 的真实状态（不在 schema v2 里，所以是 0 行 + 未建）。
 async function bootModels() {
+  const section = modelSection();
+  for (const [id] of MODEL_SECTIONS) {
+    const box = $('model-sec-' + id);
+    if (box) box.hidden = section !== '' && section !== id;
+  }
+  const label = section ? modelSectionLabel(section) : '模型管理';
+  setText('model-title', label);
+  setText('model-count', section ? '' : '共 ' + MODEL_SECTIONS.length + ' 段');
+  document.title = label + ' · Vuln-Harvest';
+
   const meta = await loadMeta();
   fillMcpTools($('model-tools'), $('model-tools-count'), meta);
 
@@ -4569,7 +4630,7 @@ async function bootModels() {
 
 // ---------------------------------------------------------------- 页面：知识中心
 //
-// 这一层有**两种形态**，由地址决定：/kb 是总览（六个书架各一张卡），/kb/<kind> 是某一个书架
+// 这一层有**两种形态**，由地址决定：/kb 是总览（五个书架各一张卡），/kb/<kind> 是某一个书架
 // 的列表。地址而不是一个 JS 变量决定形态——刷新、后退、把链接贴给别人，得到的都是同一页。
 //
 // 数据来自三条只读端点：/api/kb/summary（计数、根目录、坏文件）、/api/kb/entries（列表）、
@@ -5919,7 +5980,7 @@ async function bootKb() {
     }
   }
 
-  // renderCards 是总览：六个书架各一张卡（名字、条数、这个库放什么、最近三条、进库）。
+  // renderCards 是总览：五个书架各一张卡（名字、条数、这个库放什么、最近三条、进库）。
   // 卡片是 <a>：整张可点，键盘也能进——总览页上"进某个库"是主要动作，不该只有一个 12px 的链接。
   function renderCards(all) {
     if (!cards) return;
@@ -5997,7 +6058,7 @@ async function bootKb() {
     }
   }
 
-  // renderSideSummary 画总览页的右栏：知识库在哪、什么时候扫的、六类各多少、有没有坏文件。
+  // renderSideSummary 画总览页的右栏：知识库在哪、什么时候扫的、五类各多少、有没有坏文件。
   // 这几条在书架页上分散在工具条与状态行里，总览页把它们收在一处。
   // fillEmptyDrawer 按书架写右栏空态的那句话。首屏还没选中任何东西时就要正确：
   // 字典书架上"选一条知识查看字段与正文"是一句错话（它没有条目）。

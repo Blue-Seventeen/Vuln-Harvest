@@ -372,24 +372,32 @@ func TestNoProjectFallsBackToTheDefaultProject(t *testing.T) {
 	}
 }
 
-// TestLegacyFlatRoutesRedirectToProjects 钉住旧地址的处理：302 到 /projects。
+// TestLegacyFlatRoutesAreGoneForGood 钉住"旧地址不存在，也不做重定向"。
 //
-// 它们不是 500、不是白页、也不是"静默猜一个项目"。查询串一起丢掉——从旧的 ?run= / ?project=
-// 里推断项目就是静默猜项目。
-func TestLegacyFlatRoutesRedirectToProjects(t *testing.T) {
+// 软件尚未发布，没有部署在用的书签要照顾。留一条 302 等于给"两套 URL 都算数"开一个口子——
+// 而"哪一套是真的"迟早有一个页面回答错（同一个 /requests 到底属于哪个项目？）。所以旧的
+// 扁平地址与其它走错的地址一样落到 HUD 404：一个能点回去的页面，不是 JSON，也不是白页。
+//
+// 首页 "/" 是**例外**：它不是旧地址，是应用的入口（一个不属于任何项目的第一屏）。
+func TestLegacyFlatRoutesAreGoneForGood(t *testing.T) {
 	srv, _ := newTestServer(t)
 	for _, path := range []string{
-		"/", "/requests", "/findings", "/recon", "/overview", "/scope", "/report",
+		"/requests", "/findings", "/recon", "/overview", "/scope", "/report",
 		"/requests?run=3", "/requests?project=1&request=2",
 	} {
 		rec := getPath(t, srv, path)
-		if rec.Code != http.StatusFound {
-			t.Errorf("GET %s -> %d, want 302", path, rec.Code)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s -> %d, want 404（旧地址不重定向）", path, rec.Code)
 			continue
 		}
-		if loc := rec.Header().Get("Location"); loc != "/projects" {
-			t.Errorf("GET %s Location = %q, want /projects", path, loc)
+		if loc := rec.Header().Get("Location"); loc != "" {
+			t.Errorf("GET %s 带了 Location: %q：旧地址不该跳到任何地方", path, loc)
 		}
+	}
+	// 首页是入口，不是旧地址：它仍然把用户送到项目管理。
+	if rec := getPath(t, srv, "/"); rec.Code != http.StatusFound ||
+		rec.Header().Get("Location") != "/projects" {
+		t.Errorf("GET / -> %d %q, want 302 /projects", rec.Code, rec.Header().Get("Location"))
 	}
 	// 目标页必须真的存在（重定向到一个 404 只是把错误往后挪了一屏）。
 	if rec := getPath(t, srv, "/projects"); rec.Code != http.StatusOK {

@@ -14,18 +14,63 @@
 <main class="main">
 <h1 class="sr-only">模型管理</h1>
 
-<section class="page-fill">
-  <div class="sec-h"><span class="n">模型</span><span class="l"></span><span class="r" id="model-tools-count">—</span></div>
+<!-- 标题行：地址决定形态。/models 是总览（四段都画），/models/<段> 只看一段——
+     与知识中心同一个规则：形态由地址决定，刷新、后退、贴链接得到的都是同一页。 -->
+<section>
+  <div class="sec-h">
+    <span class="n" id="model-title">模型管理</span>
+    <span class="cnt" id="model-count">共 — 段</span>
+    <span class="l"></span>
+  </div>
+  <p class="foot-note" title="本产品不内置推理：AI 由客户端通过 MCP 接入。四段因此都没有实现，这一页写的是各段要放什么。">内置推理未实现，四段都还没有落地：这里只写清各段放什么。</p>
+</section>
+
+<!-- Agent 预设 -->
+<section class="page-fill" id="model-sec-presets" data-section="presets" hidden>
+  <div class="sec-h"><span class="n">Agent 预设</span><span class="l"></span><span class="cnt">未实现</span></div>
   <div class="panel fill corner">
-    <div class="h">模型配置<span class="r" id="model-schema">—</span></div>
+    <div class="h">这一层要放什么</div>
     <div class="c scroll">
-      <div class="empty-glyph">◈</div>
-      <h2 class="empty-h2">暂无模型配置</h2>
-      <p class="foot-note" title="本产品不内置推理：没有 model_config / model_audit 表，也没有模型客户端。AI 由客户端通过 MCP 接入。">内置推理未实现：AI 由客户端通过 MCP 接入。</p>
-      <div class="sub-h">MCP 工具</div>
+      <p class="msg-note">一个 Agent 由提示词、能用的工具子集、绑定的技能组成；预设就是这套组合的存档，给外部客户端读走。</p>
+      <p class="foot-note" title="缺的是预设的字段与存放目录，以及谁来读它。没有读者的预设只是一份没人加载的配置。">缺：预设的字段与目录，以及读它的客户端。</p>
+    </div>
+  </div>
+</section>
+
+<!-- MCP 管理 -->
+<section class="page-fill" id="model-sec-mcp" data-section="mcp" hidden>
+  <div class="sec-h"><span class="n">MCP 管理</span><span class="l"></span><span class="r" id="model-tools-count">—</span></div>
+  <div class="panel fill corner">
+    <div class="h">我们对外暴露的工具<span class="r" id="model-schema">—</span></div>
+    <div class="c scroll">
+      <p class="msg-note">本产品是 MCP 服务端（<code>vhk mcp</code>），不是客户端；这一栏列的是我们暴露给 AI 的工具，与界面同一份实现。</p>
       <div id="model-tools"><div class="msg-note">加载中…</div></div>
-      <div class="sub-h">库表</div>
+      <p class="foot-note" title="反过来那个方向——我们连出去用别人的 MCP 服务——是另一个实现，需要先跟产品定位对齐。">缺：反方向的连接管理（我们作为客户端）。</p>
+    </div>
+  </div>
+</section>
+
+<!-- Skills 管理 -->
+<section class="page-fill" id="model-sec-skills" data-section="skills" hidden>
+  <div class="sec-h"><span class="n">Skills 管理</span><span class="l"></span><span class="cnt">未实现</span></div>
+  <div class="panel fill corner">
+    <div class="h">这一层要放什么</div>
+    <div class="c scroll">
+      <p class="msg-note">SKILL.md：frontmatter + 正文，一段能被 Agent 加载的指令。技能属于 Agent，不属于参考知识，所以它在模型管理这里，不在知识中心。</p>
+      <p class="foot-note" title="缺三件：读写侧（解析/校验/写入/删除）、启用语义的消费者（本机不加载技能），以及目录（计划是 &lt;data&gt;/skills/&lt;slug&gt;/SKILL.md，不写进 DSH_HOME）。">缺：读写侧、启用语义的消费者、目录。</p>
+    </div>
+  </div>
+</section>
+
+<!-- 模型接入 -->
+<section class="page-fill" id="model-sec-providers" data-section="providers" hidden>
+  <div class="sec-h"><span class="n">模型接入</span><span class="l"></span><span class="cnt">未实现</span></div>
+  <div class="panel fill corner">
+    <div class="h">这一层要放什么</div>
+    <div class="c scroll">
+      <p class="msg-note">provider、模型名与凭据：外部客户端要连哪个模型，用什么身份连。</p>
       <div id="model-tables"><div class="msg-note">加载中…</div></div>
+      <p class="foot-note" title="缺：一个模型客户端，或者一份给外部客户端读的配置档。凭据落在哪、要不要加密，得先定。">缺：模型客户端或配置档；凭据的去处要先定。</p>
     </div>
   </div>
 </section>

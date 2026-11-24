@@ -3,6 +3,7 @@
 // # 两层页面，URL 里必须能看见自己在哪一层
 //
 //	全局页（不属于任何项目）： /projects  /plugins  /models  /kb
+//	  └ 第二层子页（见 sectionPages）： /kb/{dictionary…tool}  /models/{presets…providers}
 //	项目内页（项目是 URL 的一部分）： /p/{projectID}/overview  /scope  /recon  /requests
 //	                                 /findings  /report
 //	说明页（两层之外，没有导航入口）： /why/utf8
@@ -13,12 +14,14 @@
 // 的链接全都指不到确定的东西。这是用户明确指出的信息架构错误——项目不是一个筛选条件，
 // 它是这一层之上的容器，所以它必须出现在路径里（/p/7/requests）。
 //
-// # 旧地址怎么办
+// # 没有旧地址
 //
-// 旧的扁平页面地址（/requests、/findings、/recon、/overview、/scope、/report）与首页 "/"
-// **302 到 /projects**：不静默地猜一个项目，也不留两套并行的路由（两套并行意味着"哪一套是
-// 真的"永远有一个页面回答错）。查询串一起丢掉——旧的 ?run= / ?project= 属于一个已经不存在的
-// URL 空间，从里面推断项目就是"静默猜项目"。
+// 旧的扁平页面地址（/requests、/findings、/recon、/overview、/scope、/report）**不再存在**，
+// 也不做 302：软件尚未发布，没有部署在用的书签要照顾，而留一条重定向等于给"两套 URL 都算数"
+// 开一个口子——"哪一套是真的"迟早有一个页面回答错。它们与其他走错的地址一样落到 HUD 404。
+//
+// 首页 "/" 仍然 302 到 /projects：那不是旧地址，是这个应用的入口（一个不属于任何项目的
+// 第一屏），地址栏里敲主机名就该到项目管理。
 //
 // /p/{非数字}/... 与 /p/{不存在的项目}/... 都走同一页 HUD 404：与其它走错的地址一样，
 // 给一个能点回去的 HTML，而不是 JSON 或白页。
@@ -42,8 +45,8 @@ import (
 
 // globalPages 是**全局页**：它们不属于任何项目，左栏只有这四项。
 //
-// 工具接入（插件）、模型配置、知识库是**跨项目共享**的能力，所以它们只在全局区出现——
-// 这一条是设计，不是缺失（见项目内的左栏：那六项里没有它们）。
+// 工具接入（插件）、Agent 能力（模型管理）、知识库是**跨项目共享**的能力，所以它们只在全局区
+// 出现——这一条是设计，不是缺失（见项目内的左栏：那七项里没有它们）。
 var globalPages = map[string]string{
 	"/projects": "projects.html",
 	"/plugins":  "plugins.html",
@@ -51,23 +54,31 @@ var globalPages = map[string]string{
 	"/kb":       "kb.html",
 }
 
-// kbPages 是**知识中心的六个书架**：每一个库都有自己的地址（/kb/dictionary 而不是
-// /kb?kind=dictionary）。
+// sectionPages 是**第二层子页**：一个全局页下面的若干页，它们共用一个 HTML 文件。
 //
-// 为什么把库写进路径：书架不是页面上一个筛选器的状态，它是"我在哪"这件事。查询串表达的是
-// "同一页的另一种看法"（?run= 批次），而"我在指纹库"与"我在字典库"是两个不同的地方——把
-// 它塞进查询串，贴给别人的链接就退回成"知识中心（可能带着某个筛选）"，而这正是这一版开头
-// 在项目层修掉的那个信息架构错误的同一种形状。
+// 知识中心的书架（/kb/dictionary 之类）与模型管理的分区（/models/presets 之类）是同一个
+// 形状——"一个全局页，点进去还有几页，共用一份页面文件"。所以只有这一份表：加一个区是加
+// 几行，不是再抄一张 map 让同一件事有两个机制各修一遍。
 //
-// 六个地址共用同一个页面文件：这一层的内容形状完全一致（列表 + 筛选 + 详情），差别只有
-// "看哪一类"。分成六个 HTML 会让同一份布局有六个副本可漂。
-var kbPages = map[string]string{
+// 父地址本身必须在 globalPages 里（TestEverySectionPageHasAGlobalParent 守着）：一个父页
+// 不存在的子页是点不进去的死页。
+//
+// 为什么书架/分区写进路径而不是查询串：它不是页面上一个筛选器的状态，而是"我在哪"这件事。
+// 查询串表达的是"同一页的另一种看法"（?run= 批次），而"我在指纹库"与"我在字典库"是两个
+// 不同的地方——塞进查询串，贴给别人的链接就退回成"知识中心（可能带着某个筛选）"。
+//
+// 一个父地址下所有子页共用同一个文件：内容形状完全一致（列表 + 筛选 + 详情），分成多个
+// HTML 会让同一份布局有多个副本可漂。
+var sectionPages = map[string]string{
 	"/kb/dictionary":    "kb.html",
 	"/kb/fingerprint":   "kb.html",
 	"/kb/vulnerability": "kb.html",
-	"/kb/skill":         "kb.html",
 	"/kb/playbook":      "kb.html",
 	"/kb/tool":          "kb.html",
+	"/models/presets":   "models.html",
+	"/models/mcp":       "models.html",
+	"/models/skills":    "models.html",
+	"/models/providers": "models.html",
 }
 
 // projectPages 是**项目内页**：键是 URL 的最后一段，实际地址是 /p/{projectID}/{键}。
@@ -91,19 +102,6 @@ var extraPages = map[string]string{
 	"/why/utf8": "why-utf8.html",
 }
 
-// legacyFlatPages 是**已经不存在的**旧地址（第一段）。命中的请求一律 302 到 /projects。
-//
-// 它是一个显式清单而不是"凡是 projectPages 的键都命中"：这份清单同时是"哪些旧地址被认真地
-// 迁移了"这句话的内容，而一个由别的表推出来的集合，在有人给项目内页改名时会安静地漏掉一个。
-var legacyFlatPages = map[string]bool{
-	"overview": true,
-	"scope":    true,
-	"recon":    true,
-	"requests": true,
-	"findings": true,
-	"report":   true,
-}
-
 // projectLandingPage 是"/p/{id}"这一层自己的落点：进入项目时的默认页。
 const projectLandingPage = "overview"
 
@@ -111,17 +109,18 @@ const projectLandingPage = "overview"
 // 新加的页面自动进入 textContent/fetch/共用样式那几条检查，而不是靠人记得去改测试里的文件名
 // 列表。上一版正是手抄的三个文件名，于是加第四页的时候守卫静静地少看了一页。
 //
-// 它由上面三张表拼出来，所以永远不会与真正的路由漂开：守卫读的是这一份，路由走的也是这一份。
+// 它由上面四张表拼出来，所以永远不会与真正的路由漂开：守卫读的是这一份，路由走的也是这一份。
 // 项目内页在这里的键是 /p/{project}/{页面}——{project} 是一个**占位符**，守卫把它当
 // "这一页的地址形状"读，不去解析它。
 var pageFiles = buildPageFiles()
 
 func buildPageFiles() map[string]string {
-	out := make(map[string]string, len(globalPages)+len(projectPages)+len(extraPages)+len(kbPages))
+	out := make(map[string]string,
+		len(globalPages)+len(sectionPages)+len(projectPages)+len(extraPages))
 	for path, name := range globalPages {
 		out[path] = name
 	}
-	for path, name := range kbPages {
+	for path, name := range sectionPages {
 		out[path] = name
 	}
 	for leaf, name := range projectPages {
@@ -154,14 +153,11 @@ func (s *Server) handlePage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 首页就是**项目管理**（应用的第一屏）：一个不属于任何项目的入口页，从这里选一个项目进去。
+	//
+	// 302（临时）而不是 301：301 会被浏览器永久缓存，而"首页落到哪"属于应用的布局决定；
+	// 将来首页若换人，永久缓存会把用户钉在一个已经过期的答案上。
 	if path == "/" {
-		redirectToProjects(w, r)
-		return
-	}
-
-	// 旧的扁平地址：它们曾经是页面，现在不是了。302 到项目管理，而不是猜一个项目。
-	if strings.Count(path, "/") == 1 && legacyFlatPages[path[1:]] {
-		redirectToProjects(w, r)
+		http.Redirect(w, r, "/projects", http.StatusFound)
 		return
 	}
 
@@ -169,9 +165,9 @@ func (s *Server) handlePage(w http.ResponseWriter, r *http.Request) {
 		s.writePage(w, name)
 		return
 	}
-	// 六个书架在 /kb/ 之下：/kb/dictionary 之类。走错的 /kb/<不认识的> 落到 HUD 404，
+	// 二级子页：/kb/dictionary、/models/presets 之类。走错的 /kb/<不认识的> 落到 HUD 404，
 	// 而不是悄悄退回总览——一个打错的地址不该看起来像"这个库是空的"。
-	if name, ok := kbPages[path]; ok {
+	if name, ok := sectionPages[path]; ok {
 		s.writePage(w, name)
 		return
 	}
@@ -254,15 +250,6 @@ func (s *Server) requireProject(w http.ResponseWriter, r *http.Request, projectI
 		return false
 	}
 	return true
-}
-
-// redirectToProjects 是"旧地址 → 项目管理"的唯一出口。
-//
-// 302（临时）而不是 301：这一版把一批地址**移走**了，而 301 会被浏览器永久缓存——如果将来
-// 某个旧地址以另一种形状回来（或者有人部署在另一个前缀下），永久缓存会把用户钉在一个已经
-// 不成立的答案上。查询串刻意不保留：见文件头的说明。
-func redirectToProjects(w http.ResponseWriter, r *http.Request) {
-	http.Redirect(w, r, "/projects", http.StatusFound)
 }
 
 // pageBytes 取一页的字节。

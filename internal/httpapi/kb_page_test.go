@@ -1,8 +1,8 @@
-// 本文件是**知识中心页面的源码级守卫**：它钉住"这一页是真的"——六个书架、二级目录、筛选、
+// 本文件是**知识中心页面的源码级守卫**：它钉住"这一页是真的"——五个书架、二级目录、筛选、
 // 列表、详情都在，而且没有假按钮、没有手抄的数字、没有把导入知识渲染成 HTML 的注入面。
 //
 // 为什么要有这么一组"读源码"的测试：知识中心从一张"诚实空态"页变成了两层真页面（/kb 总览 +
-// /kb/<kind> 六个书架），而页面的形状容易在后续改动里悄悄退化（少一个书架、多一个 disabled
+// /kb/<kind> 五个书架），而页面的形状容易在后续改动里悄悄退化（少一个书架、多一个 disabled
 // 按钮、把正文塞进 innerHTML）。浏览器实测由 scripts/ui-audit.mjs 负责；这里只保证"源码里
 // 不存在那几种已知的错误形状"。
 package httpapi
@@ -11,14 +11,18 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/Blue-Seventeen/vuln-harvest/internal/kb"
 )
 
-// kbShelves 是六个书架的 id 与名字，与 app.js 的 KB_SHELVES 一致。
+// kbShelves 是五个书架的 id 与名字，与 app.js 的 KB_SHELVES 一致。
+//
+// **技能库不在这里**：技能是 Agent 的概念，它在模型管理下面的 Skills（见 sectionPages 的
+// /models/skills）。少一个书架、或多一个，这条守卫都要红。
 var kbShelves = []struct{ id, label string }{
 	{"dictionary", "字典库"},
 	{"fingerprint", "指纹库"},
 	{"vulnerability", "漏洞库"},
-	{"skill", "技能库"},
 	{"playbook", "流程库"},
 	{"tool", "工具库"},
 }
@@ -37,61 +41,194 @@ func kbBootBlock(t *testing.T, js string) string {
 	return js[start : start+end]
 }
 
-// TestKbSixShelvesAreTheirOwnURLs 钉住"六个库是六个地址"。
+// TestKbShelvesAreTheirOwnURLs 钉住"每个库是一个地址"。
 //
 // 这是用户直接提的那个要求：知识中心左侧要有二级目录，每个库单独成一项。判据不是"页面上有
-// 六个可点的东西"，而是 **pages.go 里真的有六个地址**且都由 kb.html 承载、app.js 的二级目录
-// 表与之一一对应。把库塞回 /kb?kind=… 会让这条测试红。
-func TestKbSixShelvesAreTheirOwnURLs(t *testing.T) {
-	if len(kbPages) != len(kbShelves) {
-		t.Fatalf("pages.go 声明了 %d 个书架地址，want %d", len(kbPages), len(kbShelves))
+// 几个可点的东西"，而是 **sectionPages 里真的有这些地址**且都由 kb.html 承载、app.js 的
+// 二级目录表与之一一对应。把库塞回 /kb?kind=… 会让这条测试红。
+func TestKbShelvesAreTheirOwnURLs(t *testing.T) {
+	kbSection := map[string]string{}
+	for path, name := range sectionPages {
+		if strings.HasPrefix(path, "/kb/") {
+			kbSection[path] = name
+		}
+	}
+	if len(kbSection) != len(kbShelves) {
+		t.Fatalf("sectionPages 声明了 %d 个书架地址，want %d", len(kbSection), len(kbShelves))
 	}
 	pages := pageSources(t)
 	js := pages["app.js"]
 
 	for _, shelf := range kbShelves {
 		url := "/kb/" + shelf.id
-		if name, ok := kbPages[url]; !ok {
-			t.Errorf("pages.go 没有 %s：每个库都该有自己的地址", url)
+		if name, ok := sectionPages[url]; !ok {
+			t.Errorf("sectionPages 没有 %s：每个库都该有自己的地址", url)
 		} else if name != "kb.html" {
-			t.Errorf("%s 用的是 %s：六个书架应当共用一份页面文件，否则同一份布局有六个副本可漂", url, name)
+			t.Errorf("%s 用的是 %s：书架应当共用一份页面文件，否则同一份布局有多个副本可漂", url, name)
 		}
 		if !strings.Contains(js, "'"+shelf.id+"', '"+shelf.label+"'") {
 			t.Errorf("app.js 的 KB_SHELVES 里没有 %s（%s）", shelf.id, shelf.label)
 		}
 	}
-	// 六个书架的地址必须真的进了 pageFiles（守卫与路由共用一份清单）。
+	// 每个书架的地址必须真的进了 pageFiles（守卫与路由共用一份清单）。
 	for _, shelf := range kbShelves {
 		if _, ok := pageFiles["/kb/"+shelf.id]; !ok {
 			t.Errorf("pageFiles 里没有 /kb/%s：新页面不会自动进入页面守卫", shelf.id)
 		}
 	}
 	// 总览仍在 /kb 上（不是 /kb/all 之类）。
-	if kbPages["/kb"] != "" {
-		t.Error("/kb 不该在 kbPages 里：它由 globalPages 承载，是这一层的落点")
+	if sectionPages["/kb"] != "" {
+		t.Error("/kb 不该在 sectionPages 里：它由 globalPages 承载，是这一层的落点")
+	}
+	// 技能已经搬走：它既不该再是书架地址，也不该再是知识条目。
+	//
+	// 这里查的是**真的** kb.Kinds，不是本文件手写的书架表：手写表少写一项时它自己也是那么少，
+	// 一条"我的表里没有 skill"的断言永远为真。要抓住"kb 仍然接受 skill 条目"这件事，只能看
+	// 实现里那份清单。
+	if _, ok := sectionPages["/kb/skill"]; ok {
+		t.Error("/kb/skill 不该存在：技能属于 Agent，它在 /models/skills")
+	}
+	for _, kind := range kb.Kinds {
+		if kind == "skill" {
+			t.Error("kb.Kinds 里还有 skill：知识中心不再收指令类条目")
+		}
 	}
 }
 
-// TestKbRailHasSecondLevel 钉住左栏确实画了二级目录，并且只在知识中心这一层里画。
-func TestKbRailHasSecondLevel(t *testing.T) {
-	pages := pageSources(t)
-	js := pages["app.js"]
+// TestModelSectionsAreTheirOwnURLs 钉住模型管理的四个分区各有地址，且共用 models.html。
+//
+// 与知识中心同一条规则：分区是"我在哪"，不是筛选器状态；四个地址共用一份页面文件，
+// 否则同一份布局有四个副本可漂。
+func TestModelSectionsAreTheirOwnURLs(t *testing.T) {
+	js := pageSources(t)["app.js"]
+	want := []struct{ id, path string }{
+		{"presets", "/models/presets"},
+		{"mcp", "/models/mcp"},
+		{"skills", "/models/skills"},
+		{"providers", "/models/providers"},
+	}
+	modelSection := 0
+	for path, name := range sectionPages {
+		if !strings.HasPrefix(path, "/models/") {
+			continue
+		}
+		modelSection++
+		if name != "models.html" {
+			t.Errorf("%s 用的是 %s：四个分区应当共用 models.html", path, name)
+		}
+	}
+	if modelSection != len(want) {
+		t.Fatalf("sectionPages 声明了 %d 个模型分区，want %d", modelSection, len(want))
+	}
+	for _, s := range want {
+		if _, ok := sectionPages[s.path]; !ok {
+			t.Errorf("sectionPages 没有 %s", s.path)
+		}
+		if _, ok := pageFiles[s.path]; !ok {
+			t.Errorf("pageFiles 里没有 %s：新页面不会自动进入页面守卫", s.path)
+		}
+		if !strings.Contains(js, "'"+s.id+"'") {
+			t.Errorf("app.js 的 MODEL_SECTIONS 里没有 %s", s.id)
+		}
+	}
+	if _, ok := sectionPages["/models"]; ok {
+		t.Error("/models 不该在 sectionPages 里：它由 globalPages 承载，是这一层的落点")
+	}
+}
 
-	if !strings.Contains(js, "function railSubList()") {
+// TestEverySectionPageHasAGlobalParent 钉住"子页的父地址是一个真实全局页"。
+//
+// 一个父页不存在的子页是点不进去的死页：路由能把它写出来，左栏却永远没有入口，而页面守卫
+// 只会说"这一页存在"。这条检查很便宜，但它挡的正是新加一个区时最容易漏的一步。
+func TestEverySectionPageHasAGlobalParent(t *testing.T) {
+	for path := range sectionPages {
+		parent := path[:strings.LastIndex(path, "/")]
+		if _, ok := globalPages[parent]; !ok {
+			t.Errorf("子页 %s 的父地址 %s 不在 globalPages 里：它没有入口", path, parent)
+		}
+	}
+	for path := range sectionPages {
+		if strings.Count(path, "/") != 2 {
+			t.Errorf("子页 %s 不是两层地址：sectionPages 只描述「父/子」这一层", path)
+		}
+	}
+}
+
+// TestRailSecondLevelIsSharedBetweenAreas 钉住"二级目录是共用的机制，不是知识中心的特例"。
+//
+// 上一版 renderRail 里写的是 `if (page.path === '/kb' && kbSectionActive())`。加第二个区时
+// 那种写法要再抄一条 if，而抄出来的第二条迟早与第一条不一样（忘了认尾斜杠、忘了 aria-current）。
+// 判据：renderRail 走 subListFor，且源码里不再有对 /kb 的特判；两个区都在 SECTION_GROUPS 里。
+func TestRailSecondLevelIsSharedBetweenAreas(t *testing.T) {
+	js := pageSources(t)["app.js"]
+
+	if !strings.Contains(js, "function railSubList(") {
 		t.Fatal("app.js 没有 railSubList：左栏没有二级目录")
 	}
-	if !strings.Contains(js, "kbSectionActive()") {
-		t.Error("renderRail 没有用 kbSectionActive 判断是否展开二级目录：六个书架会出现在别的页面上")
+	if !strings.Contains(js, "function subListFor(") {
+		t.Fatal("app.js 没有 subListFor：二级目录没有共用的入口")
 	}
-	if !strings.Contains(js, "if (page.path === '/kb' && kbSectionActive())") {
-		t.Error("renderRail 没有把二级目录挂在 /kb 这一项下面")
+	if !strings.Contains(js, "const sub = subListFor(page.path);") {
+		t.Error("renderRail 没有通过 subListFor 决定要不要画二级目录")
 	}
-	// 二级目录的每一项都要有真实地址，不能是 href="#" 的摆设。
-	if !strings.Contains(js, "a.href = '/kb/' + id;") {
-		t.Error("railSubList 没有给每一项真实地址")
+	if strings.Contains(js, "page.path === '/kb'") {
+		t.Error("renderRail 里还有对 /kb 的特判：第二个区会需要再抄一条 if")
+	}
+	// 两个区都要在同一张表里，否则左栏只会画其中一个。
+	for _, want := range []string{"parent: '/kb'", "parent: '/models'"} {
+		if !strings.Contains(js, want) {
+			t.Errorf("SECTION_GROUPS 里没有 %s", want)
+		}
+	}
+	// 地址由父地址拼出来，不写死 '/kb/'。
+	if !strings.Contains(js, "a.href = sub.parent + '/' + id;") {
+		t.Error("railSubList 没有按父地址拼子项地址")
 	}
 	if !strings.Contains(js, "aria-current") {
 		t.Error("二级目录没有标记当前项（aria-current）")
+	}
+}
+
+// TestModelPageSaysWhatEachSectionNeeds 钉住四个分区各自写清"缺什么"。
+//
+// 诚实页的判据不是"有一句空话"，而是**每一段**都能回答"放什么 / 为什么是空的 / 缺什么才有"。
+// 四段共用一份 models.html，所以按 data-section 逐个查：少一段，那条检查就没有输入。
+func TestModelPageSaysWhatEachSectionNeeds(t *testing.T) {
+	src := pageSources(t)["models.html"]
+	for _, id := range []string{"presets", "mcp", "skills", "providers"} {
+		if !strings.Contains(src, `data-section="`+id+`"`) {
+			t.Errorf("models.html 缺少 %s 这一段", id)
+		}
+	}
+	if n := strings.Count(src, `class="foot-note"`); n < 4 {
+		t.Errorf("models.html 只有 %d 条 foot-note：四段要各说一次缺什么", n)
+	}
+	if strings.Contains(src, "<button") {
+		t.Error("models.html 出现了按钮：这一版四段都不可操作，按钮只会让人以为能点")
+	}
+	for _, banned := range []string{"敬请期待", "coming soon"} {
+		if strings.Contains(src, banned) {
+			t.Errorf("models.html 写了 %q：缺什么就说什么，不承诺时间", banned)
+		}
+	}
+}
+
+// kbKinds 是 spec §1 的五类知识（skill 已搬到模型管理下的 Skills）。
+//
+// 它**不与 kb.Kinds 共享**：两者相比才有意义（见 TestKbKindsMatchTheImplementation）。
+var kbKinds = []string{"dictionary", "fingerprint", "vulnerability", "playbook", "tool"}
+
+// TestKbKindsMatchTheImplementation 钉住"spec 声明的五类"与"kb.Kinds 实现的那几类"是同一批。
+//
+// 两边都必须存在：spec 表是本文件手写的（不共享才能比），kb.Kinds 是真正的路由与校验依据。
+// 只有它们对得上，"五类"这句话才同时是文档与代码。技能搬走时这条会一起把两边拉住——
+// 只改一边（比如只删 kb.Kinds 里的 skill、忘了 spec 表）当场红。
+func TestKbKindsMatchTheImplementation(t *testing.T) {
+	if strings.Join(kb.Kinds, ",") != strings.Join(kbKinds, ",") {
+		t.Errorf("kb.Kinds = %v，spec 表 = %v：顺序与内容都该一致", kb.Kinds, kbKinds)
+	}
+	if len(kb.Kinds) != len(kb.KindLabels) {
+		t.Errorf("Kinds（%d）与 KindLabels（%d）数量不一致", len(kb.Kinds), len(kb.KindLabels))
 	}
 }
 
@@ -201,7 +338,7 @@ func TestKbPageAppliesRealFilters(t *testing.T) {
 	}
 }
 
-// TestKbShelfRouting 钉住路由行为：六个书架各自 200，走错的 /kb/<x> 是 404。
+// TestKbShelfRouting 钉住路由行为：五个书架各自 200，走错的 /kb/<x> 是 404。
 //
 // 悄悄退回总览会让一个打错的地址看起来像"这个库是空的"。
 func TestKbShelfRouting(t *testing.T) {
@@ -222,11 +359,27 @@ func TestKbShelfRouting(t *testing.T) {
 	if rec := getPath(t, srv, "/kb/"); rec.Code != 200 {
 		t.Errorf("GET /kb/ = %d, want 200（与 /kb 是同一页）", rec.Code)
 	}
-	for _, bad := range []string{"/kb/nope", "/kb/dictionary/extra"} {
+	for _, bad := range []string{"/kb/nope", "/kb/dictionary/extra", "/kb/skill"} {
 		rec := getPath(t, srv, bad)
 		if rec.Code != 404 {
-			t.Errorf("GET %s = %d, want 404（走错的书架不该悄悄退回总览）", bad, rec.Code)
+			t.Errorf("GET %s = %d, want 404（走错的书架不该悄悄退回总览，也不该跳到别处）", bad, rec.Code)
 		}
+	}
+	// 模型管理的四个分区：同一个机制、另一张表。它们与知识中心共用页面守卫，所以一起在这里钉。
+	for _, s := range []string{"presets", "mcp", "skills", "providers"} {
+		rec := getPath(t, srv, "/models/"+s)
+		if rec.Code != 200 {
+			t.Errorf("GET /models/%s = %d, want 200", s, rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), `data-page="models"`) {
+			t.Errorf("/models/%s 返回的不是模型管理那一页", s)
+		}
+	}
+	if rec := getPath(t, srv, "/models"); rec.Code != 200 {
+		t.Errorf("GET /models = %d, want 200", rec.Code)
+	}
+	if rec := getPath(t, srv, "/models/nope"); rec.Code != 404 {
+		t.Errorf("GET /models/nope = %d, want 404", rec.Code)
 	}
 }
 

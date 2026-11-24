@@ -35,13 +35,13 @@ var kbSpecKindFields = map[string][]string{
 		"source_sha256", "source_encoding", "source_line_terminator"},
 	"fingerprint":   {"product_id", "match", "weight", "version_extract", "notes"},
 	"vulnerability": {"layer", "parent_id", "class_key", "product_id", "version_constraints", "patch_status", "patch_status_as_of", "source_vuln_id", "cve", "cwe", "owasp", "advisory_urls", "severity_default", "severity_rule", "poc_level", "exp_level", "checks", "report", "overrides", "notes"},
-	"skill":         {"prerequisites", "inputs", "outputs", "tool_refs", "vuln_refs", "success_criteria", "failure_modes"},
 	"playbook":      {"entry_node", "nodes", "edges", "success_criteria"},
 	"tool":          {"tool_key", "command_argv", "args", "stdout_kind", "notes"},
 }
 
-// kbAllKinds 是 spec §1 定的六个 kind。多一个少一个都会让下面几条守卫漏掉一整个书架。
-var kbAllKinds = []string{"dictionary", "fingerprint", "vulnerability", "skill", "playbook", "tool"}
+// kbAllKinds 是 spec §1 定的五类知识（skill 已搬到模型管理下的 Skills，不再是一种 kind）。
+// 多一个少一个都会让下面几条守卫漏掉一整个书架。
+var kbAllKinds = []string{"dictionary", "fingerprint", "vulnerability", "playbook", "tool"}
 
 // TestKbHeaderOrderAdvertisesOnlySpecFields 钉住"页面不会宣传 spec 里不存在的字段"。
 //

@@ -42,18 +42,21 @@ import (
 	"unicode/utf8"
 )
 
-// Kinds 是六类知识，顺序即界面上书架的固定顺序（字典 → 指纹 → 漏洞 → 技能 → 流程 → 工具）。
+// Kinds 是五类知识，顺序即界面上书架的固定顺序（字典 → 指纹 → 漏洞 → 流程 → 工具）。
 //
 // 顺序写死而不是按文件排序：同一个书架在每次打开时都应当在同一位置，谁先建条目不该改变
 // 导航的形状。
-var Kinds = []string{"dictionary", "fingerprint", "vulnerability", "skill", "playbook", "tool"}
+//
+// **skill 不在这里**：技能是 Agent 的概念（一段可被加载的指令），它的家是模型管理下的
+// Skills；参考知识（"这是什么"）与指令（"下一步怎么做"）是两件事，混在一个库里会让
+// "只读参考、不执行"这条边界说不清。技能条目因此也不再是 kb 的一种 kind。
+var Kinds = []string{"dictionary", "fingerprint", "vulnerability", "playbook", "tool"}
 
-// KindLabels 是六类知识的中文名，与 Kinds 一一对应。
+// KindLabels 是五类知识的中文名，与 Kinds 一一对应。
 var KindLabels = map[string]string{
 	"dictionary":    "字典库",
 	"fingerprint":   "指纹库",
 	"vulnerability": "漏洞库",
-	"skill":         "技能库",
 	"playbook":      "流程库",
 	"tool":          "工具库",
 }
@@ -61,7 +64,7 @@ var KindLabels = map[string]string{
 // Statuses 是条目状态；空值按 active 处理（已发布的知识不必显式写"我在用"）。
 var Statuses = []string{"active", "draft", "deprecated"}
 
-// Risks 是风险等级；skill/tool 必填，其余可选。
+// Risks 是风险等级；tool 必填，其余可选。skill 已不在本包（见 Kinds）。
 var Risks = []string{"safe", "caution", "destructive"}
 
 const (
@@ -194,7 +197,7 @@ func ParseEntry(raw []byte, slashPath string) (*Entry, error) {
 	if typed.Risk != "" && !contains(Risks, typed.Risk) {
 		return nil, fmt.Errorf("%w: risk=%q 不在 %v 里", ErrInvalidEntry, typed.Risk, Risks)
 	}
-	if typed.Risk == "" && (kind == "skill" || kind == "tool") {
+	if typed.Risk == "" && kind == "tool" {
 		return nil, fmt.Errorf("%w: %s 必须写 risk", ErrInvalidEntry, kind)
 	}
 	if err := checkTime("created_at", typed.CreatedAt, true); err != nil {
@@ -281,7 +284,9 @@ func splitID(id string) (string, string, error) {
 	}
 	kind, slug := id[:i], id[i+1:]
 	if !contains(Kinds, kind) {
-		return "", "", fmt.Errorf("%w: id 前缀 %q 不是六类之一", ErrInvalidEntry, kind)
+		// 用 Kinds 拼出合法集合而不是写死数字：少写一个 kind 之后，错误信息会立刻变成一句
+		// 好查的话（"不是 [dictionary fingerprint …] 之一"），而"不是六类之一"永远是错的。
+		return "", "", fmt.Errorf("%w: id 前缀 %q 不是 %v 之一", ErrInvalidEntry, kind, Kinds)
 	}
 	if strings.Contains(slug, "/") {
 		return "", "", fmt.Errorf("%w: slug 里不能再有 /（%q）", ErrInvalidEntry, slug)
