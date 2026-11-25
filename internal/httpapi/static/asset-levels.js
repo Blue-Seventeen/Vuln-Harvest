@@ -12,7 +12,7 @@
  * # 稳态与拖拽
  *
  * 稳态永远是列式 tidy 布局算出的 (hx, hy)，**拖拽不改它们**：
- *   位置 = (hx, hy) + 整图平移 FLOOR + 临时跟随偏移 (ox, oy)
+ *   位置 = (hx, hy) + 所在子树根的位移 (fx, fy) + 临时跟随偏移 (ox, oy)
  * 所以松手后能精确回到原位；拖动顶层节点是平移整张图，平移量保留。
  */
 (function () {
@@ -35,7 +35,10 @@
 
   const ANIM = { springK: 0.16, damp: 0.60, maxStep: 6, pushRatio: 0.42, pushLimit: 5, passes: 3 };
 
-  const FLOOR = { x: 0, y: 0 };
+  // 没有"公司级组织"那个唯一根，顶层是若干并列的根域名。
+  // 所以位移不能是一个全局 FLOOR —— 那样拖一个域名会把三个域名一起拖走
+  // （用户实测就是这个现象）。改成每个根节点各自持有 (fx, fy)：
+  // 拖动根域名只平移它自己那棵子树，其它根域名原地不动。
   const DRAG = {
     node: null, mode: '', grabbing: false, moved: false,
     sx: 0, sy: 0, gx: 0, gy: 0, dx: 0, dy: 0,
@@ -88,13 +91,23 @@
 
   function easeOutCubic(p) { return 1 - Math.pow(1 - p, 3); }
 
-  function restX(n) { return n.hx + FLOOR.x; }
-  function restY(n) { return n.hy + FLOOR.y; }
+  // 一个节点属于哪棵子树：往上走到没有父节点为止。
+  function rootNodeOf(n) {
+    let r = n;
+    while (r.parent) r = r.parent;
+    return r;
+  }
 
+  // 稳定位 = 列式布局 (hx, hy) + **所在子树根**的位移
+  function restX(n) { const r = rootNodeOf(n); return n.hx + (r.fx || 0); }
+  function restY(n) { const r = rootNodeOf(n); return n.hy + (r.fy || 0); }
+
+  // 顶层节点（根域名）拖动 = 平移它自己这棵子树，位移保留；
+  // 其余节点拖动 = 拉一下、邻居跟一小段、松手弹回。
+  // 判据是"有没有父节点"，不是列号：三个根域名都该有根的性质。
   function dragModeOf(n) {
     if (!n) return '';
-    // 顶层（根域名）拖动 = 平移整张图；其余节点拖动 = 拉一下再弹回
-    return n.col <= 1 ? 'pan' : 'node';
+    return n.parent ? 'node' : 'root';
   }
 
   function dragFalloff(d) {
@@ -135,6 +148,8 @@
         collapsed: false, x: 0, y: 0, hx: 0, hy: 0, vx: 0, vy: 0,
         ox: 0, oy: 0, ovx: 0, ovy: 0, fs: 1, birth: 0, vis: true,
         requests: 0, high: 0,
+        // 这棵子树的位移（只有根节点用；子节点通过 rootNodeOf 取到它）
+        fx: 0, fy: 0,
       };
       all.push(rootNode);
       roots.push(rootNode);
@@ -789,9 +804,11 @@
       DRAG.node.x = nx - DRAG.node.ox;
       DRAG.node.y = ny - DRAG.node.oy;
       DRAG.node.vx = 0; DRAG.node.vy = 0;
-      if (DRAG.mode === 'pan') {
-        FLOOR.x = nx - DRAG.node.hx;
-        FLOOR.y = ny - DRAG.node.hy;
+      if (DRAG.mode === 'root') {
+        // 根域名：只改它自己这棵子树的位移。它的子孙 rest 位置跟着变，
+        // 于是整棵子树保持相对布局一起走，别的根域名一概不动。
+        DRAG.node.fx = nx - DRAG.node.hx;
+        DRAG.node.fy = ny - DRAG.node.hy;
       }
       animating = true; stillFrames = 0; dirty = true;
       return;
@@ -810,7 +827,7 @@
       if (DRAG.moved) dragEndedAt = performance.now();
       svg.classList.remove('is-dragging');
       animating = true; stillFrames = 0;
-      if (DRAG.mode === 'pan') { DRAG.node = null; DRAG.mode = ''; }
+      if (DRAG.mode === 'root') { DRAG.node = null; DRAG.mode = ''; }
       return;
     }
     const wasPan = !!(panning && panning.moved);
@@ -847,7 +864,7 @@
     for (const n of all) { n.g = null; }
     all = []; roots = []; edgeEls = []; edgeFor = []; emptyNote = null;
     hostByKey = {}; rootOf = {};
-    FLOOR.x = 0; FLOOR.y = 0;
+
     DRAG.node = null; DRAG.mode = ''; DRAG.grabbing = false;
     view.tx = 0; view.ty = 0; view.s = 1;
     viewTween = null; viewBefore = null;
@@ -887,6 +904,7 @@
       n.x = n.hx; n.y = n.hy;
       n.vx = 0; n.vy = 0; n.fs = 1;
       n.ox = 0; n.oy = 0; n.ovx = 0; n.ovy = 0;
+      n.fx = 0; n.fy = 0;
     }
 
     buildNodes();
