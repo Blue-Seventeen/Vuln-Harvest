@@ -43,7 +43,14 @@
     node: null, mode: '', grabbing: false, moved: false,
     sx: 0, sy: 0, gx: 0, gy: 0, dx: 0, dy: 0,
   };
-  const DRAG_REACH = 380, DRAG_FOLLOW = 0.86, DRAG_K = 0.14, DRAG_DAMP = 0.80, DRAG_MIN_PX = 3;
+  // 跟随关系是**结构的**，不是几何的。
+  //
+  // 早先按距离衰减（半径 380、最近处跟 86%），结果四台主机同列只隔 62px，
+  // 拖一台另外三台各被带走 66% 的位移，看着就是"整组一起跑"。兄弟节点之间
+  // 本来就没有跟随关系，只有父子有。现在只有被拖节点**自己的子孙**跟随；
+  // 同列拥挤时由布局的推挤让位，那是另一回事（有上限、只在上方/下方让开）。
+  const DRAG_DESC_FOLLOW = 0.6;   // 子孙跟随自己位移的比例
+  const DRAG_K = 0.14, DRAG_DAMP = 0.80, DRAG_MIN_PX = 3;
 
   const FOCUS_SCALE = 1.9;
 
@@ -110,10 +117,11 @@
     return n.parent ? 'node' : 'root';
   }
 
-  function dragFalloff(d) {
-    if (d >= DRAG_REACH) return 0;
-    const u = 1 - d / DRAG_REACH;
-    return Math.pow(u, 1.5);
+  // n 是不是 anc 的子孙（沿父链往上找）
+  function isDescendantOf(n, anc) {
+    let p = n.parent;
+    while (p) { if (p === anc) return true; p = p.parent; }
+    return false;
   }
 
   // ---- 从 hosts 建树 ------------------------------------------------------
@@ -254,10 +262,10 @@
       // 跟随偏移：拖中间节点时邻居被带走一段；松手后收回 0
       if (n === dn) {
         n.ox = 0; n.oy = 0; n.ovx = 0; n.ovy = 0;
-      } else if (ripple) {
-        const d = Math.hypot(n.hx - dn.hx, n.hy - dn.hy);
-        const w = dragFalloff(d);
-        const tx = DRAG.dx * w * DRAG_FOLLOW, ty = DRAG.dy * w * DRAG_FOLLOW;
+      } else if (ripple && isDescendantOf(n, dn)) {
+        // 只有"自己的孩子"跟着走；同列的兄弟不跟随
+        const w = DRAG_DESC_FOLLOW;
+        const tx = DRAG.dx * w, ty = DRAG.dy * w;
         const ex = tx - n.ox, ey = ty - n.oy;
         if (Math.abs(ex) > 0.1 || Math.abs(n.ovx) > 0.1) moving = true;
         if (Math.abs(ey) > 0.1 || Math.abs(n.ovy) > 0.1) moving = true;
@@ -282,11 +290,17 @@
       n.x += n.vx; n.y += n.vy;
     }
 
-    // 同列最小间隔推挤：拖过去旁边的节点会让开
+    // 同列最小间隔推挤：只在结构变化（折叠/展开）导致间距不足时起作用。
+    //
+    // 被拖的那个节点**始终**排除在外，不只是按住期间。松手后它要回到自己的
+    // 落点，路上必然和原来的兄弟短兵相接；若让它参与推挤，推挤会把它顶在
+    // "离目标正好一格"的位置——那里也是一个平衡点（间距恰好等于 LEAF_GAP），
+    // 于是它永远回不去（实测停在 62px 外）。兄弟也不必为它让位：
+    // 用户要的是"拖哪台只有哪台动"。
     const EPS = 0.05;
     for (let pass = 0; pass < ANIM.passes; pass++) {
       for (let c = 0; c < COL_N; c++) {
-        const col = V.filter((n) => n.col === c && !(n === dn && DRAG.grabbing));
+        const col = V.filter((n) => n.col === c && !(n === dn));
         if (col.length < 2) continue;
         col.sort((a, b) => a.y - b.y);
         for (let i = 0; i + 1 < col.length; i++) {
