@@ -35,36 +35,6 @@
 .asset-graph.is-dragging { cursor: grabbing; }
 .asset-graph.is-dragging .ag-node { cursor: grabbing; }
 
-/* ---------- 列轨 ---------- */
-
-.ag-col-rail {
-  stroke: var(--line);
-  stroke-width: 1;
-  stroke-dasharray: 2 6;
-  opacity: .5;
-}
-
-/* 空列（组织 / 主机·IP）：虚线更淡，让人看出这是"还没有"，不是"没画" */
-.ag-col-rail.is-empty {
-  stroke-dasharray: 1 8;
-  opacity: .28;
-}
-
-.ag-col-title {
-  font-family: var(--mono);
-  font-size: 11px;
-  fill: var(--ink-3);
-  letter-spacing: .08em;
-}
-
-.ag-col-note {
-  font-family: var(--mono);
-  font-size: 11px;
-  fill: var(--ink-3);
-  opacity: .75;
-  letter-spacing: .04em;
-}
-
 .ag-empty {
   font-size: 12px;
   fill: var(--ink-3);

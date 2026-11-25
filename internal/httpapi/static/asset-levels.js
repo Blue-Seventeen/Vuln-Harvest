@@ -25,13 +25,13 @@
   //   主机/IP —— 需要主动探测才知道 IP
   // 这两列不画假节点，而是画一条虚线轨 + "未推导"，否则空白会被读成
   // "探过了但为空"（这是这个页面最容易犯的误报）。
-  const COLS = [
-    { title: '组织', note: '未推导' },
-    { title: '根域名', note: '' },
-    { title: '子域名 / 主机', note: '' },
-    { title: '主机 · IP', note: '未推导' },
-  ];
-  const COL_GAP = 240, COL_X0 = 150, LEAF_GAP = 62, TOP_PAD = 46;
+  // 层级是四层：组织 / 根域名 / 子域名·主机 / 主机·IP。
+  // **不画列标题、不画列轨** —— 列的位置本身就是语义，和设计稿一致。
+  // 空列（组织、主机·IP）没有数据时也不留标记：宁可图上少两层，
+  // 也不要在图上念一遍"未推导"，那属于面板里要说的事。
+  const COL_N = 4;
+  // TOP_PAD 原来是给顶部列标题留的位置，标题删掉后收小一点（46 -> 26）。
+  const COL_GAP = 240, COL_X0 = 150, LEAF_GAP = 62, TOP_PAD = 26;
 
   const ANIM = { springK: 0.16, damp: 0.60, maxStep: 6, pushRatio: 0.42, pushLimit: 5, passes: 3 };
 
@@ -48,6 +48,7 @@
   let box = null;          // #graph-body
   let svg = null, viewport = null, gEdges = null, gNodes = null, gCols = null;
   let modal = null, mLine = null, mDot = null, mPanel = null, mTabs = null, mPages = null;
+  let emptyNote = null;
   let mHost = null, mKind = null, mTotal = null;
 
   let all = [];            // 扁平节点表
@@ -269,7 +270,7 @@
     // 同列最小间隔推挤：拖过去旁边的节点会让开
     const EPS = 0.05;
     for (let pass = 0; pass < ANIM.passes; pass++) {
-      for (let c = 0; c < COLS.length; c++) {
+      for (let c = 0; c < COL_N; c++) {
         const col = V.filter((n) => n.col === c && !(n === dn && DRAG.grabbing));
         if (col.length < 2) continue;
         col.sort((a, b) => a.y - b.y);
@@ -388,30 +389,6 @@
       gNodes.appendChild(g);
       n.g = g; n.circle = circle; n.lbl = lbl; n.subEl = subEl; n.hid = false;
     }
-  }
-
-  // ---- 列轨：空列画虚线 + "未推导"，不留白 -------------------------------
-  function buildColumns(W, H) {
-    gCols.innerHTML = '';
-    COLS.forEach((c, i) => {
-      const x = COL_X0 + i * COL_GAP;
-      const empty = !!c.note;
-      const rail = mk('line', {
-        x1: x, y1: TOP_PAD - 26, x2: x, y2: H - 20,
-        class: 'ag-col-rail' + (empty ? ' is-empty' : ''),
-      });
-      gCols.appendChild(rail);
-
-      const t = mk('text', { x: x, y: TOP_PAD - 34, class: 'ag-col-title', 'text-anchor': 'middle' });
-      t.textContent = c.title;
-      gCols.appendChild(t);
-
-      if (empty) {
-        const note = mk('text', { x: x, y: TOP_PAD - 18, class: 'ag-col-note', 'text-anchor': 'middle' });
-        note.textContent = c.note;
-        gCols.appendChild(note);
-      }
-    });
   }
 
   // ---- 视图变换 ----------------------------------------------------------
@@ -868,7 +845,7 @@
     if (raf) { cancelAnimationFrame(raf); raf = 0; }
     if (resizeTimer) { clearTimeout(resizeTimer); resizeTimer = 0; }
     for (const n of all) { n.g = null; }
-    all = []; roots = []; edgeEls = []; edgeFor = [];
+    all = []; roots = []; edgeEls = []; edgeFor = []; emptyNote = null;
     hostByKey = {}; rootOf = {};
     FLOOR.x = 0; FLOOR.y = 0;
     DRAG.node = null; DRAG.mode = ''; DRAG.grabbing = false;
@@ -912,15 +889,14 @@
       n.ox = 0; n.oy = 0; n.ovx = 0; n.ovy = 0;
     }
 
-    buildColumns(W, H);
     buildNodes();
     syncEdges();
 
     // 空状态：一台主机都没有时说清楚为什么
     if (!all.length) {
-      const note = mk('text', { x: W / 2, y: H / 2, class: 'ag-empty', 'text-anchor': 'middle' });
-      note.textContent = '还没有主机。抓或导入一条请求之后，这里会出现 根域名 → 子域名 → 主机。';
-      gCols.appendChild(note);
+      emptyNote = mk('text', { x: W / 2, y: H / 2, class: 'ag-empty', 'text-anchor': 'middle' });
+      emptyNote.textContent = '还没有主机。抓或导入一条请求之后，这里会出现 根域名 → 子域名 → 主机。';
+      gCols.appendChild(emptyNote);
     }
 
     // ---- 面板骨架 ----
@@ -965,7 +941,7 @@
         const h2 = Math.max(240, box.clientHeight || 520);
         svg.setAttribute('width', w2);
         svg.setAttribute('height', h2);
-        buildColumns(w2, h2);
+        if (emptyNote) { emptyNote.setAttribute('x', w2 / 2); emptyNote.setAttribute('y', h2 / 2); }
         if (MODAL.open) poseModal();
       }, 160);
     });
