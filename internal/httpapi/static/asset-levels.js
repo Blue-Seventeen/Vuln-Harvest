@@ -59,6 +59,8 @@
   let svg = null, viewport = null, gEdges = null, gNodes = null, gCols = null;
   let modal = null, mLine = null, mDot = null, mPanel = null, mTabs = null, mPages = null;
   let emptyNote = null;
+  // 用户自己平移或缩放过之后，就不再自动取景，免得抢他的视野
+  let userMovedView = false;
   let mHost = null, mKind = null, mTotal = null;
 
   let all = [];            // 扁平节点表
@@ -422,6 +424,58 @@
       gNodes.appendChild(g);
       n.g = g; n.circle = circle; n.lbl = lbl; n.subEl = subEl; n.hid = false;
     }
+  }
+
+  // ---- 自动取景：把内容摆到画面中心 --------------------------------------
+  //
+  // 坐标一律用 DOM 实测，别自己推：svg 是 box 的 flex 子项，带着 padding，
+  // 手推很容易漏掉那几个像素，表现出来就是"看着还是偏"。
+  function contentBounds() {
+    const V = all.filter((n) => n.vis);
+    if (!V.length) return null;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const n of V) {
+      const r = radiusOf(n);
+      // 标签在节点上方居中，宽度按字符数估（等宽字体，11~12px）
+      const halfW = Math.max(r + 4, (n.label.length * 6.4) / 2);
+      minX = Math.min(minX, n.hx - halfW);
+      maxX = Math.max(maxX, n.hx + halfW);
+      minY = Math.min(minY, n.hy - r - 28);   // 上面还有两行小字
+      maxY = Math.max(maxY, n.hy + r + 16);
+    }
+    return { minX: minX, minY: minY, maxX: maxX, maxY: maxY };
+  }
+
+  function fitView() {
+    const b = contentBounds();
+    if (!b || !box || !svg) return;
+    const boxR = box.getBoundingClientRect();
+    const svgR = svg.getBoundingClientRect();
+    if (!boxR.width || !boxR.height) return;
+
+    const PAD = 44;
+    const bw = Math.max(1, b.maxX - b.minX);
+    const bh = Math.max(1, b.maxY - b.minY);
+    const availW = Math.max(80, boxR.width - PAD * 2 - (svgR.left - boxR.left));
+    const availH = Math.max(80, boxR.height - PAD * 2 - (svgR.top - boxR.top));
+
+    // 只缩小不放大：节点少的时候放大反而显得字糊、间距怪
+    let s = Math.min(availW / bw, availH / bh, 1);
+    s = Math.max(0.35, s);
+
+    // 局部坐标 → box 坐标的换算：
+    //   boxX = (svgR.left - boxR.left) + view.tx + localX * s
+    // 要让内容中心落到 box 中心，就是
+    //   view.tx = boxR.width/2 - insetX - cx * s
+    // insetX/insetY 是 svg 相对 box 的偏移（box 有 padding），漏掉它就会偏几个像素。
+    const insetX = svgR.left - boxR.left;
+    const insetY = svgR.top - boxR.top;
+    const cx = (b.minX + b.maxX) / 2;
+    const cy = (b.minY + b.maxY) / 2;
+    view.s = s;
+    view.tx = boxR.width / 2 - insetX - cx * s;
+    view.ty = boxR.height / 2 - insetY - cy * s;
+    applyView();
   }
 
   // ---- 视图变换 ----------------------------------------------------------
@@ -860,7 +914,7 @@
     }
     if (!panning) return;
     const dx = ev.clientX - panning.sx, dy = ev.clientY - panning.sy;
-    if (Math.abs(dx) + Math.abs(dy) > 3) panning.moved = true;
+    if (Math.abs(dx) + Math.abs(dy) > 3) { panning.moved = true; userMovedView = true; }
     view.tx = panning.tx + dx;
     view.ty = panning.ty + dy;
     applyView();
@@ -892,6 +946,7 @@
     view.tx = p.x - (p.x - view.tx) * (next / oldS);
     view.ty = p.y - (p.y - view.ty) * (next / oldS);
     view.s = next;
+    userMovedView = true;
     applyView();
   }
 
@@ -912,6 +967,7 @@
 
     DRAG.node = null; DRAG.mode = ''; DRAG.grabbing = false;
     view.tx = 0; view.ty = 0; view.s = 1;
+    userMovedView = false;
     viewTween = null; viewBefore = null;
     MODAL.open = false; MODAL.nodeId = null; MODAL.pages = []; MODAL.specs = [];
     MODAL.reveal = 0; MODAL.revealTarget = 0;
@@ -1005,11 +1061,12 @@
         svg.setAttribute('width', w2);
         svg.setAttribute('height', h2);
         if (emptyNote) { emptyNote.setAttribute('x', w2 / 2); emptyNote.setAttribute('y', h2 / 2); }
+        if (!userMovedView) fitView();
         if (MODAL.open) poseModal();
       }, 160);
     });
 
-    applyView();
+    fitView();
     drawFrame();
     requestAnimationFrame(tick);
   }
