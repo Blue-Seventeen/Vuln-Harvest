@@ -95,22 +95,23 @@ node scripts/handoff.mjs list --module 字典库      # 换成 流程库 / 资�
 
 | 方向 | 能不能 |
 |---|---|
-| 你 → lead | ✅ `session-4bb203f4-7a58-4444-b321-da54275bbba6` |
-| lead → 你 | ✅ |
-| 你 → 任何 relay（`relay-*`） | ❌ **永远失败**：`session/agent-busy: … owned by subagent routing` |
+| 你 → 对接人（`session-25fc39d1-4a92-41ed-a5fa-bc406020c54c`） | ✅ **汇报走这条** |
+| 对接人 → 你 | ✅ 派单走这条 |
+| 你 → lead | ⚠ 只在对接人不可用时兜底 |
+| 你 → 任何 subagent 会话（`relay-*`、对接人起的验收子代理） | ❌ **永远失败**：`session/agent-busy: … owned by subagent routing` |
 
 ```js
-session_send({ session_id: "session-4bb203f4-7a58-4444-b321-da54275bbba6", message: "……", mode: "followup" })
+session_send({ session_id: "session-25fc39d1-4a92-41ed-a5fa-bc406020c54c", message: "……", mode: "followup" })
 ```
 
 - 只用 `followup`；`steer` 会打断正在跑的回合。
 - 投递体自动带 `from: <你的 id>`，回信发给那个 id。
 - **只在「有结论」时发**：做完了（附 commit hash + 命令输出）、卡住了、需要拍板的决定、
   发现共享层缺陷。**不要发**：收到确认、正在做什么、中间进展、格式性回执。
-  每次回信都应该让 lead 少做一件事，而不是多做一件事。
-- `accepted: true` 只代表 host 收了，**不代表 lead 处理了**——所有"已完成"的结论仍以工单状态 + lead 复验为准。
+  用户的窗口会因为消息变多而被打断——这条是硬要求，不是洁癖。
+- `accepted: true` 只代表 host 收了，**不代表对方处理了**——所有"已完成"的结论仍以工单状态 + 复验为准。
 
 完整拓扑与实测证据见 [docs/dev/session-topology.md](docs/dev/session-topology.md)。
 
-完整流程、状态机与 lead 的复验判据见 [docs/dev/handoff.md](docs/dev/handoff.md)。
+完整流程、状态机与验收判据见 [docs/dev/handoff.md](docs/dev/handoff.md)。
 
