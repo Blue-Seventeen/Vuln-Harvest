@@ -3973,6 +3973,9 @@ async function bootKb() {
   // isDict 在 bootKb 的第一段就要用（决定值表区块显示与否），所以声明放在这里；
   // 放在后半段会让它落进 TDZ：const 声明之前引用是 ReferenceError，整页 boot 当场中断。
   const isDict = shelf === 'dictionary';
+  // isPlaybook 同理：流程库有自己的面板（module-playbook.js 往 #kb-playbook-panel 里画），
+  // 它不要通用条目表、也不要书架工具栏——那两个是"一条知识一个文件"的书架才有的东西。
+  const isPlaybook = shelf === 'playbook';
 
   const status = $('kb-statusline');
   const rows = $('kb-rows');
@@ -4038,9 +4041,14 @@ async function bootKb() {
   // 从三栏塌成两栏，与其它页对不齐，也丢掉了"库在哪、什么时候扫的"这两条最该看见的信息。
   for (const [node, show] of [
     [$('kb-overview'), !isShelf],
-    [$('kb-shelf-tools'), isShelf],
-    // 条目表只属于那五个"一条知识一个文件"的书架。字典库有值表，没有条目表。
-    [$('kb-list'), isShelf && !isDict],
+    // 书架工具栏（搜索 / 排序 / 筛选）只属于"一条知识一个文件"的书架。流程库不用它：
+    // 它自己的面板里有搜索与页签，两套同时出现会让同一个筛选看起来有两个入口。
+    [$('kb-shelf-tools'), isShelf && !isPlaybook],
+    // 条目表只属于那三个"一条知识一个文件"的书架。字典库有值表，没有条目表；
+    // 流程库有自己的面板，也没有条目表。
+    [$('kb-list'), isShelf && !isDict && !isPlaybook],
+    // 流程库的挂载点：容器由 kb.html 提供，内容是 module-playbook.js 画的。
+    [$('kb-playbook-panel'), isPlaybook],
     // 值表只属于字典书架：别的书架上它没有内容，留着会占掉半屏。
     [$('kb-dict-bar'), isDict],
     [$('kb-values-panel'), isDict],

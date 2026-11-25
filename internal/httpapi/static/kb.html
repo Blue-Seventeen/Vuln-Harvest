@@ -369,8 +369,14 @@
   </div>
 </section>
 
-<!-- 条目表：四个书架（指纹 / 漏洞 / 对抗 / 流程）的主视图。
-     字典库不用它——字典库没有条目（spec §17.5 J），它有上面的词条表。 -->
+<!-- 流程库的挂载点：由 module-playbook.js 自己的 buildPanel() 往这里画三个页签
+     （概览 / 思路 / 编排）与面板内容。共享壳只提供容器，不画里面的任何东西——
+     这一块归流程库 - 负责人。容器为空时 hidden，避免页面上留一块空白。 -->
+<section class="page-fill" id="kb-playbook-panel" hidden></section>
+
+<!-- 条目表：另外三个书架（指纹 / 漏洞 / 对抗）的主视图。
+     字典库不用它——字典库没有条目（spec §17.5 J），它有上面的词条表。
+     流程库也不用它——流程库用它自己的面板（见上）。 -->
 <section class="page-fill" id="kb-list" hidden>
   <div class="tablewrap fill">
     <table class="grid kb-grid">

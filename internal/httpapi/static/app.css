@@ -3225,6 +3225,7 @@ body.modal-open {
 #kb-overview[hidden],
 #kb-shelf-tools[hidden],
 #kb-list[hidden],
+#kb-playbook-panel[hidden],
 #kb-drawer[hidden],
 #kb-dict-bar[hidden],
 #kb-values-panel[hidden] { display: none !important; }
