@@ -68,6 +68,7 @@ function usage() {
     '  node scripts/handoff.mjs board',
     '  node scripts/handoff.mjs stale [--minutes 45]',
     '  node scripts/handoff.mjs sync          # 看三个会话有没有回填进度同步单',
+    '  node scripts/handoff.mjs report        # 给人看的一页：能测什么 / 谁在修 / 等你定什么',
     '',
     '模块名：字典库 / 流程库 / 资产视图 / 共享壳（负责人见 .dev-env/handoff/registry.json）',
     'states: ' + STATES.join(' / ')
@@ -335,6 +336,77 @@ function cmdSync(args) {
   }
 }
 
+// cmdReport 是给用户看的一页：能测什么、谁在修、谁卡了、等你定什么。
+// 不给文件路径、不给工单细节——用户只想知道"我现在该做什么"。
+function cmdReport(args) {
+  const reg = loadRegistry();
+  const items = listTickets();
+  const now = Date.now();
+  const ageMin = (t) => Math.round((now - Date.parse(t.meta.updated_at)) / 60000);
+
+  const bucket = {
+    testable: items.filter((t) => ['verified'].includes(t.meta.state)),
+    awaitingMe: items.filter((t) => t.meta.state === 'fixed'),
+    inProgress: items.filter((t) => ['acked', 'fixing'].includes(t.meta.state)),
+    waitingClaim: items.filter((t) => t.meta.state === 'open'),
+  };
+
+  const far = (shown, label) => { if (shown) console.log(''); console.log(label + '：' + shown); };
+  const leg = (t) => t.meta.id + '  ' + padDisplay(t.meta.module, 12) + t.meta.severity + '  '
+    + t.meta.title + '  （' + ageMin(t) + 'm）';
+
+  console.log('');
+  console.log('══════ 现在可以测 ══════');
+  if (bucket.testable.length) bucket.testable.forEach((t) => console.log('  ' + leg(t)));
+  else console.log('  无');
+
+  console.log('');
+  console.log('══════ 已修好，等我复验（先别测）══════');
+  if (bucket.awaitingMe.length) bucket.awaitingMe.forEach((t) => console.log('  ' + leg(t)));
+  else console.log('  无');
+
+  console.log('');
+  console.log('══════ 正在修 ══════');
+  if (bucket.inProgress.length) bucket.inProgress.forEach((t) => console.log('  ' + leg(t)));
+  else console.log('  无');
+
+  console.log('');
+  console.log('══════ 已建单，等人认领 ══════');
+  if (bucket.waitingClaim.length) bucket.waitingClaim.forEach((t) => console.log('  ' + leg(t)));
+  else console.log('  无');
+
+  console.log('');
+  console.log('══════ 各会话自报进度 ══════');
+  const dir = path.join(DIR, 'sync');
+  if (fs.existsSync(dir)) {
+    for (const name of fs.readdirSync(dir).filter((n) => n.endsWith('.md')).sort()) {
+      const text = fs.readFileSync(path.join(dir, name), 'utf8');
+      const at = text.indexOf('## 回执');
+      const tail = at >= 0 ? text.slice(at) : '';
+      const filled = tail.split(/\r?\n/)
+        .filter((l) => /^- /.test(l.trim()) && !/^- .*[：:]\s*$/.test(l.trim()));
+      const mod = name.replace(/\.md$/, '');
+      const open = items.filter((t) => t.meta.module === mod
+        && !['closed', 'rejected'].includes(t.meta.state));
+      console.log('  ' + padDisplay(mod, 12)
+        + (filled.length ? '已回执' : '待回执') + '　未关闭工单 ' + open.length);
+    }
+  }
+
+  const dec = path.join(DIR, 'decisions.md');
+  console.log('');
+  console.log('══════ 等你决定 ══════');
+  if (fs.existsSync(dec)) {
+    const text = fs.readFileSync(dec, 'utf8');
+    const heads = text.split(/\r?\n/).filter((l) => /^## /.test(l));
+    if (heads.length) heads.forEach((h) => console.log('  ' + h.replace(/^## /, '')));
+    else console.log('  无');
+  } else {
+    console.log('  无');
+  }
+  console.log('');
+}
+
 function cmdBoard() {
   const items = listTickets();
   const reg = loadRegistry();
@@ -385,6 +457,7 @@ function main() {
     case 'board': cmdBoard(); break;
     case 'stale': cmdStale(args); break;
     case 'sync': cmdSync(args); break;
+    case 'report': cmdReport(args); break;
     default: throw new Error('unknown command: ' + cmd + '\n' + usage());
   }
   return 0;
