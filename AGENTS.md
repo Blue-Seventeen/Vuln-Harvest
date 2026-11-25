@@ -38,6 +38,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-env.ps1 start
 ## 3. 提交纪律
 
 - **禁止 `git add -A` / `git add .`**：只加你自己的文件，提交前用 `git status --short` 核对。
+- 所有会话共用一个 Git 索引：提交必须带路径限定
+  `git commit -F <msg> -- <你的文件>`，**不要裸 `git commit`**（会把别人暂存的内容一起提交）。
 - 提交信息 `type(scope): 中文摘要`，正文写「为什么 + 门禁命令与输出摘要」；
   **不许写没跑过的断言**。
 - 提交前至少跑 `go test ./internal/httpapi -count=1`（静态守卫会扫所有 `module-*.js`）；

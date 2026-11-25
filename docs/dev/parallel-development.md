@@ -178,15 +178,21 @@ pwsh -File scripts/dev-env.ps1 stop
 
 ### 5.2 提交（每个会话只提交自己的文件）
 
+所有会话共用**同一个工作区、同一个 Git 索引**，所以提交必须带路径限定：
+
 ```powershell
-git add internal/httpapi/static/module-dict.js internal/httpapi/static/module-dict.css
-git status --short           # 确认暂存区里没有别人的文件
-git commit -F <UTF-8 无 BOM 的提交信息文件>
+# 只提交你自己的两个文件；别的会话已暂存的内容不会被卷进来，也不会被清掉
+git commit -F <UTF-8 无 BOM 的提交信息文件> -- internal/httpapi/static/module-dict.js internal/httpapi/static/module-dict.css
 ```
 
 - **禁止 `git add -A` / `git add .`**：会把别人的半成品一起卷进你的提交；
+- **禁止裸 `git commit`**（不带 `-- <paths>`）：共享索引里可能有别人暂存的改动，
+  裸提交会把它们一起提交；
+- `git commit -- <paths>` 只提交列出的路径，**其他会话的暂存内容原样保留**（已实测：
+  别人 staged 的 `b.txt` 在 A 提交 `a.txt` 后仍在暂存区）；
 - 提交信息用 `feat(dict-ui): ...` / `feat(playbook-ui): ...` / `feat(assets-ui): ...`；
-- 提交前跑 `go test ./internal/httpapi -count=1`（静态守卫会扫你的模块文件）。
+- 提交前跑 `go test ./internal/httpapi -count=1`（静态守卫会扫你的模块文件）；
+- 两个会话同时提交会撞 `.git/index.lock`——那是**显式失败**（重试即可），不是数据损坏。
 
 ### 5.3 合并（模块完成时）
 
