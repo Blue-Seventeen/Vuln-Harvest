@@ -2100,241 +2100,9 @@ async function saveScopePolicy() {
 // 资产视图只做汇总：把已经抓到的请求按 主机 → 端点 → 参数 归拢，用三种形式看。
 // 三个视图读**同一份** /api/assets（切换只改 ?view=），所以一个视图里的数字与另一个里
 // 必然一致——它们不各自去算。
-const ASSET_VIEWS = ['graph', 'tree', 'cards', 'table'];
-
-function assetView() {
-  const v = queryParam('view');
-  return ASSET_VIEWS.indexOf(v) >= 0 ? v : 'graph';
-}
-
-async function bootRecon() {
-  const status = $('list-status');
-  const view = assetView();
-  setStatus(status, '加载中…', false);
-
-  // 页签：当前那个标 on；链接带上已选的 view，其它查询参数（run）由 apiQuery 负责。
-  for (const tab of document.querySelectorAll('.view-tab')) {
-    const on = tab.getAttribute('data-view') === view;
-    tab.classList.toggle('is-on', on);
-    if (on) tab.setAttribute('aria-current', 'page');
-    else tab.removeAttribute('aria-current');
-  }
-  for (const name of ASSET_VIEWS) {
-    const box = $('view-' + name);
-    if (box) box.hidden = name !== view;
-  }
-
-  let tree;
-  try {
-    tree = await getJSON('/api/assets' + apiQuery());
-  } catch (err) {
-    // 失败必须把**每一块**都改掉。上一版只改了顶部状态栏，左侧大面板与「层级链」还留着
-    // HTML 里写死的"加载中…"，于是页面看起来仍在加载、实际早已失败——2026-11-22 用户
-    // 看到的正是这个。占位符留在那里，本身就是一次误报。
-    setStatus(status, '资产数据加载失败：' + err.message, true);
-    setText('assets-summary', '加载失败');
-    for (const id of ['graph-body', 'tree-body', 'view-cards', 'view-table']) {
-      const box = $(id);
-      if (!box) continue;
-      clear(box);
-      box.appendChild(el('p', 'msg-note is-error', '资产数据加载失败：' + err.message));
-    }
-    const levels = $('asset-levels');
-    if (levels) {
-      clear(levels);
-      levels.appendChild(el('p', 'msg-note is-error', '没有数据可归纳。'));
-    }
-    return;
-  }
-
-  const hosts = Array.isArray(tree.hosts) ? tree.hosts : [];
-  renderAssetLevels(tree);
-  setText('assets-summary', '主机 ' + tree.hosts_n + ' · 端点 ' + tree.endpoints_n
-    + ' · 参数 ' + tree.params_n + ' · 高危 ' + tree.high_n);
-
-  if (view === 'graph') renderAssetGraph(hosts);
-  else if (view === 'tree') renderAssetTree(hosts);
-  else if (view === 'cards') renderAssetCards(hosts);
-  else renderAssetTable(hosts);
-
-  setStatus(status, hosts.length === 0
-    ? '这个项目里还没有任何请求：资产是从请求记录推导出来的，先抓或导入一条。'
-    : '共 ' + tree.hosts_n + ' 台主机 / ' + tree.endpoints_n + ' 个端点 / '
-      + tree.params_n + ' 个参数 / ' + tree.requests_n + ' 条请求', false);
-}
-
-// renderAssetLevels 画右栏的层级链：哪几层是真的、哪几层没有。
-//
-// 它是这一页的核心说明，不是装饰：用户要弄清"包含与被包含"，就必须知道这条链走到哪一层
-// 断了。把没做的层画成空行会让人以为"探过但为空"。
-function renderAssetLevels(tree) {
-  const box = $('asset-levels');
-  if (!box) return;
-  clear(box);
-  const rows = [
-    ['主机', String(tree.hosts_n) + ' 台', 'ok', '由 host_key 聚合'],
-    ['端点', String(tree.endpoints_n) + ' 个', 'ok', 'method + 协议 + 路径 + 状态'],
-    ['参数', String(tree.params_n) + ' 个', 'ok', '来自 query_keys，只有键名'],
-    ['IP / 端口', '未推导', 'warn', '需要主动探测（操作中枢）'],
-    ['指纹 / WAF', '未识别', 'warn', '需要主动发包'],
-    ['根域名 / 组织', '未配置', 'warn', '还没有归属模型']
-  ];
-  for (const item of rows) {
-    const row = el('div', 'tool');
-    row.appendChild(el('span', 'nm', item[0]));
-    row.appendChild(el('span', 'vv', item[1]));
-    const badge = el('span', 'st ' + item[2], item[2] === 'ok' ? '有' : '缺');
-    badge.title = item[3];
-    row.appendChild(badge);
-    box.appendChild(row);
-  }
-}
-
-function assetEndpointLabel(ep) {
-  return ep.scheme + '://' + ep.path;
-}
-
-function assetEndpointMeta(ep) {
-  const bits = [ep.method, '状态 ' + (ep.status === 0 ? '—' : ep.status), ep.requests + ' 条'];
-  if (ep.high > 0) bits.push('高危 ' + ep.high);
-  return bits.join(' · ');
-}
-
-function assetRequestLink(hostKey, ep) {
-  const run = queryParam('run');
-  return projectPath('/requests') + '?host=' + encodeURIComponent(hostKey)
-    + (run ? '&run=' + encodeURIComponent(run) : '');
-}
-
-// ---------------------------------------------------------------- 资产：层级图
-// 画图实现在 static/asset-levels.js，那是独立文件（理由见那边的头注释）。
-// 这里只做一层薄适配：把 hosts 交过去。
-//
-// 脚本没加载成功时**必须报错**，不能安静地留一张空图 —— 那会被看成
-// "这个项目没有资产"，而真相是资源没到。这两种情况必须能区分。
-function renderAssetGraph(hosts) {
-  const box = $('graph-body');
-  if (!box) return;
-  if (!window.AssetLevels || typeof window.AssetLevels.render !== 'function') {
-    clear(box);
-    box.appendChild(el('p', 'msg-note is-error',
-      '层级图脚本没有加载成功（/static/asset-levels.js）。'
-      + '这张图因此画不出来——但这不代表项目里没有资产数据。'));
-    return;
-  }
-  window.AssetLevels.render(hosts);
-}
-
-function renderAssetTree(hosts) {
-  const box = $('tree-body');
-  if (!box) return;
-  clear(box);
-  if (hosts.length === 0) {
-    box.appendChild(el('p', 'msg-note', '还没有主机。抓或导入一条请求之后，这里会出现主机 → 端点 → 参数。'));
-    return;
-  }
-  for (const h of hosts) {
-    const det = el('details', 'asset-host');
-    const sum = el('summary', 'asset-host-sum');
-    sum.appendChild(el('span', 'asset-h', h.host_key));
-    sum.appendChild(el('span', 'asset-meta', h.endpoints.length + ' 端点 · '
-      + h.requests + ' 条 · ' + h.schemes.join(' / ')
-      + (h.high > 0 ? ' · 高危 ' + h.high : '')));
-    det.appendChild(sum);
-    for (const ep of h.endpoints) {
-      const row = el('div', 'asset-ep');
-      row.appendChild(el('span', 'asset-ep-key mono-cell', assetEndpointLabel(ep)));
-      row.appendChild(el('span', 'asset-ep-meta', assetEndpointMeta(ep)));
-      if (ep.param_keys.length) {
-        row.appendChild(el('span', 'asset-params', '参数 ' + ep.param_keys.join(', ')));
-      }
-      const link = el('a', 'btn-link', '看请求');
-      link.href = assetRequestLink(h.host_key, ep);
-      row.appendChild(link);
-      det.appendChild(row);
-    }
-    box.appendChild(det);
-  }
-}
-
-// ---- 视图 2：站点卡片（一台主机一张卡，像书签栏）
-function renderAssetCards(hosts) {
-  const box = $('cards-body');
-  if (!box) return;
-  clear(box);
-  if (hosts.length === 0) {
-    box.appendChild(el('p', 'msg-note', '还没有主机。'));
-    return;
-  }
-  for (const h of hosts) {
-    const card = el('article', 'asset-card corner');
-    const head = el('div', 'asset-card-head');
-    head.appendChild(el('span', 'asset-h', h.host_key));
-    if (h.high > 0) head.appendChild(el('span', 'badge badge-high', '高危 ' + h.high));
-    card.appendChild(head);
-    const meta = el('p', 'asset-card-meta',
-      h.schemes.join(' / ') + ' · 状态 ' + (h.statuses.length ? h.statuses.join(', ') : '—'));
-    card.appendChild(meta);
-    const list = el('div', 'asset-card-eps');
-    // 卡片上只放前 5 个端点：一台上百个端点的机器会把卡片撑成一整屏，
-    // 而"有哪些端点"这个问题明细表与树都能完整回答。
-    for (const ep of h.endpoints.slice(0, 5)) {
-      const row = el('div', 'asset-card-ep');
-      row.appendChild(el('span', 'asset-card-method', ep.method));
-      row.appendChild(el('span', 'asset-card-path mono-cell', ep.path));
-      row.appendChild(el('span', 'asset-card-status', ep.status === 0 ? '—' : String(ep.status)));
-      list.appendChild(row);
-    }
-    if (h.endpoints.length > 5) {
-      list.appendChild(el('p', 'msg-note', '还有 ' + (h.endpoints.length - 5) + ' 个端点，看明细表或层级树。'));
-    }
-    card.appendChild(list);
-    const foot = el('div', 'asset-card-foot');
-    foot.appendChild(el('span', 'mod-k', h.requests + ' 条请求'));
-    const link = el('a', 'btn-link', '看这台的请求');
-    link.href = assetRequestLink(h.host_key, null);
-    foot.appendChild(link);
-    card.appendChild(foot);
-    box.appendChild(card);
-  }
-}
-
-// ---- 视图 3：明细表（一个端点一行，可排序靠列头是将来时，这里先给全量）
-function renderAssetTable(hosts) {
-  const tbody = $('table-body');
-  if (!tbody) return;
-  clear(tbody);
-  const rows = [];
-  for (const h of hosts) {
-    for (const ep of h.endpoints) rows.push({ host: h.host_key, ep });
-  }
-  if (rows.length === 0) {
-    emptyRow(tbody, 9, '还没有端点', '端点是从请求记录推导出来的：先抓或导入一条请求。');
-    return;
-  }
-  for (const item of rows) {
-    const h = item.host;
-    const ep = item.ep;
-    const tr = el('tr');
-    tr.appendChild(el('td', 'host', h));
-    tr.appendChild(el('td', 'nowrap', ep.method));
-    tr.appendChild(el('td', 'nowrap', ep.scheme));
-    const pathCell = el('td', 'mono-cell nowrap', ep.path);
-    tr.appendChild(pathCell);
-    tr.appendChild(el('td', 'num', ep.status === 0 ? '—' : String(ep.status)));
-    tr.appendChild(el('td', 'num', String(ep.requests)));
-    const highCell = el('td', 'num', ep.high > 0 ? String(ep.high) : '');
-    if (ep.high > 0) highCell.className = 'num is-high';
-    tr.appendChild(highCell);
-    tr.appendChild(el('td', 'nowrap', ep.param_keys.length ? ep.param_keys.join(', ') : '—'));
-    const actions = el('td', 'num');
-    const link = el('a', 'btn-link', '看请求');
-    link.href = assetRequestLink(h, ep);
-    actions.appendChild(link);
-    tr.appendChild(actions);
-    tbody.appendChild(tr);
-  }
-}
+// ---------------------------------------------------------------- 页面：资产视图
+// 整段实现已搬到 module-assets.js（2026-11-26 模块拆分，纯移动、零行为变化）。
+// 这里不再留 bootRecon：PAGES 里没有 recon 项，入口由模块注册表提供（见 runPageModules）。
 
 // ---------------------------------------------------------------- 页面：请求记录
 async function bootRequests() {
@@ -5768,7 +5536,9 @@ async function bootNotFound() {
 const PAGES = {
   requests: bootRequests,
   findings: bootFindings,
-  recon: bootRecon,
+  // recon 没有 legacy 入口：资产视图整段已搬到 module-assets.js，由模块注册表在
+  // boot() 的第二步（runPageModules）接手。这是第一个「整页归模块」的页面，
+  // 也是模块拆分要走的路子——搬完一个模块，就删掉它在这里的那一行。
   overview: bootOverview,
   console: bootConsole,
   report: bootReport,
@@ -5803,7 +5573,21 @@ async function boot() {
   // （见 loadNavData）。
   await loadNavData();
   const page = document.body.getAttribute('data-page');
-  const run = PAGES[page];
+  // 「整页归模块」的页面（ownsPage）走模块的 setup 当页面入口，错误处理与 legacy 完全同一段：
+  // 搬迁一个模块必须搬彻底，否则它的报错形态会跟别页不一样，排查时又多一种形状。
+  let owner = null;
+  try {
+    owner = pageOwnerModule(page);
+  } catch (err) {
+    // 两个模块抢同一页是配置错误。这里必须说出来：吞掉它会让这一页白屏且一句话没有，
+    // 而"白屏"和"这页本来就空"从外面看是一样的。
+    const main = document.querySelector('main');
+    if (main) {
+      main.insertBefore(el('div', 'notice is-error', '模块配置错误：' + err.message), main.firstChild);
+    }
+    return;
+  }
+  const run = owner ? () => runModuleSetup(owner, page) : PAGES[page];
   if (run) {
     try {
       await run();
@@ -5825,7 +5609,7 @@ async function boot() {
       return;
     }
   }
-  await runPageModules(page);
+  await runPageModules(page, owner);
 }
 
 // ---------------------------------------------------------------- 模块注册表（并行开发）
@@ -5858,7 +5642,11 @@ Object.assign(window.VHK, {
 window.VHK_MODULES = window.VHK_MODULES || [];
 
 // registerModule 是模块的唯一入口。name 用于出错时指名道姓；page 是 data-page；
-// shelf 可选，只有 /kb 这种一个页面挂多个书架的地方需要。setup 在页面 boot 之后调用。
+// shelf 可选，只有 /kb 这种一个页面挂多个书架的地方需要。
+//
+// ownsPage 可选：true 表示**这一页由该模块自己画**，app.js 的 PAGES 里不再留 legacy 项。
+// 这是模块拆分的终点形态——搬一个模块就搬彻底，搬完从 PAGES 里删掉那半行。缺省 false 时
+// 模块仍是「页面 boot 之后的增量」，行为与以前一模一样。
 window.VHK.registerModule = function registerModule(spec) {
   if (!spec || typeof spec !== 'object') throw new Error('registerModule: spec must be an object');
   if (!spec.name || typeof spec.name !== 'string') throw new Error('registerModule: name is required');
@@ -5867,15 +5655,44 @@ window.VHK.registerModule = function registerModule(spec) {
   window.VHK_MODULES.push(spec);
 };
 
+// 模块要用的页面参数（page + 书架）。shelf 只有 /kb 有意义：一个页面挂多个书架，
+// 模块靠它区分自己管的是哪一个。集中一处算，免得 boot 与 runPageModules 各算一遍走岔。
+function moduleContext(page) {
+  return { page, shelf: page === 'kb' ? kbShelf() : '', vhk: window.VHK };
+}
+
+// 找一个「整页归它」的模块。多个模块认领同一页是配置错误：静默取第一个会让另一个
+// 悄悄不生效，所以直接报出来。
+function pageOwnerModule(page) {
+  const shelf = page === 'kb' ? kbShelf() : '';
+  let found = null;
+  for (const mod of window.VHK_MODULES) {
+    if (!mod.ownsPage || mod.page !== page) continue;
+    if (mod.shelf && mod.shelf !== shelf) continue;
+    if (found) {
+      throw new Error('页面 ' + page + ' 被两个模块同时认领：' + found.name + ' / ' + mod.name);
+    }
+    found = mod;
+  }
+  return found;
+}
+
+// 跑一个模块的 setup。页面入口与增量共用这一处，错误形态因此完全一致。
+function runModuleSetup(mod, page) {
+  return mod.setup(moduleContext(page));
+}
+
 // runPageModules 只跑与当前页面（与书架）匹配的模块。一个模块抛错不影响其他模块，
 // 但错误必须出现在页面上：静默的模块失败会让"这一块没做"看起来像"本来就没有"。
-async function runPageModules(page) {
+// owner 已在 boot 里当作页面入口跑过了，这里跳过它，免得整页画两遍。
+async function runPageModules(page, owner) {
   const shelf = page === 'kb' ? kbShelf() : '';
   for (const mod of window.VHK_MODULES) {
+    if (mod === owner) continue;
     if (mod.page !== page) continue;
     if (mod.shelf && mod.shelf !== shelf) continue;
     try {
-      await mod.setup({ page, shelf, vhk: window.VHK });
+      await runModuleSetup(mod, page);
     } catch (err) {
       const main = document.querySelector('main');
       if (main) {
