@@ -91,19 +91,26 @@ node scripts/handoff.mjs list --module 字典库      # 换成 流程库 / 资�
 
 ## 7. 会话之间可以直接发消息（session_send）
 
-装了 `dsh-tool-session-message` 之后，会话之间不用再靠人转述：
+装了 `dsh-tool-session-message` 之后，会话之间不用再靠人转述。**但方向不是对称的，别猜：**
+
+| 方向 | 能不能 |
+|---|---|
+| 你 → lead | ✅ `session-4bb203f4-7a58-4444-b321-da54275bbba6` |
+| lead → 你 | ✅ |
+| 你 → 任何 relay（`relay-*`） | ❌ **永远失败**：`session/agent-busy: … owned by subagent routing` |
 
 ```js
-session_send({ session_id: "<对方 id>", message: "……", mode: "followup" })
+session_send({ session_id: "session-4bb203f4-7a58-4444-b321-da54275bbba6", message: "……", mode: "followup" })
 ```
 
-- 只用 `followup`（默认）；`steer` 会打断正在跑的回合，除非 lead 明确要求，否则别用。
-- 投递体自动带 `from: <发送方 id>`，回信就发给那个 id。
-- 本工作区四个 id 见 [docs/dev/handoff.md](docs/dev/handoff.md) §0.5；**lead 是
-  `session-4bb203f4-7a58-4444-b321-da54275bbba6`**。
-- `accepted: true` 只代表 host 收了、入了对方收件箱，**不代表对方处理了**——所有"已完成"的结论
-  仍以工单状态 + lead 复验为准。
-- 只发上面那张表里的 id；这个工具是进程级的，别拿它给不相干的会话注入消息。
+- 只用 `followup`；`steer` 会打断正在跑的回合。
+- 投递体自动带 `from: <你的 id>`，回信发给那个 id。
+- **只在「有结论」时发**：做完了（附 commit hash + 命令输出）、卡住了、需要拍板的决定、
+  发现共享层缺陷。**不要发**：收到确认、正在做什么、中间进展、格式性回执。
+  每次回信都应该让 lead 少做一件事，而不是多做一件事。
+- `accepted: true` 只代表 host 收了，**不代表 lead 处理了**——所有"已完成"的结论仍以工单状态 + lead 复验为准。
+
+完整拓扑与实测证据见 [docs/dev/session-topology.md](docs/dev/session-topology.md)。
 
 完整流程、状态机与 lead 的复验判据见 [docs/dev/handoff.md](docs/dev/handoff.md)。
 

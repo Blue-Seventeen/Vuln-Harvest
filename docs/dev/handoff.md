@@ -46,6 +46,10 @@ id 也记在 `.dev-env/handoff/sessions.json`（gitignored）。**会话重建�
 
 ### 已核实的边界（别踩）
 
+- **模块会话无法回信给 relay**：`session_send` 发往 subagent 会话会被 host 拒绝
+  （`session/agent-busy: … owned by subagent routing`）。所以模块的汇报对象只有 lead。
+  完整拓扑见 [session-topology.md](session-topology.md)。
+
 - 只能投给**同一个 DSH 进程**里的会话（多窗口满足；别的机器不行）。
 - 插件是**进程级**注册，所以不只 lead，三个模块会话也拿到了 `session_send` —— 约定只用 `followup`，
   并且只往前表里列出的 id 发。
