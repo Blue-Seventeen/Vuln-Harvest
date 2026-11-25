@@ -1913,6 +1913,153 @@ async function seedDictionary(dir) {
          && kbGutter.autoNoBar.scroll === false
          && kbGutter.autoWithBar.scroll === true
          && kbGutter.autoNoBar.client !== kbGutter.autoWithBar.client;
+       /* 复选框必须自绘且用主题色，不能是系统默认的白块 / 亮蓝块。
+        *
+        * 用户反馈的原文是"白色的复选框感觉和暗色系系统不是很搭"。根因是平台原生渲染：
+        * 未勾 = 纯白填充 + 近黑边框（实测 13px，background rgba(0,0,0,0)、内部填白），
+        * 勾选 = 浏览器默认 accent-color 的亮蓝。两者都跟这套琥珀 + 青的主题无关。
+        *
+        * 这条断言盯四件事：
+        *   ① appearance 必须是 none —— 证明走的是自绘，不是等系统给颜色；
+        *   ② 未勾选的背景必须足够暗（亮度低于 0.35）——不能是白块；
+        *   ③ 勾选后的背景必须是主题琥珀或接近它 —— 不能是亮蓝；
+        *   ④ 不确定态（部分选中）必须画得出来，否则"9/17 已选"会读成"没选"。
+        *
+        * 为什么不在门禁的 contrast 检查里做：那个只测**文字节点**，图形控件不在范围内。
+        * 一个 13px 的纯白方块对比度极高，它永远抓不到这个缺陷。
+        */
+       const kbCheckbox = await cdp.evaluate(`(async () => {
+         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+         const parity = (c) => {
+           const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+           const m = /rgba?\\(([^)]+)\\)/.exec(c || '');
+           if (!m) return null;
+           const p = m[1].split(',').map(Number);
+           if (p.length > 3 && p[3] === 0) return null;
+           return 0.2126 * f(p[0]) + 0.7152 * f(p[1]) + 0.0722 * f(p[2]);
+         };
+
+         const tab = document.querySelector('[data-dict-tab="values"]');
+         if (tab) tab.click();
+         for (let i = 0; i < 80; i++) { await sleep(80); if (document.querySelector('#kb-value-rows input[type="checkbox"]')) break; }
+
+         const rows = [...document.querySelectorAll('#kb-value-rows input[type="checkbox"]')];
+         const head = document.getElementById('kb-value-all');
+         if (!rows.length || !head) return null;
+
+         const out = {};
+         for (const b of rows) b.checked = false;
+         head.checked = false; head.indeterminate = false;
+         await sleep(150);
+         const cs0 = getComputedStyle(rows[0]);
+         out.appearance = cs0.appearance;
+         out.uncheckedBg = cs0.backgroundColor;
+         out.uncheckedLum = parity(cs0.backgroundColor);
+
+         rows[0].checked = true;
+         rows[0].dispatchEvent(new Event('change', { bubbles: true }));
+         await sleep(250);
+         const cs1 = getComputedStyle(rows[0]);
+         out.checkedBg = cs1.backgroundColor;
+         out.checkedLum = parity(cs1.backgroundColor);
+
+         // 先滚进视口再量坐标：下面要按这个坐标截屏取像素，
+         // 元素在视口外时 getBoundingClientRect 会给负数，截图就截错了地方。
+         rows[0].scrollIntoView({ block: 'center', inline: 'center' });
+         await sleep(200);
+         const r = rows[0].getBoundingClientRect();
+         out.box = { x: r.x, y: r.y, w: +r.width.toFixed(1), h: +r.height.toFixed(1) };
+         out.boxInViewport = r.x >= 0 && r.y >= 0
+           && r.right <= window.innerWidth && r.bottom <= window.innerHeight;
+
+         out.headIndeterminate = head.indeterminate;
+         const csI = getComputedStyle(head);
+         out.indeterminateBg = csI.backgroundColor;
+         out.indeterminateLum = parity(csI.backgroundColor);
+         out.type = rows[0].type;
+         out.tabIndex = rows[0].tabIndex;
+         out.headAria = head.getAttribute('aria-label');
+         return out;
+       })()`);
+
+       /* 光看计算样式证明不了"勾真的画出来了"。
+        *
+        * 实测过：把 ::after 改成 content:none + display:none（勾完全不渲染），
+        * getComputedStyle(::after) 依然返回边框色——CSS 值是有的，只是没画。
+        * 于是"查 borderColor 非透明"这条断言在勾消失时照样是绿的。
+        *
+        * 只有看**像素**才算数：截下这颗 13×13 的复选框，数一数勾的颜色占了几个点。
+        * 琥珀底 + 近黑勾，勾的点必须是"明显比底色暗"的那些。
+        */
+       let kbCheckboxPixels = null;
+       if (kbCheckbox && kbCheckbox.box && kbCheckbox.boxInViewport) {
+         const b = kbCheckbox.box;
+         const shot = await cdp.send('Page.captureScreenshot', {
+           format: 'png',
+           clip: { x: b.x, y: b.y, width: b.w, height: b.h, scale: 4 }
+         });
+         kbCheckboxPixels = await cdp.evaluate(`(() => {
+           // 把截出来的图塞进一个 canvas，读回像素（CDP 只给 base64 PNG，浏览器里解码最省事）
+           return new Promise((resolve) => {
+             const img = new Image();
+             img.onload = () => {
+               const cv = document.createElement('canvas');
+               cv.width = img.width; cv.height = img.height;
+               const g = cv.getContext('2d');
+               g.drawImage(img, 0, 0);
+               const d = g.getImageData(0, 0, cv.width, cv.height).data;
+               const W = cv.width, H = cv.height;
+               let dark = 0, amber = 0, total = 0, darkest = 255;
+               let darkIn = 0, totalIn = 0;
+               // 内区：去掉外圈 25%，避开圆角与 1px 边框的抗锯齿。
+               // 全区统计会把圆角处露出的页面背景（#0a0f16，亮度约 15）算成暗像素——
+               // 实测勾被删掉时全区暗像素比仍有 0.066，足以骗过任何宽松阈值。
+               const m = Math.round(W * 0.25);
+               for (let y = 0; y < H; y++) {
+                 for (let x = 0; x < W; x++) {
+                   const i = (y * W + x) * 4;
+                   const lum = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+                   total++;
+                   if (lum < 60) dark++;
+                   if (lum > 120 && d[i] > 150 && d[i + 2] < 120) amber++;
+                   if (lum < darkest) darkest = lum;
+                   if (x >= m && x < W - m && y >= m && y < H - m) {
+                     totalIn++;
+                     if (lum < 60) darkIn++;
+                   }
+                 }
+               }
+               resolve({ total, dark, amber, darkest: Math.round(darkest),
+                         darkRatio: +(dark / total).toFixed(4),
+                         darkIn, totalIn, darkRatioIn: +(darkIn / totalIn).toFixed(4) });
+             };
+             img.onerror = () => resolve({ err: 'decode failed' });
+             img.src = 'data:image/png;base64,${shot.data}';
+           });
+         })()`);
+       }
+
+       const kbCheckboxOk = !!kbCheckbox
+         // ① 自绘：不是系统给的配色
+         && kbCheckbox.appearance === 'none'
+         // ② 未勾必须是暗底（白块亮度 ~1.0，这里要求 < 0.35）
+         && kbCheckbox.uncheckedLum !== null && kbCheckbox.uncheckedLum < 0.35
+         // ③ 勾选是主题琥珀（亮度 0.42；亮蓝 #4a9eff 也在这个区间，所以下面还要看色相）
+         && kbCheckbox.checkedLum !== null && kbCheckbox.checkedLum > 0.40
+         // ④ 像素层：勾真的画出来了（暗色点占一定比例），不是只有底色
+         && kbCheckbox.boxInViewport === true
+         && kbCheckboxPixels && !kbCheckboxPixels.err
+         // 内区暗像素比：实测有勾 0.20、无勾 0.00。
+         // 不用全区比——圆角抗锯齿会给无勾状态也贡献 0.066。
+         && kbCheckboxPixels.darkRatioIn > 0.08
+         && kbCheckboxPixels.amber > 0
+         // ⑤ 不确定态画得出来
+         && kbCheckbox.headIndeterminate === true
+         && kbCheckbox.indeterminateLum !== null
+         // ⑥ 自绘不许弄丢原生语义
+         && kbCheckbox.type === 'checkbox'
+         && kbCheckbox.tabIndex === 0
+         && kbCheckbox.headAria === '全选当前页';
       /* v6 删掉了「作者分」：原文 Fuzz Armory 没有这个字段。
        *
        * 三条一起守，因为"删了一列"很容易变成"删错了一列"：
@@ -2076,13 +2223,13 @@ async function seedDictionary(dir) {
       add('kb-dict', !!(kbDictRowsOk && kbDictCountOk && kbDictModeOk && kbDictSearchOk
           && kbTabsOk && kbExportOk && kbGenOk && kbStatsOk && kbHitOk
           && kbCatOptionsOk && kbCatPickerOk
-          && kbDictPoolOk && kbDictDetailDlgOk && kbDictSortOk && kbDictFunnelOk && kbDictColsOk && kbGutterOk && kbDictNoAuthorOk && kbDictWeightOk && kbSlashApiOk),
+          && kbDictPoolOk && kbDictDetailDlgOk && kbDictSortOk && kbDictFunnelOk && kbDictColsOk && kbGutterOk && kbCheckboxOk && kbDictNoAuthorOk && kbDictWeightOk && kbSlashApiOk),
         kbDict ? { rows: kbDict.valueRows.length, api: kbDictApi.items.length,
           dictTabs: kbTabsProbe, exportCount: kbExport && kbExport.count, genCount: kbGen && kbGen.count, statsValues: kbStats && kbStats.values,
           /* 把每一条子断言的结果也报出来。一个只说"false"的复合检查，排查时等于没有信息——
            * 这一条刚才就让我猜了一轮。 */
           sub: { rows: kbDictRowsOk, count: kbDictCountOk, mode: kbDictModeOk, search: kbDictSearchOk,
-            pool: kbDictPoolOk, detailDlg: kbDictDetailDlgOk, sort: kbDictSortOk, funnel: kbDictFunnelOk, cols: kbDictColsOk, gutter: kbGutterOk, noAuthor: kbDictNoAuthorOk,
+            pool: kbDictPoolOk, detailDlg: kbDictDetailDlgOk, sort: kbDictSortOk, funnel: kbDictFunnelOk, cols: kbDictColsOk, gutter: kbGutterOk, checkbox: kbCheckboxOk, noAuthor: kbDictNoAuthorOk,
             weight: kbDictWeightOk, slash: kbSlashApiOk, tabs: kbTabsOk,
             exportOk: kbExportOk, genOk: kbGenOk, statsOk: kbStatsOk,
             hit: kbHitOk, hitCount: hitRes && hitRes.success_count,

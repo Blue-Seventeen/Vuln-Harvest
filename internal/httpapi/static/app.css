@@ -1379,6 +1379,128 @@ a {
   min-height: 0;
 }
 
+/* ============================================================ 复选框：自绘，不用系统默认
+ *
+ * 原生复选框在深色界面上是**纯白方块**（实测 13px：内部填白、边框 rgb(0,0,0)），
+ * 勾选后是**亮蓝色**（浏览器默认 accent-color #4a9eff）。这套界面的主色是琥珀 + 青，
+ * 那两个颜色在 #0a0f16 底上都不属于这里——用户的原话是"和暗色系系统不是很搭"。
+ *
+ * 试过的最小方案是只加 `color-scheme: dark`：白块确实变成深灰块了（实测边框从
+ * rgb(0,0,0) 变 rgb(255,255,255)、内部变暗），但那只是"别那么刺眼"，颜色仍是系统给的、
+ * **不受主题变量控制**，勾选态依然是亮蓝。所以这里自绘：外观与两种状态都从主题取色。
+ *
+ * 自绘的代价：必须自己保证 ① 勾选标记可见 ② 键盘焦点可见 ③ 禁用态可辨
+ * ④ 高对比模式（forced-colors）下仍可分辨。下面四条都在。
+ *
+ * 尺寸 13px 与原生的实测值一致，表格行高不用重排。
+ */
+input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  padding: 0;
+  flex: 0 0 auto;
+  position: relative;
+  vertical-align: -1px;
+  cursor: pointer;
+  background: var(--tile);
+  border: 1px solid var(--line-hot);
+  border-radius: 2px;
+  transition: background-color .1s linear, border-color .1s linear;
+}
+
+input[type="checkbox"]:hover {
+  border-color: var(--ink-4);
+}
+
+input[type="checkbox"]:checked {
+  background: var(--amber);
+  border-color: var(--amber);
+}
+
+/* 勾选标记：**纯 CSS 画**（一段边框旋转 40°）。
+ *
+ * 为什么不用 SVG：这个样式表受一条离线守卫约束——hud_test.go 的
+ * TestHUDHasNoExternalResources 逐字扫描 app.css，禁止外部资源引用语法
+ * （远程地址、样式导入、资源引用函数、内联 data URI）。理由成立：V9 环境可能完全
+ * 离线，一次没必要的资源引用就可能是挂死的请求。所以勾必须靠布局画出来。
+ *
+ * 这条守卫**按字面量扫全文，注释也算**。把被禁的字面量写进注释同样会让它变红
+ * （这条注释的第一版就是这么挂的），所以下面只说画法、不复述那些语法。
+ *
+ * 画法：13px 的盒子，取右侧 + 底部两条边拼出一段折线，旋转 40° 得到"√"。
+ * 用 --bg-2（近黑）而不是白色：琥珀底 + 白勾对比只有 2.1:1，近黑勾是 8.9:1。 */
+input[type="checkbox"]:checked::after {
+  content: "";
+  position: absolute;
+  /* 13px 盒子、1px 边框 → 内容区 11px。勾取 4×7 的折线，旋转 40° 后外接约
+     7.3×8.7，居中后左右各留 ~1.8px。第一版写成 left:3.2px / top:0.9px / 4.6×8，
+     旋转后左端跑到盒子外面去了（截图能直接看到笔画越界）。 */
+  left: 3.4px;
+  top: 0.6px;
+  width: 4px;
+  height: 7px;
+  border: solid var(--bg-2);
+  border-width: 0 1.8px 1.8px 0;
+  transform: rotate(40deg);
+  transform-origin: center;
+}
+
+/* 不确定态：表头「全选」在部分选中时被设成 indeterminate。
+   不画这一态的话，部分选中与完全没选看起来一样——"9/17 已选"会被读成"没选"。 */
+input[type="checkbox"]:indeterminate {
+  background: var(--amber-dim);
+  border-color: var(--amber);
+}
+
+input[type="checkbox"]:indeterminate::after {
+  content: "";
+  position: absolute;
+  left: 2.5px;
+  right: 2.5px;
+  top: 50%;
+  height: 1.5px;
+  margin-top: -0.75px;
+  background: var(--amber-2);
+  border-radius: 1px;
+  border-width: 0;
+  transform: none;
+  width: auto;
+}
+
+/* 键盘焦点：主题里 focus 一直是 --teal 描边（见 .th-filter:focus-visible），保持一致。
+   用 :focus-visible 而不是 :focus——鼠标点过之后不该留一圈框。 */
+input[type="checkbox"]:focus-visible {
+  outline: 1px solid var(--teal);
+  outline-offset: 1px;
+}
+
+input[type="checkbox"]:disabled {
+  cursor: not-allowed;
+  opacity: .45;
+}
+
+/* 高对比 / 强制颜色模式：系统的调色板会覆盖 background，自绘的勾可能一起消失。
+   这里让勾改用 HighlightText（系统前景色），保证"勾还在"。 */
+@media (forced-colors: active) {
+  input[type="checkbox"] {
+    border-color: CanvasText;
+    background: Canvas;
+  }
+  input[type="checkbox"]:checked {
+    background: Highlight;
+    border-color: Highlight;
+  }
+  input[type="checkbox"]:checked::after {
+    border-color: HighlightText;
+  }
+  input[type="checkbox"]:indeterminate::after {
+    background: HighlightText;
+  }
+}
+
 /* ---------- 工具条 / 表单 ---------- */
 .toolbar {
   display: flex;
