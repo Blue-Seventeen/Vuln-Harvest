@@ -52,6 +52,7 @@ node scripts/handoff.mjs set FIX-0003 fixing --by "字典库 - 负责人" --note
 node scripts/handoff.mjs set FIX-0003 fixed --by "字典库 - 负责人" --note "改了 module-dict.css；提交 1a2b3c；ui-audit 0 违规"
 node scripts/handoff.mjs board                      # 重新生成 .dev-env/handoff/board.md
 node scripts/handoff.mjs stale --minutes 45         # 停在中间态太久的工单（监督用）
+node scripts/handoff.mjs sync                        # 三个会话有没有回填进度同步单
 ```
 
 严重度：`P0` 阻断/数据错、`P1` 功能不对、`P2` 观感/文案、`P3` 建议。

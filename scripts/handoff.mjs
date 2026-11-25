@@ -67,6 +67,7 @@ function usage() {
     '  node scripts/handoff.mjs show ID',
     '  node scripts/handoff.mjs board',
     '  node scripts/handoff.mjs stale [--minutes 45]',
+    '  node scripts/handoff.mjs sync          # 看三个会话有没有回填进度同步单',
     '',
     '模块名：字典库 / 流程库 / 资产视图 / 共享壳（负责人见 .dev-env/handoff/registry.json）',
     'states: ' + STATES.join(' / ')
@@ -309,6 +310,31 @@ function cmdStale(args) {
   console.log('fixing 太久 -> 去催模块会话，或在同一批文件上派子代理；fixed 太久 -> lead 该复验了。');
 }
 
+// cmdSync 看三个会话有没有回填进度同步单。回执区里只剩模板行（"- 当前在做："）就是没回。
+function cmdSync(args) {
+  const dir = path.join(DIR, 'sync');
+  if (!fs.existsSync(dir)) {
+    console.log('(no sync dir; create .dev-env/handoff/sync/<模块>.md)');
+    return;
+  }
+  const files = fs.readdirSync(dir).filter((n) => n.endsWith('.md')).sort();
+  if (!files.length) { console.log('(no sync notes)'); return; }
+  for (const name of files) {
+    const p = path.join(dir, name);
+    const text = fs.readFileSync(p, 'utf8');
+    const at = text.indexOf('## 回执');
+    const tail = at >= 0 ? text.slice(at) : '';
+    const lines = tail.split(/\r?\n/).filter((l) => /^- /.test(l.trim()));
+    const filled = lines.filter((l) => !/^- .*[：:]\s*$/.test(l.trim()));
+    const stat = filled.length ? '已回执 ' + filled.length + ' 行' : '待回执';
+    const d = fs.statSync(p).mtime;
+    const pad = (n) => String(n).padStart(2, '0');
+    const mtime = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
+      + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+    console.log(padDisplay(name.replace(/\.md$/, ''), 12) + padDisplay(stat, 14) + mtime);
+  }
+}
+
 function cmdBoard() {
   const items = listTickets();
   const reg = loadRegistry();
@@ -358,6 +384,7 @@ function main() {
     case 'set': cmdSet(args); break;
     case 'board': cmdBoard(); break;
     case 'stale': cmdStale(args); break;
+    case 'sync': cmdSync(args); break;
     default: throw new Error('unknown command: ' + cmd + '\n' + usage());
   }
   return 0;
