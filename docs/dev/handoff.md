@@ -1,0 +1,92 @@
+# 工单交接：用户 → lead → 模块会话 → lead → 用户
+
+> 状态：现行流程（2026-11-25 起）。工具：`scripts/handoff.mjs`；工单与看板在
+> `.dev-env/handoff/`（gitignored，属本机协作状态）。
+
+## 0. 一句话
+
+用户只对 lead 说问题；**lead 复现、定归属、建工单、派单、监督、验证**，验证通过后才交给用户复测。
+
+```
+用户验模块 → 发现不对 → 告诉 lead
+                │
+                ├─ lead 先复现（HTTP / 真浏览器 / 日志），确认不是"没数据"或环境问题
+                ├─ 定模块归属（dict / playbook / assets / shared）
+                ├─ node scripts/handoff.mjs new ...        ← 建单
+                ├─ 模块会话 list → acked → fixing → fixed  ← 修 + 附回执
+                ├─ lead 复验：go test / ui-audit / 浏览器截图
+                │     └─ 不通过 → 工单打回 fixing，写清"哪条判据没过"
+                └─ 通过 → verified → 告诉用户「可以测了」（附地址与复测点）
+```
+
+## 1. 为什么是文件工单，不是聊天
+
+DSH 的会话之间**没有互相发消息的接口**。工单是持久、可查、带状态机的：谁在什么时候改了什么、
+用什么命令证明的，都留在同一个 `.md` 文件里。会话上下文丢了、换了会话，工单还在。
+
+`AGENTS.md` 会被注入到每个会话的每一轮，所以"开工先查工单"是一条**常驻指令**，不依赖人记得。
+
+## 2. 工单状态机
+
+| 状态 | 谁能设 | 含义 |
+|---|---|---|
+| `open` | lead（建单） | 已建单，等模块会话认领 |
+| `acked` | 模块会话 | 已认领 |
+| `fixing` | 模块会话 | 正在修 |
+| `fixed` | 模块会话 | 修完，回执必须写：改了哪些文件、提交 hash、验证命令与输出、未验证/风险 |
+| `verified` | lead | lead 复验通过（不是"会话说修好了"） |
+| `closed` | lead | 用户复测通过，或确认无需再验 |
+| `rejected` | lead | 不修，**必须写理由** |
+
+**模块会话不许自己设 `verified` / `closed` / `rejected`。** 自评通过是最常见的假完成。
+
+## 3. 命令
+
+```powershell
+node scripts/handoff.mjs list                       # 全部工单
+node scripts/handoff.mjs list --module dict         # 只看字典
+node scripts/handoff.mjs list --state open          # 只看未认领
+node scripts/handoff.mjs show FIX-0003              # 工单全文 + 时间线
+node scripts/handoff.mjs new --module dict --title "值表筛选后表头跳动" --severity P1 --body ticket.md
+node scripts/handoff.mjs set FIX-0003 fixing --by dict-session --note "开始排查"
+node scripts/handoff.mjs set FIX-0003 fixed --by dict-session --note "改了 module-dict.css；提交 1a2b3c；ui-audit 0 违规"
+node scripts/handoff.mjs board                      # 重新生成 .dev-env/handoff/board.md
+```
+
+严重度：`P0` 阻断/数据错、`P1` 功能不对、`P2` 观感/文案、`P3` 建议。
+
+## 4. 模块会话的处理规则（写进 AGENTS.md）
+
+1. 每轮开工先 `node scripts/handoff.mjs list --module <你的模块>`；有未关闭工单就先处理它，
+   **不要开新功能**。
+2. 认领 → `acked`；开始 → `fixing`；修完 → `fixed`，并在工单「回执」一节补齐四行。
+3. 只改自己模块的文件；需要改共享文件（app.js / app.css / pages.go / ui-audit.mjs）时，
+   **在工单里提出**，由 lead 处理，不要自己动。
+4. 修完必须自己先跑 `go test ./internal/httpapi -count=1`，改了界面再加
+   `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/ui-audit.ps1`。
+   回执里贴命令与结论，不要写"应该没问题"。
+5. 修不了 / 认为不是缺陷 → 不要静默放着；在工单时间线里写清原因，等 lead 裁决。
+
+## 5. lead 的复验判据（每次都要）
+
+| 层 | 检查 |
+|---|---|
+| 复现 | 用户描述的现象能在 18080 上复现（先排除"环境里没数据"） |
+| 单元/守卫 | `go test ./... -count=1` 全绿 |
+| 界面 | `scripts/ui-audit.ps1` 0 违规；必要时 headless Edge 截图对比修复前后 |
+| 回归 | 同一条事件链上的相邻行为（单击/双击/拖拽/键盘/窄屏）各验一遍 |
+| 证据 | 修复前后各一份可复查的输出；工单里留下命令与结论 |
+
+不满足任一条 → 打回 `fixing`，在时间线里写"哪条判据没过、期望是什么"。
+
+## 6. 监督的节奏
+
+- 用户每次找 lead，lead 先看一遍 `list`：有没有停在 `fixing` 太久的、有没有 `fixed` 等复验的；
+- `fixed` 超过一轮没复验 → 下一轮优先复验；
+- 模块会话长时间没进展（文件 mtime / 提交都没有变化）→ lead 要么在工单里催，
+  要么直接派一个子代理在同一批文件上修（子代理属于 lead 的 agent 树，可以直接对话与监督）。
+
+## 7. 看板
+
+`.dev-env/handoff/board.md` 是按模块分组的当前状态。lead 每次建单/改状态后重新生成；
+用户想看整体进度时，直接读这一份。

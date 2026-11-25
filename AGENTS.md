@@ -63,3 +63,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-env.ps1 start
 | 资产视图 | `module-assets.*` + `asset-levels.*` | 层级图已独立；页面级逻辑按段迁移 |
 
 迁移顺序与判据见 [docs/dev/parallel-development.md](docs/dev/parallel-development.md) §7。
+
+## 6. 工单：用户报的问题只走 handoff，不要等口头转述
+
+每轮开工**先查你自己的工单**：
+
+```powershell
+node scripts/handoff.mjs list --module dict        # 换成 playbook / assets
+```
+
+- 有未关闭工单（`open` / `acked` / `fixing` / `fixed`）→ **先处理它，不要开新功能**；
+- 认领 `set <id> acked --by <你的名字>` → 开始 `fixing` → 修完 `fixed`，并在工单「回执」
+  一节写清：改了哪些文件、提交 hash、验证命令与输出、未验证/风险；
+- **不要**自己设 `verified` / `closed` / `rejected`：那是 lead 复验后的状态；
+- 只改自己模块的文件；需要改共享文件就在工单里提出，由 lead 处理；
+- 修完自己先跑 `go test ./internal/httpapi -count=1`，改了界面再加 `scripts/ui-audit.ps1`；
+- 修不了或认为不是缺陷 → 在工单时间线里写原因，不要静默放着。
+
+完整流程、状态机与 lead 的复验判据见 [docs/dev/handoff.md](docs/dev/handoff.md)。
+
