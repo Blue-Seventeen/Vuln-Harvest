@@ -254,6 +254,66 @@ func TestResourcePageSaysWhatEachSectionNeeds(t *testing.T) {
 	}
 }
 
+// TestMcpToolsListedInExactlyOnePlace 钉住"MCP 工具清单只出现一次"。
+//
+// 用户反复说"插件/工具/MCP/技能感觉重复了"（2026-11-24）。其中一处**真重复**是：同一份
+// /api/meta 的五个工具名曾被渲染在三个地方——插件页的「MCP 工具」子区、模型管理 MCP 段的
+// "我们对外暴露的工具"、以及左栏底部的计数。同一个事实画三遍，就是"看起来重复"的来源。
+//
+// 2026-11-25 用户把 MCP 定性为双向（连出去 + 开出去）之后，插件页那一份被删掉了：插件管外部
+// 软件，MCP 是模型管理的另一个方向。这条守卫让那份清单**不许爬回插件页**。
+func TestMcpToolsListedInExactlyOnePlace(t *testing.T) {
+	pages := pageSources(t)
+	// 插件页不许再有 MCP 工具清单的容器。
+	if strings.Contains(pages["plugins.html"], `id="plugin-tools"`) {
+		t.Error("plugins.html 又出现了 #plugin-tools：MCP 工具清单只属于模型管理 → MCP 管理")
+	}
+	js := pages["app.js"]
+	if strings.Contains(js, `fillMcpTools($('plugin-tools')`) {
+		t.Error("app.js 又往 plugin-tools 里画 MCP 清单了")
+	}
+	// 而且它必须在模型管理那一段里真的画出来（否则"只出现一次"变成"一次都不出现"）。
+	if !strings.Contains(js, `fillMcpTools($('model-tools')`) {
+		t.Error("app.js 不再往 model-tools 画 MCP 清单了：开出去那一组会永远是空的")
+	}
+}
+
+// TestMcpSectionShowsBothDirections 钉住 MCP 管理同时说两个方向。
+//
+// 用户 2026-11-25：「既要允许平台内置 AI 连接外部的工具，通过 MCP，即我们连别人。也要允许
+// 别人连我们，我们这个平台可以有一个开关，开启 MCP 服务。」所以这一段里必须**两组都在**，
+// 而且那两句旧话不许回来——它们把方向说反了：
+//   - "本产品是 MCP 服务端，不是客户端"（§15.3 定案做客户端之后就已经是错的）
+//   - 把"缺反方向"当成唯一的缺项（现在两个方向各有缺项）
+func TestMcpSectionShowsBothDirections(t *testing.T) {
+	src := pageSources(t)["models.html"]
+	// 钉**结构**而不是钉这两个词。第一版钉的是 `strings.Contains(src, "开出去")`，而文件顶部的
+	// 注释里就有"连出去与开出去都要"——把整个分组删掉，那条检查照样绿。注释满足的检查等于没有。
+	for _, want := range []struct{ name, marker string }{
+		{"连出去", `<div class="sub-h">连出去`},
+		{"开出去", `<div class="sub-h">开出去`},
+		{"连出去那一组的内容位", `id="model-mcp-client"`},
+		{"开出去那一组的内容位", `id="model-tools"`},
+	} {
+		if !strings.Contains(src, want.marker) {
+			t.Errorf("models.html 缺少 %s（找不到 %q）：MCP 的两个方向必须各有实际分组，不能只在注释里提一句",
+				want.name, want.marker)
+		}
+	}
+	for _, banned := range []string{"不是客户端", "MCP 服务端（", "缺：反方向的连接管理（我们作为客户端）。"} {
+		if strings.Contains(src, banned) {
+			t.Errorf("models.html 还留着 %q：这句话把方向说反了", banned)
+		}
+	}
+	// 开出去的开关必须**明说还没有**，并且要点出它默认关闭 / 只监听回环——那是安全边界。
+	if !strings.Contains(src, "开关还没有") {
+		t.Error("models.html 没有说清「开出去」的界面开关还没做")
+	}
+	if !strings.Contains(src, "默认关闭") || !strings.Contains(src, "回环") {
+		t.Error("models.html 的开关缺口没有写明「默认关闭、只监听回环」这条边界")
+	}
+}
+
 // TestSettingsPageIsNotEditable 钉住系统设置最要紧的那条：**它现在什么都改不了**。
 //
 // 这一页唯一可能造成的伤害，是画出一个能改东西的界面：一个输入框、一个下拉、一个"保存"，

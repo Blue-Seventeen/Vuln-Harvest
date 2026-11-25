@@ -2017,17 +2017,19 @@ async function seedDictionary(dir) {
           sharedSources: kbDictShared ? kbDictShared.sources : null } : {});
 
       await visit('/plugins');
+      // 插件页**不再**检查 MCP 工具清单（2026-11-25）：清单只属于模型管理 → MCP 管理，
+      // 那一处由下面 models 那格的 #model-tools 检查覆盖。这里只钉插件自己该有的东西。
       const plugins = await cdp.evaluate(`(() => {
         const t = (s) => { const n = document.querySelector(s); return n ? n.textContent.replace(/\\s+/g, ' ').trim() : ''; };
         return {
-          tools: [...document.querySelectorAll('#plugin-tools .tool .nm')].map((n) => n.textContent.trim()),
+          hasMcpTools: !!document.querySelector('#plugin-tools'),
           tables: t('#plugin-tables'),
           schema: t('#plugin-schema')
         };
       })()`);
-      const pluginsToolsOk = !!plugins && plugins.tools.length === MCP_TOOL_NAMES.length
-        && MCP_TOOL_NAMES.every((n) => plugins.tools.includes(n));
-      add('plugins', !!(pluginsToolsOk && /finding/.test(plugins.tables) && /request/.test(plugins.tables)
+      // 反向断言：MCP 工具清单**不许**回到插件页上。它回去就说明两个模块又开始重复了。
+      add('plugins', !!(plugins && plugins.hasMcpTools === false
+        && /finding/.test(plugins.tables) && /request/.test(plugins.tables)
         && /upstream/.test(plugins.tables) && /未建/.test(plugins.tables) && /^v2$/.test(plugins.schema)),
       plugins || {});
 

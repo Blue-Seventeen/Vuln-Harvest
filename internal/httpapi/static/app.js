@@ -4596,9 +4596,12 @@ async function bootPlugins() {
     setStatus(status, '分析器清单加载失败：' + err.message, true);
   }
 
-  // 右侧"库里有什么"与中间的 MCP 工具清单：全部来自 /api/meta，不手抄。
+  // 右侧"库里有什么"与库表清单：全部来自 /api/meta，不手抄。
+  //
+  // **这里原先还画了一份 MCP 工具清单，已删**（2026-11-25）：插件管外部软件，MCP 是模型管理
+  // 那边的一个方向。同一份 /api/meta 的五个工具名曾同时出现在插件页、模型管理的 MCP 段、以及
+  // 左栏底部——三处一样的东西正是"感觉重复了"的来源。工具清单只在它自己的模块里画一次。
   const meta = await loadMeta();
-  fillMcpTools($('plugin-tools'), null, meta);
   const tables = metaTables(meta);
   const pbox = $('plugin-tables');
   if (pbox) {

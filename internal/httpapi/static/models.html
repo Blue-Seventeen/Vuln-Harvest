@@ -38,14 +38,23 @@
 </section>
 
 <!-- MCP 管理 -->
+<!-- MCP 管理：两个方向在同一段里，按 sub-h 分成两组。用户 2026-11-25 定：连出去与开出去都要。
+     不拆成两个二级分区：两个方向都是"MCP"，拆开会让左栏出现 MCP 管理 / MCP 客户端 两条，
+     而它们共用一个消费者（内置 AI）与一份配置。 -->
 <section class="page-fill" id="model-sec-mcp" data-section="mcp" hidden>
   <div class="sec-h"><span class="n">MCP 管理</span><span class="l"></span><span class="r" id="model-tools-count">—</span></div>
   <div class="panel fill corner">
-    <div class="h">我们对外暴露的工具<span class="r" id="model-schema">—</span></div>
+    <div class="h">两个方向<span class="r" id="model-schema">—</span></div>
     <div class="c scroll">
-      <p class="msg-note">本产品是 MCP 服务端（<code>vhk mcp</code>），不是客户端；这一栏列的是我们暴露给 AI 的工具，与界面同一份实现。</p>
+      <div class="sub-h">连出去 · 我们连别人的</div>
+      <p class="msg-note">把本机已有的 MCP 服务（BurpSuite、Yakit 等）接进来给内置 AI 用。壳由对方写，我们不掌握它的进程，可能远程、可能掉线、可能带认证。</p>
+      <div id="model-mcp-client"><div class="msg-note">未实现：还没有连接配置、没有握手、没有工具清单缓存。</div></div>
+
+      <div class="sub-h">开出去 · 别人连我们的</div>
+      <p class="msg-note">外部 AI 用我们暴露的工具调用这个平台。下面是眼下真已注册的工具，与界面同一份实现。</p>
       <div id="model-tools"><div class="msg-note">加载中…</div></div>
-      <p class="foot-note" title="反过来那个方向——我们连出去用别人的 MCP 服务——是另一个实现，需要先跟产品定位对齐。">缺：反方向的连接管理（我们作为客户端）。</p>
+      <p class="msg-note">现在只有命令 <code>vhk mcp</code>（stdio）：由外部 AI 客户端自己拉起进程，随它退出。界面上"按一下就开始提供服务"的开关还没有——那要监听端口，是另一种形态。</p>
+      <p class="foot-note" title="缺两种东西。连出去缺：配置存在哪、凭据落在哪要不要加密、连接失败/工具清单变化/对方超时各自显示什么。开出去缺：一个能开能关的服务开关——它必须默认关闭、默认只监听回环，因为打开它等于把一个能读库、能导报告的接口暴露出去。">&nbsp;缺：连出去的连接配置；开出去的开关（默认关闭、只监听回环）。</p>
     </div>
   </div>
 </section>
