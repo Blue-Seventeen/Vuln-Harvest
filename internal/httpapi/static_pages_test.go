@@ -53,6 +53,23 @@ func pageSources(t *testing.T) map[string]string {
 		}
 		out[name] = string(b)
 	}
+	// 模块文件（module-*.js / module-*.css）与 app.js 受同一套文本守卫约束：
+	// 它们同样是浏览器里执行的代码，不能因为"是模块自己的文件"就绕开 innerHTML / fetch 检查。
+	// 用 ReadDir + 前缀过滤而不是手抄清单：加一个模块文件自动进入检查范围。
+	entries, err := staticFS.ReadDir("static")
+	if err != nil {
+		t.Fatalf("read embedded static dir: %v", err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "module-") {
+			continue
+		}
+		b, err := staticFS.ReadFile("static/" + e.Name())
+		if err != nil {
+			t.Fatalf("read embedded module asset %s: %v", e.Name(), err)
+		}
+		out[e.Name()] = string(b)
+	}
 	return out
 }
 
@@ -186,6 +203,17 @@ func TestEveryFetchIsGuarded(t *testing.T) {
 		line := 1 + strings.Count(js[:at], "\n")
 		t.Errorf("app.js:%d has a fetch that is not inside try/catch", line)
 	}
+	// 模块脚本是浏览器里跑的同一类代码：不能只在 app.js 上守。没有 fetch 的模块
+	// （只有 DOM）不需要这段豁免——检查是"每个调用点"，零调用点自然零违规。
+	for name, src := range pages {
+		if !strings.HasSuffix(name, ".js") || name == "app.js" {
+			continue
+		}
+		for _, at := range unguardedFetches(src) {
+			line := 1 + strings.Count(src[:at], "\n")
+			t.Errorf("%s:%d has a fetch that is not inside try/catch", name, line)
+		}
+	}
 
 	// 探测器自己的下限：一段"第二个 fetch 没包 try"的源码必须被抓到。
 	const sample = `async function a() {
@@ -194,6 +222,53 @@ func TestEveryFetchIsGuarded(t *testing.T) {
 }`
 	if got := unguardedFetches(sample); len(got) != 1 {
 		t.Fatalf("the fetch guard found %d unguarded call sites in a sample with exactly one: %v", len(got), got)
+	}
+}
+
+// TestModuleAssetsComeInPairsAndRegister 钉住并行开发的模块合同：
+//
+//	module-<name>.js 与 module-<name>.css 必须成对出现，且 JS 必须调用
+//	window.VHK.registerModule({...})。
+//
+// 为什么这是机械检查而不是约定：一个只有 CSS 没有 JS 的模块是死样式；一个忘记注册的
+// JS 永远不会被执行——两种失败都不会报错，只会让"这个模块怎么没反应"变成一个靠猜的问题。
+func TestModuleAssetsComeInPairsAndRegister(t *testing.T) {
+	entries, err := staticFS.ReadDir("static")
+	if err != nil {
+		t.Fatalf("read embedded static dir: %v", err)
+	}
+	have := map[string]bool{}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasPrefix(e.Name(), "module-") {
+			have[e.Name()] = true
+		}
+	}
+	if len(have) == 0 {
+		t.Fatal("no module-* files: the parallel-development module contract is unenforced")
+	}
+	for name := range have {
+		switch {
+		case strings.HasSuffix(name, ".js"):
+			css := strings.TrimSuffix(name, ".js") + ".css"
+			if !have[css] {
+				t.Errorf("%s has no %s: a module is a JS/CSS pair", name, css)
+			}
+			b, err := staticFS.ReadFile("static/" + name)
+			if err != nil {
+				t.Fatalf("read %s: %v", name, err)
+			}
+			if !strings.Contains(string(b), "window.VHK.registerModule(") {
+				t.Errorf("%s does not call window.VHK.registerModule: it will never run", name)
+			}
+			if !strings.Contains(string(b), "所有者：") {
+				t.Errorf("%s does not name its owner: parallel work needs a visible owner", name)
+			}
+		case strings.HasSuffix(name, ".css"):
+			js := strings.TrimSuffix(name, ".css") + ".js"
+			if !have[js] {
+				t.Errorf("%s has no %s: a module is a JS/CSS pair", name, js)
+			}
+		}
 	}
 }
 

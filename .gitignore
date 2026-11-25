@@ -12,6 +12,9 @@ Desktop.ini
 *.bak
 *.bak-*
 .tmpdir/
+# .dev-env/：并行开发的共享临时环境（进程 pid、日志、构建产物、种子数据）。
+# 它是本机运行状态，不是源码；共享约定见 docs/dev/parallel-development.md。
+/.dev-env/
 
 # 说明：技术栈相关的忽略项（依赖目录、构建产物、数据库文件等）
 # 待技术选型确定后在本文件追加，避免过早锁定。

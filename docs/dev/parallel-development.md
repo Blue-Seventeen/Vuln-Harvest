@@ -1,0 +1,256 @@
+# 并行前端开发与共享环境
+
+> 状态：现行约定（2026-11-25 起）。适用于所有前端模块会话（字典 / 流程 / 资产，以及后续模块）。
+> 目标：**三个模块同时改，不互相挡；所有改动实时出现在同一个环境里；合并时只加文件，不打架。**
+
+---
+
+## 0. 一句话结论
+
+**一个工作树 + 按文件分所有权 + 一个共享环境。**
+
+不是每个 Agent 一个 worktree：worktree 的隔离换来的是"我改的别人看不见"，而用户要的正是"我改的立刻能看见、整体进度能把握"。真正的隔离靠**文件所有权**，不靠目录复制。
+
+---
+
+## 1. 为什么之前会"文件别人在改，我不能改"
+
+因为界面是**单文件巨石**：
+
+- `static/app.js` 6,581 行，所有页面的逻辑都在里面；
+- `static/app.css` 4,459 行，所有页面的样式都在里面；
+- 每张页面都只加载这两个文件。
+
+三个模块哪怕改的是三张不同的页面，也都在改同一个 `app.js` / `app.css`——Git 只能看到"同一个文件被三个人改"，看不到"改的是三个不同的模块"。这不是 Agent 胆小，是结构没有给出可分割的边界。
+
+**修法**：把"模块独有的东西"从共享文件里拿出来，一个模块一对文件：
+
+```
+internal/httpapi/static/
+  app.css                 共享壳与设计系统（集成者唯一写）
+  app.js                  共享设施 + 旧页面实现（集成者唯一写）
+  module-dict.js/.css     字典模块（字典会话唯一写）
+  module-playbook.js/.css 流程模块（流程会话唯一写）
+  module-assets.js/.css   资产模块（资产会话唯一写）
+  asset-levels.js/.css    资产层级图组件（资产会话唯一写）
+```
+
+模块脚本在 `app.js` 之后加载，通过 `window.VHK.registerModule({...})` 注册；`app.js` 在跑完自己的页面 boot 后，按页面/书架调用模块的 `setup()`。**模块不需要改 app.js 就能挂上去。**
+
+---
+
+## 2. 文件所有权（硬规则）
+
+| 文件 | 谁可以写 | 说明 |
+|---|---|---|
+| `internal/httpapi/static/app.js` | **只有集成者（lead）** | 共享设施、导航、legacy 页面实现。模块要加能力走 `window.VHK`，不要改这里 |
+| `internal/httpapi/static/app.css` | **只有集成者（lead）** | 设计令牌、壳、通用表格/按钮/徽章。模块私有样式放自己的 CSS |
+| `internal/httpapi/pages.go`、`server.go` | **只有集成者** | 路由与 API 装配 |
+| `scripts/ui-audit.mjs` | **只有集成者** | 门禁是共用的；模块要加检查，先和集成者说，由集成者加到对应页面段 |
+| `module-dict.js` / `module-dict.css` | 字典会话 | 字典页的新面板、新交互、字典专属样式 |
+| `module-playbook.js` / `module-playbook.css` | 流程会话 | 概览 / 思路 / 编排三个 tab、两种渲染 |
+| `module-assets.js` / `module-assets.css`、`asset-levels.js` / `.css` | 资产会话 | 资产页与层级图 |
+| `scripts/dev-seed.mjs` | **只有集成者** | 共享数据种子；模块要加自己的样例数据，先提给集成者 |
+| `docs/dev/parallel-development.md` | **只有集成者** | 本约定本身 |
+
+**判据**：如果你要改的文件不在"你的模块"那一行，先停下来问集成者，不要直接改。共享文件上的一个像素级改动，会让另外两个会话的 diff 全部变脏。
+
+---
+
+## 3. 模块合同
+
+### 3.1 注册
+
+模块 JS 必须是 IIFE，并且调用 `window.VHK.registerModule`：
+
+```js
+(function () {
+  window.VHK.registerModule({
+    name: 'dict',            // 出错时页面上会显示这个名字
+    page: 'kb',              // body[data-page]
+    shelf: 'dictionary',     // 可选；/kb 的某个书架专用
+    async setup(ctx) {
+      const { $, el, getJSON, setStatus } = ctx.vhk;
+      // 在这里做增量：旧页面已经画完骨架与基础数据
+    }
+  });
+})();
+```
+
+- `setup` 在 `app.js` 的 `bootX()` **之后**运行；新页面（没有 legacy boot）也会运行。
+- 一个模块抛错不会拖垮其他模块，但错误会以 `notice is-error` 出现在页面顶部——**不许静默失败**。
+- 模块的 `name` 必须能一眼看出是谁（`dict` / `playbook` / `assets`）。
+
+### 3.2 可用的共享设施
+
+`window.VHK` 暴露（见 `app.js` 末尾的 `Object.assign`）：
+
+```
+$  el  clear  setStatus  setText  describeList  emptyRow
+severityKey  severityBadge  sevLed  positionOf  kvGrid
+runtimePairs  fillRuntime  telItem  isoMinute  localClock  hhmmAdd
+getJSON  postJSON  writeJSON  patchJSON  deleteJSON  copyText  loadMeta
+projectPath  pageHref  apiQuery  queryParam  navigate  inProject  projectsPage
+kbShelf  kbShelfLabel  projectId
+```
+
+**只用这些**。直接摸 `app.js` 里没暴露的变量，等于把内部结构变成公共 API，下一次重构就会悄悄打断别人。
+
+### 3.3 三条不可协商的纪律
+
+1. **只用 `textContent` 写文本**，任何地方都不许 `innerHTML / outerHTML / insertAdjacentHTML`。
+   页面上的每个值都可能来自被扫目标。静态守卫会扫 `module-*.js`。
+2. **每个 `fetch` 都在 `try/catch` 里，并先看 `res.ok`**。守卫会扫每个调用点。
+3. **不启动自己的服务**。共享环境由 `scripts/dev-env.ps1` 管理，见下。
+
+### 3.4 CSS
+
+- 模块私有规则只写进自己的 `module-*.css`；
+- 共享令牌（`--amber`、`--teal`、间距、字体）在 `app.css` 的 `:root`，只读；
+- 需要新增共享样式（例如一个新的通用按钮态）→ 找集成者加，不要复制一份到模块 CSS。复制会让两套规则同时命中同一个类名，以后一定是"改了这个那个生效"。
+
+---
+
+## 4. 共享环境（一个端口、一个数据目录、一个进程）
+
+### 4.1 地址与状态
+
+- **URL：http://127.0.0.1:18080**（默认端口；`scripts/dev-env.ps1` 固定使用）
+- 数据目录：`.dev-env/data`（git-ignored，和你的 `data/` 真库完全分开）
+- 进程：`.dev-env/vhk.exe`，由 WMI 拉起，不随启动它的会话退出
+- 日志：`.dev-env/serve.log`
+
+### 4.2 唯一入口
+
+```powershell
+pwsh -File scripts/dev-env.ps1 status    # 看端口、进程、数据计数
+pwsh -File scripts/dev-env.ps1 start     # 已在跑就复用；没跑就 build + 起 + 铺种子
+pwsh -File scripts/dev-env.ps1 restart   # 改了 Go 代码之后用（会重新 build）
+pwsh -File scripts/dev-env.ps1 stop
+```
+
+`start` 的行为是机械的：
+
+1. 如果 18080 上已经是**我们的** `.dev-env` 实例 → 直接复用，打印 URL，不新起；
+2. 如果 18080 被别的进程占着 → 拒绝，**不碰那个进程**；
+3. 没占用 → 按需 build，WMI 拉起 `vhk serve -dev-static`，等就绪，跑种子，打印 URL。
+
+**所有会话都用这一条命令**。不要 `go run ./cmd/vhk serve`，不要 `start.ps1`，不要 `demo.ps1 start`——那三个会各自起一个环境，正是要消灭的现象。
+
+### 4.3 为什么改静态文件能实时看到
+
+`-dev-static internal\httpapi\static` 让服务每次请求从磁盘读 CSS/JS/HTML，所以：
+
+- 改 CSS / JS / HTML → **浏览器刷新即可**，不用重启、不用重新 build；
+- 改 Go 代码 / 新增静态文件 → `dev-env.ps1 restart`（会重新 build，把新文件嵌进二进制）；
+- 新增静态文件**必须重启一次**：`-dev-static` 的可见文件清单仍以内嵌那份为准（这是有意的封闭集合，防止磁盘上多一个文件就多一个端点）。
+
+### 4.4 种子数据（所有页面都有真数据）
+
+`start` 会自动跑 `scripts/dev-seed.mjs`，它铺：
+
+| 数据 | 内容 | 哪个模块会用到 |
+|---|---|---|
+| 项目 | 默认项目（第一次启动自动建） | 全部项目内页 |
+| 请求与发现 | 4 条不同主机/状态的请求，secret 分析器产出发现 | 请求记录 / 漏洞发现 / 概览 / 报告 |
+| 知识条目 | 指纹 1、漏洞 1、对抗 2（active + draft）、流程 2（理论 + 编排） | 知识中心五个书架 |
+| 字典 | 两份值文件（路径类 + 凭据类），含 `admin` / `123456` / `/admin` 等 | 字典库 |
+
+幂等：重复 start 不会复制请求、不会覆盖已有条目、字典按文件哈希判重。想强制重导请求：`node scripts/dev-seed.mjs --force`。
+
+### 4.5 环境出问题时的顺序
+
+1. `dev-env.ps1 status` 看是不是"不是我们的实例"；
+2. `dev-env.ps1 restart`；
+3. 还不行 → 看 `.dev-env/serve.log` 最后 30 行；
+4. 仍不行 → 告诉集成者，**不要自己换端口另起一个**。
+
+---
+
+## 5. 并行工作的日常流程
+
+### 5.1 开始一个模块任务
+
+1. `git -C <repo> status --short` 看清楚当前工作区（别把别人的改动当成你的）；
+2. `pwsh -File scripts/dev-env.ps1 start`，确认 URL 能开；
+3. 打开你的页面（字典：`/kb/dictionary`；流程：`/kb/playbook`；资产：`/p/1/recon`）；
+4. 只改你的 `module-*.js` / `module-*.css`（资产另含 `asset-levels.*`）。
+
+### 5.2 提交（每个会话只提交自己的文件）
+
+```powershell
+git add internal/httpapi/static/module-dict.js internal/httpapi/static/module-dict.css
+git status --short           # 确认暂存区里没有别人的文件
+git commit -F <UTF-8 无 BOM 的提交信息文件>
+```
+
+- **禁止 `git add -A` / `git add .`**：会把别人的半成品一起卷进你的提交；
+- 提交信息用 `feat(dict-ui): ...` / `feat(playbook-ui): ...` / `feat(assets-ui): ...`；
+- 提交前跑 `go test ./internal/httpapi -count=1`（静态守卫会扫你的模块文件）。
+
+### 5.3 合并（模块完成时）
+
+因为每个模块是独立文件，合并是**加文件**，不是改同一个文件：
+
+1. 模块会话说"完成"，集成者看 diff、跑 `go test ./...`、跑 `ui-audit`；
+2. 集成者把模块文件合入 `main`；
+3. 如果模块要接管 legacy 页面的一整块，集成者再删 `app.js` 里对应的旧分支——**这一步只由集成者做**。
+
+---
+
+## 6. 新增一个模块（模板）
+
+1. 建 `module-<name>.js` + `module-<name>.css`（一对，缺一个静态守卫会红）；
+2. 在目标页面 `<head>` 加 `<link rel="stylesheet" href="/static/module-<name>.css">`；
+3. 在 `app.js` 之后加 `<script src="/static/module-<name>.js" defer></script>`；
+4. 模块 JS 里 `window.VHK.registerModule({ name, page, shelf?, setup })`；
+5. `dev-env.ps1 restart`（新文件要重新 embed）；
+6. 页面上验证：模块没注册时页面照常，注册后增量出现；模块抛错时页面顶部有红条。
+
+> 页面的 `<script>` 顺序是：`app.js` 先，模块后。模块依赖 `window.VHK` 已经存在。
+
+---
+
+## 7. 现有 app.js 的分段与迁移顺序
+
+`app.js` 仍是单文件，但内部已经按页面分段（行号会漂，按段名找）。**迁移是集成者的活**，
+一次搬一个模块，搬完删旧段；模块会话不等迁移，新功能直接写自己的模块文件。
+
+| app.js 段 | 现在的行数量级 | 目标模块 | 迁移顺序 |
+|---|---|---|---|
+| 页面清单 / 项目上下文 / 小工具 / 时间 / 网络 / 共用数据 | ~800 | **不迁**（共享设施，`window.VHK`） | — |
+| 顶部框架（左栏、顶栏、状态栏） | ~330 | **不迁**（共享壳） | — |
+| 页面：资产视图 + 资产：层级图 | ~240 | `module-assets.js` | 1（层级图已独立，剩余页面逻辑最后搬） |
+| 页面：知识中心 + 字典的值（第二层） | ~1,750 | `module-dict.js`（字典书架部分）；其余书架留共享 | 2（字典是最大一块，先搬工具面板再搬值表） |
+| 字典库的模块页签与工具面板 | ~760 | `module-dict.js` | 3（与上一步同属字典，可合并） |
+| 页面：请求记录 / 漏洞发现 / 报告导出 / 项目概览 / 操作中枢 / 目标范围 / 项目管理 | ~1,600 | 暂不迁（没有并行会话） | — |
+| 插件 / 系统设置 / 资源中心 / 模型管理（诚实页） | ~240 | 暂不迁 | — |
+
+**迁移判据**：搬走一段后 `go test ./...` 与 `ui-audit` 必须全绿，页面截图与搬之前一致。
+一次只搬一段，搬完立刻提交（`refactor(ui): ...`），不要和新功能混在一起。
+
+---
+
+## 8. 与门禁的关系
+
+- `go test ./internal/httpapi` 的静态守卫会扫**所有** `module-*.js`：
+  - `TestEveryFetchIsGuarded`：每个 fetch 调用点必须在 try/catch；
+  - `TestPagesWriteTextNotHTML`：不许 innerHTML/outerHTML/insertAdjacentHTML；
+  - `TestModuleAssetsComeInPairsAndRegister`：JS/CSS 成对、必须 `registerModule`、必须写所有者。
+- `ui-audit` 仍按页面量对比度/对齐/截断；模块新增的 DOM 会被一起量到。UI 改完至少跑一次 `scripts/ui-audit.ps1`（约 150–200 秒）。
+- 门禁红的时候先判断"红的是什么"：源码形状问题改模块；共享样式问题找集成者。
+
+---
+
+## 9. 一页速查
+
+| 我要做的事 | 正确动作 |
+|---|---|
+| 改字典页的一个按钮 | 改 `module-dict.js` / `.css` |
+| 改共享表格行高 | 找集成者改 `app.css` |
+| 加一个新的 API 调用 | 用 `VHK.getJSON` / `postJSON`，写在模块里 |
+| 起环境 | `scripts/dev-env.ps1 start`（复用已运行的） |
+| 改完 CSS 看效果 | 浏览器刷新 |
+| 改了 Go | `scripts/dev-env.ps1 restart` |
+| 提交 | `git add` 只加自己的模块文件 |
+| 发现 18080 被占 | `dev-env.ps1 status`；不是我们的就报告，不要另起 |

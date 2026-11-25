@@ -5796,22 +5796,86 @@ async function boot() {
   await loadNavData();
   const page = document.body.getAttribute('data-page');
   const run = PAGES[page];
-  if (!run) return;
-  try {
-    await run();
-  } catch (err) {
-    // 这一页的初始化炸了必须看得见。原来这里只认 #list-status，于是像知识中心这种把状态行
-    // 叫 #kb-statusline 的页面，出错时会得到"页面全空但一句话没有"——那正是最难排查的形状。
-    const line = $('list-status') || $('kb-statusline');
-    // 状态行存在还不够：它可能在被 hidden 包住的区块里（知识中心总览页的 #kb-list 就是），
-    // 写进去等于写进黑洞。offsetParent 为 null 说明它现在不可见，那就退到主区顶部。
-    const visible = line && line.offsetParent !== null;
-    if (visible) {
-      setStatus(line, '页面初始化失败：' + err.message, true);
-    } else {
-      // 连状态行都没有的页面：把错误条插到主区顶部，宁可丑，也不静默。
+  if (run) {
+    try {
+      await run();
+    } catch (err) {
+      // 这一页的初始化炸了必须看得见。原来这里只认 #list-status，于是像知识中心这种把状态行
+      // 叫 #kb-statusline 的页面，出错时会得到"页面全空但一句话没有"——那正是最难排查的形状。
+      const line = $('list-status') || $('kb-statusline');
+      // 状态行存在还不够：它可能在被 hidden 包住的区块里（知识中心总览页的 #kb-list 就是），
+      // 写进去等于写进黑洞。offsetParent 为 null 说明它现在不可见，那就退到主区顶部。
+      const visible = line && line.offsetParent !== null;
+      if (visible) {
+        setStatus(line, '页面初始化失败：' + err.message, true);
+      } else {
+        // 连状态行都没有的页面：把错误条插到主区顶部，宁可丑，也不静默。
+        const main = document.querySelector('main');
+        if (main) main.insertBefore(el('div', 'notice is-error', '页面初始化失败：' + err.message), main.firstChild);
+      }
+      // 旧页面没起来时不再跑模块：模块的增量建立在"这一页已经画出来"的前提上。
+      return;
+    }
+  }
+  await runPageModules(page);
+}
+
+// ---------------------------------------------------------------- 模块注册表（并行开发）
+//
+// 从这一版起，界面按模块拆文件：每个模块一个 `module-<name>.js` + 一个 `module-<name>.css`，
+// 由页面在 app.js 之后加载。模块**不改 app.js / app.css / 别的模块文件**：它只注册自己，
+// 并在自己的页面（或书架）上做增量。
+//
+// 顺序是承重的：
+//   1. 页面先用 app.js 里现有的 bootX 画出骨架与基础数据（旧实现留在原处）；
+//   2. 然后 runPageModules 按注册顺序跑匹配的模块 setup。
+// 这样拆文件的动作可以一个模块一个模块做，不需要一次搬完 6,000 行；搬走的模块把对应的
+// legacy 分支删掉时，页面行为不变。
+//
+// 没有 legacy boot 的新页面也能用：PAGES[page] 不存在时直接进 runPageModules。
+//
+// 模块可以调用的共享设施挂到 window.VHK 上（见 Object.assign）。这是**唯一**允许模块依赖
+// 的接口面：模块直接摸 app.js 的其它内部变量，等于把内部结构变成公共 API，下一次重构就会
+// 悄悄打断别人。
+window.VHK = window.VHK || {};
+Object.assign(window.VHK, {
+  $, el, clear, setStatus, setText, describeList, emptyRow,
+  severityKey, severityBadge, sevLed, positionOf, kvGrid,
+  runtimePairs, fillRuntime, telItem, isoMinute, localClock, hhmmAdd,
+  getJSON, postJSON, writeJSON, patchJSON, deleteJSON, copyText, loadMeta,
+  projectPath, pageHref, apiQuery, queryParam, navigate, inProject, projectsPage,
+  kbShelf, kbShelfLabel,
+  projectId: PROJECT_ID
+});
+window.VHK_MODULES = window.VHK_MODULES || [];
+
+// registerModule 是模块的唯一入口。name 用于出错时指名道姓；page 是 data-page；
+// shelf 可选，只有 /kb 这种一个页面挂多个书架的地方需要。setup 在页面 boot 之后调用。
+window.VHK.registerModule = function registerModule(spec) {
+  if (!spec || typeof spec !== 'object') throw new Error('registerModule: spec must be an object');
+  if (!spec.name || typeof spec.name !== 'string') throw new Error('registerModule: name is required');
+  if (!spec.page || typeof spec.page !== 'string') throw new Error('registerModule: page is required');
+  if (typeof spec.setup !== 'function') throw new Error('registerModule: setup must be a function');
+  window.VHK_MODULES.push(spec);
+};
+
+// runPageModules 只跑与当前页面（与书架）匹配的模块。一个模块抛错不影响其他模块，
+// 但错误必须出现在页面上：静默的模块失败会让"这一块没做"看起来像"本来就没有"。
+async function runPageModules(page) {
+  const shelf = page === 'kb' ? kbShelf() : '';
+  for (const mod of window.VHK_MODULES) {
+    if (mod.page !== page) continue;
+    if (mod.shelf && mod.shelf !== shelf) continue;
+    try {
+      await mod.setup({ page, shelf, vhk: window.VHK });
+    } catch (err) {
       const main = document.querySelector('main');
-      if (main) main.insertBefore(el('div', 'notice is-error', '页面初始化失败：' + err.message), main.firstChild);
+      if (main) {
+        main.insertBefore(
+          el('div', 'notice is-error', '模块 ' + mod.name + ' 初始化失败：' + err.message),
+          main.firstChild
+        );
+      }
     }
   }
 }
