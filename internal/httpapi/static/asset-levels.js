@@ -347,6 +347,10 @@
         'translate(' + (n.x + n.ox).toFixed(1) + ',' + (n.y + n.oy).toFixed(1) + ')'
         + (sc !== 1 ? ' scale(' + sc.toFixed(3) + ')' : ''));
 
+      // 标出当前聚焦的节点（连线的起点就是它），样式与自动化验证都用这个 class
+      const isFocus = (n.id === MODAL.nodeId);
+      if (isFocus !== !!n.focused) { n.focused = isFocus; g.classList.toggle('is-focus', isFocus); }
+
       const r = radiusOf(n);
       n.circle.setAttribute('r', r.toFixed(1));
       n.lbl.setAttribute('y', -(r + 6));
@@ -465,6 +469,9 @@
       busy = true;
     }
 
+    // 面板开着且有东西在动时，连线每帧都要跟着重新定位
+    if (MODAL.open && busy) poseModal();
+
     if (busy) dirty = true;
     if (dirty) drawFrame();
     raf = requestAnimationFrame(tick);
@@ -480,11 +487,22 @@
     };
   }
 
+  // 连线必须接在**节点本身**上。
+  // 早先这里用的是打开面板时算好的一个固定锚点（画布中线），
+  // 节点被视野补间挪走之后两者就对不上了——画面上就是"线悬在半空"。
+  // 现在每帧实测 circle 的屏幕位置，节点动到哪线就跟到哪。
   function poseModal() {
     const rev = MODAL.reveal;
     const pb = panelBox();
-    const ax = MODAL.anchor.x, ay = MODAL.anchor.y;
-    const x0 = ax + 14;
+    let x0 = MODAL.anchor.x + 14;
+    let ay = MODAL.anchor.y;
+    const n = MODAL.nodeId ? all.find((x) => x.id === MODAL.nodeId) : null;
+    if (n && n.circle) {
+      const br = box.getBoundingClientRect();
+      const c = n.circle.getBoundingClientRect();
+      x0 = (c.left + c.width / 2 - br.left) + (c.width / 2) + 8;
+      ay = c.top + c.height / 2 - br.top;
+    }
     const x1 = pb.left - 1;
     const len = Math.max(0, (x1 - x0) * rev);
     mLine.style.left = x0 + 'px';
@@ -582,11 +600,24 @@
     const pb = panelBox();
     MODAL.anchor = { x: pb.left - NODE_GAP, y: Math.round(box.clientHeight * 0.5) };
     const s = view.s;
-    const br = box.getBoundingClientRect();
+    // 坐标换算只走一套参考系：
+    //   节点在屏幕上的位置 = svgRect.left + view.tx + n.x * s
+    // 目标是让它落在 box 内的 (ax, ay)，于是
+    //   tx = boxRect.left + ax - svgRect.left - n.x * s
+    // 早先写成 (anchor.x - br.left - n.x * s)，而 anchor.x 本身已经是
+    // "相对 box"的坐标，等于把 br.left 减了两次——节点会被推到左边几百像素，
+    // 和锚点对不上。
+    const boxR = box.getBoundingClientRect();
+    const svgR = svg.getBoundingClientRect();
+    const ax = MODAL.anchor.x, ay = MODAL.anchor.y;
     viewTween = {
       start: 0, dur: 520,
       from: { tx: view.tx, ty: view.ty, s: view.s },
-      to: { tx: MODAL.anchor.x - br.left - n.x * s, ty: MODAL.anchor.y - br.top - n.y * s, s },
+      to: {
+        tx: (boxR.left + ax) - svgR.left - n.x * s,
+        ty: (boxR.top + ay) - svgR.top - n.y * s,
+        s: s,
+      },
     };
 
     poseModal();
