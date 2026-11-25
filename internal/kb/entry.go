@@ -56,7 +56,7 @@ import (
 //
 // **tool 也不在这里**（2026-11-25 用户拍板）：工具库装的是自写 POC / EXP / 脚本，那是**文件本体**，
 // 而这个库的一条知识被强制成 `entries/<kind>/<slug>.md` —— 存不了文件、也没有附件字段。
-// 所以它搬去了资源中心 →「POC 与脚本」。判据是**存储形状**，不是"参考 vs 实物"。
+// 所以它搬去了资源中心 →「附件资源」。判据是**存储形状**，不是"参考 vs 实物"。
 var Kinds = []string{"dictionary", "fingerprint", "vulnerability", "evasion", "playbook"}
 
 // KindLabels 是五类知识的中文名，与 Kinds 一一对应。

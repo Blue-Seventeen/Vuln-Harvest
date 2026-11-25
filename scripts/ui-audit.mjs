@@ -134,7 +134,7 @@ function buildPages(projectId) {
     { key: 'projects', path: '/projects' },
     { key: 'plugins', path: '/plugins' },
     { key: 'settings', path: '/settings' },
-    // 资源中心有三个分区（/resources/runtimes、/resources/pocs、/resources/assets），三段都是诚实页。
+    // 资源中心有三个分区（/resources/runtimes、/resources/attachments、/resources/assets），三段都是诚实页。
     // 总览把两段都画出来，所以它同时是"两个分区都在"的检查点。
     { key: 'resources', path: '/resources' },
     { key: 'models', path: '/models' },
@@ -2887,7 +2887,7 @@ async function seedDictionary(dir) {
         { key: 'plugins', path: '/plugins', layer: 'global' },
         { key: 'resources', path: '/resources', layer: 'global' },
         { key: 'resources/runtimes', path: '/resources/runtimes', layer: 'global' },
-        { key: 'resources/pocs', path: '/resources/pocs', layer: 'global' },
+        { key: 'resources/attachments', path: '/resources/attachments', layer: 'global' },
         { key: 'settings', path: '/settings', layer: 'global' },
         { key: 'p/overview', path: '/p/' + projectId + '/overview', layer: 'project' },
         { key: 'p/console', path: '/p/' + projectId + '/console', layer: 'project' },

@@ -139,7 +139,7 @@ func TestParseEntryErrors(t *testing.T) {
 
 // TestParseEntryRejectsRetiredKinds 钉住"搬走的 kind 不再被接受"。
 //
-// tool 曾经在这里（2026-11-25 搬去资源中心 →「POC 与脚本」），skill 也曾经在这里（搬去模型管理
+// tool 曾经在这里（2026-11-25 搬去资源中心 →「附件资源」），skill 也曾经在这里（搬去模型管理
 // → Skills）。两个都一样处理：**从 Kinds 里删掉，而不是"保留数据、界面过滤"**——保留会让一个
 // 已经不该存在的 kind 继续能通过校验，于是它会悄悄活下来，而界面上看不到它。
 //

@@ -90,12 +90,12 @@ var sectionPages = map[string]string{
 	"/models/mcp":       "models.html",
 	"/models/skills":    "models.html",
 	"/models/providers": "models.html",
-	// 资源中心的三个分区：运行环境（便携解释器/虚拟机/编译器）、POC 与脚本（我们自己的可执行
-	// 资产）、图片素材（报告与文章配图）。它们是同一个形状（一级页 + 若干分区 + 共用一份页面
-	// 文件），所以复用上面这张表，不另起机制。
-	"/resources/runtimes": "resources.html",
-	"/resources/pocs":     "resources.html",
-	"/resources/assets":   "resources.html",
+	// 资源中心的三个分区：运行环境（便携解释器/虚拟机/编译器）、附件资源（我们自己的文件本体：
+	// POC / EXP / 脚本）、图片素材（报告与文章配图）。它们是同一个形状（一级页 + 若干分区 + 共用
+	// 一份页面文件），所以复用上面这张表，不另起机制。
+	"/resources/runtimes":    "resources.html",
+	"/resources/attachments": "resources.html",
+	"/resources/assets":      "resources.html",
 }
 
 // projectPages 是**项目内页**：键是 URL 的最后一段，实际地址是 /p/{projectID}/{键}。

@@ -40,7 +40,7 @@ var kbSpecKindFields = map[string][]string{
 }
 
 // kbAllKinds 是 spec §1 定的五类知识。skill 搬到模型管理下的 Skills、tool 搬到资源中心
-// 「POC 与脚本」，两者都不再是一种 kind。多一个少一个都会让下面几条守卫漏掉一整个书架。
+// 「附件资源」，两者都不再是一种 kind。多一个少一个都会让下面几条守卫漏掉一整个书架。
 var kbAllKinds = []string{"dictionary", "fingerprint", "vulnerability", "evasion", "playbook"}
 
 // TestKbHeaderOrderAdvertisesOnlySpecFields 钉住"页面不会宣传 spec 里不存在的字段"。

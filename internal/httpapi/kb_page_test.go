@@ -19,7 +19,7 @@ import (
 // kbShelves 是五个书架的 id 与名字，与 app.js 的 KB_SHELVES 一致。
 //
 // **技能库不在这里**：技能是 Agent 的概念，它在模型管理下面的 Skills（见 sectionPages 的
-// /models/skills）。**工具库也不在这里**：它是文件本体，搬去了资源中心「POC 与脚本」
+// /models/skills）。**工具库也不在这里**：它是文件本体，搬去了资源中心「附件资源」
 // （2026-11-25）。少一个书架、或多一个，这条守卫都要红。
 var kbShelves = []struct{ id, label string }{
 	{"dictionary", "字典库"},
@@ -257,7 +257,7 @@ func TestResourceSectionsAreTheirOwnURLs(t *testing.T) {
 	js := pageSources(t)["app.js"]
 	sections := []struct{ id, label string }{
 		{"runtimes", "运行环境"},
-		{"pocs", "POC 与脚本"},
+		{"attachments", "附件资源"},
 		{"assets", "图片素材"},
 	}
 	for _, want := range sections {
@@ -285,7 +285,7 @@ func TestResourceSectionsAreTheirOwnURLs(t *testing.T) {
 
 // TestResourcePageSaysWhatEachSectionNeeds 钉住三个分区各自写清"缺什么"。
 //
-// 诚实页的判据不是"有一句空话"，而是**每一段**都能回答"放什么 / 缺什么"。两段共用一份
+// 诚实页的判据不是"有一句空话"，而是**每一段**都能回答"放什么 / 缺什么"。各段共用一份
 // resources.html，所以按 data-section 逐个查；少一段，那条检查就没有输入。
 //
 // 另钉三条这个区特有的：
@@ -295,13 +295,20 @@ func TestResourceSectionsAreTheirOwnURLs(t *testing.T) {
 //   - 不出现按钮（点不动的按钮比一句说明更坏）。
 func TestResourcePageSaysWhatEachSectionNeeds(t *testing.T) {
 	src := pageSources(t)["resources.html"]
-	for _, id := range []string{"runtimes", "assets"} {
+	// 分区名单**从 app.js 解**，不是在这里手写一份。手写的那份已经漂过一次：加了 pocs 之后
+	// 这里仍是 {runtimes, assets}，于是"新分区有没有写清缺什么"根本没被检查（故障注入时发现：
+	// 把新分段的 data-section 改错，这条测试照样绿）。
+	ids := arrayIds(t, pageSources(t)["app.js"], "RESOURCE_SECTIONS")
+	if len(ids) == 0 {
+		t.Fatal("app.js 里解不出 RESOURCE_SECTIONS：这条守卫失去了比对的一方")
+	}
+	for _, id := range ids {
 		if !strings.Contains(src, `data-section="`+id+`"`) {
 			t.Errorf("resources.html 缺少 %s 这一段", id)
 		}
 	}
-	if n := strings.Count(src, `class="foot-note"`); n < 3 {
-		t.Errorf("resources.html 只有 %d 条 foot-note：三段要各说一次缺什么", n)
+	if n := strings.Count(src, `class="foot-note"`); n < len(ids) {
+		t.Errorf("resources.html 只有 %d 条 foot-note：%d 段要各说一次缺什么", n, len(ids))
 	}
 	if strings.Contains(src, "<button") {
 		t.Error("resources.html 出现了按钮：这一版三个分区都不可操作")
