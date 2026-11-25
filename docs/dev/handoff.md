@@ -51,6 +51,7 @@ node scripts/handoff.mjs new --module dict --title "值表筛选后表头跳动"
 node scripts/handoff.mjs set FIX-0003 fixing --by dict-session --note "开始排查"
 node scripts/handoff.mjs set FIX-0003 fixed --by dict-session --note "改了 module-dict.css；提交 1a2b3c；ui-audit 0 违规"
 node scripts/handoff.mjs board                      # 重新生成 .dev-env/handoff/board.md
+node scripts/handoff.mjs stale --minutes 45         # 停在中间态太久的工单（监督用）
 ```
 
 严重度：`P0` 阻断/数据错、`P1` 功能不对、`P2` 观感/文案、`P3` 建议。

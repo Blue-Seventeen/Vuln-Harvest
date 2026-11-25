@@ -248,6 +248,25 @@ function cmdSet(args) {
   console.log(id + ' -> ' + state + (args.note ? '  (' + args.note + ')' : ''));
 }
 
+// cmdStale 找出"停在中间态太久"的工单。监督靠它，不靠记忆：
+// fixing 太久 = 会话没进展；fixed 太久 = lead 该复验了。
+function cmdStale(args) {
+  const minutes = Number(args.minutes || 45);
+  if (!Number.isFinite(minutes) || minutes <= 0) throw new Error('--minutes must be a positive number');
+  const now = Date.now();
+  const rows = listTickets()
+    .filter((t) => ['acked', 'fixing', 'fixed'].includes(t.meta.state))
+    .map((t) => ({ t, age: Math.round((now - Date.parse(t.meta.updated_at)) / 60000) }))
+    .filter((r) => r.age >= minutes);
+  if (!rows.length) { console.log('(nothing stale over ' + minutes + 'm)'); return; }
+  for (const { t, age } of rows) {
+    console.log(t.meta.id + '  ' + t.meta.state.padEnd(7) + '  ' + age + 'm  ' + t.meta.title
+      + '  [' + t.meta.module + ']');
+  }
+  console.log('');
+  console.log('fixing 太久 -> 去催模块会话，或在同一批文件上派子代理；fixed 太久 -> lead 该复验了。');
+}
+
 function cmdBoard() {
   const items = listTickets();
   const reg = loadRegistry();
@@ -296,6 +315,7 @@ function main() {
     case 'new': cmdNew(args); break;
     case 'set': cmdSet(args); break;
     case 'board': cmdBoard(); break;
+    case 'stale': cmdStale(args); break;
     default: throw new Error('unknown command: ' + cmd + '\n' + usage());
   }
   return 0;
