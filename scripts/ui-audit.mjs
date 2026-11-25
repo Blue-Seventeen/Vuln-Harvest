@@ -82,12 +82,12 @@ const ACT_DETAIL_TAB = (label) => `(async () => {
 // nav-layer 会按这个顺序逐项比对左栏的 textContent（各标签首次出现的位置必须单调递增），
 // 顺序错就是一条违规。上一版这个常量只声明、从不使用——一条"看起来在守顺序"的死代码。
 const GLOBAL_LABELS = ['项目管理', '知识中心', '模型管理', '插件管理', '资源中心', '系统设置'];
-/* 知识中心六个书架的名字与 id（与 app.js 的 KB_SHELVES、pages.go 的 sectionPages 一致）。
+/* 知识中心五个书架的名字与 id（与 app.js 的 KB_SHELVES、pages.go 的 sectionPages 一致）。
  * 技能库不在这里：技能是 Agent 的概念，它在模型管理下面的 /models/skills。 */
 const KB_SHELVES = [
   ['dictionary', '字典库'], ['fingerprint', '指纹库'], ['vulnerability', '漏洞库'],
   ['evasion', '对抗库'],
-  ['playbook', '流程库'], ['tool', '工具库']
+  ['playbook', '流程库']
 ];
 /* 模型管理四个分区的名字与 id（与 app.js 的 MODEL_SECTIONS 一致）。 */
 const MODEL_SECTIONS = [
@@ -134,7 +134,7 @@ function buildPages(projectId) {
     { key: 'projects', path: '/projects' },
     { key: 'plugins', path: '/plugins' },
     { key: 'settings', path: '/settings' },
-    // 资源中心也有第二层（/resources/runtimes、/resources/assets），且两段都是诚实页。
+    // 资源中心有三个分区（/resources/runtimes、/resources/pocs、/resources/assets），三段都是诚实页。
     // 总览把两段都画出来，所以它同时是"两个分区都在"的检查点。
     { key: 'resources', path: '/resources' },
     { key: 'models', path: '/models' },
@@ -152,7 +152,7 @@ function buildPages(projectId) {
       const grid = document.querySelector('#kb-cards');
       const cnt = document.querySelector('#kb-count');
       if (!grid || !cnt) return false;
-      return grid.querySelectorAll('.kb-card').length === 6
+      return grid.querySelectorAll('.kb-card').length === 5
         && /^共 \d+ 条$/.test((cnt.textContent || '').trim());
     }
   },
@@ -1151,7 +1151,7 @@ async function seedDictionary(dir) {
        *   - 坏文件块与知识目录来自接口，不是写死的文案。 */
       /* 知识中心 /kb 是总览：六个书架各一张卡 + 最近更新一条。判据全部来自接口：
        *   - 左栏二级目录有五项，计数与 /api/kb/summary 的 counts 一致；
-       *   - 六张卡按 KB_SHELVES 的顺序、每张既有名字也有条数，href 指向各自的库；
+       *   - 五张卡按 KB_SHELVES 的顺序、每张既有名字也有条数，href 指向各自的库；
        *   - 最近更新 6 行（或全库不足 6 条时等于条数），按更新时间倒序；
        *   - 总览页上没有列表、没有搜索框、没有详情抽屉（那是书架页的东西）。 */
       await visit('/kb');
@@ -1196,7 +1196,7 @@ async function seedDictionary(dir) {
       })()`);
       const kbApi = await (await fetch(base + '/api/kb/entries?include_draft=1&include_old=1', { headers: { accept: 'application/json' } })).json();
       const kbSummary = await (await fetch(base + '/api/kb/summary', { headers: { accept: 'application/json' } })).json();
-      const kbKinds = ['dictionary', 'fingerprint', 'vulnerability', 'evasion', 'playbook', 'tool'];
+      const kbKinds = ['dictionary', 'fingerprint', 'vulnerability', 'evasion', 'playbook'];
       /* 左栏六个数：五个书架数**条目**，字典库数**值池**。
        *
        * 字典库没有条目（spec §17.5 J），拿 counts.dictionary 去比会永远得到 "字典库0"，
@@ -1204,12 +1204,12 @@ async function seedDictionary(dir) {
       const kbShelfNavCount = (k) => (k === 'dictionary'
         ? String(kbSummary.dictionary_values || 0)
         : String((kbSummary.counts && kbSummary.counts[k]) || 0));
-      const kbSubsOk = !!kb && kb.subs.length === 6
+      const kbSubsOk = !!kb && kb.subs.length === 5
         && kbKinds.every((k, i) => kb.subs[i].href === '/kb/' + k
           && kb.subs[i].text === kbShelfLabel(k) + kbShelfNavCount(k));
       // 总览不能是"全 0 也算过"：至少有一条真实条目、池里至少有一个值。
       const kbHasDataOk = (kbSummary.total || 0) > 0 && (kbSummary.dictionary_values || 0) > 0;
-      const kbCardsOk = !!kb && kb.cards.length === 6
+      const kbCardsOk = !!kb && kb.cards.length === 5
         && kbKinds.every((k, i) => kb.cards[i].href === '/kb/' + k
           && kb.cards[i].name === kbShelfLabel(k) && kb.cards[i].n !== '');
       const kbRecentOk = !!kb && kb.recent.length === Math.min(kbApi.items.length, 6)
@@ -2887,6 +2887,7 @@ async function seedDictionary(dir) {
         { key: 'plugins', path: '/plugins', layer: 'global' },
         { key: 'resources', path: '/resources', layer: 'global' },
         { key: 'resources/runtimes', path: '/resources/runtimes', layer: 'global' },
+        { key: 'resources/pocs', path: '/resources/pocs', layer: 'global' },
         { key: 'settings', path: '/settings', layer: 'global' },
         { key: 'p/overview', path: '/p/' + projectId + '/overview', layer: 'project' },
         { key: 'p/console', path: '/p/' + projectId + '/console', layer: 'project' },

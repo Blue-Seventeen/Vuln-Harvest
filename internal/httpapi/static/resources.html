@@ -37,6 +37,19 @@
   </div>
 </section>
 
+<!-- POC 与脚本：从知识中心搬过来的工具库（2026-11-25）。性质与另两段不同——这一段是
+     **自有可执行资产**（可增删改），运行环境只能登记、图片素材是惰性素材。 -->
+<section class="page-fill" id="res-sec-pocs" data-section="pocs" hidden>
+  <div class="sec-h"><span class="n">POC 与脚本</span><span class="l"></span><span class="cnt">未实现</span></div>
+  <div class="panel fill corner">
+    <div class="h">这一层要放什么</div>
+    <div class="c scroll">
+      <p class="msg-note">我们自己的可执行资产：自写 POC、EXP、脚本，以及用来加工我们自己数据的分析脚本。区别于插件管理——那边是 sqlmap / AWVS / BurpSuite / Goby 这类成熟外部工具，壳由我们写去调它。</p>
+      <p class="foot-note" title="缺四件：存放目录与文件本体、元数据（名字/用途/适用目标/风险）、执行入口（显式动作 + scope.check，导入永不触发执行）、以及漏洞库 poc_level 对这里的引用校验。它原先住在知识中心，但知识库一条知识被强制成 entries/&lt;kind&gt;/&lt;slug&gt;.md，存不了文件本体。">缺：文件本体、元数据、执行入口、被漏洞库引用。</p>
+    </div>
+  </div>
+</section>
+
 <!-- 图片素材 -->
 <section class="page-fill" id="res-sec-assets" data-section="assets" hidden>
   <div class="sec-h"><span class="n">图片素材</span><span class="l"></span><span class="cnt">未实现</span></div>

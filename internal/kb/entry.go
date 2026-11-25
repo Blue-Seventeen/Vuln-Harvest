@@ -53,16 +53,19 @@ import (
 // **skill 不在这里**：技能是 Agent 的概念（一段可被加载的指令），它的家是模型管理下的
 // Skills；参考知识（"这是什么"）与指令（"下一步怎么做"）是两件事，混在一个库里会让
 // "只读参考、不执行"这条边界说不清。技能条目因此也不再是 kb 的一种 kind。
-var Kinds = []string{"dictionary", "fingerprint", "vulnerability", "evasion", "playbook", "tool"}
+//
+// **tool 也不在这里**（2026-11-25 用户拍板）：工具库装的是自写 POC / EXP / 脚本，那是**文件本体**，
+// 而这个库的一条知识被强制成 `entries/<kind>/<slug>.md` —— 存不了文件、也没有附件字段。
+// 所以它搬去了资源中心 →「POC 与脚本」。判据是**存储形状**，不是"参考 vs 实物"。
+var Kinds = []string{"dictionary", "fingerprint", "vulnerability", "evasion", "playbook"}
 
-// KindLabels 是六类知识的中文名，与 Kinds 一一对应。
+// KindLabels 是五类知识的中文名，与 Kinds 一一对应。
 var KindLabels = map[string]string{
 	"dictionary":    "字典库",
 	"fingerprint":   "指纹库",
 	"vulnerability": "漏洞库",
 	"evasion":       "对抗库",
 	"playbook":      "流程库",
-	"tool":          "工具库",
 }
 
 // Statuses 是条目状态；空值按 active 处理（已发布的知识不必显式写"我在用"）。
@@ -221,9 +224,9 @@ func ParseEntry(raw []byte, slashPath string) (*Entry, error) {
 	if typed.Risk != "" && !contains(Risks, typed.Risk) {
 		return nil, fmt.Errorf("%w: risk=%q 不在 %v 里", ErrInvalidEntry, typed.Risk, Risks)
 	}
-	if typed.Risk == "" && kind == "tool" {
-		return nil, fmt.Errorf("%w: %s 必须写 risk", ErrInvalidEntry, kind)
-	}
+	// risk 的必填规则曾挂在 kind: tool 上（"跑外部命令必须声明风险"）。tool 搬走后没有哪一类
+	// 还以"执行"为核心，所以这条规则随之消失，而不是挂到别的 kind 上——凭空给参考知识要求
+	// 一个 risk，只会让每一条都填个占位值。
 
 	// 对抗库多两道必填。这是把"它不许退化成 payload 清单"从一句注释变成机器可查的唯一办法：
 	// 只写"这么写就过了"的条目属于字典库（那是值），写得清"为什么能过去"的才是知识。

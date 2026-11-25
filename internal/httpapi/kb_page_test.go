@@ -9,23 +9,24 @@ package httpapi
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 
 	"github.com/Blue-Seventeen/vuln-harvest/internal/kb"
 )
 
-// kbShelves 是六个书架的 id 与名字，与 app.js 的 KB_SHELVES 一致。
+// kbShelves 是五个书架的 id 与名字，与 app.js 的 KB_SHELVES 一致。
 //
 // **技能库不在这里**：技能是 Agent 的概念，它在模型管理下面的 Skills（见 sectionPages 的
-// /models/skills）。少一个书架、或多一个，这条守卫都要红。
+// /models/skills）。**工具库也不在这里**：它是文件本体，搬去了资源中心「POC 与脚本」
+// （2026-11-25）。少一个书架、或多一个，这条守卫都要红。
 var kbShelves = []struct{ id, label string }{
 	{"dictionary", "字典库"},
 	{"fingerprint", "指纹库"},
 	{"vulnerability", "漏洞库"},
 	{"evasion", "对抗库"},
 	{"playbook", "流程库"},
-	{"tool", "工具库"},
 }
 
 // kbBootBlock 取出 app.js 里 bootKb 的源码片段（到下一页的注释边界为止）。
@@ -40,6 +41,63 @@ func kbBootBlock(t *testing.T, js string) string {
 		t.Fatal("找不到 bootKb 的结束边界：下面的检查会读错范围")
 	}
 	return js[start : start+end]
+}
+
+// arrayIds 从 app.js 里解出某个数组常量的第一列（形如 const X = [ ['id', '名字', …], … ]）。
+//
+// 为什么要解源码而不是抄一份清单：这条用例的全部意义是"两份清单不许漂开"，而抄一份到自己
+// 这边的清单在漂开时仍然是绿的。
+func arrayIds(t *testing.T, js, constName string) []string {
+	t.Helper()
+	start := strings.Index(js, "const "+constName+" = [")
+	if start < 0 {
+		t.Fatalf("app.js 里没有 %s：这条守卫失去了比对的一方", constName)
+	}
+	end := strings.Index(js[start:], "\n];")
+	if end < 0 {
+		t.Fatalf("找不到 %s 的结束边界：下面的检查会读错范围", constName)
+	}
+	block := js[start : start+end]
+	var ids []string
+	for _, m := range regexp.MustCompile(`\['([a-z][a-z0-9]*)',`).FindAllStringSubmatch(block, -1) {
+		ids = append(ids, m[1])
+	}
+	return ids
+}
+
+// TestShelfTablesMatchTheImplementationExactly 钉住"多一点、少一点都不行"。
+//
+// 这一条补的是前两条留下的缺口：那两条都只查"该有的在"，用的是本文件手写的清单。手写清单里
+// 少一项时，它自己也是那么少——于是 app.js 里**多出一个书架**（指向一个 404 地址）或**多出
+// 一个分区**，两条都会绿。故障注入实测确认过：把 tool 塞回 KB_SHELVES，当时的两条守卫全绿。
+//
+// 判据是**集合相等**，而且是跟实现里的那份清单比（kb.Kinds），不是跟手写表比：
+//
+//	app.js 的 KB_SHELVES  ==  kb.Kinds（顺序也要一致：顺序就是左栏的次序）
+//	app.js 的 RESOURCE_SECTIONS 的每个 id  ==  sectionPages 里 /resources/ 开头的每个地址
+func TestShelfTablesMatchTheImplementationExactly(t *testing.T) {
+	js := pageSources(t)["app.js"]
+
+	got := arrayIds(t, js, "KB_SHELVES")
+	if strings.Join(got, ",") != strings.Join(kb.Kinds, ",") {
+		t.Errorf("app.js 的 KB_SHELVES = %v，kb.Kinds = %v：两边必须一一对应且同序",
+			got, kb.Kinds)
+	}
+
+	// 资源中心：三个分区必须与 sectionPages 里 /resources/ 的地址逐一对应。
+	var want []string
+	for path := range sectionPages {
+		if strings.HasPrefix(path, "/resources/") {
+			want = append(want, strings.TrimPrefix(path, "/resources/"))
+		}
+	}
+	sort.Strings(want)
+	gotRes := arrayIds(t, js, "RESOURCE_SECTIONS")
+	sort.Strings(gotRes)
+	if strings.Join(gotRes, ",") != strings.Join(want, ",") {
+		t.Errorf("app.js 的 RESOURCE_SECTIONS = %v，sectionPages 的 /resources/ = %v：两边必须一一对应",
+			gotRes, want)
+	}
 }
 
 // TestKbShelvesAreTheirOwnURLs 钉住"每个库是一个地址"。
@@ -190,15 +248,16 @@ func TestRailSecondLevelIsSharedBetweenAreas(t *testing.T) {
 	}
 }
 
-// TestResourceSectionsAreTheirOwnURLs 钉住资源中心的两个分区各有地址，且共用 resources.html。
+// TestResourceSectionsAreTheirOwnURLs 钉住资源中心的三个分区各有地址，且共用 resources.html。
 //
-// 与模型管理、知识中心同一条规则。这里另钉一条这个区特有的：**两个分区都在"平台自己的本地
+// 与模型管理、知识中心同一条规则。这里另钉一条这个区特有的：**三个分区都在"平台自己的本地
 // 文件"这一侧**，而插件的地址不出现在资源中心的清单里——插件管外部软件，资源中心管平台数据，
 // 两者的生命周期归属不同（spec §15）。
 func TestResourceSectionsAreTheirOwnURLs(t *testing.T) {
 	js := pageSources(t)["app.js"]
 	sections := []struct{ id, label string }{
 		{"runtimes", "运行环境"},
+		{"pocs", "POC 与脚本"},
 		{"assets", "图片素材"},
 	}
 	for _, want := range sections {
@@ -209,7 +268,7 @@ func TestResourceSectionsAreTheirOwnURLs(t *testing.T) {
 			continue
 		}
 		if name != "resources.html" {
-			t.Errorf("%s 用的是 %s：两个分区应当共用一份页面文件", url, name)
+			t.Errorf("%s 用的是 %s：三个分区应当共用一份页面文件", url, name)
 		}
 		if _, ok := pageFiles[url]; !ok {
 			t.Errorf("pageFiles 里没有 %s：新页面不会自动进入页面守卫", url)
@@ -224,7 +283,7 @@ func TestResourceSectionsAreTheirOwnURLs(t *testing.T) {
 	}
 }
 
-// TestResourcePageSaysWhatEachSectionNeeds 钉住两个分区各自写清"缺什么"。
+// TestResourcePageSaysWhatEachSectionNeeds 钉住三个分区各自写清"缺什么"。
 //
 // 诚实页的判据不是"有一句空话"，而是**每一段**都能回答"放什么 / 缺什么"。两段共用一份
 // resources.html，所以按 data-section 逐个查；少一段，那条检查就没有输入。
@@ -241,11 +300,11 @@ func TestResourcePageSaysWhatEachSectionNeeds(t *testing.T) {
 			t.Errorf("resources.html 缺少 %s 这一段", id)
 		}
 	}
-	if n := strings.Count(src, `class="foot-note"`); n < 2 {
-		t.Errorf("resources.html 只有 %d 条 foot-note：两段要各说一次缺什么", n)
+	if n := strings.Count(src, `class="foot-note"`); n < 3 {
+		t.Errorf("resources.html 只有 %d 条 foot-note：三段要各说一次缺什么", n)
 	}
 	if strings.Contains(src, "<button") {
-		t.Error("resources.html 出现了按钮：这一版两个分区都不可操作")
+		t.Error("resources.html 出现了按钮：这一版三个分区都不可操作")
 	}
 	for _, banned := range []string{"下载", "安装", "升级"} {
 		if strings.Contains(src, banned) {
@@ -368,7 +427,7 @@ func TestModelPageSaysWhatEachSectionNeeds(t *testing.T) {
 // kbKinds 是 spec §1 的六类知识（skill 已搬到模型管理下的 Skills）。
 //
 // 它**不与 kb.Kinds 共享**：两者相比才有意义（见 TestKbKindsMatchTheImplementation）。
-var kbKinds = []string{"dictionary", "fingerprint", "vulnerability", "evasion", "playbook", "tool"}
+var kbKinds = []string{"dictionary", "fingerprint", "vulnerability", "evasion", "playbook"}
 
 // TestKbKindsMatchTheImplementation 钉住"spec 声明的六类"与"kb.Kinds 实现的那几类"是同一批。
 //

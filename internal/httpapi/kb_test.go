@@ -63,13 +63,14 @@ func TestKbSummaryReportsCountsAndBrokenFiles(t *testing.T) {
 	srv, kbRoot := kbTestServer(t)
 	writeKBEntry(t, kbRoot, "entries/vulnerability/weblogic-file-upload.md",
 		kbHeader("vulnerability/weblogic-file-upload", "vulnerability", "WebLogic 任意文件上传"), "正文")
-	writeKBEntry(t, kbRoot, "entries/tool/sqlmap.md",
-		map[string]any{"schema": 1, "id": "tool/sqlmap", "kind": "tool", "title": "sqlmap 布尔盲注",
-			"summary": "用真假条件差异确认注入", "risk": "caution", "created_at": "2026-11-19T10:00:00+08:00"}, "步骤")
-	writeKBEntry(t, kbRoot, "entries/tool/broken.md", nil, "")
+	writeKBEntry(t, kbRoot, "entries/fingerprint/weblogic.md",
+		map[string]any{"schema": 1, "id": "fingerprint/weblogic", "kind": "fingerprint",
+			"title": "WebLogic 版本识别", "summary": "从响应头抽版本",
+			"created_at": "2026-11-19T10:00:00+08:00"}, "规则")
+	writeKBEntry(t, kbRoot, "entries/fingerprint/broken.md", nil, "")
 	// 上面那次写入会产出一个没有头的文件（header 为空 map 时仍然有 ---json 头）。
 	// 再写一个真正没有头的：
-	if err := os.WriteFile(filepath.Join(kbRoot, "entries/tool/no-header.md"), []byte("正文而已\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(kbRoot, "entries/fingerprint/no-header.md"), []byte("正文而已\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -87,7 +88,7 @@ func TestKbSummaryReportsCountsAndBrokenFiles(t *testing.T) {
 	if !ok {
 		t.Fatalf("counts 形状不对: %v", out["counts"])
 	}
-	if int(counts["vulnerability"].(float64)) != 1 || int(counts["tool"].(float64)) != 1 {
+	if int(counts["vulnerability"].(float64)) != 1 || int(counts["fingerprint"].(float64)) != 1 {
 		t.Fatalf("counts = %v", counts)
 	}
 	errs, ok := out["errors"].([]any)
@@ -120,8 +121,8 @@ func TestKbEntriesFiltersAndExcludesDrafts(t *testing.T) {
 		kbHeader("vulnerability/sqli-bool", "vulnerability", "布尔盲注"), "")
 	writeKBEntry(t, kbRoot, "entries/vulnerability/xss.md",
 		withStatus(kbHeader("vulnerability/xss", "vulnerability", "反射型 XSS"), "draft"), "")
-	writeKBEntry(t, kbRoot, "entries/tool/sqlmap.md",
-		withRisk(withStatus(kbHeader("tool/sqlmap", "tool", "SQL 盲注手法"), "active"), "caution"), "")
+	writeKBEntry(t, kbRoot, "entries/playbook/sql-blind.md",
+		withStatus(kbHeader("playbook/sql-blind", "playbook", "SQL 盲注流程"), "active"), "")
 
 	code, out := getKBJSON(t, srv, "/api/kb/entries")
 	if code != http.StatusOK {
@@ -142,24 +143,24 @@ func TestKbEntriesFiltersAndExcludesDrafts(t *testing.T) {
 		t.Fatalf("total 不该被筛选改变 = %d", got)
 	}
 
-	code, out = getKBJSON(t, srv, "/api/kb/entries?kind=tool")
+	code, out = getKBJSON(t, srv, "/api/kb/entries?kind=playbook")
 	items := out["items"].([]any)
 	if len(items) != 1 {
-		t.Fatalf("kind=tool = %d, want 1", len(items))
+		t.Fatalf("kind=playbook = %d, want 1", len(items))
 	}
 	row := items[0].(map[string]any)
-	if row["kind_label"] != "工具库" {
+	if row["kind_label"] != "流程库" {
 		t.Fatalf("kind_label = %v", row["kind_label"])
 	}
-	if row["path"] != "entries/tool/sqlmap.md" {
+	if row["path"] != "entries/playbook/sql-blind.md" {
 		t.Fatalf("path = %v", row["path"])
 	}
 
-	// 搜索跨库：同一次检索要能同时命中漏洞库与工具库（知识是按"我会遇到什么"查的，
+	// 搜索跨库：同一次检索要能同时命中漏洞库与流程库（知识是按"我会遇到什么"查的，
 	// 不是先选书架再查）。
 	code, out = getKBJSON(t, srv, "/api/kb/entries?query=盲注")
 	if got := int(out["matched"].(float64)); got != 2 {
-		t.Fatalf("query=盲注 = %d, want 2（一条漏洞 + 一条工具）", got)
+		t.Fatalf("query=盲注 = %d, want 2（一条漏洞 + 一条流程）", got)
 	}
 
 	code, out = getKBJSON(t, srv, "/api/kb/entries?query=布尔")
@@ -168,7 +169,7 @@ func TestKbEntriesFiltersAndExcludesDrafts(t *testing.T) {
 	}
 
 	// 列表绝不带正文：正文只走详情端点。
-	code, out = getKBJSON(t, srv, "/api/kb/entries?kind=tool")
+	code, out = getKBJSON(t, srv, "/api/kb/entries?kind=playbook")
 	row = out["items"].([]any)[0].(map[string]any)
 	if _, has := row["body"]; has {
 		t.Fatalf("列表行不该带正文: %v", row)
@@ -180,8 +181,8 @@ func TestKbEntryDetailAndFailures(t *testing.T) {
 	writeKBEntry(t, kbRoot, "entries/vulnerability/weblogic-file-upload.md",
 		kbHeader("vulnerability/weblogic-file-upload", "vulnerability", "WebLogic 任意文件上传"),
 		"# 介绍\n\n正文。\n")
-	writeKBEntry(t, kbRoot, "entries/tool/no-header.md", nil, "")
-	if err := os.WriteFile(filepath.Join(kbRoot, "entries/tool/no-header.md"), []byte("没有头\n"), 0o644); err != nil {
+	writeKBEntry(t, kbRoot, "entries/playbook/no-header.md", nil, "")
+	if err := os.WriteFile(filepath.Join(kbRoot, "entries/playbook/no-header.md"), []byte("没有头\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -211,7 +212,7 @@ func TestKbEntryDetailAndFailures(t *testing.T) {
 	if code, _ := getKBJSON(t, srv, "/api/kb/entry?id=vulnerability/nope"); code != http.StatusNotFound {
 		t.Fatalf("不存在 = %d, want 404", code)
 	}
-	code, out = getKBJSON(t, srv, "/api/kb/entry?id=tool/no-header")
+	code, out = getKBJSON(t, srv, "/api/kb/entry?id=playbook/no-header")
 	if code != http.StatusUnprocessableEntity {
 		t.Fatalf("读不动的文件 = %d, want 422（body=%v）", code, out)
 	}

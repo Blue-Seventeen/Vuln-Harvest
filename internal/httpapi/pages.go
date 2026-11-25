@@ -86,14 +86,15 @@ var sectionPages = map[string]string{
 	"/kb/vulnerability": "kb.html",
 	"/kb/evasion":       "kb.html",
 	"/kb/playbook":      "kb.html",
-	"/kb/tool":          "kb.html",
 	"/models/presets":   "models.html",
 	"/models/mcp":       "models.html",
 	"/models/skills":    "models.html",
 	"/models/providers": "models.html",
-	// 资源中心的两个分区：运行环境（便携解释器/虚拟机/编译器）与图片素材（报告与文章配图）。
-	// 它们是同一个形状（一级页 + 若干分区 + 共用一份页面文件），所以复用上面这张表，不另起机制。
+	// 资源中心的三个分区：运行环境（便携解释器/虚拟机/编译器）、POC 与脚本（我们自己的可执行
+	// 资产）、图片素材（报告与文章配图）。它们是同一个形状（一级页 + 若干分区 + 共用一份页面
+	// 文件），所以复用上面这张表，不另起机制。
 	"/resources/runtimes": "resources.html",
+	"/resources/pocs":     "resources.html",
 	"/resources/assets":   "resources.html",
 }
 

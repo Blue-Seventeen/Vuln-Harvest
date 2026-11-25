@@ -268,7 +268,6 @@ func kbHeaderOrder(kind string) []string {
 		// 与列表里的两列一致。
 		"evasion":  {"applies_to", "why_it_works", "notes"},
 		"playbook": {"entry_node", "nodes", "edges", "success_criteria"},
-		"tool":          {"tool_key", "command_argv", "args", "stdout_kind", "notes"},
 	}
 	return append(base, specific[kind]...)
 }
@@ -299,7 +298,8 @@ func kbFieldLabel(key string) string {
 		"prerequisites": "前提", "inputs": "输入", "outputs": "输出", "tool_refs": "用到的工具",
 		"vuln_refs": "相关漏洞类型", "success_criteria": "成功标准", "failure_modes": "失败模式",
 		"entry_node": "入口节点", "nodes": "节点", "edges": "连线",
-		"tool_key": "工具代号", "command_argv": "命令数组", "args": "参数", "stdout_kind": "输出类型",
+		// tool_key / command_argv / args / stdout_kind 随 kind: tool 一起删除（2026-11-25）：
+		// 那是"怎么调一个外部命令"，即插件的形状，不是知识库的形状。
 	}
 	if s, ok := labels[key]; ok {
 		return s
