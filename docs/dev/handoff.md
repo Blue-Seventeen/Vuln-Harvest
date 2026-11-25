@@ -1,23 +1,25 @@
-# 工单交接：用户 → lead → 模块会话 → lead → 用户
+# 工单交接：用户 → lead → 对接人 → 模块负责人 → 对接人 → lead → 用户
 
-> 状态：现行流程（2026-11-25 起）。工具：`scripts/handoff.mjs`；工单与看板在
+> 状态：现行流程（2026-11-26 定稿）。工具：`scripts/handoff.mjs`；工单与看板在
 > `.dev-env/handoff/`（gitignored，属本机协作状态）。
+> 拓扑与通道实测证据见 [session-topology.md](session-topology.md)。
 
 ## 0. 一句话
 
-用户只对 lead 说问题；**lead 复现、定归属、建工单、派单、监督、验证**，验证通过后才交给用户复测。
+用户只对 lead 说问题；**lead 定归属、建工单、核验**，把活交给**对接人**去拆解和验收，
+验收结论回到 lead，lead 再交给用户复测。lead **不动手实现**。
 
 ```
-用户验模块 → 发现不对 → 告诉 lead
-                │
-                ├─ lead 先复现（HTTP / 真浏览器 / 日志），确认不是"没数据"或环境问题
-                ├─ 定模块归属（字典库 / 流程库 / 资产视图 / 共享壳）
-                ├─ node scripts/handoff.mjs new ...        ← 建单
-                ├─ session_send 直接把工单号+判据投给对应会话  ← 见 §0.5
-                ├─ 模块会话 acked → fixing → fixed            ← 修 + 附回执
-                ├─ lead 复验：go test / ui-audit / 浏览器截图
-                │     └─ 不通过 → 工单打回 fixing，写清"哪条判据没过"
-                └─ 通过 → verified → 告诉用户「可以测了」（附地址与复测点）
+用户报问题 → lead
+              ├─ lead 先复现（HTTP / 真浏览器 / 日志），确认不是"没数据"或环境问题
+              ├─ 定模块归属（字典库 / 流程库 / 资产视图 / 共享壳）
+              ├─ node scripts/handoff.mjs new ...              ← lead 建单
+              ├─ session_send 投给对接人（工单号 + 判据）        ← 见 §0.5
+              │     └─ 对接人派给模块负责人 → 模块 acked → fixing → fixed
+              │           └─ 对接人起 subagent 验收，汇总证据
+              ├─ lead 终验：go test / ui-audit / 浏览器截图
+              │     └─ 不通过 → 打回 fixing，写清"哪条判据没过"
+              └─ 通过 → verified → 告诉用户「可以测了」（附地址与复测点）
 ```
 
 ## 0.5 直接投递：session_send
@@ -32,17 +34,18 @@ session_send({ session_id: "<对方 id>", message: "……", mode: "followup" })
 - 投递体自动带 `from: <发送方 id>`，所以对方**直接回** `session_send` 给那个 id 即可。
 - `accepted: true` 只代表 host 接收并入了对方收件箱，**不代表对方已经处理**。监督仍以工单状态和 lead 复验为准。
 
-### 本工作区的会话 id（2026-11-25 实测确认）
+### 本工作区的会话 id（2026-11-26 更新）
 
-| 会话 | session id |
-|---|---|
-| 共享壳 - 负责人（lead，本会话） | `session-4bb203f4-7a58-4444-b321-da54275bbba6` |
-| 字典库 - 负责人 | `session-52b10946-3e05-4faf-a8f6-6ba26a957aa7` |
-| 流程库 - 负责人 | `session-4407c108-cd78-435b-8e69-c970a8a3b8cc` |
-| 资产视图 - 负责人 | `session-25fb7182-bceb-4807-8141-e7128817e7b5` |
+| 会话 | session id | 相对 lead 的角色 |
+|---|---|---|
+| **对接人**（用户手建**普通会话**） | `session-25fc39d1-4a92-41ed-a5fa-bc406020c54c` | **模块的汇报对象** |
+| 共享壳 - 负责人（lead，本会话） | `session-4bb203f4-7a58-4444-b321-da54275bbba6` | 用户的唯一接口 |
+| 字典库 - 负责人 | `session-52b10946-3e05-4faf-a8f6-6ba26a957aa7` | 汇报给对接人 |
+| 流程库 - 负责人 | `session-4407c108-cd78-435b-8e69-c970a8a3b8cc` | 汇报给对接人 |
+| 资产视图 - 负责人 | `session-25fb7182-bceb-4807-8141-e7128817e7b5` | 汇报给对接人 |
 
 id 也记在 `.dev-env/handoff/sessions.json`（gitignored）。**会话重建后 id 会变**，届时重新确认：
-三个会话的记录最后活动时间应与各自模块文件的 mtime 对得上。
+各会话的记录最后活动时间应与各自模块文件的 mtime 对得上。
 
 ### 已核实的边界（别踩）
 
