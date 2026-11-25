@@ -31,6 +31,30 @@
 
 ## 1. 前端是模块化并行开发：只改你自己的文件
 
+### 1.1 「我的代码现在在哪」——按这张表找
+
+界面正在从 `app.js` 往模块文件里搬（2026-11-26 起，判据见
+[docs/dev/parallel-development.md](docs/dev/parallel-development.md) §7）。**搬过的部分以模块文件为准，
+没搬的仍在 app.js。** 不确定时不要猜，用下面这条命令自己查：
+
+```powershell
+git log --oneline -3 -- internal/httpapi/static/module-<你的模块>.js
+node scripts/handoff.mjs report
+```
+
+| 模块 | 你的文件 | 现在归你的部分 | 还在 app.js 里的部分（可读、**不可改**） |
+|---|---|---|---|
+| **字典库** | `module-dict.js` / `.css` | 模块壳（29 行，待搬） | `bootKb()` 的值表部分、chip 弹层、全选/导出勾选、字典页签工具面板 |
+| **流程库** | `module-playbook.js` / `.css` | **列表层已全部在这里**（692 行：三页签/四项统计/卡片列表/新建模板） | `bootKb()` 里流程书架的旧分支（死代码，集成者会清） |
+| **资产视图** | `module-assets.js` / `.css`、`asset-levels.js` / `.css` | **整页已全部在这里**（285 行，`ownsPage`） | 无 —— 资产视图已搬完 |
+| **共享壳** | `app.js` / `app.css` / `kb.html` / `pages.go` / `server.go` / `scripts/` | — | **只有集成者能改** |
+
+**搬走之后，app.js 里那段就删了。** 如果你在 app.js 里找不到自己模块的代码，那不是丢了——
+把它搬走了，请到自己的 `module-*.js` 里找。反过来：**发现自己模块的逻辑还留在 app.js，不要自己搬**，
+那是集成者的活（搬家要配像素对比，混进你的功能改动就分不清谁弄坏的）。
+
+### 1.2 谁能改哪个文件
+
 | 文件 | 谁能改 |
 |---|---|
 | `internal/httpapi/static/app.js`、`app.css` | **只有集成者（lead）** |
@@ -39,9 +63,12 @@
 | `internal/httpapi/static/module-assets.js` / `.css`、`asset-levels.js` / `.css` | 资产视图 - 负责人 |
 | `internal/httpapi/pages.go`、`server.go`、`scripts/ui-audit.mjs`、`scripts/dev-seed.mjs` | **只有集成者** |
 
-模块通过 `window.VHK.registerModule({ name, page, shelf?, setup })` 挂载；共享设施只在
+模块通过 `window.VHK.registerModule({ name, page, shelf?, ownsPage?, setup })` 挂载；共享设施只在
 `window.VHK` 上（`$` / `el` / `getJSON` / `postJSON` / `setStatus` / `projectPath` …）。
 **完整规则、模板与新模块步骤见 [docs/dev/parallel-development.md](docs/dev/parallel-development.md)。**
+
+`ownsPage: true` 表示**这一页整个由你的模块画**，此时 app.js 的 `PAGES` 里没有这一页的 legacy 项
+（资产视图已经这样）。没有这个标记的模块仍是「页面 boot 之后的增量」。
 
 要改共享文件？停下来问集成者，不要直接改——共享文件上一个像素级改动会让另外两个会话的
 diff 全部变脏。
@@ -85,9 +112,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-env.ps1 start
 
 | 模块 | 负责人 | 文件 | 当前状态 |
 |---|---|---|---|
-| 字典库 | 字典库 - 负责人 | `module-dict.*` | 功能基本齐；模块壳已建，legacy 在 app.js `bootKb()` |
-| 流程库 | 流程库 - 负责人 | `module-playbook.*` | 规格草案 + 五版设计提案；模块壳空，页面仍是通用列表 |
-| 资产视图 | 资产视图 - 负责人 | `module-assets.*` + `asset-levels.*` | 层级图已定稿（拖拽/连线/居中）；模块壳空 |
+| 字典库 | 字典库 - 负责人 | `module-dict.*` | 功能基本齐；**模块壳 29 行，实现仍在 app.js `bootKb()`**（待集成者搬） |
+| 流程库 | 流程库 - 负责人 | `module-playbook.*` | 列表层已独立并接进 `/kb/playbook`（692 行，真实数据跑通）；辐射图/DAG 未做 |
+| 资产视图 | 资产视图 - 负责人 | `module-assets.*` + `asset-levels.*` | **整页已搬进模块**（285 行，`ownsPage`）；层级图 1078 行独立，门禁已补 |
+
+⚠ **阶段说明（2026-11-26）**：用户当前处在「渲染前端」阶段，**功能完备性暂时不是重点**，
+重点是外观与模块边界。所以"某功能还没做"不算落后；但**擅自改外观是红线**（见第 0 节）。
 
 迁移顺序与判据见 [docs/dev/parallel-development.md](docs/dev/parallel-development.md) §7。
 
@@ -113,29 +143,32 @@ node scripts/handoff.mjs list --module 字典库      # 换成 流程库 / 资�
 
 模块名一律用会话名：**字典库 / 流程库 / 资产视图 / 共享壳**。
 
-## 7. 会话之间可以直接发消息（session_send）
+## 7. 会话之间**不再**互通：消息由用户人工转达（2026-11-26 起）
 
-装了 `dsh-tool-session-message` 之后，会话之间不用再靠人转述。**但方向不是对称的，别猜：**
+`dsh-tool-session-message` 插件已卸载，此前试过的两条自动转发方案（subagent relay、独立对接人会话）
+都已停用。**现在没有 `session_send` 这个工具了。**
 
-| 方向 | 能不能 |
-|---|---|
-| 你 → 对接人（`session-25fc39d1-4a92-41ed-a5fa-bc406020c54c`） | ✅ **汇报走这条** |
-| 对接人 → 你 | ✅ 派单走这条 |
-| 你 → lead | ⚠ 只在对接人不可用时兜底 |
-| 你 → 任何 subagent 会话（`relay-*`、对接人起的验收子代理） | ❌ **永远失败**：`session/agent-busy: … owned by subagent routing` |
+所以：
 
-```js
-session_send({ session_id: "session-25fc39d1-4a92-41ed-a5fa-bc406020c54c", message: "……", mode: "followup" })
+- 你的汇报写在**工单回执**与 `.dev-env/handoff/sync/<你的模块>.md` 里，用户会把它们带到 lead；
+- 不要去找"对接人"或"relay"——那些会话已经没了；
+- 不要尝试自己找别的会话 id 发消息。
+
+**为什么回到人工转达**：试过的两套自动架构，消息量把用户本人的窗口压满了，他反而看不到进度；
+而且自动链路一出问题就静默（模块以为发了、对方没收到），排查成本比人工转达高得多。
+人工转达慢一点，但每一步都有据可查。
+
+**状态仍以文件为唯一事实源**（这条没变，也是人工转达能用的前提）：
+
+```powershell
+node scripts/handoff.mjs report                    # 能测什么 / 谁在修 / 谁卡了 / 等谁定什么
+node scripts/handoff.mjs list --module <你的模块>   # 你的未关闭工单
+git log --oneline -5 && git status --short          # 改了什么、提交了没
 ```
 
-- 只用 `followup`；`steer` 会打断正在跑的回合。
-- 投递体自动带 `from: <你的 id>`，回信发给那个 id。
-- **只在「有结论」时发**：做完了（附 commit hash + 命令输出）、卡住了、需要拍板的决定、
-  发现共享层缺陷。**不要发**：收到确认、正在做什么、中间进展、格式性回执。
-  用户的窗口会因为消息变多而被打断——这条是硬要求，不是洁癖。
-- `accepted: true` 只代表 host 收了，**不代表对方处理了**——所有"已完成"的结论仍以工单状态 + 复验为准。
+谁的进度都不靠"问"，靠这三条命令自己看。
 
-完整拓扑与实测证据见 [docs/dev/session-topology.md](docs/dev/session-topology.md)。
-
-完整流程、状态机与验收判据见 [docs/dev/handoff.md](docs/dev/handoff.md)。
+完整流程与验收判据见 [docs/dev/handoff.md](docs/dev/handoff.md)。
+（[docs/dev/session-topology.md](docs/dev/session-topology.md) 保留作为历史记录与 DSH 通道能力的实测结论，
+其中的会话 id 与拓扑**已失效**，不要照它操作。）
 
