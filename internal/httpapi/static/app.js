@@ -4044,7 +4044,7 @@ async function bootKb() {
     // 值表只属于字典书架：别的书架上它没有内容，留着会占掉半屏。
     [$('kb-dict-bar'), isDict],
     [$('kb-values-panel'), isDict],
-    // 六个模块的页签也只属于字典书架（手册「Fuzz Armory 程序功能」）。
+    // 字典库的五个页签（概览 / 词条 / 生成 / 变型 / 收集）也只属于字典书架（手册「Fuzz Armory 程序功能」）。
     [$('kb-dict-tabs'), isDict],
     // 字典库的详情在主栏里，全局抽屉要收起——否则右边缘留一条空栏，还会和词条详情
     // 同时出现两个"详情"。
@@ -5596,7 +5596,7 @@ async function bootKb() {
     const rootNode = $('kb-root');
     if (rootNode) rootNode.textContent = sum.root ? '知识目录：' + sum.root : '知识目录：未配置';
 
-    // 总览要一次拿到全部条目（分组在页面上做：六个库的请求不该变成六个 HTTP 请求）；
+    // 总览要一次拿到全部条目（分组在页面上做：五个库的请求不该变成五个 HTTP 请求）；
     // 书架只要自己那一类，并且把状态筛选交给服务端。
     const url = isShelf ? '/api/kb/entries?' + listQuery(shelf) : '/api/kb/entries?include_draft=1&include_old=1';
     let list;
