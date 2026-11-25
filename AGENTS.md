@@ -88,5 +88,22 @@ node scripts/handoff.mjs list --module 字典库      # 换成 流程库 / 资�
 - 修不了或认为不是缺陷 → 在工单时间线里写原因，不要静默放着。
 
 模块名一律用会话名：**字典库 / 流程库 / 资产视图 / 共享壳**。
+
+## 7. 会话之间可以直接发消息（session_send）
+
+装了 `dsh-tool-session-message` 之后，会话之间不用再靠人转述：
+
+```js
+session_send({ session_id: "<对方 id>", message: "……", mode: "followup" })
+```
+
+- 只用 `followup`（默认）；`steer` 会打断正在跑的回合，除非 lead 明确要求，否则别用。
+- 投递体自动带 `from: <发送方 id>`，回信就发给那个 id。
+- 本工作区四个 id 见 [docs/dev/handoff.md](docs/dev/handoff.md) §0.5；**lead 是
+  `session-4bb203f4-7a58-4444-b321-da54275bbba6`**。
+- `accepted: true` 只代表 host 收了、入了对方收件箱，**不代表对方处理了**——所有"已完成"的结论
+  仍以工单状态 + lead 复验为准。
+- 只发上面那张表里的 id；这个工具是进程级的，别拿它给不相干的会话注入消息。
+
 完整流程、状态机与 lead 的复验判据见 [docs/dev/handoff.md](docs/dev/handoff.md)。
 

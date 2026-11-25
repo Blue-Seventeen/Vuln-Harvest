@@ -13,11 +13,44 @@
                 ├─ lead 先复现（HTTP / 真浏览器 / 日志），确认不是"没数据"或环境问题
                 ├─ 定模块归属（字典库 / 流程库 / 资产视图 / 共享壳）
                 ├─ node scripts/handoff.mjs new ...        ← 建单
-                ├─ 模块会话 list → acked → fixing → fixed  ← 修 + 附回执
+                ├─ session_send 直接把工单号+判据投给对应会话  ← 见 §0.5
+                ├─ 模块会话 acked → fixing → fixed            ← 修 + 附回执
                 ├─ lead 复验：go test / ui-audit / 浏览器截图
                 │     └─ 不通过 → 工单打回 fixing，写清"哪条判据没过"
                 └─ 通过 → verified → 告诉用户「可以测了」（附地址与复测点）
 ```
+
+## 0.5 直接投递：session_send
+
+DSH 装了 `dsh-tool-session-message` 插件后，会话之间可以直接发消息，不用再靠人转述。
+
+```js
+session_send({ session_id: "<对方 id>", message: "……", mode: "followup" })
+```
+
+- `followup`（默认）：对方空闲就起一轮，正在跑就排进下一轮；`steer`：插进正在跑的回合（**默认不用**，会打断）。
+- 投递体自动带 `from: <发送方 id>`，所以对方**直接回** `session_send` 给那个 id 即可。
+- `accepted: true` 只代表 host 接收并入了对方收件箱，**不代表对方已经处理**。监督仍以工单状态和 lead 复验为准。
+
+### 本工作区的会话 id（2026-11-25 实测确认）
+
+| 会话 | session id |
+|---|---|
+| 共享壳 - 负责人（lead，本会话） | `session-4bb203f4-7a58-4444-b321-da54275bbba6` |
+| 字典库 - 负责人 | `session-52b10946-3e05-4faf-a8f6-6ba26a957aa7` |
+| 流程库 - 负责人 | `session-4407c108-cd78-435b-8e69-c970a8a3b8cc` |
+| 资产视图 - 负责人 | `session-25fb7182-bceb-4807-8141-e7128817e7b5` |
+
+id 也记在 `.dev-env/handoff/sessions.json`（gitignored）。**会话重建后 id 会变**，届时重新确认：
+三个会话的记录最后活动时间应与各自模块文件的 mtime 对得上。
+
+### 已核实的边界（别踩）
+
+- 只能投给**同一个 DSH 进程**里的会话（多窗口满足；别的机器不行）。
+- 插件是**进程级**注册，所以不只 lead，三个模块会话也拿到了 `session_send` —— 约定只用 `followup`，
+  并且只往前表里列出的 id 发。
+- 官方远程 schema 只声明 `mode: queue | steer`，插件默认发 `followup`。当前是进程内直调所以没问题；
+  哪天 DSH 收紧本地调用，把默认改成 `queue` 即可。
 
 ## 1. 为什么是文件工单，不是聊天
 
