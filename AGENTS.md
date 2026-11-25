@@ -1,0 +1,63 @@
+# AGENTS.md — 会话须知（所有 Agent 会话开工前先读这一页）
+
+本文件只写**会让人/Agent 互相破坏**的规则。产品定位与架构见 [README.md](README.md) 与
+[docs/superpowers/specs/2026-11-16-vuln-harvest-design.md](docs/superpowers/specs/2026-11-16-vuln-harvest-design.md)。
+
+---
+
+## 1. 前端是模块化并行开发：只改你自己的文件
+
+| 文件 | 谁能改 |
+|---|---|
+| `internal/httpapi/static/app.js`、`app.css` | **只有集成者（lead）** |
+| `internal/httpapi/static/module-dict.js` / `.css` | 字典模块会话 |
+| `internal/httpapi/static/module-playbook.js` / `.css` | 流程模块会话 |
+| `internal/httpapi/static/module-assets.js` / `.css`、`asset-levels.js` / `.css` | 资产模块会话 |
+| `internal/httpapi/pages.go`、`server.go`、`scripts/ui-audit.mjs`、`scripts/dev-seed.mjs` | **只有集成者** |
+
+模块通过 `window.VHK.registerModule({ name, page, shelf?, setup })` 挂载；共享设施只在
+`window.VHK` 上（`$` / `el` / `getJSON` / `postJSON` / `setStatus` / `projectPath` …）。
+**完整规则、模板与新模块步骤见 [docs/dev/parallel-development.md](docs/dev/parallel-development.md)。**
+
+要改共享文件？停下来问集成者，不要直接改——共享文件上一个像素级改动会让另外两个会话的
+diff 全部变脏。
+
+## 2. 环境只有一个：`scripts/dev-env.ps1`
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-env.ps1 start
+```
+
+- 固定 **http://127.0.0.1:18080**，数据在 `.dev-env/data`（已 gitignore），已铺好种子
+  （项目、请求、发现、知识条目五类、字典值）。
+- 已在跑就复用；端口被占就拒绝，**不会**碰别人的进程。
+- `-dev-static`：改 CSS/JS/HTML 只需刷新浏览器；改 Go 代码用 `restart`。
+- **不要**用 `go run ./cmd/vhk serve`、`start.ps1`、`demo.ps1 start` 起自己的环境。
+- `status` 会列出其它 `vhk serve` 进程（都是各自独立的环境）——不要把自己的页面指过去。
+
+## 3. 提交纪律
+
+- **禁止 `git add -A` / `git add .`**：只加你自己的文件，提交前用 `git status --short` 核对。
+- 提交信息 `type(scope): 中文摘要`，正文写「为什么 + 门禁命令与输出摘要」；
+  **不许写没跑过的断言**。
+- 提交前至少跑 `go test ./internal/httpapi -count=1`（静态守卫会扫所有 `module-*.js`）；
+  改了界面再跑一次 `powershell -File scripts/ui-audit.ps1`。
+- 敏感信息由 pre-commit 钩子扫描；`--no-verify` 是要主动做的决定，不是默认行为。
+
+## 4. 事实源与红线
+
+- 模块边界（六个模块、左栏顺序）的唯一出处：设计规格 **§15**。改边界先改 spec。
+- 「界面与 MCP 共用同一份能力实现」（不变式 I2）：新能力不许写成第二份实现。
+- 证据（请求/响应原文）不许被"解析后重新渲染"的值替换（不变式 I3）。
+- 知识库以文件为准；运行数据（`data/`、`.dev-env/`）、构建产物（`vhk.exe`）与本地的
+  设计样稿目录不进仓库——完整清单见 [.gitignore](.gitignore) 与 [SECURITY.md](SECURITY.md)。
+
+## 5. 当前并行模块状态
+
+| 模块 | 文件 | 状态 |
+|---|---|---|
+| 字典库 | `module-dict.*` | 模块壳已建，legacy 实现在 app.js `bootKb()` 里，按段迁移 |
+| 流程库 | `module-playbook.*` | 模块壳已建，规格 [2026-11-25-playbook.md](docs/superpowers/specs/2026-11-25-playbook.md) 刀 0/1 |
+| 资产视图 | `module-assets.*` + `asset-levels.*` | 层级图已独立；页面级逻辑按段迁移 |
+
+迁移顺序与判据见 [docs/dev/parallel-development.md](docs/dev/parallel-development.md) §7。
