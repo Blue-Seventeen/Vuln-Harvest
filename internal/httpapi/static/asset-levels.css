@@ -1,0 +1,454 @@
+/* 资产层级图 —— 样式
+ *
+ * 全部规则都以 .al-wrap（挂在 #graph-body 上）为作用域，不往全局漏。
+ * 和 app.css 里原来那套网状图样式没有关系：那套已随实现一起删掉，
+ * 避免两套规则同时命中 .ag-node 导致"改了这个那个生效"。
+ */
+
+.al-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  padding: 4px;
+  overflow: hidden;
+}
+
+/* ---------- 画布 ---------- */
+
+.asset-graph {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  background:
+    radial-gradient(circle at 50% 45%, rgba(23, 42, 56, .30), transparent 62%);
+  cursor: default;
+  touch-action: none;
+  user-select: none;
+}
+
+.asset-graph.is-panning { cursor: grabbing; }
+.asset-graph.is-dragging { cursor: grabbing; }
+.asset-graph.is-dragging .ag-node { cursor: grabbing; }
+
+/* ---------- 列轨 ---------- */
+
+.ag-col-rail {
+  stroke: var(--line);
+  stroke-width: 1;
+  stroke-dasharray: 2 6;
+  opacity: .5;
+}
+
+/* 空列（组织 / 主机·IP）：虚线更淡，让人看出这是"还没有"，不是"没画" */
+.ag-col-rail.is-empty {
+  stroke-dasharray: 1 8;
+  opacity: .28;
+}
+
+.ag-col-title {
+  font-family: var(--mono);
+  font-size: 11px;
+  fill: var(--ink-3);
+  letter-spacing: .08em;
+}
+
+.ag-col-note {
+  font-family: var(--mono);
+  font-size: 11px;
+  fill: var(--ink-3);
+  opacity: .75;
+  letter-spacing: .04em;
+}
+
+.ag-empty {
+  font-size: 12px;
+  fill: var(--ink-3);
+}
+
+/* ---------- 边 ---------- */
+
+.ag-edge {
+  stroke: #1d3340;
+  stroke-width: 1.1;
+  fill: none;
+}
+
+.ag-edge.has-high { stroke: #4a3a26; }
+
+/* ---------- 节点 ---------- */
+
+.ag-node {
+  transition: none;
+  cursor: grab;
+}
+
+.ag-node.is-root { cursor: move; }
+
+.ag-node.hidden { display: none; }
+
+/* 命中区比可视圆大一圈：圆小的时候也好点中，但不改变视觉大小 */
+.ag-hit {
+  fill: transparent;
+  stroke: none;
+}
+
+.ag-dot {
+  fill: #0d1a24;
+  stroke: #2c4a5c;
+  stroke-width: 1.4;
+}
+
+.ag-node.is-root .ag-dot {
+  stroke: #3d6b84;
+  stroke-width: 1.7;
+}
+
+.ag-node.has-high .ag-dot {
+  fill: #1e1608;
+  stroke: #8a6a2f;
+}
+
+.ag-node:hover .ag-dot {
+  stroke: var(--accent, #4aa3c7);
+  stroke-width: 2.2;
+}
+
+.ag-label {
+  font-family: var(--mono);
+  font-size: 11px;
+  fill: var(--ink-2);
+  pointer-events: none;
+  user-select: none;
+}
+
+.ag-label.is-host {
+  fill: var(--ink);
+  font-size: 12px;
+}
+
+.ag-sub {
+  font-family: var(--mono);
+  font-size: 11px;
+  fill: var(--ink-3);
+  pointer-events: none;
+  user-select: none;
+}
+
+/* 折叠开关：只有带子节点的节点才有 */
+.ag-toggle {
+  font-family: var(--mono);
+  font-size: 11px;
+  fill: var(--ink-3);
+  cursor: pointer;
+  user-select: none;
+}
+
+.ag-toggle:hover { fill: var(--ink); }
+
+/* ---------- 悬浮面板 ---------- */
+
+.al-modal {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 8;
+}
+
+.al-line {
+  position: absolute;
+  height: 1px;
+  background: linear-gradient(90deg, rgba(74, 163, 199, .05), rgba(74, 163, 199, .55));
+  transform-origin: 0 50%;
+  pointer-events: none;
+}
+
+.al-dot {
+  position: absolute;
+  width: 5px;
+  height: 5px;
+  margin: -2.5px 0 0 -2.5px;
+  border-radius: 50%;
+  background: var(--accent, #4aa3c7);
+  box-shadow: 0 0 8px rgba(74, 163, 199, .8);
+  pointer-events: none;
+}
+
+.al-panel {
+  position: absolute;
+  right: clamp(20px, 5.2%, 260px);
+  top: 50%;
+  width: 540px;
+  max-width: calc(100% - 48px);
+  height: min(660px, calc(100% - 36px));
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  background: linear-gradient(178deg, #0b141d, #071016);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, .55), 0 0 0 1px rgba(74, 163, 199, .06);
+  pointer-events: none;
+  opacity: 0;
+}
+
+.al-modal.on .al-panel {
+  pointer-events: auto;
+  opacity: 1;
+}
+
+.al-h {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.al-kicker {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: .08em;
+  color: var(--ink-3);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 2px 5px;
+  white-space: nowrap;
+}
+
+.al-host {
+  font-family: var(--mono);
+  font-size: 13px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.al-spacer { flex: 1; }
+
+.al-total {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.al-x {
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.al-x:hover { color: var(--ink); border-color: var(--ink-3); }
+
+/* ---------- 页签 ---------- */
+
+.al-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 8px 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.al-tab {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 6px 9px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.al-tab.on {
+  color: var(--ink);
+  border-bottom-color: var(--accent, #4aa3c7);
+}
+
+.al-ti {
+  font-family: var(--mono);
+  font-size: 11px;
+  opacity: .7;
+}
+
+.al-tn {
+  font-family: var(--mono);
+  font-size: 11px;
+  opacity: .7;
+}
+
+/* ---------- 叠页 ---------- */
+
+.al-pages {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  padding: 10px;
+  /* 必须裁掉：叠页带旋转，不裁就会伸到面板外面，
+     看起来像"旁边还有一张浮窗"，而不是"几页纸叠在一起"。 */
+  overflow: hidden;
+}
+
+/* 每页必须不透明：否则四页同时透出来，文字叠在一起 */
+.al-page {
+  position: absolute;
+  inset: 10px;
+  padding: 12px 14px;
+  overflow-y: auto;
+  transform-origin: 0% 50%;
+  background: linear-gradient(178deg, #0b141d, #071016);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+
+.al-page.front { pointer-events: auto; }
+
+/* 后面几张只当"纸的厚度"：不加阴影、边框更淡，避免抢过正文 */
+.al-page:not(.front) {
+  box-shadow: none;
+  border-color: rgba(255, 255, 255, .04);
+}
+
+.al-page::-webkit-scrollbar { width: 8px; }
+.al-page::-webkit-scrollbar-thumb { background: #1d3340; border-radius: 4px; }
+
+/* ---------- 面板内容 ---------- */
+
+.al-kv {
+  display: grid;
+  grid-template-columns: 96px 1fr;
+  gap: 5px 12px;
+  font-size: 11px;
+}
+
+.al-k {
+  color: var(--ink-3);
+  font-size: 11px;
+  letter-spacing: .03em;
+}
+
+.al-v {
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 11px;
+  word-break: break-all;
+}
+
+.al-sec {
+  margin: 14px 0 6px;
+  font-size: 11px;
+  letter-spacing: .06em;
+  color: var(--ink-3);
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+
+.al-miss {
+  font-size: 11px;
+  color: var(--ink-3);
+  line-height: 1.7;
+}
+
+.al-miss p { margin: 0 0 4px; }
+
+.al-empty {
+  font-size: 11px;
+  color: var(--ink-3);
+  line-height: 1.7;
+  margin: 0;
+}
+
+.al-eps, .al-params { display: flex; flex-direction: column; gap: 4px; }
+
+.al-ep {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, .015);
+  font-size: 11px;
+}
+
+.al-ep-m {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-3);
+  min-width: 40px;
+}
+
+.al-ep-path {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.al-ep-meta {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.al-badge {
+  font-family: var(--mono);
+  font-size: 11px;
+  border-radius: 3px;
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+
+.al-badge.hot {
+  color: var(--amber, #c99b4a);
+  border: 1px solid rgba(201, 155, 74, .35);
+  background: rgba(201, 155, 74, .08);
+}
+
+.al-param {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 5px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, .015);
+}
+
+.al-param-k {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-2);
+}
+
+.al-param-n {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+/* 窄屏：面板贴满，别被裁掉 */
+@media (max-width: 1100px) {
+  .al-panel {
+    right: 12px;
+    width: min(460px, calc(100% - 24px));
+  }
+}

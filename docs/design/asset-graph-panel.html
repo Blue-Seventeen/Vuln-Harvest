@@ -44,12 +44,11 @@
   }
   svg { display: block; width: 100%; height: 100%; cursor: grab; }
   svg.panning { cursor: grabbing; }
-
-  .col-head {
-    font-family: var(--mono); font-size: 10px; fill: var(--ink-3);
-    letter-spacing: .06em; pointer-events: none; user-select: none;
-  }
-  .col-head .n { fill: var(--ink-2); }
+  /* 两种拖拽用两种光标区分：根节点平移整图(move)，其余节点拖自己(grab) */
+  .node { cursor: grab; }
+  .node.root { cursor: move; }
+  svg.dragging { cursor: grabbing; }
+  svg.dragging .node { cursor: grabbing; }
 
   .edge { stroke: #1d3340; stroke-width: 1.1; fill: none; }
   .edge.shared { stroke: #4a3a26; stroke-dasharray: 4 3; }
@@ -419,7 +418,7 @@
 
 <div id="graphLayer">
   <div class="gbar">
-    <span class="tag">模态框</span>
+    <span class="tag">资产层级图</span>
     <h1>点节点 → 就地聚焦 → 悬浮详情面板</h1>
     <span class="hint"><b>点节点</b>聚焦 · <b>←→</b> 翻页 · <b>ESC / 点空白</b> 收起 · 点 −/+ 折叠</span>
   </div>
@@ -427,8 +426,7 @@
   <div class="efoot">
     <span><b>节点</b> <span id="f-visible">—</span></span>
     <span><b>边</b> <span id="f-edges">—</span></span>
-    <span><b>列</b> <span id="f-cols">—</span></span>
-    <span><b>标签</b> <span id="f-card">—</span></span>
+        <span><b>标签</b> <span id="f-card">—</span></span>
     <span><b>空闲 DOM 改写</b> <span id="f-mut">—</span></span>
   </div>
 </div>
@@ -623,7 +621,6 @@ const all = [];
 const colIndexOf = (n) => ({ org: 0, root: 1, sub: 2, ip: 3 }[n.kind] || 0);
 for (const n of all) n.col = colIndexOf(n);
 const totalCols = 4;
-const COL_NAMES = ['组织', '根域名', '子域名', '主机 / IP'];
 
 const isVisible = (n) => {
   let p = n.parent;
@@ -639,8 +636,19 @@ const radiusOf = (n) => {
 // ============================================================
 // 布局 / 动画
 // ============================================================
-const COL_GAP = 230, COL_X0 = 130, LEAF_GAP = 58, TOP_PAD = 92;
-for (const n of all) { n.x = 0; n.y = 0; n.vy = 0; n.hx = 0; n.hy = 0; n._birth = 0; n._fs = 1; }
+// TOP_PAD 原来是给顶部列标题留的位置；标题删掉后不需要那么大，
+// 留一点呼吸空间即可（92 -> 44）。
+const COL_GAP = 230, COL_X0 = 130, LEAF_GAP = 58, TOP_PAD = 44;
+// vx/vy   ：朝"稳定位"回弹的弹簧速度。
+// ox/oy   ：子节点拖拽时邻居的临时跟随偏移，松手后收敛回 0。
+// ovx/ovy ：跟随偏移自己的弹簧速度（比主弹簧慢 → 橡皮筋滞后感）。
+// 稳定位 = 列式布局 (hx, hy) + 整图平移量 FLOOR。
+for (const n of all) {
+  n.x = 0; n.y = 0; n.vx = 0; n.vy = 0;
+  n.hx = 0; n.hy = 0;
+  n.ox = 0; n.oy = 0; n.ovx = 0; n.ovy = 0;
+  n._birth = 0; n._fs = 1;
+}
 
 function computeTargets() {
   const vis = all.filter((n) => n._vis);
@@ -663,20 +671,121 @@ function computeTargets() {
 const ANIM = { springK: 0.16, damp: 0.60, maxStep: 6, pushRatio: 0.42, pushLimit: 5, passes: 3 };
 let animating = false, stillFrames = 0;
 
+// ── 拖拽：两种，按节点层级区分 ────────────────────────────
+//
+//   根节点（org）  -> 拖的是**整张图**。所有节点保持相对位置一起走，
+//                     平移量存在 FLOOR 里，松手后**保留**（图就停在新位置）。
+//   其余节点       -> 拖的是**这一个节点**。它跟手，邻居按与它的距离被带走一段
+//                     （弹簧滞后 → 橡皮筋手感），松手后全部弹回列式稳定位。
+//
+// 两种模式共用一条位置公式：
+//     position = (hx, hy) + FLOOR + 临时跟随偏移 (ox, oy)
+// hx / hy 是列式 tidy 布局算出的落点，整个拖拽过程**一次都不被修改**。
+// 所以"相对稳定"是结构上成立的；子节点松手后能精确回到原位，
+// 根节点平移后相对布局也照旧成立。
+const FLOOR = { x: 0, y: 0 };
+
+const DRAG = {
+  node: null,       // 正在拖的节点
+  mode: '',         // 'pan'（根节点，整图平移）| 'node'（子节点，抖动回弹）
+  grabbing: false,  // 指针是否按下
+  moved: false,     // 是否构成"拖动"（用于吞掉随后那次 click）
+  sx: 0, sy: 0,     // 按下时的局部坐标（判断是否真在拖）
+  gx: 0, gy: 0,     // 抓取点相对节点原点的偏移（避免抓哪跳哪）
+  dx: 0, dy: 0,     // 子节点拖拽时：扰动源相对稳定位的位移
+};
+const DRAG_REACH = 380;     // 影响半径（局部坐标）
+const DRAG_FOLLOW = 0.86;   // 最近处最多被带走多少比例的位移
+const DRAG_K = 0.14;        // 扰动弹簧刚度（小 → 滞后感，像被橡皮筋拖着）
+const DRAG_DAMP = 0.80;     // 扰动阻尼
+const DRAG_MIN_PX = 3;      // 超过这个位移才算"拖动"，否则仍算点击
+
+// 衰减：近处几乎 1:1 跟随，中段平缓，远处才迅速归零。
+// 早先用 u²，半径 60% 处只剩 0.16 —— 邻居几乎不动，看着像"只有被拖那个在动"。
+function dragFalloff(d) {
+  if (d >= DRAG_REACH) return 0;
+  const u = 1 - d / DRAG_REACH;
+  return Math.pow(u, 1.5);
+}
+
+// 根节点拖的是整图（平移），其它节点拖的是自己（会弹回）。
+// 光标本身就把这件事说明清楚，不靠文档告诉用户。
+function dragModeOf(n) {
+  if (!n) return '';
+  return n.kind === 'org' ? 'pan' : 'node';
+}
+
+// 节点的稳定位（含整图平移）
+function restX(n) { return n.hx + FLOOR.x; }
+function restY(n) { return n.hy + FLOOR.y; }
+
 function animateColumns() {
   const V = all.filter((n) => n._vis);
   let moving = false;
+  const dn = DRAG.node;
+  const ripple = (dn && DRAG.mode === 'node');
+
+  // 扰动源相对稳定位的位移。松手后这个量随回弹收敛到 0，
+  // 于是邻居的"被带走量"也是**连续**收回的，不会在松手瞬间跳一下。
+  if (ripple) {
+    DRAG.dx = dn.x - restX(dn);
+    DRAG.dy = dn.y - restY(dn);
+  } else {
+    DRAG.dx = 0; DRAG.dy = 0;
+  }
+
   for (const n of V) {
-    const dy = n.hy - n.y;
-    if (Math.abs(dy) > 0.12 || Math.abs(n.vy) > 0.12) moving = true;
-    n.vy = (n.vy + dy * ANIM.springK) * ANIM.damp;
-    n.vy = Math.max(-ANIM.maxStep, Math.min(ANIM.maxStep, n.vy));
+    // 手里攥着的那个：位置由 pointermove 直接写，这里不参与弹簧，
+    // 否则会和指针抢位置（表现是跟手时有黏滞/回拉）。
+    if (n === dn && DRAG.grabbing) { n.vx = 0; n.vy = 0; continue; }
+
+    // 跟随偏移：被拖节点把邻居按距离带走一段。
+    // 拖的是根节点（整图平移）时不产生这个偏移 —— 那种情况靠 FLOOR 整体移动。
+    if (n === dn) {
+      n.ox = 0; n.oy = 0; n.ovx = 0; n.ovy = 0;
+    } else if (ripple) {
+      const d = Math.hypot(n.hx - dn.hx, n.hy - dn.hy);
+      const w = dragFalloff(d);
+      const tx = DRAG.dx * w * DRAG_FOLLOW;
+      const ty = DRAG.dy * w * DRAG_FOLLOW;
+      const ex = tx - n.ox;
+      const ey = ty - n.oy;
+      if (Math.abs(ex) > 0.1 || Math.abs(n.ovx) > 0.1) moving = true;
+      if (Math.abs(ey) > 0.1 || Math.abs(n.ovy) > 0.1) moving = true;
+      n.ovx = (n.ovx + ex * DRAG_K) * DRAG_DAMP;
+      n.ovy = (n.ovy + ey * DRAG_K) * DRAG_DAMP;
+      n.ox += n.ovx;
+      n.oy += n.ovy;
+    } else {
+      // 松手后 / 普通状态下：偏移收回 0
+      const ex = -n.ox, ey = -n.oy;
+      if (Math.abs(ex) > 0.1 || Math.abs(n.ovx) > 0.1) moving = true;
+      if (Math.abs(ey) > 0.1 || Math.abs(n.ovy) > 0.1) moving = true;
+      n.ovx = (n.ovx + ex * DRAG_K) * DRAG_DAMP;
+      n.ovy = (n.ovy + ey * DRAG_K) * DRAG_DAMP;
+      n.ox += n.ovx;
+      n.oy += n.ovy;
+    }
+
+    // 朝"稳定位 + 跟随偏移"回弹
+    const ex2 = (restX(n) + n.ox) - n.x;
+    const ey2 = (restY(n) + n.oy) - n.y;
+    if (Math.abs(ex2) > 0.12 || Math.abs(n.vx) > 0.12) moving = true;
+    if (Math.abs(ey2) > 0.12 || Math.abs(n.vy) > 0.12) moving = true;
+    n.vx = Math.max(-ANIM.maxStep, Math.min(ANIM.maxStep,
+      (n.vx + ex2 * ANIM.springK) * ANIM.damp));
+    n.vy = Math.max(-ANIM.maxStep, Math.min(ANIM.maxStep,
+      (n.vy + ey2 * ANIM.springK) * ANIM.damp));
+    n.x += n.vx;
     n.y += n.vy;
   }
+
+  // 同列最小间隔推挤。被攥着的那个排除在外（它要能自由跟手），
+  // 但别人仍然会让位 —— 拖过去旁边的节点会闪开。
   const EPS = 0.05;
   for (let pass = 0; pass < ANIM.passes; pass++) {
     for (let c = 0; c < totalCols; c++) {
-      const col = V.filter((n) => n.col === c);
+      const col = V.filter((n) => n.col === c && !(n === dn && DRAG.grabbing));
       if (col.length < 2) continue;
       col.sort((a, b) => a.y - b.y);
       for (let i = 0; i + 1 < col.length; i++) {
@@ -690,6 +799,16 @@ function animateColumns() {
       }
     }
   }
+
+  // 子节点回弹到位后撤掉扰动源（下一帧起邻居不再被牵引，各自收敛到 0）
+  if (dn && DRAG.mode === 'node' && !DRAG.grabbing
+      && Math.abs(DRAG.dx) < 0.4 && Math.abs(DRAG.dy) < 0.4) {
+    DRAG.node = null;
+  }
+
+  // 拖拽期间必须持续跑帧
+  if (DRAG.grabbing) moving = true;
+
   if (!moving) { if (++stillFrames > 3) animating = false; } else stillFrames = 0;
 }
 
@@ -709,7 +828,6 @@ svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
 
 const viewport = mk('g');
 svg.appendChild(viewport);
-const headG = mk('g'); viewport.appendChild(headG);
 const edgeG = mk('g'); viewport.appendChild(edgeG);
 const nodeG = mk('g'); viewport.appendChild(nodeG);
 
@@ -730,7 +848,12 @@ for (const n of all) {
   const sub = mk('text', { class: 'sublbl' });
   g.appendChild(sub);
 
-  g.addEventListener('click', (ev) => { ev.stopPropagation(); onNodeClick(n, g); });
+  g.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    // 刚拖完的不算点击：否则"拖动节点"会顺便把详情面板打开
+    if (performance.now() - dragEndedAt < DRAG_QUIET_MS) return;
+    onNodeClick(n, g);
+  });
   g.addEventListener('mouseenter', () => highlight(n));
   g.addEventListener('mouseleave', () => clearHighlight);
 
@@ -745,31 +868,24 @@ function refreshStructure() {
     const vis = isVisible(n);
     if (vis && !n._wasVis) {
       const p = n.parent;
-      n.y = p && p._vis ? p.y : TOP_PAD;
-      n.vy = 0; n._birth = performance.now();
+      n.x = p && p._vis ? p.x : COL_X0 + FLOOR.x;
+      n.y = p && p._vis ? p.y : TOP_PAD + FLOOR.y;
+      n.vx = 0; n.vy = 0;
+      n.ox = 0; n.oy = 0; n.ovx = 0; n.ovy = 0;
+      n._birth = performance.now();
     }
     n._vis = vis;
   }
   computeTargets();
+  // ★ 边表必须跟着重建：_vis 变了而 edgeFor 还是旧的，
+  //   收起节点后连线会留在原地（画面上就是一堆没有节点的悬空线）。
+  //   之前只在初始化时调过一次 syncEdges，这是残留线的根因。
+  syncEdges();
   animating = true; stillFrames = 0;
-  drawHeads();
   dirty = true;
 }
 
-function drawHeads() {
-  while (headG.firstChild) headG.removeChild(headG.firstChild);
-  for (let c = 0; c < totalCols; c++) {
-    const x = COL_X0 + c * COL_GAP;
-    const allN = all.filter((n) => n.col === c).length;
-    const visN = all.filter((n) => n.col === c && n._vis).length;
-    const t = mk('text', { x, y: 26, 'text-anchor': 'middle', class: 'col-head' });
-    t.textContent = COL_NAMES[c] + ' ';
-    const num = mk('tspan', { class: 'n' });
-    num.textContent = visN + '/' + allN;
-    t.appendChild(num);
-    headG.appendChild(t);
-  }
-}
+
 
 let edgeEls = [], edgeFor = [];
 function syncEdges() {
@@ -794,8 +910,11 @@ function renderAll() {
   for (let i = 0; i < edgeFor.length; i++) {
     const n = edgeFor[i], line = edgeEls[i];
     const p = n.parent;
-    line.setAttribute('x1', p.x.toFixed(1)); line.setAttribute('y1', p.y.toFixed(1));
-    line.setAttribute('x2', n.x.toFixed(1)); line.setAttribute('y2', n.y.toFixed(1));
+    // 边跟着节点一起走：位置 = 本体坐标 + 跟随偏移（x/y 已含 FLOOR）
+    line.setAttribute('x1', (p.x + p.ox).toFixed(1));
+    line.setAttribute('y1', (p.y + p.oy).toFixed(1));
+    line.setAttribute('x2', (n.x + n.ox).toFixed(1));
+    line.setAttribute('y2', (n.y + n.oy).toFixed(1));
     const on = !!(litChain && litChain.has(n.id));
     if (on !== (line._lit === true)) { line.classList.toggle('on', on); line._lit = on; }
   }
@@ -812,7 +931,7 @@ function renderAll() {
       else n._birth = 0;
     }
     g.setAttribute('transform',
-      'translate(' + n.x.toFixed(1) + ',' + n.y.toFixed(1) + ')'
+      'translate(' + (n.x + n.ox).toFixed(1) + ',' + (n.y + n.oy).toFixed(1) + ')'
       + (sc !== 1 ? ' scale(' + sc.toFixed(3) + ')' : ''));
 
     n._lbl.textContent = n.label;
@@ -902,22 +1021,100 @@ const toLocal = (evt) => {
 let panning = null, suppressClick = false;
 let dragEndedAt = 0;   // 拖拽结束时刻，用于吞掉紧随其后的一次 click
 const DRAG_QUIET_MS = 250;
+// 找到指针下的节点（用于区分"拖节点"和"拖画布"）
+function nodeUnder(ev) {
+  const gEl = ev.target.closest ? ev.target.closest('.node') : null;
+  if (!gEl || gEl.classList.contains('hidden')) return null;
+  return all.find((x) => x.id === gEl.dataset.id) || null;
+}
+
 svg.addEventListener('pointerdown', (ev) => {
   if (ev.button !== 0) return;
-  if (ev.target.closest && ev.target.closest('.node')) return;
+
+  const n = nodeUnder(ev);
+  if (n) {
+    // 所有节点都可拖：根节点平移整图，其余节点拖自己（松手回弹）
+    const p = toLocal(ev);
+    DRAG.node = n;
+    DRAG.mode = dragModeOf(n);
+    DRAG.grabbing = true;
+    DRAG.moved = false;
+    DRAG.sx = p.x; DRAG.sy = p.y;
+    // 抓取点相对节点当前原点的偏移，避免"抓哪跳哪"
+    DRAG.gx = p.x - (n.x + n.ox);
+    DRAG.gy = p.y - (n.y + n.oy);
+    svg.classList.add('dragging');
+    // 注意：**不能**在这里 setPointerCapture(svg)。
+    // 捕获会把随后的 click 事件目标改成 svg 本身，节点上的 click 处理器
+    // 就再也收不到 —— 表现是"点节点打不开面板"，而拖拽本身完全正常。
+    // 这个坑踩过两次，别再挪回去。
+    animating = true; stillFrames = 0;
+    return;
+  }
+
   panning = { sx: ev.clientX, sy: ev.clientY, tx: view.tx, ty: view.ty, moved: false };
   svg.classList.add('panning');
   try { svg.setPointerCapture(ev.pointerId); } catch (e) {}
 });
+
 svg.addEventListener('pointermove', (ev) => {
+  if (DRAG.grabbing && DRAG.node) {
+    const p = toLocal(ev);
+    if (!DRAG.moved
+        && Math.hypot(p.x - DRAG.sx, p.y - DRAG.sy) > DRAG_MIN_PX) {
+      DRAG.moved = true;
+    }
+    const nx = p.x - DRAG.gx;
+    const ny = p.y - DRAG.gy;
+    // 被攥着的节点本体直接跟手（两种模式都一样）
+    DRAG.node.x = nx - DRAG.node.ox;
+    DRAG.node.y = ny - DRAG.node.oy;
+    DRAG.node.vx = 0; DRAG.node.vy = 0;
+
+    if (DRAG.mode === 'pan') {
+      // 根节点：改的是整图平移量，其余节点朝"平移后的稳定位"追过去，
+      // 于是整张图保持相对位置一起走。
+      FLOOR.x = nx - DRAG.node.hx;
+      FLOOR.y = ny - DRAG.node.hy;
+    }
+    // 子节点模式：不改 FLOOR。邻居的跟随偏移由 animateColumns 按距离算。
+    animating = true; stillFrames = 0;
+    dirty = true;
+    return;
+  }
+
   if (!panning) return;
   const dx = ev.clientX - panning.sx, dy = ev.clientY - panning.sy;
   if (Math.abs(dx) + Math.abs(dy) > 3) panning.moved = true;
   view.tx = panning.tx + dx; view.ty = panning.ty + dy;
   applyView();
 });
+
 svg.addEventListener('pointerup', () => {
-  suppressClick = !!(panning && panning.moved);
+  if (DRAG.grabbing) {
+    DRAG.grabbing = false;
+    // 真拖动过才算拖拽：随后那次 click 要吞掉，否则松手会顺手打开面板
+    if (DRAG.moved) dragEndedAt = performance.now();
+    svg.classList.remove('dragging');
+    animating = true; stillFrames = 0;
+    if (DRAG.mode === 'pan') {
+      // 整图平移：FLOOR 保留，松手后图就停在新位置
+      DRAG.node = null;
+      DRAG.mode = '';
+    } else {
+      // 子节点：**不清** DRAG.node —— 让它继续当扰动源，
+      // 直到弹回稳定位才撤掉，邻居才会跟着一起收回。
+      DRAG.mode = 'node';
+    }
+    return;
+  }
+
+  const wasPan = !!(panning && panning.moved);
+  suppressClick = wasPan;
+  // 从**非根节点**起拖时，这里走的是"拖画布"。松手后那个节点的 click 仍会触发
+  // （拖拽期间指针没离开它），于是"拖着图平移"会顺手把详情面板打开。
+  // 记下刚才发生过拖动，让节点的 click 守卫把它吞掉。
+  if (wasPan) dragEndedAt = performance.now();
   panning = null; svg.classList.remove('panning');
 });
 svg.addEventListener('click', (ev) => {
@@ -1572,11 +1769,13 @@ function tick(now) {
 // ---- 初始化 ----
 for (const n of all) n._vis = isVisible(n);
 computeTargets();
-for (const n of all) { n.x = n.hx; n._fs = 1; if (n._vis) { n.y = n.hy; n.vy = 0; } }
-drawHeads();
+for (const n of all) {
+  n.x = n.hx + FLOOR.x; n.vx = 0; n._fs = 1;
+  n.ox = 0; n.oy = 0; n.ovx = 0; n.ovy = 0;
+  if (n._vis) { n.y = n.hy + FLOOR.y; n.vy = 0; }
+}
 syncEdges();
 renderAll();
-document.getElementById('f-cols').textContent = totalCols;
 document.getElementById('f-visible').textContent = all.filter((n) => n._vis).length;
 
 (function selfCheck() {

@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>资产视图 · Vuln-Harvest</title>
 <link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/asset-levels.css">
 </head>
 <body data-page="recon">
 <div class="shell">
@@ -19,7 +20,7 @@
      切换只改 ?view=，所以一个视图里的数字与另一个视图里必然一致。 -->
 <div class="toolbar plain">
   <nav class="view-tabs" id="view-tabs" aria-label="视图">
-    <a class="view-tab" data-view="graph" href="?view=graph">网状图</a>
+    <a class="view-tab" data-view="graph" href="?view=graph">层级图</a>
     <a class="view-tab" data-view="tree" href="?view=tree">层级树</a>
     <a class="view-tab" data-view="cards" href="?view=cards">站点卡片</a>
     <a class="view-tab" data-view="table" href="?view=table">明细表</a>
@@ -29,7 +30,7 @@
 </div>
 
 <section class="page-fill" id="view-graph">
-  <div class="sec-h"><span class="n">网状图</span><span class="l"></span><span class="r">大圆＝主机，小圆＝端点；悬停看邻居</span></div>
+  <div class="sec-h"><span class="n">资产层级图</span><span class="l"></span><span class="r">点节点看详情 · 拖顶层节点平移整图 · 滚轮缩放</span></div>
   <div class="panel fill corner">
     <div class="c graph-body" id="graph-body"><div class="msg-note">加载中…</div></div>
   </div>
@@ -84,6 +85,7 @@
 </div>
 <footer class="status" id="statusbar"></footer>
 </div>
+<script src="/static/asset-levels.js" defer></script>
 <script src="/static/app.js" defer></script>
 </body>
 </html>
