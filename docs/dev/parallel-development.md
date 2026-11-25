@@ -249,6 +249,34 @@ legacy 项。搬一个模块就搬彻底，不留一半在 app.js 里——留�
 
 一次只搬一段，搬完立刻提交。
 
+### 7.1 搬迁记录（含被审计纠正的地方）
+
+| 提交 | 内容 | 审计结论 | 需要知道的事 |
+|---|---|---|---|
+| `f6aa288` | 资产视图整页搬进 `module-assets.js` + `ownsPage` 机制 | **纯移动成立**：10 个函数里 8 个逐字相同，另 2 个各差 1 行；四视图 PNG 逐字节相同 | ⚠ **两处与提交信息不符，如实记录在此**（见下） |
+| `1aef89a` | 补 `ownsPage` 零认领白屏、`PAGES` 共存守卫、`registerModule` 三校验、删死 `copyText`、两条机械守卫 | 补上了 `f6aa288` 遗留的错误路径回归 | — |
+
+**`f6aa288` 提交信息里两处不准确（审计发现，代码没问题，是描述问题）：**
+
+1. 信息写了「函数体逐字未改」，实际 `assetView` 与 `bootRecon` **各有 1 行**适配：`assetView()` → `assetView(queryParam)`，
+   因为 `queryParam` 从全局改为由 `vhk` 注入。不是逻辑改动，但"逐字未改"这个说法不成立。
+   正确表述应是「除 2 行 `queryParam` 注入适配外逐字未改」。
+2. 信息没提**全局面变化**：`bootRecon` / `assetView` / `renderAsset*` / `assetEndpointLabel` 从经典脚本的
+   全局函数变成模块内函数（`typeof window.bootRecon` 由 `function` 变 `undefined`）。仓库内无生产引用，
+   页面不受影响，但严格说不是"零行为变化"。
+
+**为什么要记录这种事**：本项目已有过一次"提交信息里的声称与事实不符"（`81011b1` 声称补了门禁而当时没补）。
+审计的价值有一半就在于抓这种自述与事实的偏差——**自述不是证据，`git show` 才是**。
+
+### 7.2 一条必须知道的机制弱点
+
+`const { setStatus, getJSON } = vhk` 这种解构**没有运行时强制力**。审计实测：把 `setStatus` 从解构里删掉，
+页面照常工作——因为 app.js 是经典脚本，顶层函数仍在全局，裸调用会静默回退。
+所以"只依赖 VHK"以前是靠自觉。现在由 `TestModuleFilesDoNotUseBareShellIdentifiers` 兜住：
+漏掉解构项后裸调用会立刻让测试变红（审计在 HEAD 上实测过，报 `module-assets.js:45/66/92 裸调用 setStatus()`）。
+
+**搬迁后必跑**：`go test ./internal/httpapi -run 'TestModuleFilesDoNotUseBareShellIdentifiers|TestNoDuplicateTopLevelDeclarations'`
+
 ---
 
 ## 8. 与门禁的关系
