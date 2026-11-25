@@ -634,3 +634,70 @@ func TestKbHiddenSectionsAreReallyHidden(t *testing.T) {
 		}
 	}
 }
+
+// TestHiddenAttributeAlwaysHides 守一条 CSS 兜底：`[hidden]` 必须无条件藏住。
+//
+// 为什么不能只靠逐个 #id[hidden] 补丁：
+// 本项目先后踩过五次同一个坑（.kb-tabs、.kb-dlg、#kb-drawer、#kb-playbook-panel，
+// 以及 2026-11-25 流程库报的非字典书架泄漏「+ 导入值文件」按钮——.btn 那一例）。
+// 每次形状都一样：JS 里把 hidden 设上了，页面上元素照画，因为某个类选择器
+// （.btn 是 inline-flex、.page-fill 是 flex）的 display 压过了 UA 的 [hidden] 规则。
+//
+// 逐个补的代价是"新加一个带 display 的类就要再补一条"，而漏掉的那次不是被测试抓到的，
+// 是被用户在验收时看到的。所以这里改成守兜底本身：
+// app.css 里必须有一条**不受 id/class 限定**的 [hidden] 规则，且带 !important。
+// TestHiddenAttributeAlwaysHides 守一条 CSS 兜底：`[hidden]` 必须无条件藏住。
+//
+// 为什么不能只靠逐个 #id[hidden] 补丁：
+// 本项目先后踩过五次同一个坑（.kb-tabs、.kb-dlg、#kb-drawer、#kb-playbook-panel，
+// 以及 2026-11-25 流程库报的非字典书架泄漏「+ 导入值文件」按钮——.btn 那一例）。
+// 每次形状都一样：JS 里把 hidden 设上了，页面上元素照画，因为某个类选择器
+// （.btn 是 inline-flex、.page-fill 是 flex）的 display 压过了 UA 的 [hidden] 规则。
+//
+// 逐个补的代价是"新加一个带 display 的类就要再补一条"，而漏掉的那次不是被测试抓到的，
+// 是被用户在验收时看到的。所以这里改成守兜底本身：app.css 里必须有一条
+// **不受 id/class 限定**的 [hidden] 规则，且带 !important。只要它在，
+// 任何元素——包括将来新加的——都不可能"设了 hidden 还画出来"。
+func TestHiddenAttributeAlwaysHides(t *testing.T) {
+	sources := pageSources(t)
+	style := sources["app.css"]
+
+	// 先剥掉注释：注释里可能写着示例规则（本书这条兜底的注释里就写了
+	// "[hidden] { display:none !important }"），不剥会把示例当成真规则；
+	// 反过来，被注释掉的规则也不该让这条测试变绿。
+	clean := commentRe.ReplaceAllString(style, "")
+
+	// 抓每一个规则块，看 selector 里有没有一条以 [hidden] 开头的。
+	// 允许 [hidden]:not(...) 这类后缀，但不允许前面挂 #id / .class——
+	// 那是逐个补丁，挡不住新元素。
+	blockRe := regexp.MustCompile(`(?s)([^{}]*?)\{([^}]*)\}`)
+	ok := false
+	var tried []string
+	for _, m := range blockRe.FindAllStringSubmatch(clean, -1) {
+		selector, body := strings.TrimSpace(m[1]), m[2]
+		// 多行 selector 列表：逐个看，只要有一项以 [hidden] 开头就算全局。
+		for _, sel := range strings.Split(selector, ",") {
+			sel = strings.TrimSpace(sel)
+			if !strings.HasPrefix(sel, "[hidden]") {
+				continue
+			}
+			tried = append(tried, sel)
+			if strings.Contains(body, "display") && strings.Contains(body, "none") &&
+				strings.Contains(body, "!important") {
+				ok = true
+			}
+		}
+		if ok {
+			break
+		}
+	}
+	if !ok {
+		t.Fatalf("app.css 里没有一条全局 `[hidden] { display:none !important }` 兜底。\n"+
+			"没有它，.btn / .page-fill / .kb-tabs 这类自己声明了 display 的元素，"+
+			"JS 设了 hidden 也照样画出来——本项目已经因此踩过五次。\n"+
+			"扫到的 [hidden] 全局选择器只有：%v", tried)
+	}
+}
+
+// commentRe 匹配 CSS 注释，用于把注释从规则匹配里剔除。
+var commentRe = regexp.MustCompile(`(?s)/\*.*?\*/`)

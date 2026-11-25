@@ -59,6 +59,19 @@
 
 * { box-sizing: border-box; }
 
+/* [hidden] 必须真的藏住。浏览器给 [hidden] 的默认样式是 display:none，但它只是**一条
+   UA 规则**——任何自己声明了 display 的类选择器都会压过它（.btn 是 inline-flex、
+   .page-fill 是 flex、.kb-tabs 是 flex…），于是"藏起来"的元素照样画出来。
+
+   本项目已经因为这件事踩过五次，每次都是同一个形状：JS 里 hidden 设置了、页面上还在。
+   （.kb-tabs、.kb-dlg、#kb-drawer、#kb-playbook-panel，以及 2026-11-25 流程库报的
+   非字典书架泄漏「+ 导入值文件」按钮——.btn 那一例。）
+
+   五条 #id[hidden] 补丁不如一条兜底：兜底之后新加任何元素都不用再想这件事。
+   :not([hidden="until-found"]) 是留给浏览器的"找得到但先不画"语义的——本项目没用到，
+   但写成排除式，将来谁要用 until-found 时这条兜底不会把它打死。 */
+[hidden]:not([hidden="until-found"]) { display: none !important; }
+
 html,
 body { height: 100%; }
 
