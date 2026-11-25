@@ -233,6 +233,8 @@ func TestEveryFetchIsGuarded(t *testing.T) {
 // 为什么这是机械检查而不是约定：一个只有 CSS 没有 JS 的模块是死样式；一个忘记注册的
 // JS 永远不会被执行——两种失败都不会报错，只会让"这个模块怎么没反应"变成一个靠猜的问题。
 func TestModuleAssetsComeInPairsAndRegister(t *testing.T) {
+	pages := pageSources(t)
+	pageNames := append(pageFilesUnderTest(t), "404.html")
 	entries, err := staticFS.ReadDir("static")
 	if err != nil {
 		t.Fatalf("read embedded static dir: %v", err)
@@ -257,11 +259,26 @@ func TestModuleAssetsComeInPairsAndRegister(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read %s: %v", name, err)
 			}
-			if !strings.Contains(string(b), "window.VHK.registerModule(") {
+			src := string(b)
+			if !strings.Contains(src, "window.VHK.registerModule(") {
 				t.Errorf("%s does not call window.VHK.registerModule: it will never run", name)
 			}
-			if !strings.Contains(string(b), "所有者：") {
+			if !strings.Contains(src, "所有者：") {
 				t.Errorf("%s does not name its owner: parallel work needs a visible owner", name)
+			}
+			// 文件存在却没有任何页面加载它 = 死文件。注册表再好，脚本不下发就等于没写。
+			jsURL := "/static/" + name
+			cssURL := "/static/" + css
+			loaded := false
+			for _, pageName := range pageNames {
+				pageSrc := pages[pageName]
+				if strings.Contains(pageSrc, jsURL) && strings.Contains(pageSrc, cssURL) {
+					loaded = true
+					break
+				}
+			}
+			if !loaded {
+				t.Errorf("%s / %s exist but no page loads both: a module nobody loads is dead code", name, css)
 			}
 		case strings.HasSuffix(name, ".css"):
 			js := strings.TrimSuffix(name, ".css") + ".js"

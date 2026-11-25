@@ -276,7 +276,7 @@ async function printStatus(projectId) {
     get('/api/findings?project=' + projectId)
   ]);
   const counts = (kb && kb.counts) || {};
-  const line = (label, value) => process.stdout.write(label.padEnd(14) + value + '\n');
+  const line = (label, value) => process.stdout.write((label + ' ').padEnd(15) + value + '\n');
   line('version', (meta && meta.version) + ' / schema ' + (meta && meta.schema_version));
   line('data dir', meta && meta.data_dir);
   line('projects', ((projects && projects.items) || []).length);
