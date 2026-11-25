@@ -10,9 +10,9 @@
 | 文件 | 谁能改 |
 |---|---|
 | `internal/httpapi/static/app.js`、`app.css` | **只有集成者（lead）** |
-| `internal/httpapi/static/module-dict.js` / `.css` | 字典模块会话 |
-| `internal/httpapi/static/module-playbook.js` / `.css` | 流程模块会话 |
-| `internal/httpapi/static/module-assets.js` / `.css`、`asset-levels.js` / `.css` | 资产模块会话 |
+| `internal/httpapi/static/module-dict.js` / `.css` | 字典库 - 负责人 |
+| `internal/httpapi/static/module-playbook.js` / `.css` | 流程库 - 负责人 |
+| `internal/httpapi/static/module-assets.js` / `.css`、`asset-levels.js` / `.css` | 资产视图 - 负责人 |
 | `internal/httpapi/pages.go`、`server.go`、`scripts/ui-audit.mjs`、`scripts/dev-seed.mjs` | **只有集成者** |
 
 模块通过 `window.VHK.registerModule({ name, page, shelf?, setup })` 挂载；共享设施只在
@@ -56,20 +56,27 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-env.ps1 start
 
 ## 5. 当前并行模块状态
 
-| 模块 | 文件 | 状态 |
-|---|---|---|
-| 字典库 | `module-dict.*` | 模块壳已建，legacy 实现在 app.js `bootKb()` 里，按段迁移 |
-| 流程库 | `module-playbook.*` | 模块壳已建，规格 [2026-11-25-playbook.md](docs/superpowers/specs/2026-11-25-playbook.md) 刀 0/1 |
-| 资产视图 | `module-assets.*` + `asset-levels.*` | 层级图已独立；页面级逻辑按段迁移 |
+进度与已知问题的完整表在 [docs/dev/module-status.md](docs/dev/module-status.md)（含证据与归属）。
+每轮开工还要读 `.dev-env/handoff/sync/<你的模块>.md` 并把回执填了。
+
+| 模块 | 负责人 | 文件 | 当前状态 |
+|---|---|---|---|
+| 字典库 | 字典库 - 负责人 | `module-dict.*` | 功能基本齐；模块壳已建，legacy 在 app.js `bootKb()` |
+| 流程库 | 流程库 - 负责人 | `module-playbook.*` | 规格草案 + 五版设计提案；模块壳空，页面仍是通用列表 |
+| 资产视图 | 资产视图 - 负责人 | `module-assets.*` + `asset-levels.*` | 层级图已定稿（拖拽/连线/居中）；模块壳空 |
 
 迁移顺序与判据见 [docs/dev/parallel-development.md](docs/dev/parallel-development.md) §7。
 
-## 6. 工单：用户报的问题只走 handoff，不要等口头转述
+## 6. 工单与进度同步：用户报的问题只走 handoff，不要等口头转述
 
-每轮开工**先查你自己的工单**：
+每轮开工**先做两件事**：
+
+1. 读 `.dev-env/handoff/sync/<你的模块>.md`（字典库 / 流程库 / 资产视图），在「回执」区写：
+   当前进度、已知问题、下一步、需要共享壳配合什么；
+2. 查工单：
 
 ```powershell
-node scripts/handoff.mjs list --module dict        # 换成 playbook / assets
+node scripts/handoff.mjs list --module 字典库      # 换成 流程库 / 资产视图
 ```
 
 - 有未关闭工单（`open` / `acked` / `fixing` / `fixed`）→ **先处理它，不要开新功能**；
@@ -80,5 +87,6 @@ node scripts/handoff.mjs list --module dict        # 换成 playbook / assets
 - 修完自己先跑 `go test ./internal/httpapi -count=1`，改了界面再加 `scripts/ui-audit.ps1`；
 - 修不了或认为不是缺陷 → 在工单时间线里写原因，不要静默放着。
 
+模块名一律用会话名：**字典库 / 流程库 / 资产视图 / 共享壳**。
 完整流程、状态机与 lead 的复验判据见 [docs/dev/handoff.md](docs/dev/handoff.md)。
 

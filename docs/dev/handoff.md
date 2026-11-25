@@ -11,7 +11,7 @@
 用户验模块 → 发现不对 → 告诉 lead
                 │
                 ├─ lead 先复现（HTTP / 真浏览器 / 日志），确认不是"没数据"或环境问题
-                ├─ 定模块归属（dict / playbook / assets / shared）
+                ├─ 定模块归属（字典库 / 流程库 / 资产视图 / 共享壳）
                 ├─ node scripts/handoff.mjs new ...        ← 建单
                 ├─ 模块会话 list → acked → fixing → fixed  ← 修 + 附回执
                 ├─ lead 复验：go test / ui-audit / 浏览器截图
@@ -44,12 +44,12 @@ DSH 的会话之间**没有互相发消息的接口**。工单是持久、可查
 
 ```powershell
 node scripts/handoff.mjs list                       # 全部工单
-node scripts/handoff.mjs list --module dict         # 只看字典
+node scripts/handoff.mjs list --module 字典库      # 只看字典库
 node scripts/handoff.mjs list --state open          # 只看未认领
 node scripts/handoff.mjs show FIX-0003              # 工单全文 + 时间线
-node scripts/handoff.mjs new --module dict --title "值表筛选后表头跳动" --severity P1 --body ticket.md
-node scripts/handoff.mjs set FIX-0003 fixing --by dict-session --note "开始排查"
-node scripts/handoff.mjs set FIX-0003 fixed --by dict-session --note "改了 module-dict.css；提交 1a2b3c；ui-audit 0 违规"
+node scripts/handoff.mjs new --module 字典库 --title "值表筛选后表头跳动" --severity P1 --body ticket.md
+node scripts/handoff.mjs set FIX-0003 fixing --by "字典库 - 负责人" --note "开始排查"
+node scripts/handoff.mjs set FIX-0003 fixed --by "字典库 - 负责人" --note "改了 module-dict.css；提交 1a2b3c；ui-audit 0 违规"
 node scripts/handoff.mjs board                      # 重新生成 .dev-env/handoff/board.md
 node scripts/handoff.mjs stale --minutes 45         # 停在中间态太久的工单（监督用）
 ```
@@ -58,7 +58,7 @@ node scripts/handoff.mjs stale --minutes 45         # 停在中间态太久的�
 
 ## 4. 模块会话的处理规则（写进 AGENTS.md）
 
-1. 每轮开工先 `node scripts/handoff.mjs list --module <你的模块>`；有未关闭工单就先处理它，
+1. 每轮开工先读 `.dev-env/handoff/sync/<你的模块>.md` 填回执，再 `node scripts/handoff.mjs list --module <你的模块>`；有未关闭工单就先处理它，
    **不要开新功能**。
 2. 认领 → `acked`；开始 → `fixing`；修完 → `fixed`，并在工单「回执」一节补齐四行。
 3. 只改自己模块的文件；需要改共享文件（app.js / app.css / pages.go / ui-audit.mjs）时，

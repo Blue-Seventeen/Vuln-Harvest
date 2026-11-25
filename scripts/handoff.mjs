@@ -61,12 +61,14 @@ function parseArgs(argv) {
 function usage() {
   return [
     'usage:',
-    '  node scripts/handoff.mjs list [--module M] [--state S]',
-    '  node scripts/handoff.mjs new --module M --title T [--severity P1] [--body FILE]',
+    '  node scripts/handoff.mjs list [--module 字典库] [--state open]',
+    '  node scripts/handoff.mjs new --module 字典库 --title T [--severity P1] [--body FILE]',
     '  node scripts/handoff.mjs set ID STATE [--by NAME] [--note TEXT]',
     '  node scripts/handoff.mjs show ID',
     '  node scripts/handoff.mjs board',
+    '  node scripts/handoff.mjs stale [--minutes 45]',
     '',
+    '模块名：字典库 / 流程库 / 资产视图 / 共享壳（负责人见 .dev-env/handoff/registry.json）',
     'states: ' + STATES.join(' / ')
   ].join('\n');
 }
@@ -80,19 +82,19 @@ function ensureDirs() {
 function defaultRegistry() {
   return {
     modules: {
-      dict: {
+      字典库: {
         label: '字典库',
-        owner: 'dict-session',
+        owner: '字典库 - 负责人',
         files: ['internal/httpapi/static/module-dict.js', 'internal/httpapi/static/module-dict.css']
       },
-      playbook: {
+      流程库: {
         label: '流程库',
-        owner: 'playbook-session',
+        owner: '流程库 - 负责人',
         files: ['internal/httpapi/static/module-playbook.js', 'internal/httpapi/static/module-playbook.css']
       },
-      assets: {
+      资产视图: {
         label: '资产视图',
-        owner: 'assets-session',
+        owner: '资产视图 - 负责人',
         files: [
           'internal/httpapi/static/module-assets.js',
           'internal/httpapi/static/module-assets.css',
@@ -100,9 +102,9 @@ function defaultRegistry() {
           'internal/httpapi/static/asset-levels.css'
         ]
       },
-      shared: {
+      共享壳: {
         label: '共享壳 / 集成',
-        owner: 'lead',
+        owner: '共享壳 - 负责人（lead）',
         files: [
           'internal/httpapi/static/app.js',
           'internal/httpapi/static/app.css',
@@ -114,6 +116,41 @@ function defaultRegistry() {
       }
     }
   };
+}
+
+// 旧编号只是兼容别名：对外（工单、看板、文档、对话）一律用会话名"字典库 / 流程库 / 资产视图 / 共享壳"。
+const MODULE_ALIASES = {
+  dict: '字典库', '字典': '字典库', dictionary: '字典库',
+  playbook: '流程库', '流程': '流程库',
+  assets: '资产视图', '资产': '资产视图', asset: '资产视图',
+  shared: '共享壳', '壳': '共享壳', lead: '共享壳'
+};
+
+function normalizeModule(reg, name) {
+  if (!name) return '';
+  if (reg.modules[name]) return name;
+  const alias = MODULE_ALIASES[String(name).toLowerCase()] || MODULE_ALIASES[name];
+  if (alias && reg.modules[alias]) return alias;
+  return String(name);
+}
+
+// cjkWidth 给表格对齐用：中文/全角按 2 列算，padEnd 按字符算会把中文列挤歪。
+function displayWidth(s) {
+  let w = 0;
+  for (const ch of String(s)) {
+    const c = ch.codePointAt(0);
+    w += (c >= 0x1100 && (c <= 0x115f || c === 0x2329 || c === 0x232a
+      || (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3)
+      || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe4f)
+      || (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6)
+      || (c >= 0x1f300 && c <= 0x1f64f))) ? 2 : 1;
+  }
+  return w;
+}
+
+function padDisplay(s, width) {
+  const text = String(s);
+  return text + ' '.repeat(Math.max(0, width - displayWidth(text)));
 }
 
 function loadRegistry() {
@@ -165,15 +202,19 @@ function nextID() {
 /* --------------------------------------------------------------- 命令 */
 
 function cmdList(args) {
+  const reg = loadRegistry();
   let items = listTickets();
-  if (args.module) items = items.filter((t) => t.meta.module === args.module);
+  if (args.module) {
+    const want = normalizeModule(reg, args.module);
+    items = items.filter((t) => t.meta.module === want);
+  }
   if (args.state) items = items.filter((t) => t.meta.state === args.state);
   if (!items.length) { console.log('(no tickets)'); return; }
-  const width = (s, n) => (s + ' '.repeat(n)).slice(0, n);
-  console.log(width('ID', 9) + width('MODULE', 10) + width('SEV', 5) + width('STATE', 10) + 'TITLE');
+  console.log(padDisplay('ID', 9) + padDisplay('模块', 12) + padDisplay('SEV', 5)
+    + padDisplay('状态', 10) + '标题');
   for (const t of items) {
-    console.log(width(t.meta.id, 9) + width(t.meta.module, 10) + width(t.meta.severity, 5)
-      + width(t.meta.state, 10) + t.meta.title);
+    console.log(padDisplay(t.meta.id, 9) + padDisplay(t.meta.module, 12)
+      + padDisplay(t.meta.severity, 5) + padDisplay(t.meta.state, 10) + t.meta.title);
   }
 }
 
@@ -187,7 +228,8 @@ function cmdShow(args) {
 
 function cmdNew(args) {
   const reg = loadRegistry();
-  if (!args.module || !reg.modules[args.module]) {
+  const moduleName = normalizeModule(reg, args.module);
+  if (!args.module || !reg.modules[moduleName]) {
     throw new Error('--module must be one of: ' + Object.keys(reg.modules).join(', '));
   }
   if (!args.title) throw new Error('--title is required');
@@ -218,8 +260,8 @@ function cmdNew(args) {
   const now = new Date().toISOString();
   const meta = {
     id: nextID(),
-    module: args.module,
-    owner: reg.modules[args.module].owner,
+    module: moduleName,
+    owner: reg.modules[moduleName].owner,
     title: String(args.title),
     severity,
     state: 'open',
@@ -286,7 +328,7 @@ function cmdBoard() {
   for (const name of Object.keys(reg.modules)) {
     const list = byModule[name] || [];
     if (!list.length) continue;
-    lines.push('## ' + reg.modules[name].label + '（' + name + '，负责人 ' + reg.modules[name].owner + '）');
+    lines.push('## ' + reg.modules[name].label + '　负责人：' + reg.modules[name].owner);
     lines.push('');
     lines.push('| ID | 严重度 | 状态 | 标题 | 更新时间 |');
     lines.push('|---|---|---|---|---|');

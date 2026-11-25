@@ -29,9 +29,9 @@
 internal/httpapi/static/
   app.css                 共享壳与设计系统（集成者唯一写）
   app.js                  共享设施 + 旧页面实现（集成者唯一写）
-  module-dict.js/.css     字典模块（字典会话唯一写）
-  module-playbook.js/.css 流程模块（流程会话唯一写）
-  module-assets.js/.css   资产模块（资产会话唯一写）
+  module-dict.js/.css     字典库（字典库 - 负责人唯一写）
+  module-playbook.js/.css 流程库（流程库 - 负责人唯一写）
+  module-assets.js/.css   资产视图（资产视图 - 负责人唯一写）
   asset-levels.js/.css    资产层级图组件（资产会话唯一写）
 ```
 
@@ -47,9 +47,9 @@ internal/httpapi/static/
 | `internal/httpapi/static/app.css` | **只有集成者（lead）** | 设计令牌、壳、通用表格/按钮/徽章。模块私有样式放自己的 CSS |
 | `internal/httpapi/pages.go`、`server.go` | **只有集成者** | 路由与 API 装配 |
 | `scripts/ui-audit.mjs` | **只有集成者** | 门禁是共用的；模块要加检查，先和集成者说，由集成者加到对应页面段 |
-| `module-dict.js` / `module-dict.css` | 字典会话 | 字典页的新面板、新交互、字典专属样式 |
-| `module-playbook.js` / `module-playbook.css` | 流程会话 | 概览 / 思路 / 编排三个 tab、两种渲染 |
-| `module-assets.js` / `module-assets.css`、`asset-levels.js` / `.css` | 资产会话 | 资产页与层级图 |
+| `module-dict.js` / `module-dict.css` | 字典库 - 负责人 | 字典页的新面板、新交互、字典专属样式 |
+| `module-playbook.js` / `module-playbook.css` | 流程库 - 负责人 | 概览 / 思路 / 编排三个 tab、两种渲染 |
+| `module-assets.js` / `module-assets.css`、`asset-levels.js` / `.css` | 资产视图 - 负责人 | 资产页与层级图 |
 | `scripts/dev-seed.mjs` | **只有集成者** | 共享数据种子；模块要加自己的样例数据，先提给集成者 |
 | `docs/dev/parallel-development.md` | **只有集成者** | 本约定本身 |
 
@@ -79,7 +79,7 @@ internal/httpapi/static/
 
 - `setup` 在 `app.js` 的 `bootX()` **之后**运行；新页面（没有 legacy boot）也会运行。
 - 一个模块抛错不会拖垮其他模块，但错误会以 `notice is-error` 出现在页面顶部——**不许静默失败**。
-- 模块的 `name` 必须能一眼看出是谁（`dict` / `playbook` / `assets`）。
+- 模块的 `name` 是代码标识（`dict` / `playbook` / `assets`）；对外汇报与工单里用会话名\n  （字典库 / 流程库 / 资产视图），两者不要混着叫。
 
 ### 3.2 可用的共享设施
 
@@ -173,7 +173,7 @@ pwsh -File scripts/dev-env.ps1 stop
 
 1. `git -C <repo> status --short` 看清楚当前工作区（别把别人的改动当成你的）；
 2. `pwsh -File scripts/dev-env.ps1 start`，确认 URL 能开；
-3. 打开你的页面（字典：`/kb/dictionary`；流程：`/kb/playbook`；资产：`/p/1/recon`）；
+3. 打开你的页面（字典库：`/kb/dictionary`；流程库：`/kb/playbook`；资产视图：`/p/1/recon`）；
 4. 只改你的 `module-*.js` / `module-*.css`（资产另含 `asset-levels.*`）。
 
 ### 5.2 提交（每个会话只提交自己的文件）
@@ -190,7 +190,7 @@ git commit -F <UTF-8 无 BOM 的提交信息文件> -- internal/httpapi/static/m
   裸提交会把它们一起提交；
 - `git commit -- <paths>` 只提交列出的路径，**其他会话的暂存内容原样保留**（已实测：
   别人 staged 的 `b.txt` 在 A 提交 `a.txt` 后仍在暂存区）；
-- 提交信息用 `feat(dict-ui): ...` / `feat(playbook-ui): ...` / `feat(assets-ui): ...`；
+- 提交信息用 `feat(dict-ui): ...` / `feat(playbook-ui): ...` / `feat(assets-ui): ...`；\n  这里的 scope 是代码模块名，叙述里仍用会话名；
 - 提交前跑 `go test ./internal/httpapi -count=1`（静态守卫会扫你的模块文件）；
 - 两个会话同时提交会撞 `.git/index.lock`——那是**显式失败**（重试即可），不是数据损坏。
 
