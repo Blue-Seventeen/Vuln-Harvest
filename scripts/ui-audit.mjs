@@ -1828,6 +1828,91 @@ async function seedDictionary(dir) {
          // 清掉筛选回到全份：还是原样
          && kbDictCols.back.rows === kbDictCols.base.rows
          && kbDictCols.back.w.every((w, i) => Math.abs(w - kbDictCols.base.w[i]) < 0.5);
+       /* 滚动条不得改变表格宽度（即"筛掉几行"不得让表头横向位移）。
+        *
+        * 上面那条 kbDictCols 只在**同一张表、同一个滚动条状态**下比宽度，所以它抓不到
+        * 这一条：值表 17 行时有垂直滚动条、筛到 5 行时没有，容器可用宽度差了 8px
+        * （真机 Windows 15–17px）。表格 width:100%，于是 fixed 布局下各列按比例分掉
+        * 这几像素——分类列表头右移 8px、标签列和操作列同样右移，左边缘不动。
+        * 用户看到的就是"点筛选后表头往右跑一截，清掉又回来"。
+        *
+        * 夹具只有 7 个值，产生不了滚动条，所以**不能靠筛行数来制造这个差异**。
+        * 换一个不依赖行数的判据：直接问"滚动条槽位是不是常驻"——
+        *
+        *   ① 计算样式里 scrollbar-gutter 必须是 stable（机制在位）；
+        *   ② 实测：临时强制 overflow-y:scroll（制造滚动条），容器的 clientWidth
+        *      必须不变。若槽位没有预留，clientWidth 会恰好少掉一个滚动条的宽度。
+        *
+        * ② 是关键。只查 ① 的话，属性写在一条被覆盖的规则里、或者浏览器不认它，
+        * 断言照样是绿的——"配置存在"不等于"行为正确"。
+        */
+       const kbGutter = await cdp.evaluate(`(async () => {
+         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+         const wrap = document.querySelector('#kb-values-panel .tablewrap');
+         if (!wrap) return null;
+
+         // 量一段状态：容器 clientWidth + 每一列表头的 x + 有没有垂直滚动条。
+         const measure = () => ({
+           client: wrap.clientWidth,
+           scroll: wrap.scrollHeight > wrap.clientHeight,
+           cols: [...wrap.querySelectorAll('thead th')].map((th) => +th.getBoundingClientRect().x.toFixed(1))
+         });
+
+         // 把容器压到固定高度来**制造/去掉**垂直滚动条。
+         // 必须同时改 flex：.tablewrap.fill 是 flex:1，只写 height 会被 flex 撑回去，
+         // 于是"强制出滚动条"那一步其实没生效，两态一模一样——这条断言就成了摆设
+         // （第一版就是这么写的，结论恒真）。
+         const setHeight = async (h) => {
+           if (h === null) {
+             wrap.style.height = '';
+             wrap.style.flex = '';
+           } else {
+             wrap.style.height = h;
+             wrap.style.flex = '0 0 auto';
+           }
+           await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+           await sleep(60);
+           return measure();
+         };
+
+         const out = { gutter: getComputedStyle(wrap).scrollbarGutter || '(unsupported)' };
+         out.natural = measure();
+         out.noBar = await setHeight('3000px');   // 容器极高：一定没有垂直滚动条
+         out.withBar = await setHeight('120px');  // 容器极矮：一定有垂直滚动条
+         await setHeight(null);
+         out.restored = measure();
+
+         // 对照：把槽位关掉，同一个对比必须能分出差异。
+         // 没有这一步，这条断言只是"我改了一行 CSS 然后它就绿了"，无法证明它在测这件事。
+         wrap.style.scrollbarGutter = 'auto';
+         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+         out.autoNoBar = await setHeight('3000px');
+         out.autoWithBar = await setHeight('120px');
+         await setHeight(null);
+         wrap.style.scrollbarGutter = '';
+         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+         out.final = measure();
+         return out;
+       })()`);
+
+       const kbGutterOk = !!kbGutter
+         // ① 机制在位
+         && kbGutter.gutter === 'stable'
+         // ② 两态真的测到了不同状态（否则下面的比较是自比自）
+         && kbGutter.noBar.scroll === false
+         && kbGutter.withBar.scroll === true
+         // ③ 关键：滚动条出现/消失，可用宽度不变
+         && kbGutter.noBar.client === kbGutter.withBar.client
+         && kbGutter.restored.client === kbGutter.natural.client
+         // ④ 用户可见症状：九列表头 x 一列都不许动
+         && kbGutter.noBar.cols.length === 9
+         && kbGutter.noBar.cols.every((x, i) => Math.abs(x - kbGutter.withBar.cols[i]) < 0.5)
+         && kbGutter.final.cols.every((x, i) => Math.abs(x - kbGutter.natural.cols[i]) < 0.5)
+         // ⑤ 对照组：拿掉槽位后，同一个对比**必须**分出差异。
+         // 这一条证明上面 ③④ 不是恒真——方法本身是敏锐的。
+         && kbGutter.autoNoBar.scroll === false
+         && kbGutter.autoWithBar.scroll === true
+         && kbGutter.autoNoBar.client !== kbGutter.autoWithBar.client;
       /* v6 删掉了「作者分」：原文 Fuzz Armory 没有这个字段。
        *
        * 三条一起守，因为"删了一列"很容易变成"删错了一列"：
@@ -1991,13 +2076,13 @@ async function seedDictionary(dir) {
       add('kb-dict', !!(kbDictRowsOk && kbDictCountOk && kbDictModeOk && kbDictSearchOk
           && kbTabsOk && kbExportOk && kbGenOk && kbStatsOk && kbHitOk
           && kbCatOptionsOk && kbCatPickerOk
-          && kbDictPoolOk && kbDictDetailDlgOk && kbDictSortOk && kbDictFunnelOk && kbDictColsOk && kbDictNoAuthorOk && kbDictWeightOk && kbSlashApiOk),
+          && kbDictPoolOk && kbDictDetailDlgOk && kbDictSortOk && kbDictFunnelOk && kbDictColsOk && kbGutterOk && kbDictNoAuthorOk && kbDictWeightOk && kbSlashApiOk),
         kbDict ? { rows: kbDict.valueRows.length, api: kbDictApi.items.length,
           dictTabs: kbTabsProbe, exportCount: kbExport && kbExport.count, genCount: kbGen && kbGen.count, statsValues: kbStats && kbStats.values,
           /* 把每一条子断言的结果也报出来。一个只说"false"的复合检查，排查时等于没有信息——
            * 这一条刚才就让我猜了一轮。 */
           sub: { rows: kbDictRowsOk, count: kbDictCountOk, mode: kbDictModeOk, search: kbDictSearchOk,
-            pool: kbDictPoolOk, detailDlg: kbDictDetailDlgOk, sort: kbDictSortOk, funnel: kbDictFunnelOk, cols: kbDictColsOk, noAuthor: kbDictNoAuthorOk,
+            pool: kbDictPoolOk, detailDlg: kbDictDetailDlgOk, sort: kbDictSortOk, funnel: kbDictFunnelOk, cols: kbDictColsOk, gutter: kbGutterOk, noAuthor: kbDictNoAuthorOk,
             weight: kbDictWeightOk, slash: kbSlashApiOk, tabs: kbTabsOk,
             exportOk: kbExportOk, genOk: kbGenOk, statsOk: kbStatsOk,
             hit: kbHitOk, hitCount: hitRes && hitRes.success_count,

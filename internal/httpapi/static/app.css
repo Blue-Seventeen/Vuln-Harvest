@@ -1347,9 +1347,26 @@ a {
 .bar i.hot { background: var(--red); }
 
 /* ---------- 表格容器：面板内部滚动 ----------
-   用 outline + outline-offset:-1px 画框，不占布局尺寸：表头左边缘与 main 内容左边缘重合。 */
+   用 outline + outline-offset:-1px 画框，不占布局尺寸：表头左边缘与 main 内容左边缘重合。
+
+   **scrollbar-gutter: stable 是必须的，不是装饰。** 没有它，滚动条的出现/消失会改变
+   这个容器的可用宽度，于是表格（width:100%）跟着变宽变窄。实测值表：
+   17 行（有滚动条）表宽 1177px，筛到 5 行（滚动条消失）变 1185px——
+   分类列表头右移 8px，标签列、操作列也各右移 8px。真机 Windows 滚动条更宽（15–17px），
+   抖动更明显。
+
+   这不是筛选特有的：任何改变行数的操作（翻页、搜索、筛掉几行）跨过"要不要滚动条"的
+   阈值都会触发。在 fixed 布局下尤其显眼，因为各列按比例分那多出来的几像素，
+   越靠右的列累积偏移越多，而左边缘不动——看上去就是"表头被撑开了"。
+
+   stable 的作用是**永远保留滚动条槽位**，有没有滚动条宽度都一样。
+   代价是没有滚动条时右边留一条窄空白，比表头随筛选抖动好得多。
+
+   老浏览器（Chrome <94 / Firefox <97 / Safari <18.2）不认这个属性，退回原来的行为：
+   降级成"会抖"，不是渲染错误。 */
 .tablewrap {
   overflow: auto;
+  scrollbar-gutter: stable;
   outline: 1px solid var(--line-2);
   outline-offset: -1px;
   border-radius: 0;
