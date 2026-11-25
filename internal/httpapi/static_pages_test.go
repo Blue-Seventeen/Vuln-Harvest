@@ -1,11 +1,13 @@
 package httpapi
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -660,4 +662,137 @@ func getStaticWithHeader(t *testing.T, srv *Server, path, header, value string) 
 	rec := httptest.NewRecorder()
 	srv.Handler.ServeHTTP(rec, req)
 	return rec
+}
+
+// ---------------------------------------------------------------- 经典脚本的隐形陷阱
+
+// topLevelNames 收一份脚本里所有顶层绑定名。只认行首声明——缩进的都是函数体内的局部变量，
+// 重名是合法的，不该报。
+func topLevelNames(script string) map[string]int {
+	names := map[string]int{}
+	fn := regexp.MustCompile(`(?m)^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(`)
+	vd := regexp.MustCompile(`(?m)^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*[=;]`)
+	for _, re := range []*regexp.Regexp{fn, vd} {
+		for _, m := range re.FindAllStringSubmatchIndex(script, -1) {
+			name := script[m[2]:m[3]]
+			line := strings.Count(script[:m[0]], "\n") + 1
+			if _, dup := names[name]; !dup {
+				names[name] = line
+			}
+		}
+	}
+	return names
+}
+
+// TestNoDuplicateTopLevelDeclarations 守一条经典脚本的隐形陷阱：顶层同名声明不会报错。
+//
+// app.js 是普通脚本（不是 ES module），同一个 realm 里后声明覆盖先声明，而且**没有任何警告**。
+// 2026-11-26 审计发现 copyText 被声明了两次：末尾那份生效，中间那份从来没跑过。
+// 危险不在"多了一段死代码"，而在于：两份实现只差一个 `if (!text)` 这类边界判断时，
+// 改上面那份的人会以为改生效了——点击时才出问题，现象是"按了没反应"。
+//
+// 这条测试把所有顶层绑定名收一遍，重名即红。函数声明与 const/let/var 都在内，
+// 因为经典脚本里这三种都能被后续脚本按裸名读到（const/let 不进 window，但进全局词法环境）。
+func TestNoDuplicateTopLevelDeclarations(t *testing.T) {
+	sources := pageSources(t)
+	script := sources["app.js"]
+
+	fn := regexp.MustCompile(`(?m)^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(`)
+	vd := regexp.MustCompile(`(?m)^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*[=;]`)
+
+	type decl struct {
+		line int
+		kind string
+	}
+	seen := map[string]decl{}
+	var dupes []string
+
+	collect := func(re *regexp.Regexp, kind string) {
+		for _, m := range re.FindAllStringSubmatchIndex(script, -1) {
+			name := script[m[2]:m[3]]
+			line := strings.Count(script[:m[0]], "\n") + 1
+			if prev, ok := seen[name]; ok {
+				dupes = append(dupes, fmt.Sprintf("%s：%s 第 %d 行 与 %s 第 %d 行",
+					name, prev.kind, prev.line, kind, line))
+				continue
+			}
+			seen[name] = decl{line: line, kind: kind}
+		}
+	}
+	collect(fn, "function")
+	collect(vd, "变量")
+
+	if len(dupes) > 0 {
+		sort.Strings(dupes)
+		t.Fatalf("app.js 里有 %d 个顶层重名声明（经典脚本不报错，后声明静默覆盖先声明）：\n\t%s\n"+
+			"删掉不生效的那一份；若两份都有用，改名并把用途写进注释。",
+			len(dupes), strings.Join(dupes, "\n\t"))
+	}
+
+	// 反向保险：将来 app.js 若被包进 IIFE，行首声明就收不到了，这条测试会变成永远绿。
+	// 所以断言"确实收到了足够多的名字"，锚点失效时能红。
+	if len(seen) < 100 {
+		t.Fatalf("只收到 %d 个顶层声明，明显不对（app.js 现在有几百个）："+
+			"这条测试的锚点可能失效了，先修锚点再信它的结果", len(seen))
+	}
+}
+
+// TestModuleFilesDoNotUseBareShellIdentifiers 守第二条隐形通道。
+//
+// 经典脚本里，app.js 的顶层 `function foo()` 会挂到 window，`const $ = ...` 不挂 window
+// 但**进了全局词法环境**——两种情况后续脚本都能用裸名读到。于是模块写 `syncSelectAll()`
+// 或 `$('x')` 都能跑，review 与测试都不会红；可一旦 app.js 把那个函数改名/改成 const/包进 IIFE，
+// 模块就在**点击时**才 ReferenceError，表现成"按了没反应"。
+//
+// 要求：模块文件里出现的 app.js 顶层名字，只能经由 `vhk` 解构或 `window.VHK.xxx` 使用，
+// 不能以裸调用形式出现。模块自己声明的同名局部（含解构形参）自动豁免。
+func TestModuleFilesDoNotUseBareShellIdentifiers(t *testing.T) {
+	sources := pageSources(t)
+	script := sources["app.js"]
+	shellNames := topLevelNames(script)
+
+	modules := []string{"module-dict.js", "module-playbook.js", "module-assets.js"}
+	var offences []string
+	for _, name := range modules {
+		src, ok := sources[name]
+		if !ok {
+			continue
+		}
+		local := map[string]bool{}
+		for n := range topLevelNames(src) {
+			local[n] = true
+		}
+		// 解构：`const { $, el } = vhk;` —— 花括号里的名字算模块自己的。
+		for _, m := range regexp.MustCompile(`(?s)const\s*\{([^}]*)\}\s*=`).FindAllStringSubmatch(src, -1) {
+			for _, part := range strings.Split(m[1], ",") {
+				k := strings.TrimSpace(strings.SplitN(part, ":", 2)[0])
+				k = strings.TrimPrefix(k, "...")
+				if k != "" {
+					local[k] = true
+				}
+			}
+		}
+
+		for i, line := range strings.Split(src, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "*") {
+				continue
+			}
+			for n := range shellNames {
+				if local[n] {
+					continue
+				}
+				// 只抓"裸调用"：前面不是标识符字符、`$` 或 `.`。
+				if regexp.MustCompile(`(^|[^\w$.])` + regexp.QuoteMeta(n) + `\s*\(`).MatchString(line) {
+					offences = append(offences, name+":"+strconv.Itoa(i+1)+"  裸调用 "+n+"()："+trimmed)
+				}
+			}
+		}
+	}
+
+	if len(offences) > 0 {
+		sort.Strings(offences)
+		t.Fatalf("模块文件在裸用 app.js 的顶层名字（今天能跑，重构后会静默 ReferenceError）：\n\t%s\n"+
+			"改成从 vhk 解构，或走 window.VHK.xxx。", strings.Join(offences, "\n\t"))
+	}
 }

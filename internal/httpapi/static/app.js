@@ -531,33 +531,13 @@ async function deleteJSON(url, payload) {
   return writeJSON('DELETE', url, payload);
 }
 
-// copyText 给"存储路径"的复制按钮用：优先 Clipboard API；不可用时退回临时 textarea。
-// 两条都失败就返回 false，按钮上写"复制失败"——不假装成功。
-async function copyText(text) {
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch (err) {
-      // 落到下面的兜底
-    }
-  }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.top = '-1000px';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch (err) {
-    return false;
-  }
-}
+// 这里原来有第二份 copyText（优先 Clipboard API、退回临时 textarea）。
+// 文件末尾还有一份同名声明，同一 realm 里后声明覆盖先声明，所以那一份才是生效的，
+// 这一份从来没被执行过——是死代码。2026-11-26 审计发现后删掉，保留生效的那一份
+// （行为完全不变：VHK.copyText 一直指向末尾那一份）。
+//
+// 顺带说明为什么这类重复在本项目里很危险：经典脚本不会报"重复声明"，也没有任何门禁
+// 扫顶层同名；两份实现只要差了 `if (!text)` 这种边界判断，就会出现"改了上面那份却不生效"。
 
 // ---------------------------------------------------------------- 共用数据
 // 左栏计数与状态栏要"这一批有多少请求/主机/发现"（项目内）或"有多少项目/插件"（全局），
@@ -5587,6 +5567,26 @@ async function boot() {
     }
     return;
   }
+  // 一条错都别漏掉：零认领必须出声。
+  //
+  // 原来的形状是「PAGES 没有这一页就直接进 runPageModules」，这对"只有模块增量"的页面是对的。
+  // 但 asset 这种整页归模块（ownsPage）的页面一旦模块脚本没下发（路径写错、embed 没重打、
+  // VHK 未定义），owner 是 null、PAGES 里也没有它 —— 于是整段跳过、页面空白、一句话没有。
+  // "白屏"和"这一页本来就空"从外面看是同一个样子，所以这里必须自己报。
+  const shelfForPage = page === 'kb' ? kbShelf() : '';
+  const hasIncrement = window.VHK_MODULES.some(
+    (m) => m.page === page && (!m.shelf || m.shelf === shelfForPage)
+  );
+  if (!owner && !PAGES[page] && !hasIncrement) {
+    const main = document.querySelector('main');
+    const msg = '页面 ' + page + ' 没有入口：既没有 legacy boot，也没有注册 ownsPage 模块'
+      + '（模块脚本可能没加载成功）。';
+    if (main) main.insertBefore(el('div', 'notice is-error', msg), main.firstChild);
+    return;
+  }
+
+  // 报错前缀带上是谁：整页归模块的页面如果只说"页面初始化失败"，是全站最查不出源头的形状。
+  const who = owner ? '模块 ' + owner.name + '（整页）' : '页面';
   const run = owner ? () => runModuleSetup(owner, page) : PAGES[page];
   if (run) {
     try {
@@ -5599,11 +5599,11 @@ async function boot() {
       // 写进去等于写进黑洞。offsetParent 为 null 说明它现在不可见，那就退到主区顶部。
       const visible = line && line.offsetParent !== null;
       if (visible) {
-        setStatus(line, '页面初始化失败：' + err.message, true);
+        setStatus(line, who + '初始化失败：' + err.message, true);
       } else {
         // 连状态行都没有的页面：把错误条插到主区顶部，宁可丑，也不静默。
         const main = document.querySelector('main');
-        if (main) main.insertBefore(el('div', 'notice is-error', '页面初始化失败：' + err.message), main.firstChild);
+        if (main) main.insertBefore(el('div', 'notice is-error', who + '初始化失败：' + err.message), main.firstChild);
       }
       // 旧页面没起来时不再跑模块：模块的增量建立在"这一页已经画出来"的前提上。
       return;
@@ -5652,6 +5652,19 @@ window.VHK.registerModule = function registerModule(spec) {
   if (!spec.name || typeof spec.name !== 'string') throw new Error('registerModule: name is required');
   if (!spec.page || typeof spec.page !== 'string') throw new Error('registerModule: page is required');
   if (typeof spec.setup !== 'function') throw new Error('registerModule: setup must be a function');
+  // 三条校验都是为了让"另一个人静默不生效"变成"加载期就红"：
+  //   - name 重复：两个模块同名时，报错只写模块名，根本分不清是谁；
+  //   - /kb 上不写 shelf：会被当成"匹配所有书架"，于是抢走别的模块的页面；
+  //   - ownsPage 非布尔：truthy 的字符串也会生效，配置意图被猜出来而不是被写明。
+  if (window.VHK_MODULES.some((m) => m.name === spec.name)) {
+    throw new Error('registerModule: 模块名 ' + spec.name + ' 已被占用');
+  }
+  if (spec.page === 'kb' && !spec.shelf) {
+    throw new Error('registerModule: /kb 上的模块必须写 shelf（' + spec.name + '）');
+  }
+  if (spec.ownsPage !== undefined && typeof spec.ownsPage !== 'boolean') {
+    throw new Error('registerModule: ownsPage 必须是布尔值（' + spec.name + '）');
+  }
   window.VHK_MODULES.push(spec);
 };
 
@@ -5661,8 +5674,10 @@ function moduleContext(page) {
   return { page, shelf: page === 'kb' ? kbShelf() : '', vhk: window.VHK };
 }
 
-// 找一个「整页归它」的模块。多个模块认领同一页是配置错误：静默取第一个会让另一个
-// 悄悄不生效，所以直接报出来。
+// 找一个「整页归它」的模块。两种配置错误都在这里拦：
+//   1. 多个模块认领同一页 —— 静默取第一个会让另一个悄悄不生效；
+//   2. ownsPage 与 PAGES 同时存在 —— ownsPage 优先，于是 legacy boot 变成死代码而没人知道。
+// "搬彻底"这个承诺必须有机制兜着，否则下一次搬迁留下的 PAGES 残留会越积越多。
 function pageOwnerModule(page) {
   const shelf = page === 'kb' ? kbShelf() : '';
   let found = null;
@@ -5673,6 +5688,10 @@ function pageOwnerModule(page) {
       throw new Error('页面 ' + page + ' 被两个模块同时认领：' + found.name + ' / ' + mod.name);
     }
     found = mod;
+  }
+  if (found && PAGES[page]) {
+    throw new Error('页面 ' + page + ' 同时有 ownsPage 模块 ' + found.name
+      + ' 和 PAGES 里的 legacy 入口：搬走了就要从 PAGES 删掉那一行，否则 legacy 变成死代码。');
   }
   return found;
 }
