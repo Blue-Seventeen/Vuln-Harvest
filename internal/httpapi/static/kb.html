@@ -14,6 +14,19 @@
 <div class="body">
 <aside class="rail" id="rail" aria-label="主导航"></aside>
 <main class="main">
+<!-- ===================== 模块区归属（kb.html）=====================
+     这一页同时挂五个书架（字典库 / 指纹库 / 漏洞库 / 对抗库 / 流程库），
+     所有区块都在同一份 HTML 里，靠 hidden 切换。所以"谁能改哪一段"必须标清楚。
+     约定：形如 owner:X 的注释标记表示**从它开始**归 X，直到下一个 owner 标记。
+     没有标记的部分默认归 shared。
+       · owner:dict     → 字典库 - 负责人（module-dict.js/.css）
+       · owner:playbook → 流程库 - 负责人（module-playbook.js/.css）
+       · owner:shared   → 共享壳，只有集成者能改
+     ⚠ 标题行那段（section 里含 kb-title / kb-count / kb-search）整体标 shared，
+       但里面有**三个元素归字典**：kb-dict-tabs、kb-dict-gear、kb-value-import-top。
+       字典可以改它们自己的属性与内容，不要动周围的兄弟元素。
+     边界定义与结构红线见 docs/dev/page-boundaries.md。
+     ============================================================== -->
 <h1 class="sr-only" id="kb-h1">知识中心</h1>
 
 <!-- ============================================================ 标题行
@@ -81,6 +94,8 @@
      值不在文件里（spec §3、D12），所以它有自己的表格、搜索、排序、分页与导入入口。 -->
 
 <!-- ============================================================ 概览 -->
+<!-- owner:dict — 字典库：统计 / 生成 / 变型 / 收集 四块面板 + 词条工具栏 + 值表
+     本块到下一个 owner 标记为止都归「dict」；改结构/内容前先看 docs/dev/page-boundaries.md §7。 -->
 <section id="kb-panel-stats" class="kb-panel page-fill kbd" hidden>
   <div class="kpis" id="kb-kpis"></div>
 
@@ -372,11 +387,15 @@
 <!-- 流程库的挂载点：由 module-playbook.js 自己的 buildPanel() 往这里画三个页签
      （概览 / 思路 / 编排）与面板内容。共享壳只提供容器，不画里面的任何东西——
      这一块归流程库 - 负责人。容器为空时 hidden，避免页面上留一块空白。 -->
+<!-- owner:playbook — 流程库：整个面板由 module-playbook.js 渲染，这里只有空容器
+     本块到下一个 owner 标记为止都归「playbook」；改结构/内容前先看 docs/dev/page-boundaries.md §7。 -->
 <section class="page-fill" id="kb-playbook-panel" hidden></section>
 
 <!-- 条目表：另外三个书架（指纹 / 漏洞 / 对抗）的主视图。
      字典库不用它——字典库没有条目（spec §17.5 J），它有上面的词条表。
      流程库也不用它——流程库用它自己的面板（见上）。 -->
+<!-- owner:shared — 无主三个书架（指纹/漏洞/对抗）共用的条目表与外框工具
+     本块到下一个 owner 标记为止都归「shared」；改结构/内容前先看 docs/dev/page-boundaries.md §7。 -->
 <section class="page-fill" id="kb-list" hidden>
   <div class="tablewrap fill">
     <table class="grid kb-grid">
@@ -400,6 +419,8 @@
 <!-- 导出对话框：导出不再是页签，而是从词条/生成工具栏里点出来的一个动作。它需要一次
      确认（范围、换行、看一眼内容），所以是对话框而不是"点一下就下载"。
      内容沿用原导出面板的 DOM 与 id，逻辑不必重写。 -->
+<!-- owner:dict — 字典库：导出值文件的对话框（裸放在 main 下，不属于任何 section）
+     本块到下一个 owner 标记为止都归「dict」；改结构/内容前先看 docs/dev/page-boundaries.md §7。 -->
 <div class="scrim" id="kb-export-scrim" hidden></div>
 <div class="kb-dlg kbd" id="kb-export-dlg" hidden role="dialog" aria-label="导出值文件">
   <h2><span>导出值文件</span><span class="mono dull" id="kb-export-scope">范围：—</span></h2>
@@ -434,6 +455,8 @@
 </div>
 
 </main>
+<!-- owner:shared — 知识详情抽屉：五个书架共用，正文由共享壳渲染
+     本块到下一个 owner 标记为止都归「shared」；改结构/内容前先看 docs/dev/page-boundaries.md §7。 -->
 <aside class="side detail-drawer" id="kb-drawer" aria-label="知识详情">
   <section class="panel fill corner" aria-label="知识详情">
     <div class="h"><span id="kb-side-title">知识详情</span><span class="r" id="kb-detail-id">未选择</span><button class="drawer-close" id="kb-drawer-close" type="button" aria-label="关闭详情">×</button></div>
