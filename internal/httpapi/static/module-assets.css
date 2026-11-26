@@ -1,7 +1,212 @@
 /* ============================================================================
  * 模块：资产视图（/p/{id}/recon）的页面级私有样式
- * 所有者：资产模块会话
+ * 所有者：资产视图 - 负责人
  *
- * 层级图的样式在 asset-levels.css；这里放页面级增量（卡片墙、明细表等）。
- * 共享的壳、面板、表格仍在 app.css，不要复制，也不要直接改 app.css。
+ * 这里放资产页**四个视图各自的细节**：
+ *   - 视图切换页签（.view-tabs / .view-tab）
+ *   - 层级树（.asset-host / .asset-ep …）
+ *   - 站点卡片墙（.cards / .asset-card …）
+ *   - 明细表里"存在高危"那一格的琥珀色（.grid td.is-high）
+ *
+ * 层级图（graph 视图）的样式不在这里，在 asset-levels.css——那是本模块的图形组件。
+ *
+ * ── 两条容易误会的规则 ──────────────────────────────────────────────
+ * 1. `.cards` 没有资产前缀，名字长得像共享组件，但全仓库只有 recon.html:52 用它
+ *    （module-assets.js 往里填卡片）。它归本模块。
+ * 2. `.grid td.is-high` 的选择器形状是通用的（.grid 是全站表格类），但产出它的只有
+ *    module-assets.js 的明细表。**别的页面若要写 is-high，需要在那边自己定义样式**，
+ *    不要指望这条。这也是它不该留在 app.css 的原因：留在共享文件里，下一个人会以为它是共享语义。
+ *
+ * ── 不在本文件的（仍是 app.css，属共享语汇，本模块不要改）─────────────────
+ * 页面外壳、工具条与摘要、区块头、面板与四角括号、表格（.grid / th / td / .num /
+ * .mono-cell / .nowrap）、徽标（.badge / .badge-high）、链接按钮（.btn-link）、
+ * 说明与状态行（.msg-note / .statusline）、右栏层级链（.side / .tool / .nm / .vv / .st）。
+ *
+ * 这些是"这一页的长相"，不是"某个视图的细节"。要改它们等于改全站语汇，先问集成者。
+ *
+ * ── 搬迁历史 ──────────────────────────────────────────────────────
+ * 2026-11-26 从 app.css:3536-3559 / 3561-3710 / 3712-3715 逐字搬来（178 行，27 条规则，
+ * 94 条声明），**未改任何数值、未重排顺序**。
+ * 顺序是承重的：`.view-tab.is-on` 必须在 `.view-tab:hover` 之后——两者同特异度，
+ * 顺序一翻，鼠标悬停当前页签会从琥珀变成灰蓝，而截图和 ui-audit 都测不到这个变化。
  * ========================================================================== */
+.view-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.view-tab {
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  color: var(--dim);
+  text-decoration: none;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.view-tab:hover {
+  color: var(--ink);
+  border-color: var(--line-2);
+}
+
+.view-tab.is-on {
+  color: var(--amber);
+  border-color: var(--amber);
+}
+
+/* 层级树：主机是可折叠的 <details>，端点缩进一行。 */
+.asset-host {
+  border-bottom: 1px dashed var(--line);
+  padding: 2px 0 4px;
+}
+
+.asset-host:last-child {
+  border-bottom: 0;
+}
+
+.asset-host-sum {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 4px 0;
+  cursor: pointer;
+  list-style: none;
+}
+
+.asset-host-sum::-webkit-details-marker {
+  display: none;
+}
+
+.asset-host-sum::before {
+  content: "▸";
+  color: var(--dim);
+  font-size: 10px;
+}
+
+.asset-host[open] > .asset-host-sum::before {
+  content: "▾";
+}
+
+.asset-h {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.asset-meta {
+  color: var(--dim);
+  font-size: 11.5px;
+}
+
+.asset-ep {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 2px 0 2px 18px;
+  border-top: 1px solid transparent;
+}
+
+.asset-ep-key {
+  color: var(--teal);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.asset-ep-meta {
+  color: var(--dim);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.asset-params {
+  color: var(--dim);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+/* 卡片墙：一台主机一张卡。容器是 .panel > .c.scroll（负责撑满与滚动），网格只负责排布，
+   所以这里不要 overflow。
+   290px 而不是 300：1500 宽下主区可用约 923px，300 只能排 2 列（923/310=2.97），
+   290 能排 3 列（923/300=3.07）。 */
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 10px;
+  align-content: start;
+  min-height: 0;
+  overflow: visible;
+  padding-top: 2px;
+}
+
+.asset-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  min-height: 0;
+}
+
+.asset-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.asset-card-meta {
+  margin: 0;
+  color: var(--dim);
+  font-size: 11.5px;
+}
+
+.asset-card-eps {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+}
+
+.asset-card-ep {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.asset-card-method {
+  color: var(--dim);
+  min-width: 44px;
+}
+
+.asset-card-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.asset-card-status {
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.asset-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
+  border-top: 1px dashed var(--line);
+}
+
+/* 明细表里存在高危的那一格用琥珀，和发现页的语义一致。 */
+.grid td.is-high {
+  color: var(--amber);
+}
