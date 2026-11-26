@@ -157,6 +157,14 @@ function buildPages(projectId) {
     }
   },
     { key: 'kb-shelf', path: '/kb/vulnerability' },
+    // 指纹库此前**没有任何页面级覆盖**：PAGES 里只有 /kb（总览）、/kb/vulnerability、/kb/dictionary，
+    // /kb/evasion 由下面那条专项检查单独访问。于是这个书架上"布局塌了/文字截断/对比度不足"
+    // 全都不会红 —— 2026-11-26 审核发现。要拆 kb.html 的模块区归属，拆错了必须有门禁能看见。
+    { key: 'kb-shelf-fingerprint', path: '/kb/fingerprint' },
+    // ⚠ /kb/playbook 暂时**不加**：一加上去就有 12 条既有违规（10 处 font-size=10px、
+    // 2 处 vertical-fill 差 700~1200px），全在 module-playbook.css 里，属流程库模块的文件。
+    // 那两条已建单（FIX-0002 / FIX-0003）交给流程库 - 负责人。等它修完再把这行打开——
+    // 把已知红的页面塞进 PAGES 会让整轮门禁失去意义（真问题淹没在既有问题里）。
     { key: 'kb-dict', path: '/kb/dictionary' },
     // ---- 两层之外的说明页与两种 404
     { key: 'why-utf8', path: '/why/utf8' },
