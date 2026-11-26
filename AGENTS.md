@@ -118,7 +118,7 @@ node scripts/handoff.mjs report
 |---|---|---|---|
 | **字典库** | `module-dict.js` / `.css` | 模块壳（29 行，待搬） | `bootKb()` 的值表部分、chip 弹层、全选/导出勾选、字典页签工具面板 |
 | **流程库** | `module-playbook.js` / `.css` | **列表层已全部在这里**（692 行：三页签/四项统计/卡片列表/新建模板） | `bootKb()` 里流程书架的可见性分支（`isPlaybook`）——⚠ **它在生效，不是死代码**（见下） |
-| **资产视图** | `module-assets.js` / `.css`、`asset-levels.js` / `.css` | **整页已全部在这里**（285 行，`ownsPage`） | 无 —— 资产视图已搬完 |
+| **资产视图** | `module-assets.js` / `.css`、`asset-levels.js` / `.css` | **整页已全部在这里**（JS 285 行 `ownsPage`，CSS 27 条规则）；**四个视图各自的样式细节归你**：页签、层级树、卡片墙、明细表高危格 | 无 —— 资产视图 JS 与 CSS 都搬完了。但**"这一页的长相"仍归共享壳**：外壳 / 工具条 / 区块头 / 面板 / 表格 / 徽标 / 按钮 / 状态行 / 右栏层级链 |
 | **共享壳** | `app.js` / `app.css` / `kb.html` / `pages.go` / `server.go` / `scripts/` | — | **只有集成者能改** |
 
 **搬走之后，app.js 里那段就删了。** 如果你在 app.js 里找不到自己模块的代码，那不是丢了——
@@ -192,7 +192,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-env.ps1 start
 |---|---|---|---|
 | 字典库 | 字典库 - 负责人 | `module-dict.*` | 功能基本齐；**模块壳 29 行，实现仍在 app.js `bootKb()`**（待集成者搬） |
 | 流程库 | 流程库 - 负责人 | `module-playbook.*` | 列表层已独立并接进 `/kb/playbook`（692 行，真实数据跑通）；辐射图/DAG 未做 |
-| 资产视图 | 资产视图 - 负责人 | `module-assets.*` + `asset-levels.*` | **整页已搬进模块**（285 行，`ownsPage`）；层级图 1078 行独立，门禁已补 |
+| 资产视图 | 资产视图 - 负责人 | `module-assets.*` + `asset-levels.*` | **整页 JS + 本页 CSS 都已搬进模块**（JS 285 行 `ownsPage`，CSS 27 条规则）；层级图 1078 行独立，门禁已补 |
 
 ⚠ **阶段说明（2026-11-26）**：用户当前处在「渲染前端」阶段，**功能完备性暂时不是重点**，
 重点是外观与模块边界。所以"某功能还没做"不算落后；但**擅自改外观是红线**（见第 0 节）。
