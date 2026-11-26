@@ -42,7 +42,7 @@
 
 | 类别 | 具体情形 |
 |---|---|
-| 改共享文件 | `app.js`、`app.css`、`kb.html` 等任何页面 HTML、`pages.go`、`server.go`、`scripts/**` |
+| 改共享文件 | `app.js`、`app.css`、页面 HTML 的**外壳部分**（`<head>` / 顶栏 / 左栏 / 脚本行）、`pages.go`、`server.go`、`scripts/**` |
 | 删代码 | **删除任何"看起来没人用"的代码**（这是最容易出事的一类，见 0.5.4） |
 | 改契约 | 函数签名、导出面、`window.VHK` 成员、API 请求/响应形状、数据库 schema |
 | 批量改动 | 重命名、批量替换、格式化整个文件、换行符/编码转换 |
@@ -119,7 +119,17 @@ node scripts/handoff.mjs report
 | **字典库** | `module-dict.js` / `.css` | 模块壳（29 行，待搬） | `bootKb()` 的值表部分、chip 弹层、全选/导出勾选、字典页签工具面板 |
 | **流程库** | `module-playbook.js` / `.css` | **列表层已全部在这里**（692 行：三页签/四项统计/卡片列表/新建模板） | `bootKb()` 里流程书架的可见性分支（`isPlaybook`）——⚠ **它在生效，不是死代码**（见下） |
 | **资产视图** | `module-assets.js` / `.css`、`asset-levels.js` / `.css` | **整页已全部在这里**（JS 285 行 `ownsPage`，CSS 27 条规则）；**四个视图各自的样式细节归你**：页签、层级树、卡片墙、明细表高危格 | 无 —— 资产视图 JS 与 CSS 都搬完了。但**"这一页的长相"仍归共享壳**：外壳 / 工具条 / 区块头 / 面板 / 表格 / 徽标 / 按钮 / 状态行 / 右栏层级链 |
-| **共享壳** | `app.js` / `app.css` / `kb.html` / `pages.go` / `server.go` / `scripts/` | — | **只有集成者能改** |
+| **共享壳** | `app.js` / `app.css` / `pages.go` / `server.go` / `scripts/` + 所有页面 HTML 的**外壳部分** | — | **只有集成者能改** |
+
+页面 HTML 不是"整份都归壳"。它按三段切：**外壳前缀**（`<head>` / 顶栏 / 左栏容器）、
+**模块区**（`<main>` + 页面自己的 `<aside class="side">`）、**外壳后缀**（关 `.body` 的 `</div>` +
+footer + 全部 `<script>`）。中间那段归该页模块，两边归壳。
+**完整定义、结构红线、`.side` 归属、`kb.html` 的后续方案见
+[docs/dev/page-boundaries.md](docs/dev/page-boundaries.md)**——那份是边界问题的唯一出处。
+
+⚠ **结构红线（比归属更容易踩）**：模块可以改模块区里的内容与布局，**不可以**给 `main > section`
+再包一层。`app.css` 的 `.main > section.page-fill > .panel > .c` 是直接子元素链，
+打断它会出现「面板不再撑满、门禁报红、但现象只是空白变多」。详见 page-boundaries.md §2。
 
 **搬走之后，app.js 里那段就删了。** 如果你在 app.js 里找不到自己模块的代码，那不是丢了——
 把它搬走了，请到自己的 `module-*.js` 里找。反过来：**发现自己模块的逻辑还留在 app.js，不要自己搬**，
