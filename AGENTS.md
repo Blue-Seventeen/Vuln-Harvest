@@ -150,6 +150,34 @@ footer + 全部 `<script>`）。中间那段归该页模块，两边归壳。
 | `internal/httpapi/static/module-playbook.js` / `.css` | 流程库 - 负责人 |
 | `internal/httpapi/static/module-assets.js` / `.css`、`asset-levels.js` / `.css` | 资产视图 - 负责人 |
 | `internal/httpapi/pages.go`、`server.go`、`scripts/ui-audit.mjs`、`scripts/dev-seed.mjs` | **只有集成者** |
+| **左栏导航** `.rail` / `#rail`、**顶栏** `.top` / `#chrome`、**底部状态栏** `#statusbar` | **只有集成者**——2026-11-26 用户裁决：导航由架构师统一管，**模块不得改**（见 §1.3） |
+
+### 1.3 外壳导航归集成者，模块不得改（2026-11-26 用户裁决）
+
+用户原话：「这个导航啊，左侧导航归属你这个架构师管吧，他们不允许改，他们只允许改自己的模块。」
+
+**归集成者、模块会话一律不许碰的三样：**
+
+| 元素 | 在哪 | 为什么归壳 |
+|---|---|---|
+| 左栏导航 | `.rail` / `#rail`，内容由 `app.js` 的 `renderRail()` 画 | 它**按导航架构分两套**（工作区级 / 项目内），计数、高亮、子项都随页面变；任何模块单独改它，另外两个模块的页面会一起受影响 |
+| 顶栏 | `.top` / `#chrome`，`renderChrome()` 画 | 项目内页多一条「项目 / 批次 / 时间 / 条数」范围条，由 `inProject()` 判断；跨页一致 |
+| 底部状态栏 | `footer.status` / `#statusbar` | 全站同一份任务/工具状态 |
+
+**模块要改导航怎么办**：不许自己改，写进工单或同步单交给集成者。判断标准很简单——
+「这个改动会不会在别人的页面上也看得见？」会，就不是你的。
+
+### 1.4 动 `kb.html` 之前先在同步单里打招呼
+
+`kb.html` **一个文件服务六个 URL**（`/kb` 总览 + 五个书架，见 `pages.go:61,84-88`），
+字典库与流程库的内容**物理上在同一份文件里**，按 `owner:` 标记划段
+（字典 330 行、流程库 1 个空 `<section>`，其余 138 行共享）。
+
+所以：文件不同、但**是同一份文件**，而且 git 只有一个索引。
+按项目规矩提交要带路径限定（`git commit -- kb.html`），于是**谁先提交，谁会把对方还没写完的改动一起带进去**。
+
+**规则**：要动 `kb.html` 之前，先在 `.dev-env/handoff/sync/<你的模块>.md` 里写一句
+「我要改 kb.html 的哪一段」，并只改自己 `owner:` 段落内的行。
 
 模块通过 `window.VHK.registerModule({ name, page, shelf?, ownsPage?, setup })` 挂载；共享设施只在
 `window.VHK` 上（`$` / `el` / `getJSON` / `postJSON` / `setStatus` / `projectPath` …）。
