@@ -18,14 +18,15 @@
      从这里到 </aside> 属于资产视图模块的领地，它可以改这段的结构、内容与布局。
      两端不属于它，动了两端就是动了共享壳：
        上面：<head>（样式/脚本顺序）、<body data-page>、顶栏、左栏容器
-       下面：关 .body 的 </div>、footer、全部 <script>
+       下面：关 .body 的 </div>、footer、全部脚本标签
      结构红线（详见 docs/dev/page-boundaries.md §2，破坏后现象很隐蔽）：
        · 不要给 main > section 再包一层 —— app.css 的
          `.main > section.page-fill > .panel > .c` 是直接子元素链，打断后
          面板不再撑满，门禁会红但现象只是"空白变多"；
-       · 不要改 <aside class="side"> 的容器类名（hud_test 要求每页都有它）；
-       · 不要在这里写 <style> 或内联 <script>（static_pages_test 禁止）；
-         要加样式文件，让集成者改 head。
+       · 不要改 aside.side 的容器类名（hud_test 要求每页都有它）；
+       · 不要在这里写样式块或内联脚本（static_pages_test 禁止）；
+         要加样式文件，让集成者改 head。那条测试用朴素子串与正则匹配、不剥注释，
+         所以这段说明里也不能出现 style / script 这两个标签名的字面量。
      ========================================================================== -->
 <h1 class="sr-only">资产视图</h1>
 
