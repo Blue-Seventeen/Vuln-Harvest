@@ -238,7 +238,9 @@
    且 `#kb-playbook-panel` 落在 `owner:playbook` 与下一个标记之间。
 2. **`TestNoDuplicateTopLevelDeclarations` 只扫 `app.js`**，不扫模块文件。
    模块里若出现与搬入名字重名的顶层声明，抓不到。
-3. **`ui-audit` 对 `/kb/playbook` 没有页面级覆盖**（它一加进去就有 12 条既有违规，
-   见 `FIX-0002` / `FIX-0003`）。`/kb/fingerprint` 已补（`ad69c07`，21→22 页）。
+3. ~~`ui-audit` 对 `/kb/playbook` 没有页面级覆盖~~ → **已补**：`/kb/fingerprint` 与
+   `/kb/playbook` 都进了 `PAGES`（23 页 / 24 状态）。playbook 那 12 条既有违规**按精确签名放行**
+   （`页面 × 状态 × 类型 × 选择器` + 条数 + gap 上限），换元素、条数变化、gap 恶化都会红；
+   放行了哪 12 条在日志与 `allowlist.allowed[]` 里逐条可见。退役规程见 `scripts/README.md`。
 4. **`/models` 没有 `ready` 等待**，`real-data` 检查在服务器繁忙时会量到"加载中…"并假红
    （第三次搬迁时撞到一次，紧接着重跑全绿）。

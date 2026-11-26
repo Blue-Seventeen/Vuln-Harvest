@@ -157,14 +157,33 @@ function buildPages(projectId) {
     }
   },
     { key: 'kb-shelf', path: '/kb/vulnerability' },
-    // 指纹库此前**没有任何页面级覆盖**：PAGES 里只有 /kb（总览）、/kb/vulnerability、/kb/dictionary，
-    // /kb/evasion 由下面那条专项检查单独访问。于是这个书架上"布局塌了/文字截断/对比度不足"
-    // 全都不会红 —— 2026-11-26 审核发现。要拆 kb.html 的模块区归属，拆错了必须有门禁能看见。
+    // 指纹库与流程库此前**没有任何页面级覆盖**：PAGES 里只有 /kb（总览）、/kb/vulnerability、
+    // /kb/dictionary，/kb/evasion 由专项检查单独访问。于是这两个书架上"布局塌了/文字截断/
+    // 对比度不足"全都不会红 —— 2026-11-26 审核发现。要拆 kb.html 的模块区归属，
+    // 拆错了必须有门禁能看见，所以补上。
     { key: 'kb-shelf-fingerprint', path: '/kb/fingerprint' },
-    // ⚠ /kb/playbook 暂时**不加**：一加上去就有 12 条既有违规（10 处 font-size=10px、
-    // 2 处 vertical-fill 差 700~1200px），全在 module-playbook.css 里，属流程库模块的文件。
-    // 那两条已建单（FIX-0002 / FIX-0003）交给流程库 - 负责人。等它修完再把这行打开——
-    // 把已知红的页面塞进 PAGES 会让整轮门禁失去意义（真问题淹没在既有问题里）。
+    // 流程库：内容由模块异步画的（module-playbook.js 往 #kb-playbook-panel 里建页签）。
+    //
+    // ⚠ 关于 ready 的**真实作用范围**（别信更早的写法，2026-11-26 审核纠正）：
+    //  `page.ready` 只在 runVerticalFill（纵向填充那一轮）被等待，**主测量轮不看它**
+    //  （主轮是 settle() 后直接 runProbe）。所以它防的是"纵向填充量到空面板"，
+    //  不防"主轮量到还没画完的页面"。
+    //  实测主轮两次都稳定拿到 10 条 font-size 违规——因为 buildPanel() 在 `await refresh()`
+    //  之前就同步建好了页签与统计卡，settle() 回来时它们已在 DOM 里。但这仍是竞态：
+    //  慢机器上若 settle 早于 buildPanel，主轮会量到 0 条，于是清单对不上 → 假红（不是假绿）。
+    //
+    // 这页目前有 12 条**既有**违规（10 条 font-size=10px、2 条 vertical-fill），
+    // 都在 module-playbook.css 里，属流程库模块的文件，已建单 FIX-0002 / FIX-0003。
+    // 那 12 条由下面 KNOWN_BAD 按**精确签名（页面×状态×类型×选择器）**放行；
+    // 换元素、换位置、条数变化、gap 恶化都会红。
+    {
+      key: 'kb-playbook', path: '/kb/playbook',
+      ready: () => {
+        const panel = document.querySelector('#kb-playbook-panel');
+        if (!panel || panel.hidden) return false;
+        return !!panel.querySelector('[data-pb-tab]');
+      }
+    },
     { key: 'kb-dict', path: '/kb/dictionary' },
     // ---- 两层之外的说明页与两种 404
     { key: 'why-utf8', path: '/why/utf8' },
@@ -3285,6 +3304,39 @@ async function seedDictionary(dir) {
     const realData = await runRealData();
 
     /* ---- 6. 汇总 ---- */
+    // 已知问题放行清单：按 **(页面 × 状态 × 类型 × 选择器)** 精确放行，而不是只数条数。
+    //
+    // 为什么是"选择器多重集"而不是"每页每类几条"：条数口径抓不到"修好一处、同时在别处新增一处"
+    // ——两件事都发生了，条数不变，门禁却会绿。这是 2026-11-26 审核用扰动仿真证明的漏洞，
+    // 而条数口径的注释当时还写着"修好一条会红"，等于在教后人相信一个不成立的不变式。
+    //
+    // 规则：
+    //   · 每个条目钉死 page + state + type + selector 与**精确条数**；
+    //   · 条数不对（多或少）→ knownProblems，红。少 = 可能修好了，逼你删条目；多 = 新回归；
+    //   · 选择器对不上 → 该违规进 unexpected，红。**换元素、换位置一样会红**；
+    //   · vertical-fill 额外有 maxValue：严重度恶化（gap 变大）也红，避免"接近满屏空白再恶化"
+    //     被当成老问题放过去；
+    //   · 同一 (page,state,type,selector) 出现两条清单 = 配置错误，直接红。
+    //
+    // 每次运行把**放行的每一条**（不是抽样几条）写进日志与 JSON 的 allowlist.allowed，
+    // 保证人可复核"放行的还是不是原来那批元素"。
+    //
+    // 修完 FIX-0002 / FIX-0003 之后：删掉对应条目。清单空了就把这段与 KNOWN_BAD 一起删。
+    const KNOWN_BAD = [
+      { ticket: 'FIX-0002', page: 'kb-playbook', state: 'default', type: 'font-size', count: 1,
+        selector: 'section#kb-playbook-panel.page-fill > div.pb > div.pb-tabs > span.pb-tabnote' },
+      { ticket: 'FIX-0002', page: 'kb-playbook', state: 'default', type: 'font-size', count: 4,
+        selector: 'div.pb-panel > div.pb-stats > div.pb-stat > div.pb-stat-k' },
+      { ticket: 'FIX-0002', page: 'kb-playbook', state: 'default', type: 'font-size', count: 4,
+        selector: 'div.pb-panel > div.pb-stats > div.pb-stat > div.pb-stat-s' },
+      { ticket: 'FIX-0002', page: 'kb-playbook', state: 'default', type: 'font-size', count: 1,
+        selector: 'div.pb-overview-tail > div.pb-card > div.pb-card-h > span.pb-card-sub' },
+      { ticket: 'FIX-0003', page: 'kb-playbook', state: 'vertical-2560', type: 'vertical-fill', count: 1,
+        selector: '.main', maxValue: 1300 },
+      { ticket: 'FIX-0003', page: 'kb-playbook', state: 'vertical-1920', type: 'vertical-fill', count: 1,
+        selector: '.main', maxValue: 800 }
+    ];
+
     const byType = { contrast: 0, clipping: 0, alignment: 0, 'horizontal-scroll': 0, 'reduced-motion': 0, 'font-size': 0, 'narrow-drawer': 0, 'nav-layer': 0, 'project-isolation': 0, 'vertical-fill': 0, 'real-data': 0 };
     const allViolations = [];
     for (const r of results) {
@@ -3326,11 +3378,78 @@ async function seedDictionary(dir) {
 
     const commit = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: ROOT, encoding: 'utf8' });
 
+    /* ---- 6.1 按精确签名放行已知问题，剩下的才算回归 ---- */
+    const knownUsed = [];
+    const knownProblems = [];
+    const unexpectedViolations = [];
+    const allowedViolations = [];
+    {
+      const sig = (v) => [v.page, v.state, v.type, v.selector].join(' | ');
+      const groups = new Map();
+      for (const v of allViolations) {
+        const k = sig(v);
+        if (!groups.has(k)) groups.set(k, []);
+        groups.get(k).push(v);
+      }
+      const absorbed = new Set();
+
+      // 配置自检：同一签名不许出现两条清单（会出现"各自 slice 同一批对象"的算术不自洽）
+      const seenSig = new Map();
+      for (const kb of KNOWN_BAD) {
+        const k = [kb.page, kb.state, kb.type, kb.selector].join(' | ');
+        if (seenSig.has(k)) {
+          knownProblems.push({ ticket: kb.ticket, signature: k, expected: kb.count, found: -1,
+            hint: '放行清单配置错误：同一签名出现了两条，请合并' });
+        }
+        seenSig.set(k, true);
+        if (!Number.isInteger(kb.count) || kb.count <= 0) {
+          knownProblems.push({ ticket: kb.ticket, signature: k, expected: kb.count, found: -1,
+            hint: '放行清单配置错误：count 必须是正整数' });
+        }
+      }
+
+      for (const kb of KNOWN_BAD) {
+        const k = [kb.page, kb.state, kb.type, kb.selector].join(' | ');
+        const list = groups.get(k) || [];
+        if (list.length !== kb.count) {
+          knownProblems.push({
+            ticket: kb.ticket, signature: k, expected: kb.count, found: list.length,
+            hint: list.length < kb.count
+              ? '实际条数比清单少：缺陷可能已经修好，请核对后把这条删掉或改小'
+              : '实际条数比清单多：多出来的是新回归，不要靠改清单消化它'
+          });
+        }
+        const take = list.slice(0, kb.count);
+        for (const v of take) { absorbed.add(v); allowedViolations.push({ ticket: kb.ticket, ...v }); }
+        knownUsed.push({
+          ticket: kb.ticket, signature: k,
+          expected: kb.count, found: list.length, absorbed: take.length
+        });
+        // 严重度上限：gap 变大也算回归
+        if (kb.maxValue !== undefined) {
+          for (const v of take) {
+            const num = v.type === 'vertical-fill' ? v.gap : v.fontSize;
+            if (typeof num === 'number' && num > kb.maxValue) {
+              absorbed.delete(v);
+              const i = allowedViolations.findIndex((x) => x === v || (x.ticket === kb.ticket && x.selector === v.selector && x.state === v.state));
+              if (i >= 0) allowedViolations.splice(i, 1);
+              knownProblems.push({
+                ticket: kb.ticket, signature: k, expected: kb.maxValue, found: num,
+                hint: '严重度超出放行上限（' + num + ' > ' + kb.maxValue + '）：这是恶化，不能算老问题'
+              });
+            }
+          }
+        }
+      }
+
+      for (const v of allViolations) if (!absorbed.has(v)) unexpectedViolations.push(v);
+    }
+
     const report = {
       tool: 'vhk-ui-audit',
       schemaVersion: 1,
       generatedAt: new Date().toISOString(),
-      ok: allViolations.length === 0,
+      ok: unexpectedViolations.length === 0 && knownProblems.length === 0,
       target: {
         baseUrl: base,
         binary: path.relative(ROOT, binPath) || binPath,
@@ -3344,7 +3463,21 @@ async function seedDictionary(dir) {
         pages: PAGES.length,
         states: results.length,
         violations: allViolations.length,
+        knownAllowed: allViolations.length - unexpectedViolations.length,
+        unexpected: unexpectedViolations.length,
+        knownProblems: knownProblems.length,
         byType
+      },
+      // 注意命名为 allowlist（不是 knownAllowed）：summary.knownAllowed 是**数字**，
+      // 这里若同名，消费者写 report.knownAllowed 会拿到对象而不是数量。
+      // allowed 里放的是**每一条**被放行的违规（不是抽样），用来复核"放行的还是不是原来那批元素"。
+      allowlist: {
+        entries: knownUsed,
+        problems: knownProblems,
+        allowed: allowedViolations.map((v) => ({
+          ticket: v.ticket, type: v.type, page: v.page, state: v.state, selector: v.selector,
+          fontSize: v.fontSize, gap: v.gap, text: String(v.text || '').slice(0, 60)
+        }))
       },
       checks: {
         contrast: 'every visible text node ≥ 4.5:1 (≥3:1 for ≥24px, or ≥18.66px bold); gradient text is skipped, see skippedGradientText',
@@ -3390,7 +3523,27 @@ async function seedDictionary(dir) {
       log('[ui-audit] ' + PAGES.length + ' pages / ' + results.length + ' states, ' +
         results.reduce((n, r) => n + r.checkedTextElements, 0) + ' text nodes measured');
       log('[ui-audit] violations: ' + allViolations.length + '  ' +
-        Object.entries(byType).filter(([, n]) => n > 0).map(([k, n]) => k + '=' + n).join(' ') || '(none)');
+        (Object.entries(byType).filter(([, n]) => n > 0).map(([k, n]) => k + '=' + n).join(' ') || '(none)'));
+      if (knownUsed.length > 0) {
+        log('[ui-audit] known-allowed: ' + (allViolations.length - unexpectedViolations.length) +
+          ' of ' + allViolations.length + '  (unexpected: ' + unexpectedViolations.length + ')');
+        for (const k of knownUsed) {
+          log('  ~ ' + k.ticket + '  ' + k.signature + '  清单 ' + k.expected +
+            ' 条，实测 ' + k.found + ' 条，放行 ' + k.absorbed + ' 条');
+        }
+        // 逐条列出放行了什么——只在日志里给个总数，等于让人无法复核"放行的还是不是那批元素"
+        for (const v of allowedViolations) {
+          log('  ~ [已放行] ' + v.ticket + '  ' + v.page + '/' + v.state + ' [' + v.type + '] ' +
+            v.selector +
+            (v.type === 'vertical-fill' ? ' gap=' + v.gap : '') +
+            (v.type === 'font-size' ? ' size=' + v.fontSize : '') +
+            '  :: ' + String(v.text || '').slice(0, 40));
+        }
+      }
+      for (const p of knownProblems) {
+        log('  ! 放行清单过期 ' + p.ticket + '  ' + p.signature +
+          '  期望 ' + p.expected + '，实际 ' + p.found + '：' + p.hint);
+      }
       log('[ui-audit] narrow drawer: ' + narrow.results.map((r) => (r.viewportWidth + 'px=' + (r.ok ? 'ok' : 'FAIL'))).join(' '));
       for (const vp of ['2560x1528', '1920x1080']) {
         const rs = vertical.results.filter((r) => r.viewport === vp);
@@ -3403,18 +3556,18 @@ async function seedDictionary(dir) {
       log('[ui-audit] real data: ' + (realData.violations.length === 0 ? 'PASS' : realData.violations.length + ' violation(s)'));
       log('[ui-audit] nav layers: ' + (navLayerViolations.length === 0 ? 'PASS' : navLayerViolations.length + ' violation(s)'));
       log('[ui-audit] empty project renders empty: ' + (emptyProjectViolations.length === 0 ? 'PASS' : 'FAIL'));
-      for (const v of allViolations.slice(0, 30)) {
+      for (const v of unexpectedViolations.slice(0, 30)) {
         log('  - [' + v.type + '] ' + v.page + '/' + v.state + ' ' + v.selector +
           (v.ratio !== undefined ? ' ratio=' + v.ratio + ' (need ' + v.need + ')' : '') +
           (v.fontSize !== undefined && v.type === 'font-size' ? ' size=' + v.fontSize : '') +
           (v.gap !== undefined ? ' gap=' + v.gap + ' (need ≤' + v.need + ')' : '') +
           ' :: ' + String(v.text || '').slice(0, 60));
       }
-      if (allViolations.length > 30) log('  ... ' + (allViolations.length - 30) + ' more (see JSON)');
-      log('[ui-audit] ' + (allViolations.length === 0 ? 'PASS' : 'FAIL'));
+      if (unexpectedViolations.length > 30) log('  ... ' + (unexpectedViolations.length - 30) + ' more (see JSON)');
+      log('[ui-audit] ' + (unexpectedViolations.length === 0 && knownProblems.length === 0 ? 'PASS' : 'FAIL'));
     }
 
-    return allViolations.length === 0 ? 0 : 1;
+    return unexpectedViolations.length === 0 && knownProblems.length === 0 ? 0 : 1;
   } catch (e) {
     log('[ui-audit] ERROR: ' + (e && e.stack ? e.stack : e));
     return 3;
