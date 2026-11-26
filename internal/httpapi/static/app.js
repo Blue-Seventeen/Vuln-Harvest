@@ -4164,7 +4164,7 @@ async function bootKb() {
           // 不要冒泡：点这个按钮不该顺带打开右侧详情。
           more.addEventListener('click', (ev) => {
             ev.stopPropagation();
-            openAssocPopover(more, rels);
+            window.VHK.dict.openAssocPopover(more, rels);
           });
           vCell.appendChild(more);
         }
@@ -4192,8 +4192,8 @@ async function bootKb() {
       // 分类与标签**分两列**。它们是两种东西：分类是 8 个词的封闭词表，回答"这是什么"；
       // 标签是开放词表，回答"它有什么特点"。挤在一格里，读者分不清哪个是哪个，
       // 也没法各算各的（筛选与统计都是分开的，展示却混着）。
-      tr.appendChild(chipCell(it.categories, 'cat'));
-      tr.appendChild(chipCell(it.tags, 'tag'));
+      tr.appendChild(window.VHK.dict.chipCell(it.categories, 'cat'));
+      tr.appendChild(window.VHK.dict.chipCell(it.tags, 'tag'));
       // 备注用裁剪器而不是裸文本：这张表是 table-layout:fixed，长备注不裁就会画到
       // 操作列上（实测那条"最常用的后台入口（原版作者分 80）"比列宽多 50px）。
       // title 同时是门禁的要求——被截掉的部分必须能靠悬停看到，否则等于丢了。
@@ -5637,6 +5637,9 @@ Object.assign(window.VHK, {
   getJSON, postJSON, writeJSON, patchJSON, deleteJSON, copyText, loadMeta,
   projectPath, pageHref, apiQuery, queryParam, navigate, inProject, projectsPage,
   kbShelf, kbShelfLabel,
+  // placePopover 在第二刀之后是唯一共享的弹层定位点：模块里的标签/关联值弹层与这里的
+  // 词表筛选面板（openVocabFilter）都要用它，所以必须经 window.VHK 暴露给模块。
+  placePopover,
   projectId: PROJECT_ID
 });
 window.VHK_MODULES = window.VHK_MODULES || [];
@@ -5726,49 +5729,12 @@ async function runPageModules(page, owner) {
 
 document.addEventListener('DOMContentLoaded', boot);
 
-// ---------------------------------------------------------------- 标签与关联值弹层
-
-// chipVariant 由**名字**决定样式，不按出现顺序。
+// ---------------------------------------------------------------- 弹层定位（共享点）
 //
-// 按顺序分配的话，同一个标签会因为这一页里别的标签多少而换颜色——颜色就不再是
-// "这是哪一类"的线索，只是噪声。用 FNV-1a 取模：同名永远同值，跨次刷新也一致。
-function chipVariant(name) {
-  let h = 2166136261;
-  const s = String(name);
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
-  }
-  return h % 6;
-}
-
-// MAX_CHIPS 是一格里最多平铺几个标签。
-//
-// 超出的折成 `+N`：一行里塞满标签会把「词条」「权重」挤得没法扫视，而标签本来就是
-// 次要信息——想看全部的人点一下就有。
-const MAX_CHIPS = 2;
-
-function makeChip(name, kind) {
-  const chip = el('span', 'vchip ' + kind + ' v' + chipVariant(name), String(name));
-  chip.title = (kind === 'cat' ? '分类：' : '标签：') + name;
-  return chip;
-}
-
-// 标签弹层。整个页面只允许存在一个，所以状态放在模块级。
-let chipPopover = null;
-
-function closeChipPopover() {
-  if (chipPopover) {
-    chipPopover.remove();
-    chipPopover = null;
-  }
-  document.removeEventListener('click', closeChipPopover);
-  document.removeEventListener('keydown', onChipPopoverKey);
-}
-
-function onChipPopoverKey(ev) {
-  if (ev.key === 'Escape') closeChipPopover();
-}
+// 第二刀（2026-11-26）：标签弹层（chipPopover 一族）、关联值弹层（assocPopover 一族）与
+// chipCell 已搬到 module-dict.js 顶层，挂在 window.VHK.dict 上；bootKb 里的调用点改走命名空间。
+// 定位函数 placePopover 留在这里：bootKb 的词表筛选面板（openVocabFilter）也在用它，是唯一
+// 共享点。它经下面的 Object.assign(window.VHK, {...}) 暴露，模块里写作 vhk.placePopover(...)。
 
 // placePopover 把弹层放到锚点下方（放不下就翻到上方），左右夹在视口内。
 //
@@ -5789,93 +5755,6 @@ function placePopover(box, anchor) {
   box.style.left = Math.round(left) + 'px';
   box.style.top = Math.round(Math.max(8, top)) + 'px';
   return true;
-}
-
-// openChipPopover 在锚点旁边弹出全部标签。
-//
-// 定位用 fixed + 视口坐标：表格在可滚动容器里，absolute 会被裁掉。下方放不下就翻到上方，
-// 左右各自夹住，保证不被窗口边缘截断。
-function openChipPopover(anchor, names, kind) {
-  closeChipPopover();
-  const box = el('div', 'chip-pop');
-  box.appendChild(el('div', 'chip-pop-h',
-    (kind === 'cat' ? '分类' : '标签') + ' · 全部 ' + names.length + ' 个'));
-  const body = el('div', 'chip-pop-body');
-  for (const n of names) body.appendChild(makeChip(n, kind));
-  box.appendChild(body);
-  document.body.appendChild(box);
-  chipPopover = box;
-
-  if (!placePopover(box, anchor)) {
-    closeChipPopover();
-    return;
-  }
-
-  // 延到下一轮再挂"点外面关闭"，否则这次点击自己就把它关掉了。
-  setTimeout(() => document.addEventListener('click', closeChipPopover), 0);
-  document.addEventListener('keydown', onChipPopoverKey);
-}
-
-// openAssocPopover 列出这个值的全部关联值。
-//
-// 与 openChipPopover 共用定位逻辑，但内容不同：关联值是**词条**，不是标签，所以不用
-// .vchip 那套彩色框——那是给分类/标签的分组识别用的，套在值上会让人误读成标签。
-let assocPopover = null;
-
-function closeAssocPopover() {
-  if (assocPopover) {
-    assocPopover.remove();
-    assocPopover = null;
-  }
-  document.removeEventListener('click', closeAssocPopover);
-  document.removeEventListener('keydown', onAssocPopoverKey);
-}
-
-function onAssocPopoverKey(ev) {
-  if (ev.key === 'Escape') closeAssocPopover();
-}
-
-function openAssocPopover(anchor, names) {
-  closeAssocPopover();
-  const box = el('div', 'chip-pop assoc-pop');
-  box.appendChild(el('div', 'chip-pop-h', '关联值 · 全部 ' + names.length + ' 个'));
-  const body = el('div', 'assoc-pop-body');
-  for (const n of names) body.appendChild(el('div', 'assoc-pop-item', String(n)));
-  box.appendChild(body);
-  document.body.appendChild(box);
-  assocPopover = box;
-
-  if (!placePopover(box, anchor)) {
-    closeAssocPopover();
-    return;
-  }
-
-  setTimeout(() => document.addEventListener('click', closeAssocPopover), 0);
-  document.addEventListener('keydown', onAssocPopoverKey);
-}
-
-// chipCell 把一组分类或标签渲染成一格；空就给破折号，不留空格子。
-function chipCell(names, kind) {
-  const td = el('td', 'chip-cell');
-  const list = Array.isArray(names) ? names : [];
-  if (!list.length) {
-    td.appendChild(el('span', 'dull', '—'));
-    return td;
-  }
-  for (const n of list.slice(0, MAX_CHIPS)) td.appendChild(makeChip(n, kind));
-  const rest = list.length - MAX_CHIPS;
-  if (rest > 0) {
-    const more = el('button', 'vchip more', '+' + rest);
-    more.type = 'button';
-    more.title = '还有 ' + rest + ' 个' + (kind === 'cat' ? '分类' : '标签') + '，点击查看全部';
-    // 不要冒泡：点这一格不该顺带打开右侧详情。
-    more.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      openChipPopover(more, list, kind);
-    });
-    td.appendChild(more);
-  }
-  return td;
 }
 
 // copyText 复制到剪贴板，失败时退回"选中文本框"的老办法。

@@ -609,11 +609,152 @@
   // dictToolsCache 见 bootDictTools 里的说明（防止重复挂监听）。
   let dictToolsCache = null;
 
+  // ---------------------------------------------------------------- 第二刀：标签与关联值弹层
+  //
+  // 本段原在 app.js 末尾，2026-11-26 第二刀整体搬到这里：标签弹层（chipPopover 一族）、
+  // 关联值弹层（assocPopover 一族）与 chipCell 的渲染。函数体逐字保留，只改了两处——
+  // 加 2 格缩进（本文件整体在一个 IIFE 里）、把 app.js 的顶层名字换成 vhk.xxx。
+  //
+  // placePopover 没有搬过来：bootKb 的词表筛选面板（openVocabFilter）也在用它，它是唯一的
+  // 共享点，留在 app.js 并经 window.VHK.placePopover 暴露（本段里写作 vhk.placePopover）。
+
+  // chipVariant 由**名字**决定样式，不按出现顺序。
+  //
+  // 按顺序分配的话，同一个标签会因为这一页里别的标签多少而换颜色——颜色就不再是
+  // "这是哪一类"的线索，只是噪声。用 FNV-1a 取模：同名永远同值，跨次刷新也一致。
+  function chipVariant(name) {
+    let h = 2166136261;
+    const s = String(name);
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h % 6;
+  }
+
+  // MAX_CHIPS 是一格里最多平铺几个标签。
+  //
+  // 超出的折成 `+N`：一行里塞满标签会把「词条」「权重」挤得没法扫视，而标签本来就是
+  // 次要信息——想看全部的人点一下就有。
+  const MAX_CHIPS = 2;
+
+  function makeChip(name, kind) {
+    const chip = vhk.el('span', 'vchip ' + kind + ' v' + chipVariant(name), String(name));
+    chip.title = (kind === 'cat' ? '分类：' : '标签：') + name;
+    return chip;
+  }
+
+  // 标签弹层。整个页面只允许存在一个，所以状态放在模块级。
+  let chipPopover = null;
+
+  function closeChipPopover() {
+    if (chipPopover) {
+      chipPopover.remove();
+      chipPopover = null;
+    }
+    document.removeEventListener('click', closeChipPopover);
+    document.removeEventListener('keydown', onChipPopoverKey);
+  }
+
+  function onChipPopoverKey(ev) {
+    if (ev.key === 'Escape') closeChipPopover();
+  }
+
+  // openChipPopover 在锚点旁边弹出全部标签。
+  //
+  // 定位用 fixed + 视口坐标：表格在可滚动容器里，absolute 会被裁掉。下方放不下就翻到上方，
+  // 左右各自夹住，保证不被窗口边缘截断。
+  function openChipPopover(anchor, names, kind) {
+    closeChipPopover();
+    const box = vhk.el('div', 'chip-pop');
+    box.appendChild(vhk.el('div', 'chip-pop-h',
+      (kind === 'cat' ? '分类' : '标签') + ' · 全部 ' + names.length + ' 个'));
+    const body = vhk.el('div', 'chip-pop-body');
+    for (const n of names) body.appendChild(makeChip(n, kind));
+    box.appendChild(body);
+    document.body.appendChild(box);
+    chipPopover = box;
+
+    if (!vhk.placePopover(box, anchor)) {
+      closeChipPopover();
+      return;
+    }
+
+    // 延到下一轮再挂"点外面关闭"，否则这次点击自己就把它关掉了。
+    setTimeout(() => document.addEventListener('click', closeChipPopover), 0);
+    document.addEventListener('keydown', onChipPopoverKey);
+  }
+
+  // openAssocPopover 列出这个值的全部关联值。
+  //
+  // 与 openChipPopover 共用定位逻辑，但内容不同：关联值是**词条**，不是标签，所以不用
+  // .vchip 那套彩色框——那是给分类/标签的分组识别用的，套在值上会让人误读成标签。
+  let assocPopover = null;
+
+  function closeAssocPopover() {
+    if (assocPopover) {
+      assocPopover.remove();
+      assocPopover = null;
+    }
+    document.removeEventListener('click', closeAssocPopover);
+    document.removeEventListener('keydown', onAssocPopoverKey);
+  }
+
+  function onAssocPopoverKey(ev) {
+    if (ev.key === 'Escape') closeAssocPopover();
+  }
+
+  function openAssocPopover(anchor, names) {
+    closeAssocPopover();
+    const box = vhk.el('div', 'chip-pop assoc-pop');
+    box.appendChild(vhk.el('div', 'chip-pop-h', '关联值 · 全部 ' + names.length + ' 个'));
+    const body = vhk.el('div', 'assoc-pop-body');
+    for (const n of names) body.appendChild(vhk.el('div', 'assoc-pop-item', String(n)));
+    box.appendChild(body);
+    document.body.appendChild(box);
+    assocPopover = box;
+
+    if (!vhk.placePopover(box, anchor)) {
+      closeAssocPopover();
+      return;
+    }
+
+    setTimeout(() => document.addEventListener('click', closeAssocPopover), 0);
+    document.addEventListener('keydown', onAssocPopoverKey);
+  }
+
+  // chipCell 把一组分类或标签渲染成一格；空就给破折号，不留空格子。
+  function chipCell(names, kind) {
+    const td = vhk.el('td', 'chip-cell');
+    const list = Array.isArray(names) ? names : [];
+    if (!list.length) {
+      td.appendChild(vhk.el('span', 'dull', '—'));
+      return td;
+    }
+    for (const n of list.slice(0, MAX_CHIPS)) td.appendChild(makeChip(n, kind));
+    const rest = list.length - MAX_CHIPS;
+    if (rest > 0) {
+      const more = vhk.el('button', 'vchip more', '+' + rest);
+      more.type = 'button';
+      more.title = '还有 ' + rest + ' 个' + (kind === 'cat' ? '分类' : '标签') + '，点击查看全部';
+      // 不要冒泡：点这一格不该顺带打开右侧详情。
+      more.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        openChipPopover(more, list, kind);
+      });
+      td.appendChild(more);
+    }
+    return td;
+  }
+
   // 顶层挂载：脚本加载时（bootKb 之前）就位。不要覆盖 window.VHK 上已有的成员。
   window.VHK.dict = window.VHK.dict || {};
   window.VHK.dict.bootTools = bootDictTools;
   window.VHK.dict.syncSelectAll = syncSelectAll;
   window.VHK.dict.selectedValueIDs = selectedValueIDs;
+  // 第二刀的入口：bootKb() 的 renderValues() 渲染值表时同步调用（关联值 +N 按钮、分类/标签列）。
+  window.VHK.dict.chipCell = chipCell;
+  window.VHK.dict.openAssocPopover = openAssocPopover;
 
   window.VHK.registerModule({
     name: 'dict',
