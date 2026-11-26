@@ -116,7 +116,7 @@ node scripts/handoff.mjs report
 
 | 模块 | 你的文件 | 现在归你的部分 | 还在 app.js 里的部分（可读、**不可改**） |
 |---|---|---|---|
-| **字典库** | `module-dict.js` / `.css` | 模块壳（29 行，待搬） | `bootKb()` 的值表部分、chip 弹层、全选/导出勾选、字典页签工具面板 |
+| **字典库** | `module-dict.js` / `.css` | **整块已全部在这里**（JS 1975 行、CSS 222 条规则）；`kb.html` 里 `owner:dict` 标出的区块也归它 | 无 —— 字典的 JS 与 CSS 都搬完了。但**共享语汇仍归壳**：面板 / 表格 / 徽标 / 按钮 / 状态行的形状与密度 |
 | **流程库** | `module-playbook.js` / `.css` | **列表层已全部在这里**（692 行：三页签/四项统计/卡片列表/新建模板） | `bootKb()` 里流程书架的可见性分支（`isPlaybook`）——⚠ **它在生效，不是死代码**（见下） |
 | **资产视图** | `module-assets.js` / `.css`、`asset-levels.js` / `.css` | **整页已全部在这里**（JS 285 行 `ownsPage`，CSS 27 条规则）；**四个视图各自的样式细节归你**：页签、层级树、卡片墙、明细表高危格 | 无 —— 资产视图 JS 与 CSS 都搬完了。但**"这一页的长相"仍归共享壳**：外壳 / 工具条 / 区块头 / 面板 / 表格 / 徽标 / 按钮 / 状态行 / 右栏层级链 |
 | **共享壳** | `app.js` / `app.css` / `pages.go` / `server.go` / `scripts/` + 所有页面 HTML 的**外壳部分** | — | **只有集成者能改** |
@@ -200,7 +200,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-env.ps1 start
 
 | 模块 | 负责人 | 文件 | 当前状态 |
 |---|---|---|---|
-| 字典库 | 字典库 - 负责人 | `module-dict.*` | 功能基本齐；**模块壳 29 行，实现仍在 app.js `bootKb()`**（待集成者搬） |
+| 字典库 | 字典库 - 负责人 | `module-dict.*` | **已完全独立**：JS 1975 行 + CSS 222 条规则都在模块里（四刀搬迁 `fb1911c`/`b3fa8a3`/`4ed3933`/`f5428c2`）；`kb.html` 的 `owner:dict` 区块也归它 |
 | 流程库 | 流程库 - 负责人 | `module-playbook.*` | 列表层已独立并接进 `/kb/playbook`（692 行，真实数据跑通）；辐射图/DAG 未做 |
 | 资产视图 | 资产视图 - 负责人 | `module-assets.*` + `asset-levels.*` | **整页 JS + 本页 CSS 都已搬进模块**（JS 285 行 `ownsPage`，CSS 27 条规则）；层级图 1078 行独立，门禁已补 |
 

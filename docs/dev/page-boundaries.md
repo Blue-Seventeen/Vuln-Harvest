@@ -188,3 +188,57 @@
     `kb.html` **431** 行（`<main>` 16-436 + `.side` 437-446）；两者的 `</div>`（86 / 447）属外壳后缀；
   - 补记 `kb.html` 的 aside 类名是 `"side detail-drawer"`，按 `class="side"` 精确匹配会漏；
   - 后缀清单补上三个 `<script>` 与 `#kb-drawer-scrim`。
+
+## 11. 已实施（2026-11-26）
+
+### 11.1 页面归属
+
+| 页面 | 状态 |
+|---|---|
+| `recon.html` | **已划归资产视图**（`3b78e8e`）：`<main>` 之后插了归属说明注释，模块区 70 行（`<main>` 16–72 + `.side` 73–85） |
+| `kb.html` | **已按 owner 标记拆**（`940d26b`），见 11.2 |
+| 其余 13 页 | 无并行模块，归共享壳 |
+
+### 11.2 `kb.html` 的 owner 标记（K4 落地）
+
+标记语义：**形如 `owner:X` 的注释表示"从它开始"归 X，直到下一个 `owner` 标记**；
+没有标记的部分默认 `shared`。只在归属**变化**处插标记，所以只有 5 个：
+
+| 标记 | 覆盖 |
+|---|---|
+| `owner:dict`（在 `#kb-panel-stats` 前） | 统计 / 生成 / 变型 / 收集 四块面板 + 词条工具栏 + 值表 |
+| `owner:playbook`（在 `#kb-playbook-panel` 前） | 流程库的空容器（内容由 `module-playbook.js` 渲染） |
+| `owner:shared`（在 `#kb-list` 前） | 三个无主书架（指纹 / 漏洞 / 对抗）共用的条目表与外框工具 |
+| `owner:dict`（在 `#kb-export-scrim` 前） | 导出值文件的对话框（裸放在 `main` 下，不属于任何 section） |
+| `owner:shared`（在 `#kb-drawer` 前） | 知识详情抽屉，五书架共用，正文由共享壳渲染 |
+
+**标题行那个 `<section>` 整体标 `shared`**，因为它是共享与字典混排的（`#kb-title` / `#kb-count` /
+`#kb-search` 是共享的），拆成嵌套标记得不偿失。但里面有**三个元素归字典**：
+`#kb-dict-tabs`、`#kb-dict-gear`、`#kb-value-import-top`——字典可以改它们自己的属性与内容，
+**不要动周围的兄弟元素**。
+
+这条"区块级 shared + 元素级例外"的混合约定写在了 `kb.html` 的说明注释里，
+是因为纯区块级标记表达不了它（一个 `<div>` 里混着两种归属）。
+
+### 11.3 字典库搬迁的四刀（已全部完成）
+
+| 刀 | 提交 | 内容 |
+|---|---|---|
+| 1 | `fb1911c` | 页签工具面板 + 勾选/导出状态（`app.js` −585 行） |
+| 2 | `b3fa8a3` | chip / 关联值弹层 12 个符号（−121 行），`placePopover` 留作共享点 |
+| 3 | `4ed3933` | 值表整层，1154 行逐字搬移（−1130 行） |
+| 4 | `f5428c2` | 字典专属 CSS 222 条规则（`app.css` 694→472） |
+
+搬完之后：`module-dict.js` 1975 行、`module-dict.css` 222 条规则；`app.js` 4653 行、`app.css` 472 条规则。
+
+### 11.4 还没做的守卫（诚实记录）
+
+1. **owner 标记没有机械守卫**。有人删掉标记、或把区块挪到别的标记后面，目前没有测试会红。
+   建议加一条：断言 `kb.html` 里 `owner:dict` / `owner:playbook` 存在，
+   且 `#kb-playbook-panel` 落在 `owner:playbook` 与下一个标记之间。
+2. **`TestNoDuplicateTopLevelDeclarations` 只扫 `app.js`**，不扫模块文件。
+   模块里若出现与搬入名字重名的顶层声明，抓不到。
+3. **`ui-audit` 对 `/kb/playbook` 没有页面级覆盖**（它一加进去就有 12 条既有违规，
+   见 `FIX-0002` / `FIX-0003`）。`/kb/fingerprint` 已补（`ad69c07`，21→22 页）。
+4. **`/models` 没有 `ready` 等待**，`real-data` 检查在服务器繁忙时会量到"加载中…"并假红
+   （第三次搬迁时撞到一次，紧接着重跑全绿）。

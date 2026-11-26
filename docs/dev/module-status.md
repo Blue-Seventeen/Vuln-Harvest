@@ -28,7 +28,7 @@
 - 最近两次：`64fb9ad` 复选框自绘（琥珀主题，替换系统白块/亮蓝）、`d48063d` 滚动条出现/消失不再改变表宽。
 
 **当前状态**：模块壳 `module-dict.js/.css` 已建，`setup` 还是空的；legacy 实现仍在
-`app.js` 的 `bootKb()`（约 1,750 行 + 页签工具面板约 760 行），按
+`app.js` 的 `bootKb()`（已搬完（现在 app.js 里只剩共享壳部分）），按
 [docs/dev/parallel-development.md](parallel-development.md) §7 第 2/3 步迁移。
 
 **已知问题（有证据）**
