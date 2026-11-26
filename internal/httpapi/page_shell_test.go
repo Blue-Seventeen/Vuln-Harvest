@@ -51,6 +51,11 @@ func pageShellSplit(src string) (prefix, region, suffix string, ok bool) {
 	return src[:mainIdx], src[mainIdx:suffixStart], src[suffixStart:], true
 }
 
+// htmlCommentRe 匹配 HTML 注释。守卫检查前要先剥掉它们：
+// 注释里可以合法地提到 `<script` / `<div` / `data-page=` 这些字样（比如在讲"不要写这些"），
+// 那不构成违规。不剥的话，写一句说明就把自己弄红了——这种守卫最后一定会被人删掉。
+var htmlCommentRe = regexp.MustCompile(`(?s)<!--.*?-->`)
+
 // allPageNames 是全部页面 HTML，**含 404.html**（它不在 pageFiles 里，pages.go 单独用它）。
 func allPageNames(t *testing.T) []string {
 	t.Helper()
@@ -93,15 +98,18 @@ func TestPageShellInvariants(t *testing.T) {
 			continue
 		}
 
-		// 2. 模块区里不许出现外壳的东西。
+		// 2. 模块区里不许出现外壳的东西（先剥注释：注释里提到这些字样是合法的说明文字）。
+		regionCode := htmlCommentRe.ReplaceAllString(region, "")
 		for _, banned := range []string{`id="statusbar"`, "data-page=", "<script", "<link"} {
-			if strings.Contains(region, banned) {
+			if strings.Contains(regionCode, banned) {
 				t.Errorf("%s: 模块区里出现了外壳标记 %q —— 它属于前缀或后缀", name, banned)
 			}
 		}
 
 		// 3. <div 与 </div> 数量相等。这条抓"模块把外壳的 </div> 删了/加了"。
-		if open, close := strings.Count(src, "<div"), strings.Count(src, "</div>"); open != close {
+		// 同样剥注释：注释里写 `<div` 不构成不平衡。
+		srcCode := htmlCommentRe.ReplaceAllString(src, "")
+		if open, close := strings.Count(srcCode, "<div"), strings.Count(srcCode, "</div>"); open != close {
 			t.Errorf("%s: <div %d 个但 </div> %d 个 —— 外壳的 .body 闭合被改坏了", name, open, close)
 		}
 
@@ -146,12 +154,12 @@ func TestPageShellSplitFindsBodyClose(t *testing.T) {
 			t.Errorf("%s: 切不出三段", name)
 			continue
 		}
-		if strings.HasSuffix(strings.TrimSpace(region), "</div>") {
+		if strings.HasSuffix(strings.TrimSpace(htmlCommentRe.ReplaceAllString(region, "")), "</div>") {
 			t.Errorf("%s: 模块区以 </div> 结尾 —— 那是外壳 .body 的闭合，应属后缀", name)
 		}
-		if !strings.HasPrefix(strings.TrimSpace(suffix), "</div>") {
+		if !strings.HasPrefix(strings.TrimSpace(htmlCommentRe.ReplaceAllString(suffix, "")), "</div>") {
 			t.Errorf("%s: 后缀没有以 </div> 开头（实际开头：%.40q）", name,
-				strings.TrimSpace(suffix))
+				strings.TrimSpace(htmlCommentRe.ReplaceAllString(suffix, "")))
 		}
 	}
 }
